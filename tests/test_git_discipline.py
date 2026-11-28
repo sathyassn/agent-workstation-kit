@@ -424,6 +424,34 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
         )
         self.assertEqual([registry], cmd[cmd.index("--registry-commits") + 1 :])
 
+        # Fast-forward of the registry ref: only the new commit is scanned and marked.
+        self._git("switch", "-q", "codeflow/registry")
+        registry_next = self._commit("ids/TSK/002.toml", 'id = "TSK-002"\n', "issue: TSK-002")
+        [cmd] = self._scan_commands(
+            f"refs/heads/codeflow/registry {registry_next} "
+            f"refs/heads/codeflow/registry {registry}\n"
+        )
+        self.assertEqual(
+            [registry_next], cmd[cmd.index("--commits") + 1 : cmd.index("--registry-commits")]
+        )
+        self.assertEqual([registry_next], cmd[cmd.index("--registry-commits") + 1 :])
+
+        # Deleting the registry ref pushes no commits, so nothing is scanned or marked.
+        self.assertEqual(
+            [],
+            self._scan_commands(
+                f"(delete) {zero} refs/heads/codeflow/registry {registry_next}\n"
+            ),
+        )
+        # A deletion alongside a normal push marks nothing.
+        [cmd] = self._scan_commands(
+            f"(delete) {zero} refs/heads/codeflow/registry {registry_next}\n"
+            f"refs/heads/docs/other {other} refs/heads/docs/other {zero}\n"
+        )
+        self.assertNotIn("--registry-commits", cmd)
+        self.assertIn(other, cmd)
+        self.assertNotIn(registry_next, cmd)
+
     def test_protected_ref_allows_only_exact_upstream_sync(self) -> None:
         head = self._commit(
             "README.md", "# Updated fixture\n", "docs: update fixture"
