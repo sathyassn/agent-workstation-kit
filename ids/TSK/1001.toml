@@ -1,0 +1,11 @@
+id = "TSK-1001"
+uid = "04186cc8-0d5a-4b4f-bddb-9f8a5c687cc3"
+kind = "TSK"
+title = "Task and plan branch names in the kit's git discipline"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-11-28T19:06:57Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
