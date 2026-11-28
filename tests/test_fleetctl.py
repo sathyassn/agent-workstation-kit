@@ -291,6 +291,22 @@ class FleetProfileTests(unittest.TestCase):
         profile["accounts"]["superuser"] = "root"
         self.assertIn("accounts.superuser", {i.path for i in fleetctl.validate_profile(profile, ready=False)})
 
+    def test_agent_account_accepts_numbered_and_per_person_names(self) -> None:
+        for name in ("agent-01", "agent-alice", "agent-bob2", "agent-" + "a" * 15):
+            with self.subTest(name=name):
+                profile = self.load_work()
+                profile["accounts"]["agent"] = name
+                self.assertNotIn("accounts.agent", {i.path for i in fleetctl.validate_profile(profile, ready=False)})
+
+    def test_agent_account_rejects_other_shapes_and_overlong_groups(self) -> None:
+        # "agent-" plus 16 letters makes a 32-character operators group.
+        for name in ("agent-1", "agent-001", "agent-", "agent-Alice", "agent-al_ice", "agent-al-ice",
+                     "agent-1alice", "alice", "svc-agent", "agent-" + "a" * 16):
+            with self.subTest(name=name):
+                profile = self.load_work()
+                profile["accounts"]["agent"] = name
+                self.assertIn("accounts.agent", {i.path for i in fleetctl.validate_profile(profile, ready=False)})
+
     def test_hostname_namespace_and_class_are_enforced(self) -> None:
         profile = self.load_work()
         profile["machine"]["hostname"] = "ss-mac-001"
