@@ -1,0 +1,11 @@
+id = "TSK-1000"
+uid = "477146bc-7927-4dae-8540-85f8c2d25524"
+kind = "TSK"
+title = "Minimal agent account on Linux in the frozen kit"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-11-28T19:03:11Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
