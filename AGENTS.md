@@ -183,6 +183,9 @@ Planned: issue #5, step 2. These steps become `setup-workstation.sh admin`,
 
 `doctor --fix` and the update and expiry checks are planned: issue #5, step 3.
 
+For a read-only resource snapshot, run `scripts/resource-assessment.sh`. Add
+`--account NAME` to report process totals for one account on Linux or macOS.
+
 ### Add or remove an optional tool for one machine
 
 1. Edit the machine profile in the private fleet. Today the optional switches
