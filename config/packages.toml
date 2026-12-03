@@ -3,7 +3,7 @@
 [linux]
 apt = [
   "apt-transport-https", "build-essential", "ca-certificates", "curl", "fail2ban",
-  "git", "git-lfs", "gnupg", "jq", "openssh-server", "python3", "rsync",
+  "git", "git-lfs", "gnome-keyring", "gnupg", "jq", "openssh-server", "python3", "rsync",
   "shellcheck", "tmux", "ufw", "unattended-upgrades", "unzip", "zip", "zsh", "htop"
 ]
 [macos]
