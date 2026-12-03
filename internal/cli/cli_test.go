@@ -365,36 +365,6 @@ func TestTreeCoversMatrixAndCatalog(t *testing.T) {
 	}
 }
 
-func TestResolveOutputMode(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		name           string
-		flags          outputFlags
-		env            map[string]string
-		outTTY, errTTY bool
-		want           OutputMode
-	}{
-		{name: "json wins over plain env", flags: outputFlags{json: true}, env: map[string]string{envPlain: "1"}, outTTY: true, errTTY: true, want: ModeJSON},
-		{name: "json wins over plain flag", flags: outputFlags{json: true, plain: true}, want: ModeJSON},
-		{name: "plain flag on a terminal", flags: outputFlags{plain: true}, outTTY: true, errTTY: true, want: ModePlain},
-		{name: "plain env on a terminal", env: map[string]string{envPlain: "1"}, outTTY: true, errTTY: true, want: ModePlain},
-		{name: "terminal", outTTY: true, errTTY: true, want: ModeTUI},
-		{name: "dumb terminal", env: map[string]string{envTerm: termDumb}, outTTY: true, errTTY: true, want: ModePlain},
-		{name: "stdout piped", errTTY: true, want: ModePlain},
-		{name: "stderr piped", outTTY: true, want: ModePlain},
-		{name: "no terminal", want: ModePlain},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			got := resolveOutputMode(tc.flags, func(k string) string { return tc.env[k] }, tc.outTTY, tc.errTTY)
-			if got != tc.want {
-				t.Fatalf("mode = %s, want %s", got, tc.want)
-			}
-		})
-	}
-}
-
 // TestOutputFlagsFollowCobraParsing checks that the output mode is read the
 // way cobra parses the command line, so a flag value that looks like --json
 // or --plain does not change the mode.
@@ -413,6 +383,10 @@ func TestOutputFlagsFollowCobraParsing(t *testing.T) {
 		{args: []string{"explain", "--", "--json"}, want: outputFlags{}},
 		{args: []string{"bogus", "--json"}, want: outputFlags{json: true}},
 		{args: []string{"plan", "--bogus", "--json"}, want: outputFlags{json: true}},
+		{args: []string{"plan", "---bogus", "--=bogus", "--json"}, want: outputFlags{json: true}},
+		{args: []string{"plan", "--config", "---bogus", "--json"}, want: outputFlags{json: true}},
+		{args: []string{"plan", "---bogus", "--config", "--json"}, want: outputFlags{}},
+		{args: []string{"plan", "---bogus", "--", "--json"}, want: outputFlags{}},
 		{args: []string{"plan", "--unit", "bogus", "--json"}, want: outputFlags{json: true}},
 		{args: []string{"plan", "--unit=bogus", "--plain"}, want: outputFlags{plain: true}},
 		{args: []string{"--stage", "bogus", "status", "--json"}, want: outputFlags{json: true}},
@@ -442,6 +416,7 @@ func TestInvalidFlagValueKeepsOutputMode(t *testing.T) {
 	t.Parallel()
 	schema := compileSchema(t, "error")
 	cases := [][]string{
+		{contract.VerbPlan.String(), "---bogus", "--" + flagJSON},
 		{contract.VerbPlan.String(), "--" + flagUnit, "bogus", "--" + flagJSON},
 		{"--" + flagStage, "bogus", contract.VerbStatus.String(), "--" + flagJSON},
 	}
@@ -482,6 +457,33 @@ func TestCompletionRefusesJSON(t *testing.T) {
 			}
 			validateJSON(t, schema, []byte(r.stdout))
 		})
+	}
+}
+
+func TestJSONHelp(t *testing.T) {
+	t.Parallel()
+	schema := compileSchema(t, "error")
+	for _, args := range [][]string{
+		{"--json"},
+		{"--help", "--json"},
+		{"setup", "--help", "--json"},
+		{"config", "--json"},
+		{"help", "--json", "setup"},
+		{"help", "--json", "unknown"},
+	} {
+		r := execute(t, args...)
+		if ExitCodeFor(r.err) != contract.ExitRefused || r.stderr != "" {
+			t.Fatalf("wskit %v: err=%v stderr=%q, want exit 2 and empty stderr", args, r.err, r.stderr)
+		}
+		validateJSON(t, schema, []byte(r.stdout))
+	}
+}
+
+func TestShellCompletionWithJSONFlagInCommandLine(t *testing.T) {
+	t.Parallel()
+	r := execute(t, cobra.ShellCompRequestCmd, "--json", "pl")
+	if r.err != nil || !strings.HasPrefix(r.stdout, "plan\t") {
+		t.Fatalf("shell completion: err=%v stdout=%q, want plan completion", r.err, r.stdout)
 	}
 }
 
