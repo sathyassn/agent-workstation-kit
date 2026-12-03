@@ -18,7 +18,8 @@ import (
 
 const (
 	recordVersionV1 = 1
-	recordVersion   = 2
+	recordVersionV2 = 2
+	recordVersion   = 3
 	recordFile      = "record.json"
 	journalLock     = "journal.lock"
 	receiptsDir     = "receipts"
@@ -113,6 +114,7 @@ type Record struct {
 	Status           Status                   `json:"status"`
 	RunID            contract.RunID           `json:"run_id"`
 	Unit             contract.UnitID          `json:"unit"`
+	Step             contract.StepID          `json:"step,omitempty"`
 	PlanID           contract.PlanID          `json:"plan_id"`
 	PlanDigest       contract.Digest          `json:"plan_digest"`
 	PlanDigestKind   PlanDigestKind           `json:"plan_digest_kind,omitempty"`
@@ -144,7 +146,7 @@ func (e *Engine) readRecord() (*Record, error) {
 	if err != nil || !found {
 		return nil, err
 	}
-	if (r.Version != recordVersionV1 && r.Version != recordVersion) || r.Op != OpApply || !r.Status.valid() || !r.PlanDigestKind.valid() || platform.ValidateRunID(r.RunID) != nil {
+	if (r.Version != recordVersionV1 && r.Version != recordVersionV2 && r.Version != recordVersion) || r.Op != OpApply || !r.Status.valid() || (r.Step != "" && !r.Step.Valid()) || !r.PlanDigestKind.valid() || platform.ValidateRunID(r.RunID) != nil {
 		return nil, fmt.Errorf("%w: %q", ErrCorruptRecord, e.recordPath())
 	}
 	return &r, nil

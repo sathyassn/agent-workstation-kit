@@ -925,7 +925,7 @@ func TestContainedStateRunnerSeparatesStdoutAndStderrInternal(t *testing.T) {
 	}
 	rec := &Record{Status: StatusApplying, RunID: "rstdoutsep", Unit: contract.UnitMachineIdentity, Scope: contract.ScopeUser}
 	l := &locks{e: e}
-	runner := e.containedStateRunner(l, rec, false, nil, nil, nil)
+	runner := e.containedStateRunner(l, rec, false, nil, nil, nil, nil)
 	res, err := runner.Run(ctx, platform.ExecSpec{
 		Argv: []string{"/usr/sbin/scutil", "--get", "HostName"},
 		Env:  []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C"},

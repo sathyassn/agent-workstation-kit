@@ -19,6 +19,7 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
+	"github.com/sathyassn/agent-workstation-kit/internal/redact"
 )
 
 // State key prefixes for the typed operations, as the contract fakes use.
@@ -50,6 +51,7 @@ type tx struct {
 	paths map[string]bool
 	keys  map[contract.StateKey]bool
 	env   map[string]bool
+	log   io.Writer // set before the unit enters a step
 
 	// opMu serialises mutating calls; mu guards the fields below it.
 	opMu         sync.Mutex
@@ -446,6 +448,8 @@ type containedCommandRunner struct {
 	l       *locks
 	rec     *Record
 	pkgTxn  bool
+	log     io.Writer
+	lock    *sync.Mutex // serialises commands when Verify calls the runner directly
 	onFail  func(error)
 	sinkErr func() error
 	emit    func(contract.Event)
@@ -457,24 +461,29 @@ func (e *Engine) containedStateRunner(
 	l *locks,
 	rec *Record,
 	pkgTxn bool,
+	log io.Writer,
 	onFail func(error),
 	sinkErr func() error,
 	emit func(contract.Event),
 ) platform.CommandRunner {
 	return containedCommandRunner{
-		e: e, l: l, rec: rec, pkgTxn: pkgTxn,
+		e: e, l: l, rec: rec, pkgTxn: pkgTxn, log: log,
 		onFail: onFail, sinkErr: sinkErr, emit: emit,
 	}
 }
 
-func (t *tx) containedRunner(pkgTxn bool) platform.CommandRunner {
+func (t *tx) containedRunner(pkgTxn bool) containedCommandRunner {
 	return containedCommandRunner{
 		e: t.e, l: t.l, rec: t.rec, pkgTxn: pkgTxn,
-		onFail: t.fail, sinkErr: t.sinkErr, emit: t.Emit, mu: &t.mu,
+		onFail: t.fail, sinkErr: t.sinkErr, emit: t.Emit, mu: &t.mu, log: t.log,
 	}
 }
 
 func (r containedCommandRunner) Run(ctx context.Context, spec platform.ExecSpec) (platform.ExecResult, error) {
+	if r.lock != nil {
+		r.lock.Lock()
+		defer r.lock.Unlock()
+	}
 	if len(spec.Argv) == 0 {
 		return platform.ExecResult{}, platform.ErrCommandEmpty
 	}
@@ -487,7 +496,7 @@ func (r containedCommandRunner) Run(ctx context.Context, spec platform.ExecSpec)
 		}
 	}
 	var outBuf, errBuf platform.SyncBuffer
-	res, err := r.e.runContained(ctx, r.l, r.rec, r.mu, spec.Argv, spec.Env, spec.Dir, 0, r.pkgTxn, &outBuf, &errBuf, r.onFail, r.sinkErr, r.emit)
+	res, err := r.e.runContained(ctx, r.l, r.rec, r.mu, spec.Argv, spec.Env, spec.Dir, 0, r.pkgTxn, &outBuf, &errBuf, r.onFail, r.sinkErr, r.emit, r.log)
 	return platform.ExecResult{
 		ExitCode: res.ExitCode,
 		Stdout:   outBuf.String(),
@@ -520,7 +529,7 @@ func (t *tx) Run(ctx context.Context, c contract.Command) (contract.CommandResul
 	if err := t.sinkErr(); err != nil {
 		return contract.CommandResult{}, err
 	}
-	return t.e.runContained(ctx, t.l, t.rec, &t.mu, c.Argv, t.toolEnv(c.EnvKeys), c.Dir, c.Timeout, c.PackageTransaction, t.e.opts.ToolLog, nil, t.fail, t.sinkErr, t.Emit)
+	return t.e.runContained(ctx, t.l, t.rec, &t.mu, c.Argv, t.toolEnv(c.EnvKeys), c.Dir, c.Timeout, c.PackageTransaction, nil, nil, t.fail, t.sinkErr, t.Emit, t.log)
 }
 
 func (e *Engine) nextCmdSeq(rec *Record, mu *sync.Mutex) int {
@@ -559,6 +568,7 @@ func (e *Engine) runContained(
 	onFail func(error),
 	sinkErr func() error,
 	emit func(contract.Event),
+	log io.Writer,
 ) (contract.CommandResult, error) {
 	bk := context.WithoutCancel(ctx)
 	seq := e.nextCmdSeq(rec, mu)
@@ -584,6 +594,12 @@ func (e *Engine) runContained(
 	if emit != nil {
 		emit(contract.Event{Kind: contract.EventCommand, Data: map[contract.DataKey]string{contract.DataArgv0: argv[0]}})
 	}
+	var stdoutLog, stderrLog *redact.Writer
+	if log != nil {
+		shared := &commandLog{dst: log}
+		stdoutLog, stderrLog = redact.NewWriter(shared), redact.NewWriter(shared)
+		output, stderr = commandOutput(output, stdoutLog), commandOutput(stderr, stderrLog)
+	}
 	res, err := e.opts.Containment.Run(runCtx, platform.LaunchSpec{
 		Name: name, Scope: e.opts.Scope, Argv: argv, Env: env, Dir: dir,
 		PackageTransaction: pkgTxn, Output: output, Stderr: stderr,
@@ -592,7 +608,19 @@ func (e *Engine) runContained(
 		sup = ack.Supervisor
 		return e.setRecordCommand(bk, l, rec, mu, &CommandRecord{Name: name, PackageTransaction: pkgTxn, Supervisor: sup})
 	})
+	if stdoutLog != nil {
+		if logErr := errors.Join(stdoutLog.Close(), stderrLog.Close()); logErr != nil {
+			logErr = fmt.Errorf("%w: %w", ErrToolLog, logErr)
+			if onFail != nil {
+				onFail(logErr)
+			}
+			err = errors.Join(err, logErr)
+		}
+	}
 	e.fault(PointCommandDone)
+	if err != nil && pkgTxn {
+		err = fmt.Errorf("%w: %w", errPackageCommand, err)
+	}
 	if err != nil {
 		err = fmt.Errorf("run %s: %w", argv[0], err)
 	}
@@ -629,11 +657,21 @@ func (e *Engine) runContained(
 	return res, err
 }
 
+// commandOutput preserves the raw stream only for in-process state providers.
+func commandOutput(raw, log io.Writer) io.Writer {
+	if raw == nil {
+		return log
+	}
+	return io.MultiWriter(raw, log)
+}
+
 func (t *tx) fail(err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.failed == nil {
 		t.failed = err
+	} else if errors.Is(err, ErrEmptinessUnknown) && !errors.Is(t.failed, ErrEmptinessUnknown) {
+		t.failed = errors.Join(t.failed, err)
 	}
 }
 
@@ -658,7 +696,10 @@ func (t *tx) Emit(ev contract.Event) {
 	}
 	ev.RunID, ev.Unit = t.m.RunID, t.desc.Unit
 	if ev.Step == "" {
-		ev.Step = contract.StepApply
+		ev.Step = t.rec.Step
+		if ev.Step == "" {
+			ev.Step = contract.StepApply
+		}
 	}
 	ev = t.e.deliver(ev)
 	t.mu.Lock()

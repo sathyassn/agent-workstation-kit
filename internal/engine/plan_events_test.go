@@ -1715,11 +1715,9 @@ func TestResumeVerbatimRefusesNewDroppedXattrAfterCrash(t *testing.T) {
 	}
 }
 
-// TestIntentRecordVersionV2AndV1BackwardCompat is K2: newly written intent
-// records must carry version 2 (because PlanDigestKind and PlanDroppedNotes
-// were added), while existing version 1 records remain readable cleanly.
-func TestIntentRecordVersionV2AndV1BackwardCompat(t *testing.T) {
-	t.Run("newly_written_record_carries_v2", func(t *testing.T) {
+// TestIntentRecordVersions covers the current writer and the legacy readers.
+func TestIntentRecordVersions(t *testing.T) {
+	t.Run("newly_written_record_carries_v3", func(t *testing.T) {
 		dir, err := filepath.EvalSymlinks(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
@@ -1761,12 +1759,12 @@ func TestIntentRecordVersionV2AndV1BackwardCompat(t *testing.T) {
 		if err := json.Unmarshal(raw, &rec); err != nil {
 			t.Fatal(err)
 		}
-		if rec.Version != 2 {
-			t.Fatalf("newly written record.json Version = %d, want 2", rec.Version)
+		if rec.Version != 3 {
+			t.Fatalf("newly written record.json Version = %d, want 3", rec.Version)
 		}
 	})
 
-	t.Run("reads_existing_v1_record_and_rejects_v3", func(t *testing.T) {
+	t.Run("reads_legacy_records_and_rejects_unknown_version", func(t *testing.T) {
 		type crashSentinel struct{}
 		dir, err := filepath.EvalSymlinks(t.TempDir())
 		if err != nil {
@@ -1835,6 +1833,18 @@ func TestIntentRecordVersionV2AndV1BackwardCompat(t *testing.T) {
 		if err := json.Unmarshal(raw, &doc); err != nil {
 			t.Fatal(err)
 		}
+		delete(doc, "step")
+		doc["version"] = 2
+		v2Bytes, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(recPath, v2Bytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if legacy, err := firstEng.readRecord(); err != nil || legacy.Version != 2 {
+			t.Fatalf("read legacy v2 record: %v, %v", legacy, err)
+		}
 		doc["version"] = 1
 		delete(doc, "plan_digest_kind")
 		delete(doc, "plan_dropped_notes")
@@ -1873,21 +1883,21 @@ func TestIntentRecordVersionV2AndV1BackwardCompat(t *testing.T) {
 		if err := json.Unmarshal(afterRaw, &afterRec); err != nil {
 			t.Fatal(err)
 		}
-		if afterRec.Version != 2 {
+		if afterRec.Version != 3 {
 			t.Fatalf("record.json Version after Resume = %d, want 2", afterRec.Version)
 		}
 
-		// Unsupported version 3 must still fail closed with ErrCorruptRecord.
-		doc["version"] = 3
-		v3Bytes, err := json.Marshal(doc)
+		// Unsupported version 4 must still fail closed with ErrCorruptRecord.
+		doc["version"] = 4
+		v4Bytes, err := json.Marshal(doc)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(recPath, v3Bytes, 0o600); err != nil {
+		if err := os.WriteFile(recPath, v4Bytes, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := resumer.Resume(context.Background(), resolve, ResumeOptions{}); !errors.Is(err, ErrCorruptRecord) {
-			t.Fatalf("Resume with unsupported record version 3 err = %v, want ErrCorruptRecord", err)
+			t.Fatalf("Resume with unsupported record version 4 err = %v, want ErrCorruptRecord", err)
 		}
 	})
 }
