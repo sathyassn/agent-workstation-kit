@@ -96,6 +96,8 @@ sudo apt-get install --yes ca-certificates curl git make python3 shellcheck unzi
 These packages only establish the reviewed checkout and readiness path. The
 profile-driven base phase installs the complete baseline later.
 
+For the Go kit, see [install the pinned `wskit`](bootstrap-wskit.md) after obtaining the checkout.
+
 ## 6. Obtain toolkit and fleet checkouts
 
 Use two separate directories:
