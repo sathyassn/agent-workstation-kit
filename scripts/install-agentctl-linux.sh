@@ -74,6 +74,19 @@ else
   log 'Would require /opt/agent-workstation-kit and verify privileged sources before loading repository helpers.'
 fi
 
+# Sessions entered through agentctl run in their own pseudo-terminal, so a
+# process left behind cannot keep or type into the operator's terminal.
+# sudo-rs uses a pty by default and always resets the environment, and its
+# sudoers grammar has no env_delete; the original sudo needs both written.
+sudoers_defaults="Defaults>$agent_account use_pty"
+if sudo_version=$(sudo --version 2>/dev/null) && [[ "$sudo_version" != sudo-rs* ]]; then
+  sudoers_defaults+=$'\n'"Defaults>$agent_account env_delete+=\"DISPLAY XAUTHORITY KRB5CCNAME\""
+fi
+sudoers_rules="$sudoers_defaults
+%$operator_group ALL=($agent_account) NOPASSWD: /usr/local/libexec/agentctl-session *
+%$operator_group ALL=($agent_account) NOPASSWD: /usr/local/libexec/agentctl-observe *
+%$viewer_group ALL=($agent_account) NOPASSWD: /usr/local/libexec/agentctl-observe *"
+
 log "Install agentctl for $agent_account as target $target"
 run install -d -o root -g root -m 0755 /etc/agentctl /usr/local/libexec
 run install -o root -g root -m 0755 "$repo_dir/agentctl/agentctl" /usr/local/bin/agentctl
@@ -91,11 +104,7 @@ AGENTCTL_ACCOUNT='$agent_account'
 AGENTCTL_OPERATOR_GROUP='$operator_group'
 AGENTCTL_VIEWER_GROUP='$viewer_group'
 EOF
-  cat >"$sudoers_tmp" <<EOF
-%$operator_group ALL=($agent_account) NOPASSWD: /usr/local/libexec/agentctl-session *
-%$operator_group ALL=($agent_account) NOPASSWD: /usr/local/libexec/agentctl-observe *
-%$viewer_group ALL=($agent_account) NOPASSWD: /usr/local/libexec/agentctl-observe *
-EOF
+  printf '%s\n' "$sudoers_rules" >"$sudoers_tmp"
   visudo -cf "$sudoers_tmp"
   install -o root -g root -m 0644 "$config_tmp" /etc/agentctl/target.conf
   install -o root -g root -m 0440 "$sudoers_tmp" "/etc/sudoers.d/60-agentctl-$agent_account"
@@ -109,10 +118,8 @@ Would write /etc/agentctl/target.conf:
   AGENTCTL_VIEWER_GROUP='$viewer_group'
 
 Would write /etc/sudoers.d/60-agentctl-$agent_account:
-  %$operator_group ALL=($agent_account) NOPASSWD: /usr/local/libexec/agentctl-session *
-  %$operator_group ALL=($agent_account) NOPASSWD: /usr/local/libexec/agentctl-observe *
-  %$viewer_group ALL=($agent_account) NOPASSWD: /usr/local/libexec/agentctl-observe *
 EOF
+  printf '  %s\n' "${sudoers_rules//$'\n'/$'\n'  }"
 fi
 
 cat <<EOF

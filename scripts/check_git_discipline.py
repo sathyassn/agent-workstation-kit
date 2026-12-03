@@ -17,6 +17,8 @@ from typing import TextIO
 
 ROOT = Path(__file__).resolve().parents[1]
 POLICY_PATH = ROOT / ".codeflow/policy.json"
+# The branch where `codeflow task new` records id reservations.
+CODEFLOW_REGISTRY_REF = "refs/heads/codeflow/registry"
 CONVENTIONAL_SUBJECT = re.compile(
     r"^(?P<type>[a-z][a-z0-9-]*)(?:\((?P<scope>[a-z0-9][a-z0-9._/-]*)\))?"
     r"(?P<breaking>!)?: (?P<description>.+)$"
@@ -580,11 +582,15 @@ def run_pre_push(
             seen_commits: set[str] = set()
             tag_objects: list[str] = []
             seen_tags: set[str] = set()
+            # A commit gets the scan's registry issuer allowance only when every
+            # update that pushes it targets the CodeFlow id registry ref.
+            registry_only: dict[str, bool] = {}
             for local_oid, remote_oid, remote_ref in non_delete_updates:
                 for tag_oid in _collect_tag_objects(local_oid):
                     if tag_oid not in seen_tags:
                         seen_tags.add(tag_oid)
                         tag_objects.append(tag_oid)
+                to_registry = remote_ref == CODEFLOW_REGISTRY_REF
                 for sha in _pushed_commits(
                     local_oid,
                     remote_oid,
@@ -592,9 +598,11 @@ def run_pre_push(
                     remote_location=remote_location,
                     ref_label=remote_ref,
                 ):
+                    registry_only[sha] = registry_only.get(sha, True) and to_registry
                     if sha not in seen_commits:
                         seen_commits.add(sha)
                         commits.append(sha)
+            registry_commits = [sha for sha in commits if registry_only[sha]]
             if commits or tag_objects:
                 cmd = [
                     sys.executable,
@@ -606,6 +614,8 @@ def run_pre_push(
                 ]
                 if commits:
                     cmd.extend(["--commits", *commits])
+                if registry_commits:
+                    cmd.extend(["--registry-commits", *registry_commits])
                 if tag_objects:
                     cmd.extend(["--tag-objects", *tag_objects])
                 try:
