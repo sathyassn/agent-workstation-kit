@@ -267,11 +267,11 @@ func addSharedFlags(root *cobra.Command, f *sharedFlags) {
 }
 
 // matrixCommands returns the top-level commands of SPC-001's command matrix.
-func matrixCommands(opts Options, f *sharedFlags) []*cobra.Command {
+func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 	// Per-command flags from SPC-001 and ADR 0005 section 2b. They are
 	// declared now so the tree is complete; each command reads them when it
 	// is built.
-	plan := newPlanCommand(opts, f)
+	plan := newPlanCommand(opts, flags)
 
 	setup := newStubCommand(contract.CmdSetup.String(), "Run setup by stage (previews unless --apply is given)")
 	setup.Flags().Bool(flagAll, false, "run every stage in order")
@@ -288,24 +288,17 @@ func matrixCommands(opts Options, f *sharedFlags) []*cobra.Command {
 	disarm := newStubCommand(contract.VerbDisarm.String(), "Disarm an armed dead-man timer")
 	disarm.Flags().String(flagRun, "", "the run ID whose timer to disarm")
 
-	config := newGroupCommand(contract.CmdConfig.String(), "Show, change and check layered configuration")
-	config.GroupID = groupConfig
+	config := newConfigCommand(opts, flags)
 	interview := newStubCommand(contract.CmdInterview.String(), "Answer questions to write a configuration")
 	interview.GroupID = groupConfig
 	migrate := newStubCommand(contract.CmdMigrate.String(), "Migrate configuration to the current schema")
 	migrate.GroupID = groupConfig
-	config.AddCommand(
-		newStubCommand(cmdConfigGet, "Show a value and the layer it comes from"),
-		newStubCommand(cmdConfigSet, "Set a value (previews unless --apply is given)"),
-		newStubCommand(contract.VerbExplain.String(), "Explain a configuration field"),
-		newStubCommand(cmdConfigVal, "Check configuration against the schema"),
-	)
 
 	return []*cobra.Command{
 		plan,
 		newStubCommand(contract.VerbExplain.String(), "Explain a unit or a configuration field"),
 		newStubCommand(contract.VerbStatus.String(), "Show the recorded status of every unit"),
-		newNextCommand(opts, f),
+		newNextCommand(opts, flags),
 		newStubCommand(contract.VerbDoctor.String(), "Check the machine's health"),
 		setup,
 		resume,

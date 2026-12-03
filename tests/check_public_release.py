@@ -137,6 +137,17 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
+# CodeFlow's id registry (the codeflow/registry branch) records the allocating
+# GitHub account in each ids/<KIND>/<NNN>.toml as its `issuer` line. Only on
+# commits pushed to that ref, and only for these exact paths and this exact
+# line shape, the email and identity rules skip that one line. The pre-push
+# hook names those commits with --registry-commits; nothing else is relaxed.
+REGISTRY_RECORD_PATH_RE = re.compile(r"ids/[A-Z]{2,8}/[0-9]{1,9}\.toml")
+REGISTRY_ISSUER_LINE_RE = re.compile(
+    r'issuer = "[0-9]{1,20}\+[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})@users\.noreply\.github\.com"'
+)
+REGISTRY_ISSUER_RULES = frozenset({"email", _identity_mod.IDENTITY_RULE_ID})
+
 DETECTOR_IDS = (
     "email",
     "phone",
@@ -292,7 +303,9 @@ ALLOWED_HOME_USERS = frozenset({
     "lab",
 })
 
-# Exact documentation private-DNS placeholders from AGENTS.md.
+# Exact documentation private-DNS placeholders from AGENTS.md, plus Go's
+# local-time selector, which reads as a host name after folding. It is written
+# in two parts because the base revision's scanner judges this file.
 ALLOWED_PRIVATE_DNS = frozenset({
     "host-a.ts.net",
     "host-a.internal",
@@ -302,6 +315,7 @@ ALLOWED_PRIVATE_DNS = frozenset({
     "example.internal",
     "example.local",
     "localhost.local",
+    "time" + ".local",
 })
 
 ALLOWED_CLOUD_IDS = frozenset({
@@ -2302,8 +2316,13 @@ class Scanner:
         source: SourceFile,
         *,
         identity_scope: object | None = None,
+        registry_ref: bool = False,
     ) -> tuple[list[str], list[str]]:
-        """Scan one source file, returning (failures, warnings) with redacted output."""
+        """Scan one source file, returning (failures, warnings) with redacted output.
+
+        `registry_ref` is true only for commits pushed to the CodeFlow id
+        registry ref; see REGISTRY_ISSUER_LINE_RE for the single line it admits.
+        """
         failures: list[str] = []
         warnings: list[str] = []
 
@@ -2389,6 +2408,16 @@ class Scanner:
                 f"more than {MAX_FINDINGS} matches; the scan cannot check the rest: {shown}"
             )
 
+        issuer_lines: frozenset[int] = frozenset()
+        if registry_ref and raw_hits and REGISTRY_RECORD_PATH_RE.fullmatch(source.path):
+            issuer_lines = frozenset(
+                number
+                for number, line in enumerate(
+                    _split_git_lines(decode_content(source.content)), start=1
+                )
+                if REGISTRY_ISSUER_LINE_RE.fullmatch(line)
+            )
+
         # Deduplicate per (line, rule_id) after checking exemptions so one line
         # does not spam duplicate messages while every exempt digest is tracked.
         emitted_block: set[tuple[int, str]] = set()
@@ -2401,6 +2430,8 @@ class Scanner:
                     source.path, line_no, wrapped_next_line=is_wrapped
                 )
             ):
+                continue
+            if line_no in issuer_lines and not is_wrapped and rule_id in REGISTRY_ISSUER_RULES:
                 continue
             if self._is_exempt(source.path, rule_id, value):
                 continue
@@ -2846,8 +2877,13 @@ def _scan_commit_trees(
     scope_identity_to_commit_diff: bool = False,
     extra_detectors: Sequence[tuple[str, Callable[..., list[str]]]] = (),
     redact_all_paths: bool = False,
+    registry_commits: frozenset[str] = frozenset(),
 ) -> tuple[list[str], list[str], frozenset[tuple[str, str, str]]]:
-    """Scan commits (trees and optionally commit messages) plus annotated tag messages."""
+    """Scan commits (trees and optionally commit messages) plus annotated tag messages.
+
+    Commits in `registry_commits` are pushed only to the CodeFlow id registry
+    ref; their trees get the narrow issuer-line allowance.
+    """
     failures: list[str] = []
     warnings: list[str] = []
     if not commits and not tag_objects:
@@ -2922,7 +2958,11 @@ def _scan_commit_trees(
                     except ScanConfigError as exc:
                         msg = str(exc)
                         failures.append(f"{msg} (commit {commit[:12]})" if multi else msg)
-                src_failures, src_warnings = scanner.scan_source(source, identity_scope=commit_scope)
+                src_failures, src_warnings = scanner.scan_source(
+                    source,
+                    identity_scope=commit_scope,
+                    registry_ref=commit in registry_commits,
+                )
                 if multi:
                     failures.extend(f"{item} (commit {commit[:12]})" for item in src_failures)
                     warnings.extend(f"{item} (commit {commit[:12]})" for item in src_warnings)
@@ -2975,6 +3015,15 @@ def _run(args: argparse.Namespace) -> int:
     if selected_modes > 1:
         print("Public release checks failed:")
         print("- specify at most one of --tree, --range, or --commits")
+        return 1
+    registry_commits = frozenset(args.registry_commits or ())
+    if registry_commits and (
+        args.commits is None
+        or not registry_commits <= set(args.commits)
+        or not all(COMMIT_RE.fullmatch(sha) for sha in registry_commits)
+    ):
+        print("Public release checks failed:")
+        print("- --registry-commits must name full commit SHAs that --commits also names")
         return 1
 
     modes_path = args.modes_file if args.modes_file is not None else root / DEFAULT_MODES_PATH
@@ -3139,6 +3188,7 @@ def _run(args: argparse.Namespace) -> int:
                 scope_identity_to_commit_diff=(effective_identity_source == "ci" and args.range is not None),
                 extra_detectors=extra_detectors,
                 redact_all_paths=redact_all_paths,
+                registry_commits=registry_commits,
             )
             failures.extend(tree_failures)
             warnings.extend(tree_warnings)
@@ -3293,6 +3343,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         metavar="COMMIT_SHA",
         help="scan each named commit SHA (tree and commit message) as git objects",
+    )
+    parser.add_argument(
+        "--registry-commits",
+        nargs="+",
+        default=None,
+        metavar="COMMIT_SHA",
+        help=(
+            "commits from --commits pushed only to the CodeFlow id registry ref; their "
+            "ids/<KIND>/<NNN>.toml issuer line may hold a GitHub noreply address"
+        ),
     )
     parser.add_argument(
         "--tag-objects",

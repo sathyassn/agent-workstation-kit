@@ -171,7 +171,10 @@ parent_slice_path=$parent_slice_dir/50-agent-workstation-kit.conf
 sysctl_path=/etc/sysctl.d/60-agent-workstation-swap.conf
 zram_path=/etc/systemd/zram-generator.conf
 tmp_mask_path=/etc/systemd/system/tmp.mount
-old_dropin=/etc/systemd/system/user-$uid.slice.d/50-agent-workstation.conf
+# The same ceiling on the agent's whole user-<uid>.slice holds everything the
+# account runs outside agent-work.slice too: its user manager, Orca and other
+# user services, and shells. Only root can change this system-level drop-in.
+user_slice_dropin=/etc/systemd/system/user-$uid.slice.d/50-agent-workstation.conf
 legacy_dropin=/etc/systemd/system/user-$uid.slice.d/50-agent-fleet.conf
 state_parent=/var/lib/agent-workstation-kit
 lock_file=$state_parent/resource-policy.lock
@@ -888,7 +891,7 @@ if [[ "$mask_tmp" == true && -L "$(host_path "$tmp_mask_path")" ]]; then
   mask_tmp=false
 fi
 
-for path in "$parent_slice_dir" "$parent_slice_path" "$slice_path" "$sysctl_path" "$zram_path" "$old_dropin" "${oomd_vendor_dropins[@]}"; do
+for path in "$parent_slice_dir" "$parent_slice_path" "$slice_path" "$sysctl_path" "$zram_path" "$user_slice_dropin" "${oomd_vendor_dropins[@]}"; do
   [[ ! -L "$(host_path "$path")" ]] || die "$path is a symbolic link; review it by hand."
 done
 [[ ! -e "$(host_path "$parent_slice_dir")" || -d "$(host_path "$parent_slice_dir")" ]] ||
@@ -924,6 +927,16 @@ EOF
 if [[ "$oomd_available" == true ]]; then
   printf '%s\n' 'ManagedOOMMemoryPressure=kill' "ManagedOOMMemoryPressureLimit=${oomd_pressure_percent}%" >>"$work_dir/slice"
 fi
+cat >"$work_dir/user-slice" <<EOF
+# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.
+# The whole account of $agent_account, not only agent-work.slice.
+[Slice]
+CPUQuota=${cpu_quota_percent}%
+TasksMax=$tasks_max
+MemoryHigh=${memory_high}K
+MemoryMax=${memory_max}K
+MemorySwapMax=${swap_max}K
+EOF
 if [[ -n "$swappiness" ]]; then
   printf '%s\n' '# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.' \
     "vm.swappiness = $swappiness" >"$work_dir/sysctl"
@@ -958,7 +971,7 @@ plan_file "$zram_path" "$work_dir/zram"
 for index in "${!oomd_vendor_dropins[@]}"; do
   plan_file "${oomd_vendor_dropins[index]}" "$work_dir/oomd-$index"
 done
-[[ -e "$(host_path "$old_dropin")" ]] && changes+=("file|$old_dropin|removed|-")
+plan_file "$user_slice_dropin" "$work_dir/user-slice"
 [[ "$mask_tmp" == true ]] && changes+=("mask|$tmp_mask_path|created|-")
 [[ -n "$swappiness" && "$swappiness" != "$current_swappiness" ]] && changes+=("sysctl|vm.swappiness|$current_swappiness|$swappiness")
 [[ -e "$(host_path "/var/lib/systemd/linger/$agent_account")" ]] || changes+=("linger|$agent_account|enabled|-")

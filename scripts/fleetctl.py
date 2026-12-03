@@ -49,6 +49,12 @@ def load_version(root: Path = ROOT) -> str:
 VERSION = load_version()
 SCHEMA_VERSION = 3
 UNIX_NAME = re.compile(r"^[a-z_][a-z0-9_-]{0,30}$")
+# agent-NN, or one named agent per person: agent-<person>.
+AGENT_NAME = re.compile(r"^agent-(?:[0-9]{2}|[a-z][a-z0-9]*)$")
+# agentctl creates <agent>-operators and <agent>-viewers; Linux group names
+# are at most 32 bytes, and the kit keeps them to 31 like UNIX_NAME.
+AGENT_GROUP_SUFFIX = "-operators"
+GROUP_NAME_MAX = 31
 HOSTNAME = re.compile(r"^(?P<namespace>[a-z0-9]{2,8})-(?P<class>ws|mac|hv|vws|nas|mgmt|srv)-[0-9]{3}$")
 RELEASE_REF = re.compile(r"^[A-Za-z0-9._/-]+$")
 
@@ -252,7 +258,7 @@ def validate_profile(profile: dict[str, Any], *, ready: bool) -> list[Issue]:
         elif values and machine["platform"] != platform:
             issues.append(Issue(f"tooling.{key}", f"requires platform {platform}"))
     if "mise_version" in tooling or "mise_sha256" in tooling:
-        if not isinstance(tooling.get("mise_version"), str) or not re.fullmatch(r"202[6-9]\.\d{1,2}\.\d{1,2}", tooling.get("mise_version", "")):
+        if not isinstance(tooling.get("mise_version"), str) or not re.fullmatch(r"202[6-9]\.[0-9]{1,2}\.[0-9]{1,2}", tooling.get("mise_version", "")):
             issues.append(Issue("tooling.mise_version", "select an explicit reviewed version with its binary digest"))
         if not isinstance(tooling.get("mise_sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", tooling.get("mise_sha256", "")):
             issues.append(Issue("tooling.mise_sha256", "requires the independently reviewed official platform binary SHA-256"))
@@ -302,8 +308,15 @@ def validate_profile(profile: dict[str, Any], *, ready: bool) -> list[Issue]:
     agent = accounts["agent"]
     if not isinstance(agent, str) or not UNIX_NAME.fullmatch(agent):
         issues.append(Issue("accounts.agent", "must be a valid Unix account name"))
-    elif not re.fullmatch(r"agent-[0-9]{2}", agent):
-        issues.append(Issue("accounts.agent", "must use agent-NN, for example agent-01"))
+    elif not AGENT_NAME.fullmatch(agent):
+        issues.append(Issue("accounts.agent", "must use agent-NN or agent-<person>, for example agent-01 or agent-alice"))
+    elif len(agent) + len(AGENT_GROUP_SUFFIX) > GROUP_NAME_MAX:
+        issues.append(
+            Issue(
+                "accounts.agent",
+                f"must be at most {GROUP_NAME_MAX - len(AGENT_GROUP_SUFFIX)} characters, so its {AGENT_GROUP_SUFFIX} group fits the {GROUP_NAME_MAX}-character limit",
+            )
+        )
 
     lists: dict[str, list[str]] = {}
     for key in ("humans", "admins", "services", "operators", "viewers", "ssh_users"):

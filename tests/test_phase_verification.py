@@ -1,5 +1,6 @@
 """Fixture tests for live postcondition parsing; no host state is read."""
 from __future__ import annotations
+import os
 import pwd
 import subprocess
 import sys
@@ -247,6 +248,25 @@ class AccountTests(unittest.TestCase):
     def test_agent_in_docker_group_fails(self):
         self.groups["agent-01"] = "agent-01 docker"
         self.assertIn("agent-01 is in the root-equivalent docker group", pv.account_problems(self.profile))
+
+    def linux_profile(self):
+        self.profile["machine"]["platform"] = "linux"
+        self.groups.update({"admin-01": "admin-01 sudo", "agent-01-operators": "", "agent-01-viewers": ""})
+        return self.profile
+
+    def test_linux_home_mode_0700_passes(self):
+        os.chmod(self.home.name, 0o700)
+        self.assertEqual(pv.account_problems(self.linux_profile()), [])
+
+    def test_linux_home_readable_by_group_fails(self):
+        os.chmod(self.home.name, 0o750)
+        problems = pv.account_problems(self.linux_profile())
+        self.assertIn("agent-01 home is not a mode 0700 directory", problems)
+        self.assertIn("alice home is not a mode 0700 directory", problems)
+
+    def test_macos_home_mode_is_not_judged(self):
+        os.chmod(self.home.name, 0o755)
+        self.assertEqual(pv.account_problems(self.profile), [])
 
 
 GIB = 1024 * 1024
