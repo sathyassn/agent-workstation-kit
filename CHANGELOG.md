@@ -46,6 +46,7 @@ step is in [docs/maintenance/releasing.md](docs/maintenance/releasing.md).
 
 ### Fixed
 
+- An opt-in Linux user service drop-in assigns a terminal worker to `agent-work.slice`. The installer previews by default, and the host audit can check the worker's loaded drop-in and live cgroup.
 - `fleetctl.py validate` now requires ASCII digits (`[0-9]`) instead of Unicode `\d` in `tooling.mise_version`, rejecting non-ASCII numerals at parity with the Go Schema 3 validator.
 - CodeFlow id reservations can be pushed again. The pre-push hook (`scripts/check_git_discipline.py`) names commits pushed only to `codeflow/registry` with the scan's new `--registry-commits` option, and for those commits alone the email and identity rules skip the `issuer` line of `ids/<KIND>/<NNN>.toml` when that line holds exactly a GitHub noreply address. Every other line, path and ref is scanned as before (TSK-008).
 - The `private-dns` check allows Go's local-time selector (the `Local` member of package `time`) as one more exact allowed value; the check is otherwise unchanged. Linear-time checks of the public scan now run million-character inputs under a 15 s deadline in a child process that is killed on a stall, and the one-second scan budget uses the best of five runs, so short bursts of host load are less likely to fail them.
