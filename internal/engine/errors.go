@@ -99,6 +99,8 @@ var (
 	ErrLockOrder = errors.New("host lock requested while holding the journal lock")
 	// ErrInvalidOptions reports engine options that cannot work.
 	ErrInvalidOptions = errors.New("invalid engine options")
+	// ErrClientScope reports an operation outside the client account's file scope.
+	ErrClientScope = errors.New("operation outside client scope")
 	// ErrUnitMismatch reports a plan or description for another unit.
 	ErrUnitMismatch = errors.New("plan or description names another unit")
 )
@@ -123,6 +125,7 @@ func ExitCode(err error) contract.ExitCode {
 		errors.Is(err, platform.ErrSupervisorState):
 		return contract.ExitRecoveryBlocks
 	case errors.Is(err, contract.ErrUndeclaredTarget),
+		errors.Is(err, ErrClientScope),
 		errors.Is(err, ErrPackageDBPath),
 		errors.Is(err, ErrPackageDBScan),
 		errors.Is(err, ErrTargetChanged),

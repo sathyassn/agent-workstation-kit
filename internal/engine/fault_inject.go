@@ -15,6 +15,18 @@ import (
 // "POINT:N" at its Nth time.
 const EnvFaultKillAt = "WSKIT_FAULT_KILL_AT"
 
+func configureFault(opts *Options) {
+	if opts.Fault == nil {
+		opts.Fault = defaultFault()
+	}
+}
+
+func (e *Engine) fault(p Point) {
+	if e.opts.Fault != nil {
+		e.opts.Fault(p)
+	}
+}
+
 // defaultFault returns a hook that SIGKILLs this process at the point named
 // by WSKIT_FAULT_KILL_AT. SIGKILL runs no deferred code, so what survives is
 // exactly what was durable.
