@@ -341,6 +341,32 @@ func TestConfigGetSetAndValidate(t *testing.T) {
 	validateJSON(t, compileSchema(t, "error"), []byte(rInvalid.stdout))
 }
 
+func TestConfigValidateFiltersPlainDiagnostics(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "machines"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sample\x1b\nprofile.toml"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	plain := execute(t, "config", "validate", "--fleet", "--plain", dir)
+	if ExitCodeFor(plain.err) != contract.ExitRefused || plain.stdout != "" {
+		t.Fatalf("plain validation: err=%v stdout=%q", plain.err, plain.stdout)
+	}
+	const want = "ERROR machines: machine profiles must be under machines/: sample  profile.toml\n"
+	if got := strings.SplitN(plain.stderr, "\n", 2)[0] + "\n"; got != want {
+		t.Errorf("plain issue = %q, want %q", got, want)
+	}
+
+	jsonResult := execute(t, "config", "validate", "--fleet", "--json", dir)
+	if ExitCodeFor(jsonResult.err) != contract.ExitRefused || jsonResult.stderr != "" {
+		t.Fatalf("JSON validation: err=%v stderr=%q", jsonResult.err, jsonResult.stderr)
+	}
+	validateJSON(t, compileSchema(t, "error"), []byte(jsonResult.stdout))
+}
+
 // TestConfigSetValidatesAndRedactsSecrets covers P1: config set runs full
 // key validation (principal shape, range, cross-field) on every set path
 // including --user-config, and never echoes secret-like or invalid principal

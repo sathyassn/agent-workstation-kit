@@ -10,7 +10,13 @@ const (
 	ModeTUI   Mode = "tui"
 )
 
-const envNoColour = "NO_COLOR" //nolint:misspell // Standard environment variable.
+const (
+	envPlain    = "WSKIT_PLAIN"
+	envPlainOn  = "1"
+	envTerm     = "TERM"
+	termDumb    = "dumb"
+	envNoColour = "NO_COLOR" //nolint:misspell // Standard environment variable.
+)
 
 // SelectMode applies the output precedence from SPC-001 and falls back to
 // plain when the environment requests colour-free terminal output.
@@ -18,9 +24,9 @@ func SelectMode(jsonRequested, plainRequested bool, getenv func(string) string, 
 	switch {
 	case jsonRequested:
 		return ModeJSON
-	case plainRequested || getenv("WSKIT_PLAIN") == "1":
+	case plainRequested || getenv(envPlain) == envPlainOn:
 		return ModePlain
-	case stdoutTTY && stderrTTY && getenv("TERM") != "dumb" && getenv(envNoColour) == "":
+	case stdoutTTY && stderrTTY && getenv(envTerm) != termDumb && getenv(envNoColour) == "":
 		return ModeTUI
 	default:
 		return ModePlain

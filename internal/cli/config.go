@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -383,12 +382,11 @@ func newConfigValidateCommand(opts Options, shared *sharedFlags, cfgFlags *confi
 }
 
 func emitValidateResult(cmd *cobra.Command, asJSON bool, target string, ready, fleet bool, issues []schema.Issue) error {
+	out := configRenderer(cmd, asJSON)
 	if len(issues) > 0 {
-		if !asJSON {
-			for _, iss := range issues {
-				if _, err := io.WriteString(cmd.ErrOrStderr(), fmt.Sprintf("ERROR %s: %s\n", iss.Path, iss.Message)); err != nil {
-					return fmt.Errorf("write validation error: %w", err)
-				}
+		for _, iss := range issues {
+			if err := out.WriteDiagnostic(fmt.Sprintf("ERROR %s: %s", iss.Path, iss.Message)); err != nil {
+				return fmt.Errorf("write validation error: %w", err)
 			}
 		}
 		return NewRefusal(ruleSchemaValidation, &schema.ValidationError{Issues: issues})
@@ -409,7 +407,7 @@ func emitValidateResult(cmd *cobra.Command, asJSON bool, target string, ready, f
 	if fleet {
 		kind = "fleet"
 	}
-	return writeConfigResult(configRenderer(cmd, asJSON), resp, fmt.Sprintf("PASS %s %s", kind, label))
+	return writeConfigResult(out, resp, fmt.Sprintf("PASS %s %s", kind, label))
 }
 
 func resolveFleetExpectedVersion(explicit, runningVersion string) (string, error) {

@@ -41,6 +41,15 @@ func (r Renderer) WriteError(result contract.CLIError, plain string) error {
 	return writePlainText(r.stderr, plain, false)
 }
 
+// WriteDiagnostic writes one filtered line to standard error in text modes.
+// It emits nothing in JSON mode.
+func (r Renderer) WriteDiagnostic(line string) error {
+	if r.mode == ModeJSON {
+		return nil
+	}
+	return writePlainText(r.stderr, line, false)
+}
+
 // WriteEvent writes one typed event to standard error. Tool output stays in
 // the log, including output events received during replay.
 func (r Renderer) WriteEvent(event contract.Event) error {

@@ -1,4 +1,4 @@
-package ui_test
+package ui
 
 import (
 	"bytes"
@@ -11,10 +11,7 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine/events"
-	"github.com/sathyassn/agent-workstation-kit/internal/ui"
 )
-
-const envNoColour = "NO_COLOR" //nolint:misspell // Standard environment variable.
 
 func TestSelectMode(t *testing.T) {
 	t.Parallel()
@@ -23,24 +20,24 @@ func TestSelectMode(t *testing.T) {
 		json, plain    bool
 		env            map[string]string
 		outTTY, errTTY bool
-		want           ui.Mode
+		want           Mode
 	}{
-		{name: "JSON over plain environment", json: true, env: map[string]string{"WSKIT_PLAIN": "1"}, outTTY: true, errTTY: true, want: ui.ModeJSON},
-		{name: "JSON over plain flag", json: true, plain: true, want: ui.ModeJSON},
-		{name: "JSON with accessibility settings", json: true, env: map[string]string{envNoColour: "1", "TERM": "dumb"}, want: ui.ModeJSON},
-		{name: "plain flag", plain: true, outTTY: true, errTTY: true, want: ui.ModePlain},
-		{name: "plain environment", env: map[string]string{"WSKIT_PLAIN": "1"}, outTTY: true, errTTY: true, want: ui.ModePlain},
-		{name: "terminal", outTTY: true, errTTY: true, want: ui.ModeTUI},
-		{name: "dumb terminal", env: map[string]string{"TERM": "dumb"}, outTTY: true, errTTY: true, want: ui.ModePlain},
-		{name: "no colour", env: map[string]string{envNoColour: "1"}, outTTY: true, errTTY: true, want: ui.ModePlain},
-		{name: "stdout redirected", errTTY: true, want: ui.ModePlain},
-		{name: "stderr redirected", outTTY: true, want: ui.ModePlain},
-		{name: "both redirected", want: ui.ModePlain},
+		{name: "JSON over plain environment", json: true, env: map[string]string{envPlain: envPlainOn}, outTTY: true, errTTY: true, want: ModeJSON},
+		{name: "JSON over plain flag", json: true, plain: true, want: ModeJSON},
+		{name: "JSON with accessibility settings", json: true, env: map[string]string{envNoColour: "1", envTerm: termDumb}, want: ModeJSON},
+		{name: "plain flag", plain: true, outTTY: true, errTTY: true, want: ModePlain},
+		{name: "plain environment", env: map[string]string{envPlain: envPlainOn}, outTTY: true, errTTY: true, want: ModePlain},
+		{name: "terminal", outTTY: true, errTTY: true, want: ModeTUI},
+		{name: "dumb terminal", env: map[string]string{envTerm: termDumb}, outTTY: true, errTTY: true, want: ModePlain},
+		{name: "no colour", env: map[string]string{envNoColour: "1"}, outTTY: true, errTTY: true, want: ModePlain},
+		{name: "stdout redirected", errTTY: true, want: ModePlain},
+		{name: "stderr redirected", outTTY: true, want: ModePlain},
+		{name: "both redirected", want: ModePlain},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := ui.SelectMode(tc.json, tc.plain, func(key string) string { return tc.env[key] }, tc.outTTY, tc.errTTY)
+			got := SelectMode(tc.json, tc.plain, func(key string) string { return tc.env[key] }, tc.outTTY, tc.errTTY)
 			if got != tc.want {
 				t.Fatalf("mode = %s, want %s", got, tc.want)
 			}
@@ -55,15 +52,15 @@ func TestOutputSnapshots(t *testing.T) {
 		json bool
 		env  map[string]string
 	}{
-		{name: "json", json: true, env: map[string]string{"WSKIT_PLAIN": "1"}},
+		{name: "json", json: true, env: map[string]string{envPlain: envPlainOn}},
 		{name: "plain", env: map[string]string{envNoColour: "1"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			mode := ui.SelectMode(tc.json, false, func(key string) string { return tc.env[key] }, true, true)
+			mode := SelectMode(tc.json, false, func(key string) string { return tc.env[key] }, true, true)
 			var stdout, stderr bytes.Buffer
-			renderer := ui.NewRenderer(mode, &stdout, &stderr)
+			renderer := NewRenderer(mode, &stdout, &stderr)
 			renderEvents(t, renderer)
 
 			stage, unit := contract.StageAgent, contract.UnitShell
@@ -85,7 +82,7 @@ func TestOutputSnapshots(t *testing.T) {
 	}
 }
 
-func renderEvents(t *testing.T, renderer ui.Renderer) {
+func renderEvents(t *testing.T, renderer Renderer) {
 	t.Helper()
 	var runLog bytes.Buffer
 	queue := make(chan contract.Event, 3)
@@ -144,7 +141,7 @@ func checkSnapshot(t *testing.T, name string, got []byte) {
 func TestPlainOutputLineBreaks(t *testing.T) {
 	t.Parallel()
 	var stdout, stderr bytes.Buffer
-	renderer := ui.NewRenderer(ui.ModePlain, &stdout, &stderr)
+	renderer := NewRenderer(ModePlain, &stdout, &stderr)
 	if err := renderer.WriteResult(nil, "first line\nsecond\x1b[31m line"); err != nil {
 		t.Fatal(err)
 	}
@@ -161,8 +158,8 @@ func TestPlainOutputLineBreaks(t *testing.T) {
 
 func TestRendererReportsWriteErrors(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []ui.Mode{ui.ModeJSON, ui.ModePlain} {
-		renderer := ui.NewRenderer(mode, errorWriter{}, errorWriter{})
+	for _, mode := range []Mode{ModeJSON, ModePlain} {
+		renderer := NewRenderer(mode, errorWriter{}, errorWriter{})
 		if err := renderer.WriteResult(contract.CLIError{}, "result"); !errors.Is(err, io.ErrClosedPipe) {
 			t.Errorf("%s result error = %v, want closed pipe", mode, err)
 		}
