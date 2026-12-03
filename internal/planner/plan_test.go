@@ -1,0 +1,314 @@
+package planner
+
+import (
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform"
+)
+
+func build(t *testing.T, c Config, s Selectors) Plan {
+	t.Helper()
+	p, err := Build(t.Context(), c, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func findUnit(t *testing.T, p Plan, id contract.UnitID) Unit {
+	t.Helper()
+	for _, u := range p.Units {
+		if u.ID == id {
+			return u
+		}
+	}
+	t.Fatalf("missing unit %s", id)
+	return Unit{}
+}
+
+func TestPresetMatrix(t *testing.T) {
+	t.Parallel()
+	r, err := loadRegistries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range r.platforms.Platforms {
+		for _, arch := range row.Architectures {
+			for _, purpose := range []Purpose{Developer, AgentHost} {
+				for _, tier := range []Tier{Minimal, Standard, Full} {
+					for _, factor := range contract.AllFormFactors() {
+						for _, topology := range contract.AllTopologies() {
+							name := strings.Join([]string{row.ID, arch, string(purpose), string(tier), factor.String(), topology.String()}, "/")
+							t.Run(name, func(t *testing.T) {
+								p := build(t, Config{Purpose: purpose, Tier: tier, Topology: topology},
+									Selectors{Platform: row.ID + "/" + arch, FormFactor: factor})
+								if len(p.Units) != len(contract.AllUnitIDs()) || p.Digest == "" {
+									t.Fatalf("incomplete plan for %s", name)
+								}
+								for _, u := range p.Units {
+									if u.Outcome != nil && (*u.Outcome != contract.OutcomeSkipped || u.Reason == "") {
+										t.Errorf("%s skipped without reason: %+v", u.ID, u)
+									}
+									if tier == Full {
+										feasible := u.Stage != nil &&
+											(u.ID != contract.UnitBrowserTunnel || topology != contract.TopologySeparate)
+										if feasible != (u.Outcome == nil) {
+											t.Errorf("full feasibility for %s: selected=%t feasible=%t", u.ID, u.Outcome == nil, feasible)
+										}
+									}
+								}
+								if purpose == AgentHost && findUnit(t, p, contract.UnitResourceLimits).Outcome != nil {
+									t.Error("agent-host is missing resource limits")
+								}
+								assertDependencyOrder(t, p)
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func assertDependencyOrder(t *testing.T, p Plan) {
+	t.Helper()
+	done := make(map[contract.UnitID]bool)
+	for _, phase := range p.Phases {
+		for _, id := range phase.Units {
+			for _, dep := range findUnit(t, p, id).Depends {
+				if !done[dep] {
+					t.Errorf("%s scheduled ahead of %s", id, dep)
+				}
+			}
+			if done[id] {
+				t.Errorf("%s scheduled twice", id)
+			}
+			done[id] = true
+		}
+	}
+	for _, u := range p.Units {
+		if (u.Outcome == nil) != done[u.ID] {
+			t.Errorf("stage membership does not match selection for %s", u.ID)
+		}
+	}
+}
+
+func TestFormFactorDefaultsAndSafetyFloor(t *testing.T) {
+	t.Parallel()
+	s := Selectors{Platform: "ubuntu-24.04", FormFactor: contract.FormFactorFixed}
+	c := Config{Purpose: AgentHost}
+	fixed := build(t, c, s)
+	s.FormFactor = contract.FormFactorPortable
+	portable := build(t, c, s)
+	wantFixed := Settings{AlwaysOnServices: true, RemoteAccess: true, DiskEncryption: EncryptionWarn}
+	wantPortable := Settings{RoamingFirewall: true, DiskEncryption: EncryptionRequired, SleepAwareBackups: true}
+	for _, pair := range [][2]Settings{{fixed.Settings, wantFixed}, {portable.Settings, wantPortable}} {
+		got, want := pair[0], pair[1]
+		if len(got.Reasons) != 5 {
+			t.Errorf("reasons = %v", got.Reasons)
+		}
+		got.Reasons = nil
+		if got.AlwaysOnServices != want.AlwaysOnServices || got.RoamingFirewall != want.RoamingFirewall ||
+			got.RemoteAccess != want.RemoteAccess || got.DiskEncryption != want.DiskEncryption ||
+			got.SleepAwareBackups != want.SleepAwareBackups {
+			t.Errorf("defaults = %+v, want %+v", got, want)
+		}
+	}
+	if len(portable.Warnings) != 1 || len(fixed.Warnings) != 0 || portable.Digest == fixed.Digest {
+		t.Fatal("portable warning or digest is missing")
+	}
+	for _, u := range fixed.Units {
+		if (u.Outcome == nil) != (findUnit(t, portable, u.ID).Outcome == nil) {
+			t.Errorf("form factor changed selection for %s", u.ID)
+		}
+	}
+	on := true
+	c.RemoteAccess = &on
+	if got := build(t, c, s).Settings; !got.RemoteAccess || got.Reasons[SettingRemote] != "Explicit planning configuration." {
+		t.Errorf("override did not win: %+v", got)
+	}
+	c.DiskEncryption = EncryptionWarn
+	if _, err := Build(t.Context(), c, s); !errors.Is(err, ErrInput) {
+		t.Fatalf("portable encryption downgrade returned %v", err)
+	}
+}
+
+func TestDependencyClosureRemovalsAndTier(t *testing.T) {
+	t.Parallel()
+	mac := Selectors{Platform: "macos-26", Units: []contract.UnitID{contract.UnitShell}}
+	p := build(t, Config{}, mac)
+	if findUnit(t, p, contract.UnitPackagesUser).Outcome != nil ||
+		findUnit(t, p, contract.UnitPackages).Outcome != nil ||
+		findUnit(t, p, contract.UnitTools).Outcome == nil {
+		t.Fatal("single-unit plan did not limit selection to the dependency closure")
+	}
+	assertDependencyOrder(t, p)
+	c := Config{Add: []contract.UnitID{contract.UnitShell}, Remove: []contract.UnitID{contract.UnitPackagesUser}}
+	for _, tier := range []Tier{Minimal, Full} {
+		c.Tier = tier
+		p = build(t, c, mac)
+		shell := findUnit(t, p, contract.UnitShell)
+		if shell.Outcome == nil || !strings.Contains(shell.Reason, "packages-user") {
+			t.Errorf("%s shell resolution = %+v", tier, shell)
+		}
+		if findUnit(t, p, contract.UnitBaseline).Outcome == nil {
+			t.Errorf("%s selected an orphan dependency", tier)
+		}
+	}
+	p = build(t, Config{Tier: Minimal}, Selectors{Platform: "ubuntu-26.04"})
+	if findUnit(t, p, contract.UnitRuntimes).Outcome != nil || findUnit(t, p, contract.UnitTools).Outcome == nil {
+		t.Fatal("minimal preset did not keep core runtimes independent of the standard CLI tools")
+	}
+}
+
+func TestTopologyRolesAndCapabilityGaps(t *testing.T) {
+	t.Parallel()
+	// Select SSH and the tunnel explicitly so the topology can be compared
+	// under the same selected work.
+	s := Selectors{Platform: "ubuntu-26.04", Units: []contract.UnitID{contract.UnitSSH, contract.UnitBrowserTunnel}}
+	single := build(t, Config{Accounts: AccountNames{Setup: "operator"}}, s)
+	a := single.Accounts
+	if a.Admin != "operator" || a.Agent != "operator" || a.PackageOwner != "operator" ||
+		!slices.Equal(a.People, []string{"operator"}) || !slices.Equal(a.SSH, a.People) ||
+		a.ConductorBefore != "operator" || a.ConductorAfter != "operator" ||
+		a.ResourceBoundary != AgentWorkSlice || a.Removal != RemoveNone ||
+		findUnit(t, single, contract.UnitBrowserTunnel).Outcome != nil {
+		t.Fatalf("single topology misresolved: %+v", a)
+	}
+	separate := build(t, Config{Topology: contract.TopologySeparate, Accounts: AccountNames{
+		Setup: "operator", Agent: "agent", Admin: "admin", People: []string{"operator", "reviewer"},
+	}}, s)
+	a = separate.Accounts
+	if a.Admin != "admin" || a.Agent != "agent" ||
+		!slices.Equal(a.SSH, []string{"operator", "reviewer"}) ||
+		a.ConductorBefore != "operator" || a.ConductorAfter != "agent" ||
+		a.ResourceBoundary != AgentAccountSlice || a.Removal != RemoveKitCreated ||
+		!slices.Equal(a.Protected, a.SSH) {
+		t.Fatalf("separate topology misresolved: %+v", a)
+	}
+	tunnel := findUnit(t, separate, contract.UnitBrowserTunnel)
+	if tunnel.Outcome == nil || !slices.Contains(separate.Gaps, Gap{Unit: tunnel.ID, Reason: tunnel.Reason}) {
+		t.Fatalf("missing separate-account gap: %+v", tunnel)
+	}
+}
+
+func TestExportDigest(t *testing.T) {
+	t.Parallel()
+	a, err := ReadConfig([]byte("tier = 'minimal'\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := ReadConfig([]byte("tier = 'minimal'\n# a comment\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := Selectors{Platform: "ubuntu-24.04/arm64"}
+	p, changed := build(t, a, s), build(t, b, s)
+	if p.Digest == changed.Digest || p.InputDigests["config"] == changed.InputDigests["config"] {
+		t.Fatal("source bytes are not bound to the plan digest")
+	}
+	if again := build(t, a, s); p.Digest != again.Digest {
+		t.Fatal("same inputs produced a different digest")
+	}
+	data, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Decode(data)
+	if err != nil || got.Digest != p.Digest {
+		t.Fatalf("decode canonical export: %v", err)
+	}
+	p.Settings.RemoteAccess = !p.Settings.RemoteAccess
+	data, err = json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(data); !errors.Is(err, ErrInput) {
+		t.Fatalf("changed contents accepted: %v", err)
+	}
+}
+
+func TestUnsupportedTarget(t *testing.T) {
+	t.Parallel()
+	for _, target := range []string{"ubuntu-22.04", "macos-26/amd64", "windows-11", "ubuntu-24.04/"} {
+		t.Run(target, func(t *testing.T) {
+			_, err := Build(t.Context(), Config{}, Selectors{Platform: target})
+			if !errors.Is(err, platform.ErrUnsupported) {
+				t.Errorf("unsupported target returned %v", err)
+			}
+		})
+	}
+}
+
+func TestExportCannotChangeRootOrGatePolicy(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		edit func(*Plan)
+	}{
+		{"root as user", func(p *Plan) {
+			user := contract.PrivilegeUser
+			p.Units[0].Privilege = &user
+		}},
+		{"missing gate", func(p *Plan) {
+			p.Phases = p.Phases[1:]
+		}},
+		{"encryption downgrade", func(p *Plan) {
+			p.Settings.DiskEncryption = EncryptionWarn
+		}},
+		{"terminal control characters", func(p *Plan) {
+			p.Settings.Reasons[SettingPower] = "\x1b[2J"
+		}},
+		{"missing capability list", func(p *Plan) {
+			p.Gaps = nil
+		}},
+		{"null dependency array", func(p *Plan) {
+			p.Units[0].Depends = nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := build(t, Config{}, Selectors{Platform: "ubuntu-24.04", FormFactor: contract.FormFactorPortable})
+			tc.edit(&p)
+			var err error
+			p.Digest, err = p.digest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Decode(data); !errors.Is(err, ErrInput) {
+				t.Fatalf("rehashed export bypassed the workflow policy: %v", err)
+			}
+		})
+	}
+}
+
+func TestExportRejectsDuplicateKeys(t *testing.T) {
+	t.Parallel()
+	p := build(t, Config{}, Selectors{Platform: "ubuntu-24.04"})
+	data, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duplicate := append([]byte(`{"schema_version":1,`), data[1:]...)
+	if _, err := Decode(duplicate); !errors.Is(err, ErrInput) {
+		t.Fatalf("duplicate JSON key accepted: %v", err)
+	}
+}
+
+func TestSeparatePackageOwnerCannotBeAgent(t *testing.T) {
+	t.Parallel()
+	_, err := Build(t.Context(), Config{Topology: contract.TopologySeparate, Accounts: AccountNames{
+		Agent: "agent", PackageOwner: "agent",
+	}}, Selectors{Platform: "macos-26"})
+	if !errors.Is(err, ErrInput) {
+		t.Fatalf("agent can run package-owner duties: %v", err)
+	}
+}

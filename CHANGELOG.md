@@ -13,6 +13,15 @@ step is in [docs/maintenance/releasing.md](docs/maintenance/releasing.md).
 
 ### Added
 
+- Go setup planning and conductor previews (TSK-012). `wskit plan` resolves
+  supported platforms, presets, account roles, dependencies and gates, and
+  exports a digest-bound JSON plan. `wskit next --json` describes the first
+  pending action or human hand-over. The minimal preset keeps the core
+  runtimes and leaves the agent audit and its tooling dependencies to standard.
+- `wskit plan --export-plan` saves the export path in the private state file
+  `agent-workstation-kit/last-plan.json` under `$XDG_STATE_HOME` (default
+  `$HOME/.local/state`). Without `--plan-file` or `--config`, `wskit next`
+  uses that export and builds a fresh plan if the export is missing.
 - Contributor identity check and optional keyed HMAC digest list (`tests/public_scan_identity.py`, `tests/public_scan_keyed.py`, `tests/check_public_release.py`, TSK-008): reads local git identity, account name/full name, host name, macOS `scutil` / Linux `hostnamectl` names, and Tailscale node/tailnet names in memory at check time (reporting uninstalled Tailscale as absent and failing closed on source errors, timeouts, or missing required values); checks commit author/committer identities in trusted-base CI (`.github/workflows/public-scan.yml`) with incomplete-history refusal and `PUBLIC_SCAN_IDENTITY_VERIFIED=1` verification in `public-scan / result`; keeps the keyed HMAC digest list off by default (`tests/public_scan_modes.json`) with digest-only validation and untracked/CI-secret key loading; supports `block`/`warn`/`off` modes and tracked exemptions (`tests/public_scan_exemptions.json`); covers the new helpers in `.github/CODEOWNERS` and `tests/check_repository.py`; and documents CodeFlow-managed commit hooks and push-time identity enforcement in `docs/13-public-release-checklist.md`.
 - `engine.Tx.SetState` and `StateProvider` registry (`internal/engine`, `internal/platform`, TSK-018): enforces SPC-001's order (undeclared-key and unregistered-provider refusal before any provider call, durable snapshot, `Write`, receipt row, with uncancelled bounded restore on write failure and one lock across the sequence) and passes `contracttest.TestTx`; adds `ProviderRegistry` plus Linux (`hostnamectl`) and macOS (`scutil`) `hostname` providers (using `hostname.localname` for the macOS local hostname state key, a pre-1.0 format change from the earlier draft key) with test fakes.
 - Full file manifests (`internal/engine`, TSK-018): backs up and restores owner, mode, extended attributes and OS-native ACLs (recording unsupported filesystems as absent, clearing inherited ACLs when none were captured, and keeping the macOS `com.apple.provenance` exemption and symlink refusal), lifting the TSK-013 metadata refusal.
@@ -35,6 +44,8 @@ step is in [docs/maintenance/releasing.md](docs/maintenance/releasing.md).
 
 ### Changed
 
+- `handover.schema.json` accepts an empty `verify.argv` when a hand-over
+  supplies no automated verification command. Completion needs operator evidence.
 - Versions: the Python `0.2.0-rc` line is frozen and never released as a final 0.2.0; the Go `wskit` releases as `1.0.0-alpha.N`, `-beta.N`, `-rc.N`, then `1.0.0` (`docs/maintenance/releasing.md`).
 - `.codeflow/policy.json` sets `git.security_review` and `git.dep_audit` to `warn`, as CodeFlow 3.1.1 writes them for the full tier, so the CI security review stops failing closed on a missing key.
 - The branch policy allows the `codeflow/` prefix, so CodeFlow can publish its ID registry branch (`codeflow/registry`).

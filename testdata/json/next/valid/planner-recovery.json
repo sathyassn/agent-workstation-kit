@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "run_id": "run-fixture",
+  "stage": null,
+  "unit": null,
+  "owner": "setup-user",
+  "root": true,
+  "gate": "recovery",
+  "preview_argv": [],
+  "apply_argv": [],
+  "handover": {
+    "schema_version": 1,
+    "machine": "target workstation",
+    "account": "setup-user",
+    "step": "Confirm that console recovery has been tested.",
+    "command": {
+      "argv": [],
+      "display": "Confirm that console recovery has been tested."
+    },
+    "why": "The operator must clear this gate.",
+    "verify": {
+      "argv": []
+    },
+    "undo": null,
+    "probe": null,
+    "status": "open"
+  },
+  "probe": null,
+  "log_path": null,
+  "blocked_by": [],
+  "outcome": null
+}

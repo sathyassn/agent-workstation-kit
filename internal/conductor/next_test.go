@@ -1,0 +1,170 @@
+package conductor
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/planner"
+)
+
+func buildPlan(t *testing.T, c planner.Config, s planner.Selectors) planner.Plan {
+	t.Helper()
+	p, err := planner.Build(t.Context(), c, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestPortableDeveloperReachesAgentStage(t *testing.T) {
+	t.Parallel()
+	for _, platform := range []string{"ubuntu-24.04", "macos-26"} {
+		t.Run(platform, func(t *testing.T) {
+			p := buildPlan(t, planner.Config{}, planner.Selectors{
+				Platform: platform, FormFactor: contract.FormFactorPortable,
+			})
+			progress := Progress{Units: map[contract.UnitID]contract.Outcome{}, Gates: map[planner.GateID]contract.Outcome{}}
+			for _, phase := range p.Phases {
+				switch {
+				case phase.Gate != nil && (*phase.Gate == planner.GateAccess || *phase.Gate == planner.GateSession):
+					if phase.Outcome == nil || *phase.Outcome != contract.OutcomeSkipped {
+						t.Errorf("unneeded gate active: %s", *phase.Gate)
+					}
+				case phase.Stage != nil && (*phase.Stage == contract.StageRemote || *phase.Stage == contract.StageServices):
+					if phase.Outcome == nil || *phase.Outcome != contract.OutcomeSkipped {
+						t.Errorf("unneeded stage active: %s", *phase.Stage)
+					}
+				}
+			}
+			for range len(p.Units) {
+				n := Next(p, progress, Source{})
+				switch {
+				case n.Gate != nil && *n.Gate == string(planner.GateRecovery):
+					if n.Handover == nil || !strings.Contains(n.Handover.Step, "disk encryption") {
+						t.Fatalf("portable recovery gate must require encryption: %+v", n)
+					}
+					progress.Gates[planner.GateRecovery] = contract.OutcomeVerified
+				case n.Stage != nil && *n.Stage == contract.StageAgent:
+					if n.Unit == nil || n.Root {
+						t.Fatalf("agent stage issued a root action: %+v", n)
+					}
+					return
+				case n.Gate != nil || n.Unit == nil:
+					t.Fatalf("unexpected step before S6: %+v", n)
+				default:
+					progress.Units[*n.Unit] = contract.OutcomeVerified
+				}
+			}
+			t.Fatal("conductor never reached the agent stage")
+		})
+	}
+}
+
+func TestRemoteOrderingAndDisarm(t *testing.T) {
+	t.Parallel()
+	p := buildPlan(t, planner.Config{Purpose: planner.AgentHost, Tier: planner.Full},
+		planner.Selectors{Platform: "ubuntu-26.04"})
+	progress := Progress{Units: map[contract.UnitID]contract.Outcome{}, Gates: map[planner.GateID]contract.Outcome{}}
+	var seen []string
+	for range len(p.Phases) + len(p.Units) {
+		n := Next(p, progress, Source{})
+		switch {
+		case n.Gate != nil:
+			seen = append(seen, *n.Gate)
+			progress.Gates[planner.GateID(*n.Gate)] = contract.OutcomeVerified
+		case n.Unit != nil:
+			seen = append(seen, n.Unit.String())
+			progress.Units[*n.Unit] = contract.OutcomeVerified
+		default:
+			for _, ordered := range [][2]string{
+				{"packages", "access"}, {"access", "mesh-vpn"}, {"mesh-vpn", "firewall"},
+				{"firewall", "ssh"}, {"ssh", "s5-disarm"}, {"s5-disarm", "vpn"}, {"s5-disarm", "remote-desktop"},
+			} {
+				a, b := slices.Index(seen, ordered[0]), slices.Index(seen, ordered[1])
+				if a < 0 || b <= a {
+					t.Errorf("want %s before %s in %v", ordered[0], ordered[1], seen)
+				}
+			}
+			if n.Outcome == nil || *n.Outcome != contract.OutcomeVerified {
+				t.Errorf("completed plan returned %+v", n)
+			}
+			return
+		}
+	}
+	t.Fatal("conductor never completed")
+}
+
+func TestNextGolden(t *testing.T) {
+	t.Parallel()
+	p := buildPlan(t, planner.Config{}, planner.Selectors{Platform: "ubuntu-24.04",
+		Units: []contract.UnitID{contract.UnitShell}})
+	user := buildPlan(t, planner.Config{}, planner.Selectors{Platform: "ubuntu-24.04",
+		Units: []contract.UnitID{contract.UnitBrowserTunnel}})
+	// Exercise the native command shapes without depending on the test host.
+	nativeRoot := p
+	nativeRoot.PreviewOnly = false
+	user.PreviewOnly = false
+	recoveryVerified := map[planner.GateID]contract.Outcome{planner.GateRecovery: contract.OutcomeVerified}
+	for _, tc := range []struct {
+		name  string
+		plan  planner.Plan
+		gates map[planner.GateID]contract.Outcome
+	}{
+		{"planner-recovery", p, nil},
+		{"planner-root", p, recoveryVerified},
+		{"planner-root-staged", nativeRoot, recoveryVerified},
+		{"planner-user", user, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Spaces and shell syntax must stay inside one path argument.
+			const file = "/tmp/plan (review).json"
+			got := Next(tc.plan, Progress{RunID: "run-fixture", Gates: tc.gates}, Source{PlanFile: file})
+			data, err := json.MarshalIndent(got, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			data = append(data, '\n')
+			path := filepath.Join("..", "..", "testdata", "json", "next", "valid", tc.name+".json")
+			if os.Getenv("WSKIT_UPDATE_GOLDEN") == "1" {
+				if err := os.WriteFile(path, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want, err := os.ReadFile(path) //nolint:gosec // fixed fixture directory and table entries
+			if err != nil || string(data) != string(want) {
+				t.Fatalf("fixture %s differs: %v\n%s", tc.name, err, data)
+			}
+			if len(got.ApplyArgv) > 0 && !slices.Contains(got.ApplyArgv, file) {
+				t.Errorf("apply split the path: %v", got.ApplyArgv)
+			}
+			if got.Root && (len(got.ApplyArgv) != 0 || got.Handover == nil) {
+				t.Errorf("root action must be a hand-over: %+v", got)
+			}
+		})
+	}
+}
+
+func TestNextUsesPlanningConfigAndBlocksPreviewApply(t *testing.T) {
+	t.Parallel()
+	p := buildPlan(t, planner.Config{}, planner.Selectors{Platform: "ubuntu-24.04",
+		Units: []contract.UnitID{contract.UnitBrowserTunnel}})
+	const config = "/tmp/planning config.toml"
+	source := Source{ConfigFile: config}
+	preview := Next(p, Progress{}, source)
+	if len(preview.ApplyArgv) != 0 || len(preview.BlockedBy) == 0 {
+		t.Fatalf("preview plan supplied apply guidance: %+v", preview)
+	}
+	p.PreviewOnly = false // simulate a native selection without using host facts
+	action := Next(p, Progress{}, source)
+	for _, argv := range [][]string{action.PreviewArgv, action.ApplyArgv} {
+		i := slices.Index(argv, "--config")
+		if i < 0 || i+1 >= len(argv) || argv[i+1] != config {
+			t.Errorf("configuration missing from argv: %v", argv)
+		}
+	}
+}

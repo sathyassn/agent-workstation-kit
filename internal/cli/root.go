@@ -23,18 +23,22 @@ import (
 const (
 	programName = "wskit"
 
-	flagJSON    = "json"
-	flagPlain   = "plain"
-	flagVerbose = "verbose"
-	flagQuiet   = "quiet"
-	flagApply   = "apply"
-	flagConfig  = "config"
-	flagStage   = "stage"
-	flagTo      = "to"
-	flagAll     = "all"
-	flagUnit    = "unit"
-	flagRestore = "restore-only"
-	flagRun     = "run"
+	flagJSON        = "json"
+	flagPlain       = "plain"
+	flagVerbose     = "verbose"
+	flagQuiet       = "quiet"
+	flagApply       = "apply"
+	flagConfig      = "config"
+	flagStage       = "stage"
+	flagTo          = "to"
+	flagAll         = "all"
+	flagUnit        = "unit"
+	flagRestore     = "restore-only"
+	flagRun         = "run"
+	flagPlatform    = "platform"
+	flagFormFactor  = "form-factor"
+	flagPlanFile    = "plan-file"
+	flagApprovePlan = "approve-plan"
 
 	cmdVersion    = "version"
 	cmdCompletion = "completion"
@@ -92,13 +96,15 @@ func (o Options) withDefaults() Options {
 // sharedFlags holds the flags every command shares, declared once on the
 // root (ADR 0005 section 2b, "CLI conventions").
 type sharedFlags struct {
-	json    bool
-	plain   bool
-	verbose bool
-	quiet   bool
-	apply   bool
-	config  string
-	stage   stageValue
+	json       bool
+	plain      bool
+	verbose    bool
+	quiet      bool
+	apply      bool
+	config     string
+	stage      stageValue
+	platform   string
+	formFactor string
 }
 
 // outputFlagsFor reads --json and --plain from args the way cobra parses
@@ -166,13 +172,18 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 		// fang styles help and errors and prints the error itself. Signals
 		// stay with the caller, so they reach the engine's one cancel path.
 		err = fang.Execute(ctx, root,
-			fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage())
+			fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage(),
+			fang.WithErrorHandler(func(w io.Writer, styles fang.Styles, err error) {
+				if !errors.Is(err, errNextReported) {
+					fang.DefaultErrorHandler(w, styles, err)
+				}
+			}))
 	} else {
 		err = root.ExecuteContext(ctx)
 	}
 	err = classify(err)
-	if err == nil {
-		return nil
+	if err == nil || errors.Is(err, errNextReported) {
+		return err
 	}
 	if werr := writeError(mode, opts, err); werr != nil {
 		return errors.Join(err, werr)
@@ -217,12 +228,15 @@ func NewRootCommand(opts Options) *cobra.Command {
 	})
 
 	addSharedFlags(root, flags)
+	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+		return checkPreviewSelectors(root, cmd, flags)
+	}
 	root.AddGroup(
 		&cobra.Group{ID: groupWorkflow, Title: "Commands:"},
 		&cobra.Group{ID: groupConfig, Title: "Configuration commands:"},
 		&cobra.Group{ID: groupUnits, Title: "Unit commands (wskit UNIT VERB):"},
 	)
-	for _, c := range matrixCommands() {
+	for _, c := range matrixCommands(opts, flags) {
 		if c.GroupID == "" {
 			c.GroupID = groupWorkflow
 		}
@@ -245,22 +259,25 @@ func addSharedFlags(root *cobra.Command, f *sharedFlags) {
 	pf.BoolVar(&f.apply, flagApply, false, "make the changes; without it, commands only preview")
 	pf.StringVar(&f.config, flagConfig, "", "read configuration from this file")
 	pf.Var(&f.stage, flagStage, "select one setup stage by its ID")
+	pf.StringVar(&f.platform, flagPlatform, "", "preview a platform as OS-VERSION or OS-VERSION/ARCH")
+	pf.StringVar(&f.formFactor, flagFormFactor, "", "preview a portable or fixed workstation")
 	root.MarkFlagsMutuallyExclusive(flagVerbose, flagQuiet)
 	// Registration fails only for a missing flag, which the line above rules out.
 	_ = root.RegisterFlagCompletionFunc(flagStage, completeStages)
 }
 
 // matrixCommands returns the top-level commands of SPC-001's command matrix.
-func matrixCommands() []*cobra.Command {
+func matrixCommands(opts Options, f *sharedFlags) []*cobra.Command {
 	// Per-command flags from SPC-001 and ADR 0005 section 2b. They are
 	// declared now so the tree is complete; each command reads them when it
 	// is built.
-	plan := newStubCommand(contract.VerbPlan.String(), "Show the resolved setup plan")
-	addUnitFlag(plan)
+	plan := newPlanCommand(opts, f)
 
 	setup := newStubCommand(contract.CmdSetup.String(), "Run setup by stage (previews unless --apply is given)")
 	setup.Flags().Bool(flagAll, false, "run every stage in order")
 	addUnitFlag(setup)
+	setup.Flags().String(flagPlanFile, "", "use an exported setup plan")
+	setup.Flags().String(flagApprovePlan, "", "approve the plan with its short digest")
 
 	resume := newStubCommand(contract.VerbResume.String(), "Resume an interrupted run")
 	resume.Flags().Bool(flagRestore, false, "finish restoring the interrupted step without reapplying it")
@@ -288,7 +305,7 @@ func matrixCommands() []*cobra.Command {
 		plan,
 		newStubCommand(contract.VerbExplain.String(), "Explain a unit or a configuration field"),
 		newStubCommand(contract.VerbStatus.String(), "Show the recorded status of every unit"),
-		newStubCommand(contract.VerbNext.String(), "Show the next action for the conductor"),
+		newNextCommand(opts, f),
 		newStubCommand(contract.VerbDoctor.String(), "Check the machine's health"),
 		setup,
 		resume,
