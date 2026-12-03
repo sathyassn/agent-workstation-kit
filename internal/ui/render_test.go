@@ -141,10 +141,16 @@ func checkSnapshot(t *testing.T, name string, got []byte) {
 	}
 }
 
-func TestPlainTextStaysOnOneLine(t *testing.T) {
+func TestPlainOutputLineBreaks(t *testing.T) {
 	t.Parallel()
-	var stderr bytes.Buffer
-	renderer := ui.NewRenderer(ui.ModePlain, io.Discard, &stderr)
+	var stdout, stderr bytes.Buffer
+	renderer := ui.NewRenderer(ui.ModePlain, &stdout, &stderr)
+	if err := renderer.WriteResult(nil, "first line\nsecond\x1b[31m line"); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := stdout.String(), "first line\nsecond [31m line\n"; got != want {
+		t.Fatalf("plain result = %q, want %q", got, want)
+	}
 	if err := renderer.WriteError(contract.CLIError{}, "bad\r\noption\x1b[31m"); err != nil {
 		t.Fatal(err)
 	}

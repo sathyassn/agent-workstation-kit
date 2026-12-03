@@ -218,6 +218,65 @@ func TestConfigSafetyFloorRefusalCLI(t *testing.T) {
 	}
 }
 
+func TestConfigGetJSON(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		args  []string
+		key   schema.Key
+		value any
+		layer schema.Layer
+		rule  string
+	}{
+		{
+			name:  "overridden value",
+			args:  []string{"backup.target", "--set", "backup.target=sample<&>"},
+			key:   schema.KeyBackupTarget,
+			value: "sample<&>",
+			layer: schema.LayerFlag,
+		},
+		{
+			name:  "safety floor",
+			args:  []string{"safety.root_approval_phrase"},
+			key:   schema.KeySafetyRootApprovalPhrase,
+			value: "enforced",
+			layer: schema.LayerSafetyFloor,
+			rule:  schema.RuleSafetyFloorRootApproval.String(),
+		},
+		{name: "all values"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := executeWithEnv(t, map[string]string{"WSKIT_PLAIN": "1"}, append([]string{"config", "get", "--json"}, tc.args...)...)
+			if r.err != nil || r.stderr != "" {
+				t.Fatalf("config get failed: err=%v stderr=%q", r.err, r.stderr)
+			}
+			if !strings.HasSuffix(r.stdout, "\n") || strings.Count(r.stdout, "\n") != 1 {
+				t.Fatalf("want one JSON line, got %q", r.stdout)
+			}
+			var got configGetResponse
+			if err := json.Unmarshal([]byte(r.stdout), &got); err != nil || got.SchemaVersion != 1 {
+				t.Fatalf("unexpected config get JSON: %q (err=%v)", r.stdout, err)
+			}
+			if tc.key == "" {
+				for _, item := range got.Values {
+					if item.Key == schema.KeyBackupRetentionDays && item.HasValue && item.Value == float64(30) {
+						return
+					}
+				}
+				t.Fatal("config list is missing the default backup retention period")
+			}
+			if got.Key != tc.key || got.Value != tc.value || !got.HasValue || got.Layer != tc.layer || got.Rule != tc.rule {
+				t.Fatalf("unexpected config get JSON: %q", r.stdout)
+			}
+			if tc.layer == schema.LayerFlag && (!got.IsOverride || !strings.Contains(r.stdout, `"value":"sample<&>"`)) {
+				t.Fatalf("want an override with an unescaped value, got %q", r.stdout)
+			}
+		})
+	}
+}
+
 func TestConfigGetSetAndValidate(t *testing.T) {
 	t.Parallel()
 
@@ -238,7 +297,7 @@ func TestConfigGetSetAndValidate(t *testing.T) {
 
 	// With --apply: writes atomically and config get reads the new value from user layer.
 	rApply := execute(t, "config", "set", "backup.retention_days", "60", "--user-config", userFile, "--apply", "--json")
-	if rApply.err != nil {
+	if rApply.err != nil || rApply.stderr != "" {
 		t.Fatalf("config set --apply failed: err=%v stderr=%q", rApply.err, rApply.stderr)
 	}
 	var setResp configSetResponse
@@ -257,7 +316,7 @@ func TestConfigGetSetAndValidate(t *testing.T) {
 	invalidPath := filepath.Join("..", "..", "testdata", "profiles", "invalid", "wrong-schema-version.toml")
 
 	rValid := execute(t, "config", "validate", readyPath, "--ready", "--json")
-	if rValid.err != nil {
+	if rValid.err != nil || rValid.stderr != "" {
 		t.Fatalf("config validate ready failed: err=%v stderr=%q", rValid.err, rValid.stderr)
 	}
 	var valResp configValidateResponse

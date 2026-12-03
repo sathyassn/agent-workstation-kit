@@ -14,6 +14,7 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/schema"
+	"github.com/sathyassn/agent-workstation-kit/internal/ui"
 	"github.com/sathyassn/agent-workstation-kit/internal/version"
 )
 
@@ -77,6 +78,21 @@ type configValidateResponse struct {
 	Issues        []schema.Issue `json:"issues"`
 }
 
+func configRenderer(cmd *cobra.Command, asJSON bool) ui.Renderer {
+	mode := ui.ModePlain
+	if asJSON {
+		mode = ui.ModeJSON
+	}
+	return ui.NewRenderer(mode, cmd.OutOrStdout(), cmd.ErrOrStderr())
+}
+
+func writeConfigResult(out ui.Renderer, result any, plain string) error {
+	if err := out.WriteResult(result, plain); err != nil {
+		return fmt.Errorf("write config result: %w", err)
+	}
+	return nil
+}
+
 func newConfigCommand(opts Options, shared *sharedFlags) *cobra.Command {
 	cfgFlags := &configFlags{}
 	cfg := newGroupCommand(contract.CmdConfig.String(), "Show, change and check layered configuration")
@@ -105,10 +121,11 @@ func newConfigGetCommand(opts Options, shared *sharedFlags, cfgFlags *configFlag
 			if err != nil {
 				return mapSchemaError(err)
 			}
+			out := configRenderer(cmd, shared.json)
 			if len(args) == 0 {
-				return writeConfigGetAll(cmd.OutOrStdout(), shared.json, resolved)
+				return writeConfigGetAll(out, shared.json, resolved)
 			}
-			return writeConfigGetOne(cmd.OutOrStdout(), shared.json, resolved, schema.Key(args[0]))
+			return writeConfigGetOne(out, resolved, schema.Key(args[0]))
 		}),
 	}
 }
@@ -187,18 +204,12 @@ func newConfigSetCommand(opts Options, shared *sharedFlags, cfgFlags *configFlag
 				HadOld:        hadOld,
 				NewValue:      safeNew,
 			}
-			if shared.json {
-				return writeJSON(cmd.OutOrStdout(), resp)
-			}
 			verb := "PREVIEW"
 			if shared.apply {
 				verb = "SET"
 			}
-			line := fmt.Sprintf("%s %s = %s in %s\n", verb, key, formatConfigValue(safeNew), targetPath)
-			if _, err := io.WriteString(cmd.OutOrStdout(), line); err != nil {
-				return fmt.Errorf("write config set output: %w", err)
-			}
-			return nil
+			line := fmt.Sprintf("%s %s = %s in %s", verb, key, formatConfigValue(safeNew), targetPath)
+			return writeConfigResult(configRenderer(cmd, shared.json), resp, line)
 		}),
 	}
 }
@@ -282,10 +293,7 @@ func newConfigExplainCommand(opts Options, shared *sharedFlags, cfgFlags *config
 			if err != nil {
 				return mapSchemaError(err)
 			}
-			if shared.json {
-				return writeJSON(cmd.OutOrStdout(), exp)
-			}
-			return writeConfigExplainPlain(cmd.OutOrStdout(), exp)
+			return writeConfigResult(configRenderer(cmd, shared.json), exp, formatConfigExplanation(exp))
 		}),
 	}
 }
@@ -385,15 +393,13 @@ func emitValidateResult(cmd *cobra.Command, asJSON bool, target string, ready, f
 		}
 		return NewRefusal(ruleSchemaValidation, &schema.ValidationError{Issues: issues})
 	}
-	if asJSON {
-		return writeJSON(cmd.OutOrStdout(), configValidateResponse{
-			SchemaVersion: configJSONVersion,
-			Valid:         true,
-			Target:        target,
-			Ready:         ready,
-			Fleet:         fleet,
-			Issues:        []schema.Issue{},
-		})
+	resp := configValidateResponse{
+		SchemaVersion: configJSONVersion,
+		Valid:         true,
+		Target:        target,
+		Ready:         ready,
+		Fleet:         fleet,
+		Issues:        []schema.Issue{},
 	}
 	label := target
 	if label == "" {
@@ -403,10 +409,7 @@ func emitValidateResult(cmd *cobra.Command, asJSON bool, target string, ready, f
 	if fleet {
 		kind = "fleet"
 	}
-	if _, err := io.WriteString(cmd.OutOrStdout(), fmt.Sprintf("PASS %s %s\n", kind, label)); err != nil {
-		return fmt.Errorf("write validation result: %w", err)
-	}
-	return nil
+	return writeConfigResult(configRenderer(cmd, asJSON), resp, fmt.Sprintf("PASS %s %s", kind, label))
 }
 
 func resolveFleetExpectedVersion(explicit, runningVersion string) (string, error) {
@@ -532,62 +535,47 @@ func mapSchemaError(err error) error {
 	return &Error{Class: ClassFailed, Err: err}
 }
 
-func writeConfigGetOne(w io.Writer, asJSON bool, resolved *schema.ResolvedConfig, key schema.Key) error {
+func writeConfigGetOne(out ui.Renderer, resolved *schema.ResolvedConfig, key schema.Key) error {
 	if sf, ok := schema.LookupSafetyFloor(key); ok && !sf.HasRequiredValue {
-		if asJSON {
-			return writeJSON(w, configGetResponse{
-				SchemaVersion: configJSONVersion,
-				Key:           key,
-				Value:         "enforced",
-				HasValue:      true,
-				Layer:         schema.LayerSafetyFloor,
-				Rule:          sf.Rule.String(),
-			})
+		resp := configGetResponse{
+			SchemaVersion: configJSONVersion,
+			Key:           key,
+			Value:         "enforced",
+			HasValue:      true,
+			Layer:         schema.LayerSafetyFloor,
+			Rule:          sf.Rule.String(),
 		}
-		_, err := io.WriteString(w, fmt.Sprintf("%s = enforced (layer: %s, rule: %s)\n", key, schema.LayerSafetyFloor, sf.Rule))
-		if err != nil {
-			return fmt.Errorf("write config get: %w", err)
-		}
-		return nil
+		line := fmt.Sprintf("%s = enforced (layer: %s, rule: %s)", key, schema.LayerSafetyFloor, sf.Rule)
+		return writeConfigResult(out, resp, line)
 	}
 	if _, ok := schema.LookupField(key); !ok {
 		return mapSchemaError(fmt.Errorf("%w: %q", schema.ErrUnknownKey, key))
 	}
 	rv, found := resolved.Get(key)
-	if asJSON {
-		return writeJSON(w, configGetResponse{
-			SchemaVersion: configJSONVersion,
-			Key:           key,
-			Value:         rv.Value,
-			HasValue:      found,
-			Layer:         rv.Layer,
-			Source:        rv.Source,
-			IsOverride:    rv.IsOverride,
-		})
+	resp := configGetResponse{
+		SchemaVersion: configJSONVersion,
+		Key:           key,
+		Value:         rv.Value,
+		HasValue:      found,
+		Layer:         rv.Layer,
+		Source:        rv.Source,
+		IsOverride:    rv.IsOverride,
 	}
 	if !found {
-		_, err := io.WriteString(w, fmt.Sprintf("%s = <unset>\n", key))
-		if err != nil {
-			return fmt.Errorf("write config get: %w", err)
-		}
-		return nil
+		return writeConfigResult(out, resp, fmt.Sprintf("%s = <unset>", key))
 	}
 	line := fmt.Sprintf("%s = %s (layer: %s", key, formatConfigValue(rv.Value), rv.Layer)
 	if rv.Source != "" {
 		line += ", source: " + rv.Source
 	}
-	line += ")\n"
-	if _, err := io.WriteString(w, line); err != nil {
-		return fmt.Errorf("write config get: %w", err)
-	}
-	return nil
+	return writeConfigResult(out, resp, line+")")
 }
 
 func appendf(b *bytes.Buffer, format string, args ...any) {
 	b.Write(fmt.Appendf(nil, format, args...))
 }
 
-func writeConfigGetAll(w io.Writer, asJSON bool, resolved *schema.ResolvedConfig) error {
+func writeConfigGetAll(out ui.Renderer, asJSON bool, resolved *schema.ResolvedConfig) error {
 	all := resolved.All()
 	if asJSON {
 		items := make([]configGetItem, len(all))
@@ -601,22 +589,22 @@ func writeConfigGetAll(w io.Writer, asJSON bool, resolved *schema.ResolvedConfig
 				IsOverride: rv.IsOverride,
 			}
 		}
-		return writeJSON(w, configGetResponse{
+		return writeConfigResult(out, configGetResponse{
 			SchemaVersion: configJSONVersion,
 			Values:        items,
-		})
+		}, "")
 	}
 	var b bytes.Buffer
 	for _, rv := range all {
 		appendf(&b, "%s = %s (layer: %s)\n", rv.Key, formatConfigValue(rv.Value), rv.Layer)
 	}
-	if _, err := w.Write(b.Bytes()); err != nil {
-		return fmt.Errorf("write config get list: %w", err)
+	if b.Len() == 0 {
+		return nil
 	}
-	return nil
+	return writeConfigResult(out, nil, strings.TrimSuffix(b.String(), "\n"))
 }
 
-func writeConfigExplainPlain(w io.Writer, exp schema.FieldExplanation) error {
+func formatConfigExplanation(exp schema.FieldExplanation) string {
 	var b bytes.Buffer
 	appendf(&b, "key:          %s\n", exp.Key)
 	if exp.HasValue {
@@ -668,10 +656,7 @@ func writeConfigExplainPlain(w io.Writer, exp schema.FieldExplanation) error {
 			}
 		}
 	}
-	if _, err := w.Write(b.Bytes()); err != nil {
-		return fmt.Errorf("write config explain: %w", err)
-	}
-	return nil
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
 func formatConfigValue(v any) string {
