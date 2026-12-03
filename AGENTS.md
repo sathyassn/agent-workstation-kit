@@ -335,6 +335,9 @@ verify command passes.
   marked "planned: issue #5".
 - Run `make check` while working and `make ci-check` plus `make public-check`
   before review. List live-machine gaps in the pull request.
+- Run `go generate ./internal/cli` after changing CLI help. See the
+  [wskit manual reference](docs/reference/README.md) for
+  `make stage-wskit-release` and manual lookup.
 - Treat `config/profiles/*.example.toml` as templates. Use ignored
   `config/profiles/*.local.toml` files only for experiments; approved profiles
   belong in the private fleet repository.

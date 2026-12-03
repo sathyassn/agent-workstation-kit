@@ -3,7 +3,7 @@ PYTHON ?= python3
 BASH_BIN ?= bash
 IDENTITY_SOURCE ?= $(if $(filter true,$(GITHUB_ACTIONS)),ci,local)
 
-.PHONY: bash-check check ci-check git-discipline-check go-check public-check public-draft-check repo-check repo-ci-check repo-non-privacy-check skill-check shell-check unit-check unit-non-privacy-check unit-public-scan-check python-check
+.PHONY: bash-check check ci-check git-discipline-check go-check public-check public-draft-check repo-check repo-ci-check repo-non-privacy-check skill-check shell-check stage-wskit-release unit-check unit-non-privacy-check unit-public-scan-check python-check
 
 check: bash-check shell-check python-check unit-check skill-check repo-check git-discipline-check public-draft-check
 
@@ -26,6 +26,14 @@ go-check:
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...
+
+override WSKIT_STAGE_DIR := $(value WSKIT_STAGE_DIR)
+export WSKIT_STAGE_DIR
+stage-wskit-release:
+	@test -n "$$WSKIT_STAGE_DIR" || { echo "Set WSKIT_STAGE_DIR to a release staging directory." >&2; exit 1; }
+	mkdir -p -- "$$WSKIT_STAGE_DIR/bin" "$$WSKIT_STAGE_DIR/share/man/man1"
+	CGO_ENABLED=0 go build -o "$$WSKIT_STAGE_DIR/bin/wskit" ./cmd/wskit
+	GOOS="$$(go env GOHOSTOS)" GOARCH="$$(go env GOHOSTARCH)" CGO_ENABLED=0 go run ./internal/cli/manpage/cmd "$$WSKIT_STAGE_DIR/share/man/man1/wskit.1" "$$WSKIT_STAGE_DIR/bin/wskit"
 
 python-check:
 	@$(PYTHON) -m py_compile scripts/*.py tests/*.py

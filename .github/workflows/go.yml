@@ -81,6 +81,27 @@ jobs:
       - name: Build release targets (make go-check)
         run: make go-check
 
+      - name: Read the staged wskit manual
+        shell: bash
+        run: |
+          stage="$RUNNER_TEMP/wskit-release"
+          make stage-wskit-release WSKIT_STAGE_DIR="$stage"
+          stage="$(cd "$stage" && pwd -P)"
+          unset MANPATH
+          export PATH="$stage/bin:$PATH"
+          found="$(man -w wskit)"
+          printf '%s\n' "$found"
+          test "$found" = "$stage/share/man/man1/wskit.1"
+          MANPAGER=cat MANWIDTH=100 man wskit | col -b > "$stage/manual.txt"
+          grep -F 'wskit setup' "$stage/manual.txt"
+          grep -F 'wskit agent-settings' "$stage/manual.txt"
+          grep -F -- '--restore-only' "$stage/manual.txt"
+          grep -F 'EXIT STATUS' "$stage/manual.txt"
+          grep -E '130[[:space:]]+Cancelled' "$stage/manual.txt"
+          version="$("$stage/bin/wskit" version)"
+          test -n "$version"
+          grep -F "wskit $version" "$stage/manual.txt"
+
       - name: Verify workflow action pins
         if: matrix.os == 'ubuntu-24.04'
         run: python3 tests/verify_action_pins.py

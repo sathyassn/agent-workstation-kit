@@ -1,5 +1,15 @@
 wskit plans, applies, verifies and reverts the setup of Ubuntu and macOS workstations for AI coding agents. Changes are previewed unless --apply is given.
 
+Exit status:
+    0  Done
+    1  Failed
+    2  Refused or usage error
+    3  A person must act
+    4  Blocked by recovery (an interrupted step, an active executor or an armed timer)
+    5  Root must run the staged binary
+    6  Drift found
+  130  Cancelled
+
 Usage:
   wskit [flags]
   wskit [command]

@@ -87,6 +87,7 @@ restating changing product choices, field definitions, or operating rules.
 | Product purpose, users and non-goals | [Product](product.md) |
 | What the kit does, by capability | [Capabilities](capabilities.md) |
 | Code layout and areas of the Go kit | [Architecture](architecture.md) |
+| `wskit` commands, flags and exit statuses | [wskit manual](reference/README.md) |
 | Phases, epics and their order | [Roadmap](plan/roadmap.md) |
 | Which epic, task and test proves each design decision | [Traceability](plan/traceability.md) |
 
