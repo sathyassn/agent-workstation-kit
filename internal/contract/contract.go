@@ -136,8 +136,10 @@ type PlatformFacts struct {
 type Inputs struct {
 	Config     map[ConfigKey]string `json:"config"`
 	Platform   PlatformFacts        `json:"platform"`
-	FormFactor FormFactor           `json:"form_factor"`
-	Topology   Topology             `json:"topology"`
+	FormFactor FormFactor           `json:"form_factor,omitempty"`
+	Topology   Topology             `json:"topology,omitempty"`
+	// Files holds snapshots of the file inputs supplied by the planner.
+	Files map[string][]byte `json:"-"`
 }
 
 // ChangeAction is what a planned change does to its target.
@@ -203,14 +205,18 @@ type Change struct {
 
 // Plan is what a unit would do, fixed by its digest before approval.
 type Plan struct {
-	ID          PlanID      `json:"id"`
-	Unit        UnitID      `json:"unit"`
-	Digest      Digest      `json:"digest"`
-	Changes     []Change    `json:"changes"`
-	NonDefaults []ConfigKey `json:"non_defaults"`
-	BlockedBy   []string    `json:"blocked_by"`
-	CannotUndo  []string    `json:"cannot_undo"`
-	Outcome     *Outcome    `json:"outcome"`
+	ID           PlanID            `json:"id"`
+	Unit         UnitID            `json:"unit"`
+	Digest       Digest            `json:"digest"`
+	Changes      []Change          `json:"changes"`
+	NonDefaults  []ConfigKey       `json:"non_defaults"`
+	BlockedBy    []string          `json:"blocked_by"`
+	CannotUndo   []string          `json:"cannot_undo"`
+	Outcome      *Outcome          `json:"outcome"`
+	InputHashes  map[string]Digest `json:"input_hashes,omitempty"`
+	InputsDigest Digest            `json:"inputs_digest,omitempty"`
+	// StagedInputs is populated by the engine only after verifying the bundle.
+	StagedInputs *Inputs `json:"-"`
 }
 
 // Result is what Verify found.
