@@ -2,18 +2,20 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 
 	"charm.land/fang/v2"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/ui"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/catalog"
 	"github.com/sathyassn/agent-workstation-kit/internal/version"
 )
@@ -110,6 +112,11 @@ type sharedFlags struct {
 // skipped, so a typo does not hide --json; the real run reports every parse
 // error.
 func outputFlagsFor(opts Options, args []string) outputFlags {
+	// Shell completion passes a command line as data after its transport
+	// command. Flags in that data do not control the completion's output.
+	if len(args) > 0 && (args[0] == cobra.ShellCompRequestCmd || args[0] == cobra.ShellCompNoDescRequestCmd) {
+		return outputFlags{plain: true}
+	}
 	probe := NewRootCommand(opts)
 	c, rest, err := probe.Find(args)
 	if err != nil {
@@ -131,7 +138,17 @@ func outputFlagsFor(opts Options, args []string) outputFlags {
 	}
 	c.LocalFlags().VisitAll(mirror)
 	c.InheritedFlags().VisitAll(mirror)
-	_ = fs.Parse(rest) // the real run reports parse errors
+
+	// pflag stops on malformed long flags even with unknown flags allowed.
+	// Substitute an ignored flag with a value attached so the probe keeps
+	// reading and never consumes the next argument. Cobra gets the original.
+	probeArgs := slices.Clone(rest)
+	for i, arg := range probeArgs {
+		if strings.HasPrefix(arg, "---") || strings.HasPrefix(arg, "--=") {
+			probeArgs[i] = "--_invalid="
+		}
+	}
+	_ = fs.Parse(probeArgs) // the real run reports parse errors
 	return outputFlags{json: probeBool(fs, flagJSON), plain: probeBool(fs, flagPlain)}
 }
 
@@ -160,42 +177,48 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 	root := NewRootCommand(opts)
 	root.SetArgs(args)
 
-	mode := resolveOutputMode(outputFlagsFor(opts, args), opts.Getenv, isTerminal(opts.Stdout), isTerminal(opts.Stderr))
-	var err error
-	if mode == ModeTUI {
+	flags := outputFlagsFor(opts, args)
+	mode := ui.SelectMode(flags.json, flags.plain, opts.Getenv, isTerminal(opts.Stdout), isTerminal(opts.Stderr))
+	if mode == ui.ModeTUI {
 		// fang styles help and errors and prints the error itself. Signals
 		// stay with the caller, so they reach the engine's one cancel path.
-		err = fang.Execute(ctx, root,
-			fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage())
-	} else {
-		err = root.ExecuteContext(ctx)
+		return classify(fang.Execute(ctx, root,
+			fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage()))
 	}
-	err = classify(err)
+
+	var helpErr error
+	if mode == ui.ModeJSON {
+		// Cobra's help callback cannot return an error. Capture the refusal
+		// here so help follows the same result path as command errors.
+		root.SetHelpFunc(func(cmd *cobra.Command, _ []string) {
+			helpErr = noJSONForm("help for " + cmd.CommandPath())
+		})
+		root.SetHelpCommand(&cobra.Command{
+			Use: "help",
+			RunE: func(cmd *cobra.Command, _ []string) error {
+				return noJSONForm(cmd.CommandPath())
+			},
+		})
+		root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+			if cmd.Name() == cobra.ShellCompRequestCmd {
+				return noJSONForm(cmd.CommandPath())
+			}
+			return nil
+		}
+	}
+	err := classify(root.ExecuteContext(ctx))
+	if err == nil {
+		err = helpErr
+	}
 	if err == nil {
 		return nil
 	}
-	if werr := writeError(mode, opts, err); werr != nil {
+
+	out := ui.NewRenderer(mode, opts.Stdout, opts.Stderr)
+	if werr := out.WriteError(ToCLIError(err), programName+": "+err.Error()); werr != nil {
 		return errors.Join(err, werr)
 	}
 	return err
-}
-
-// writeError reports err in the output mode: JSON on standard output, one
-// plain line on standard error, or nothing when fang has already shown it.
-func writeError(mode OutputMode, opts Options, err error) error {
-	switch mode {
-	case ModeJSON:
-		return writeJSON(opts.Stdout, ToCLIError(err))
-	case ModePlain:
-		if _, werr := io.WriteString(opts.Stderr, programName+": "+err.Error()+"\n"); werr != nil {
-			return fmt.Errorf("write error: %w", werr)
-		}
-		return nil
-	case ModeTUI:
-		return nil
-	default:
-		return nil
-	}
 }
 
 // NewRootCommand builds the whole command tree: SPC-001's command matrix,
@@ -352,7 +375,11 @@ func refuseJSON(flags *sharedFlags, cmd *cobra.Command) error {
 	if !flags.json {
 		return nil
 	}
-	return &Error{Class: ClassUsage, Err: fmt.Errorf("%w: %s has no JSON form yet", ErrUsage, cmd.CommandPath())}
+	return noJSONForm(cmd.CommandPath())
+}
+
+func noJSONForm(subject string) error {
+	return &Error{Class: ClassUsage, Err: fmt.Errorf("%w: %s has no JSON form yet", ErrUsage, subject)}
 }
 
 func newCompletionCommand(flags *sharedFlags) *cobra.Command {
@@ -436,13 +463,4 @@ func runE(fn func(*cobra.Command, []string) error) func(*cobra.Command, []string
 		}
 		return &Error{Class: ClassFailed, Err: err}
 	}
-}
-
-func writeJSON(w io.Writer, v any) error {
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return fmt.Errorf("write json: %w", err)
-	}
-	return nil
 }
