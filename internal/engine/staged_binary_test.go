@@ -66,7 +66,7 @@ func TestCheckStagedBinary(t *testing.T) {
 				t.Fatal(err)
 			}
 			file := filepath.Join(dir, "wskit")
-			if err := os.WriteFile(file, nil, 0o700); err != nil {
+			if err := os.WriteFile(file, nil, 0o700); err != nil { //nolint:gosec // the staged binary under test must be executable
 				t.Fatal(err)
 			}
 			if tc.setup != nil {
