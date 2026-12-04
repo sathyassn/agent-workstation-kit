@@ -17,7 +17,7 @@ var (
 	pemBoundary = regexp.MustCompile(`-----(BEGIN|END) ([A-Z0-9]+(?:[ -][A-Z0-9]+)*)-----`)
 	auth        = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization["']?[ \t]*:[ \t]*).*`)
 	address     = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s<>"` + "`" + `]+`)
-	pair        = regexp.MustCompile(`(?i)(\b[a-z0-9_-]*(?:password|passwd|passphrase|secret|token|api[-_]?key|access[-_]?key|credential|client[-_]?secret|pwd)[a-z0-9_-]*["']?[ \t]*[:=][ \t]*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|"[^\r\n]*|'[^\r\n]*|[^\s,;&]+)`)
+	pair        = regexp.MustCompile(`(?i)(\b[a-z0-9_-]*(?:password|passwd|passphrase|secret|token|api[-_]?key|access[-_]?key|credential|client[-_]?secret|pwd)[a-z0-9_-]*["']?[ \t]*[:=][ \t]*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|"[^\r\n]*|'[^\r\n]*|\S+)`)
 	flag        = regexp.MustCompile(`(?i)(--(?:password|passwd|passphrase|secret|token|api[-_]?key|access[-_]?key|client[-_]?secret)[ \t]+)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|"[^\r\n]*|'[^\r\n]*|\S+)`)
 	token       = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|tskey-(?:auth|api|client)-[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{35}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)`)
 )
@@ -53,11 +53,13 @@ func (f *filter) line(line string) string {
 
 func url(s string) string {
 	start := strings.Index(s, "://") + 3
-	end := strings.IndexAny(s[start:], "/?#")
-	if end < 0 {
-		end = len(s) - start
-	}
-	if at := strings.LastIndexByte(s[start:start+end], '@'); at >= 0 {
+	beforeSlash, _, _ := strings.Cut(s[start:], "/")
+	if at := strings.LastIndexByte(beforeSlash, '@'); at >= 0 {
+		// A query or fragment delimiter before @ makes the URL ambiguous.
+		// The text after @ could still be part of a query value.
+		if strings.ContainsAny(beforeSlash[:at], "?#") {
+			return s[:start] + mask
+		}
 		s = s[:start] + mask + s[start+at:]
 	}
 	base, query, found := strings.Cut(s, "?")

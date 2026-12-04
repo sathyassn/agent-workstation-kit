@@ -93,7 +93,7 @@ func TestStepLogsAndFailureRecord(t *testing.T) {
 		})
 	})
 	w.cont.SetRun(func(_ context.Context, spec platform.LaunchSpec) (contract.CommandResult, error) {
-		for _, text := range []string{"stdout ready\npass", "word=", sample + "\n"} {
+		for _, text := range []string{"stdout ready\npass", "word=", sample + ";tail\n"} {
 			if _, err := io.WriteString(spec.Output, text); err != nil {
 				return contract.CommandResult{}, err
 			}
@@ -138,7 +138,7 @@ func TestStepLogsAndFailureRecord(t *testing.T) {
 		t.Fatalf("unexpected verify log: %q", log)
 	}
 	applyLog := string(readPrivateFile(t, filepath.Join(w.journal, "logs", string(rec.RunID)+"-apply.log")))
-	if strings.Contains(applyLog, sample) || !strings.Contains(applyLog, "stdout ready") ||
+	if strings.Contains(applyLog, sample) || !strings.Contains(applyLog, "stdout ready\npassword=[REDACTED]\n") ||
 		!strings.Contains(applyLog, "stderr ready") || !strings.Contains(applyLog, "forged") || !strings.HasPrefix(mirror.String(), applyLog) {
 		t.Fatalf("unexpected apply log: %q", applyLog)
 	}

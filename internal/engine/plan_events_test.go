@@ -1884,7 +1884,7 @@ func TestIntentRecordVersions(t *testing.T) {
 			t.Fatal(err)
 		}
 		if afterRec.Version != 3 {
-			t.Fatalf("record.json Version after Resume = %d, want 2", afterRec.Version)
+			t.Fatalf("record.json Version after Resume = %d, want 3", afterRec.Version)
 		}
 
 		// Unsupported version 4 must still fail closed with ErrCorruptRecord.
