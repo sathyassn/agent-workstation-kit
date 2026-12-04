@@ -65,6 +65,11 @@ func TestClientHostLifecycle(t *testing.T) {
 	update := newUnit(t, Options{Home: home, HostChanges: []HostChange{{Action: HostUpdate, Alias: lab, HostName: updatedName}}})
 	run(t, e, update, plan(t, e, update))
 	second := lastReceipt(t, journal)
+	// A file replacement can also record the loss of a protected attribute.
+	second.Changes = append(second.Changes, contract.AppliedChange{
+		Change: contract.Change{Target: u.hostFile + "#xattr:com.apple.macl", Action: contract.ActionRemove, Risk: contract.RiskMedium},
+		Backup: contract.BackupRef(string(second.RunID) + ":" + u.hostFile),
+	})
 	checkSSH(t, update, updatedName, "serveraliveinterval 19")
 	undo(t, e, update, second)
 	assertFile(t, u.hostFile, fixture(t, "managed-hosts"))
@@ -176,6 +181,51 @@ func TestHookRevertPreservesEditsOnBothSides(t *testing.T) {
 	write(t, u.zshenv, append(got, after...))
 	undo(t, e, u, r)
 	assertFile(t, u.zshenv, append([]byte("# Edited before\r\n# Unterminated\n"), after...))
+}
+
+func TestRevertRefusesForeignTargets(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		suffix string
+	}{
+		{name: "file"},
+		{name: "xattr", suffix: "#xattr:com.apple.macl"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var writes int
+			home, e, journal := setupEngine(t, func(p engine.Point) {
+				if p == engine.PointMutation {
+					writes++
+				}
+			})
+			u := newUnit(t, Options{Home: home, HostChanges: []HostChange{{Action: HostSet, Alias: lab, HostName: labName}}})
+			foreign := newUnit(t, Options{Home: t.TempDir()})
+			run(t, e, u, plan(t, e, u))
+			r := lastReceipt(t, journal)
+			hosts, err := readFile(t.Context(), u.hostFile)
+			must(t, err)
+			config, err := readFile(t.Context(), u.sshConfig)
+			must(t, err)
+			// Revert reads the receipt in reverse. Put the unknown target first
+			// so the known edits have been prepared when it is reached.
+			foreignChange := contract.AppliedChange{Change: contract.Change{
+				Target: foreign.hostFile + tt.suffix, Action: contract.ActionRemove,
+			}}
+			r.Changes = append([]contract.AppliedChange{foreignChange}, r.Changes...)
+			step := revertStep{Unit: u, receipt: r}
+			writes = 0
+			err = e.Apply(t.Context(), step, contract.Plan{Unit: u.ID()})
+			if !errors.Is(err, ErrConfig) {
+				t.Errorf("revert error = %v, want ErrConfig", err)
+			}
+			if writes != 0 {
+				t.Errorf("revert changed %d files, want zero", writes)
+			}
+			assertFile(t, u.hostFile, hosts)
+			assertFile(t, u.sshConfig, config)
+			assertMissing(t, foreign.hostFile)
+		})
+	}
 }
 
 func TestRevertPreservesSeparatorAfterUnterminatedMarker(t *testing.T) {
@@ -341,7 +391,9 @@ func TestRefusesForeignOrAmbiguousFiles(t *testing.T) {
 		name  string
 		write func(t *testing.T, u *Unit)
 	}{
-		{"unowned host file", func(t *testing.T, u *Unit) { write(t, u.hostFile, []byte("Host foreign\n")) }},
+		{"unowned host file", func(t *testing.T, u *Unit) {
+			write(t, u.hostFile, []byte("Host foreign\n    HostName foreign.example.com\n"))
+		}},
 		{"duplicate markers", func(t *testing.T, u *Unit) {
 			write(t, u.sshConfig, []byte(includeBlock().begin()+"\n"+includeBlock().begin()+"\n"))
 		}},

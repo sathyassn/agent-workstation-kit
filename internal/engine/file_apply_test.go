@@ -12,6 +12,7 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 )
 
 func TestApplyPreflightAfterWriteRollsBack(t *testing.T) {
@@ -27,6 +28,32 @@ func TestApplyPreflightAfterWriteRollsBack(t *testing.T) {
 		t.Fatalf("apply error = %v, want ErrApplyFailed wrapping ErrApplyPreflight", err)
 	}
 	assertFailedFileApply(t, w)
+}
+
+func TestApplyPreflightAfterCommandRollsBack(t *testing.T) {
+	w := newWorld(t)
+	w.cont.SetRun(func(context.Context, platform.LaunchSpec) (contract.CommandResult, error) {
+		// Model a command changing a declared file without using a Tx write.
+		// #nosec G703 -- this path is under the test's temporary root.
+		err := os.WriteFile(filepath.Join(w.root, pathA), []byte("changed by command\n"), 0o600)
+		return contract.CommandResult{}, err
+	})
+	e, _ := w.engine(t)
+	err := e.Apply(t.Context(), &commandPreflightUnit{}, testPlan())
+	w.assertState(t, originalState(), "after preflight error following a command")
+	if !errors.Is(err, engine.ErrApplyFailed) || !errors.Is(err, contract.ErrApplyPreflight) {
+		t.Fatalf("apply error = %v, want ErrApplyFailed wrapping ErrApplyPreflight", err)
+	}
+	assertFailedFileApply(t, w)
+}
+
+type commandPreflightUnit struct{ testUnit }
+
+func (*commandPreflightUnit) Apply(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+	if _, err := tx.Run(ctx, contract.Command{Argv: []string{"/usr/bin/true"}}); err != nil {
+		return err
+	}
+	return fmt.Errorf("refused after running a command: %w", contract.ErrApplyPreflight)
 }
 
 func TestApplyPreflightWithoutChangesKeepsNewerBytes(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 )
@@ -32,8 +33,16 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			}
 			block = hookBlock()
 		default:
-			// The engine may also report a dropped protected xattr.
-			continue
+			// The engine can record a dropped protected xattr on a managed file.
+			const xattrSeparator = "#xattr:"
+			if sep := strings.LastIndex(ch.Target, xattrSeparator); sep >= 0 {
+				path, attr := ch.Target[:sep], ch.Target[sep+len(xattrSeparator):]
+				if attr != "" && !strings.ContainsRune(attr, '/') &&
+					(path == u.hostFile || path == u.sshConfig || (path == u.zshenv && u.os == linuxOS)) {
+					continue
+				}
+			}
+			return fmt.Errorf("%w: receipt has an unknown file %q", ErrConfig, ch.Target)
 		}
 		backup, err := files.ReadBackup(ctx, r.RunID, ch.Target)
 		if err != nil {
