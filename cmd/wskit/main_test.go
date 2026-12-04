@@ -32,7 +32,7 @@ func TestRunExitCodes(t *testing.T) {
 		wantCode contract.ExitCode
 	}{
 		{name: "help", args: []string{"--help"}, wantCode: contract.ExitDone},
-		{name: "unimplemented plan", args: []string{"plan"}, wantCode: contract.ExitRefused},
+		{name: "preview plan", args: []string{"plan", "--platform", "ubuntu-24.04"}, wantCode: contract.ExitDone},
 		{name: "removed scope flag", args: []string{"setup", "--scope", "packages"}, wantCode: contract.ExitRefused},
 		{name: "invalid stage value", args: []string{"setup", "--stage", "nonexistent"}, wantCode: contract.ExitRefused},
 		{name: "valid stage unimplemented", args: []string{"setup", "--stage", "packages"}, wantCode: contract.ExitRefused},

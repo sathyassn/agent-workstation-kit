@@ -1,0 +1,417 @@
+{
+    "schema_version": 1,
+    "digest": "c99d4110a1cd127d842eb5161d6466e42ff225ef3d6a6b02488314ea0f5c0814",
+    "preview_only": true,
+    "platform": {
+        "id": "ubuntu-24.04",
+        "os": "linux",
+        "arch": "amd64",
+        "os_version": "24.04"
+    },
+    "purpose": "developer",
+    "tier": "standard",
+    "form_factor": "portable",
+    "topology": "single",
+    "settings": {
+        "always_on_services": false,
+        "roaming_firewall": true,
+        "remote_access": false,
+        "disk_encryption": "required",
+        "sleep_aware_backups": true,
+        "reasons": {
+            "always_on_services": "Portable workstations use battery-aware budgets and can sleep.",
+            "disk_encryption": "Portable workstations require disk encryption.",
+            "remote_access": "Incoming access defaults to off on portable workstations.",
+            "roaming_firewall": "Portable workstations may roam onto untrusted networks.",
+            "sleep_aware_backups": "Portable workstations use backup timing that accounts for sleep."
+        }
+    },
+    "accounts": {
+        "admin": "setup-user",
+        "people": [
+            "setup-user"
+        ],
+        "agent": "setup-user",
+        "package_owner": "setup-user",
+        "ssh": [],
+        "conductor_before": "setup-user",
+        "conductor_after": "setup-user",
+        "resource_boundary": "agent-work-slice",
+        "removal": "none",
+        "protected": [
+            "setup-user"
+        ]
+    },
+    "units": [
+        {
+            "id": "baseline",
+            "stage": "baseline",
+            "privilege": "root",
+            "depends": [],
+            "outcome": null
+        },
+        {
+            "id": "packages",
+            "stage": "packages",
+            "privilege": "root",
+            "depends": [
+                "baseline"
+            ],
+            "outcome": null
+        },
+        {
+            "id": "machine-identity",
+            "stage": "identity",
+            "privilege": "root",
+            "depends": [
+                "packages"
+            ],
+            "outcome": null
+        },
+        {
+            "id": "accounts",
+            "stage": "identity",
+            "privilege": "root",
+            "depends": [
+                "machine-identity"
+            ],
+            "outcome": null
+        },
+        {
+            "id": "shell",
+            "stage": "agent",
+            "privilege": "agent",
+            "depends": [
+                "accounts"
+            ],
+            "outcome": null
+        },
+        {
+            "id": "git-identity",
+            "stage": "agent",
+            "privilege": "agent",
+            "depends": [
+                "accounts"
+            ],
+            "outcome": null
+        },
+        {
+            "id": "runtimes",
+            "stage": "agent",
+            "privilege": "agent",
+            "depends": [
+                "shell"
+            ],
+            "outcome": null
+        },
+        {
+            "id": "tools",
+            "stage": "agent",
+            "privilege": "agent",
+            "depends": [
+                "runtimes"
+            ],
+            "outcome": null
+        },
+        {
+            "id": "agent-settings",
+            "stage": "agent",
+            "privilege": "agent",
+            "depends": [
+                "tools"
+            ],
+            "outcome": null
+        },
+        {
+            "id": "mcp",
+            "stage": "agent",
+            "privilege": "agent",
+            "depends": [
+                "agent-settings"
+            ],
+            "outcome": null
+        },
+        {
+            "id": "browser-tunnel",
+            "stage": "agent",
+            "privilege": "user",
+            "depends": [],
+            "outcome": null
+        },
+        {
+            "id": "resource-limits",
+            "stage": "resources",
+            "privilege": "root",
+            "depends": [
+                "baseline"
+            ],
+            "outcome": null
+        },
+        {
+            "id": "doctor",
+            "stage": "audit",
+            "privilege": "root",
+            "depends": [],
+            "outcome": null
+        },
+        {
+            "id": "audit-agent",
+            "stage": "audit-agent",
+            "privilege": "agent",
+            "depends": [
+                "shell",
+                "tools",
+                "agent-settings",
+                "mcp"
+            ],
+            "outcome": null
+        },
+        {
+            "id": "packages-user",
+            "stage": null,
+            "privilege": null,
+            "depends": [],
+            "outcome": "skipped",
+            "reason": "Ubuntu packages are installed through the root packages unit."
+        },
+        {
+            "id": "agentctl",
+            "stage": "services",
+            "privilege": "root",
+            "depends": [
+                "accounts"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "workloads",
+            "stage": "services",
+            "privilege": "root",
+            "depends": [
+                "agentctl"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "firewall",
+            "stage": "remote",
+            "privilege": "root",
+            "depends": [
+                "packages"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "ssh",
+            "stage": "remote",
+            "privilege": "root",
+            "depends": [
+                "accounts",
+                "firewall"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "mesh-vpn",
+            "stage": "remote",
+            "privilege": "root",
+            "depends": [
+                "packages"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "remote-desktop",
+            "stage": "remote",
+            "privilege": "root",
+            "depends": [
+                "packages",
+                "firewall"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "vpn",
+            "stage": "remote",
+            "privilege": "root",
+            "depends": [
+                "packages"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "workspace",
+            "stage": "agent",
+            "privilege": "agent",
+            "depends": [
+                "tools",
+                "git-identity"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "indexing",
+            "stage": null,
+            "privilege": null,
+            "depends": [],
+            "outcome": "skipped",
+            "reason": "Linux indexing is checked by doctor."
+        },
+        {
+            "id": "snapshots",
+            "stage": "resources",
+            "privilege": "root",
+            "depends": [
+                "baseline"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        }
+    ],
+    "phases": [
+        {
+            "stage": null,
+            "gate": "recovery",
+            "units": [],
+            "outcome": null,
+            "reason": "Confirm that console recovery has been tested and verify disk encryption."
+        },
+        {
+            "stage": "baseline",
+            "gate": null,
+            "units": [
+                "baseline"
+            ],
+            "outcome": null
+        },
+        {
+            "stage": "packages-user",
+            "gate": null,
+            "units": [],
+            "outcome": "skipped",
+            "reason": "No selected units run in this stage."
+        },
+        {
+            "stage": "packages",
+            "gate": null,
+            "units": [
+                "packages"
+            ],
+            "outcome": null
+        },
+        {
+            "stage": "identity",
+            "gate": null,
+            "units": [
+                "machine-identity",
+                "accounts"
+            ],
+            "outcome": null
+        },
+        {
+            "stage": null,
+            "gate": "access",
+            "units": [],
+            "outcome": "skipped",
+            "reason": "No selected work needs this gate."
+        },
+        {
+            "stage": "services",
+            "gate": null,
+            "units": [],
+            "outcome": "skipped",
+            "reason": "No selected units run in this stage."
+        },
+        {
+            "stage": "remote",
+            "gate": null,
+            "units": [],
+            "outcome": "skipped",
+            "reason": "No selected units run in this stage."
+        },
+        {
+            "stage": null,
+            "gate": "s5-disarm",
+            "units": [],
+            "outcome": "skipped",
+            "reason": "No selected work needs this gate."
+        },
+        {
+            "stage": null,
+            "gate": "session",
+            "units": [],
+            "outcome": "skipped",
+            "reason": "No selected work needs this gate."
+        },
+        {
+            "stage": "agent",
+            "gate": null,
+            "units": [
+                "shell",
+                "git-identity",
+                "runtimes",
+                "tools",
+                "agent-settings",
+                "mcp",
+                "browser-tunnel"
+            ],
+            "outcome": null
+        },
+        {
+            "stage": null,
+            "gate": "sign-ins",
+            "units": [],
+            "outcome": null,
+            "reason": "Complete provider sign-ins in the agent session."
+        },
+        {
+            "stage": "resources",
+            "gate": null,
+            "units": [
+                "resource-limits"
+            ],
+            "outcome": null
+        },
+        {
+            "stage": "audit",
+            "gate": null,
+            "units": [
+                "doctor"
+            ],
+            "outcome": null
+        },
+        {
+            "stage": "audit-agent",
+            "gate": null,
+            "units": [
+                "audit-agent"
+            ],
+            "outcome": null
+        }
+    ],
+    "capability_gaps": [
+        {
+            "unit": "packages-user",
+            "reason": "Ubuntu packages are installed through the root packages unit."
+        },
+        {
+            "unit": "indexing",
+            "reason": "Linux indexing is checked by doctor."
+        }
+    ],
+    "warnings": [],
+    "input_digests": {
+        "registry/capabilities.toml": "3031bd08a61c566358aad8742d85c81e6b990b6d21549e5fcc18c7ae7489d547",
+        "registry/platforms.toml": "69c48e3e7269fe8f54fe8d8179ba98834b4e8bb5abc1b45776a72cf39f4290e3",
+        "registry/presets.toml": "f07a7b0391800bf8c43a1e93db776b032b1134b375bad201306ffe03100d2789",
+        "registry/units.toml": "f7568bb8bb372498b5eb89a8c5d2478e87d6c53359e7e346aa99493f98599853"
+    }
+}

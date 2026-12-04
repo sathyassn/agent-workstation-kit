@@ -13,6 +13,15 @@ step is in [docs/maintenance/releasing.md](docs/maintenance/releasing.md).
 
 ### Added
 
+- Go setup planning and conductor previews (TSK-012). `wskit plan` resolves
+  supported platforms, presets, account roles, dependencies and gates, and
+  exports a digest-bound JSON plan. `wskit next --json` describes the first
+  pending action or human hand-over. The minimal preset keeps the core
+  runtimes and leaves the agent audit and its tooling dependencies to standard.
+- `wskit plan --export-plan` saves the export path in the private state file
+  `agent-workstation-kit/last-plan.json` under `$XDG_STATE_HOME` (default
+  `$HOME/.local/state`). Without `--plan-file` or `--config`, `wskit next`
+  uses that export and builds a fresh plan if the export is missing.
 - A minimal agent account on Linux, in the frozen shell and Python kit (`scripts/`, `agentctl/`, `config/`), as a documented exception to "fixes only" because the Go units are not started: `accounts.agent` accepts `agent-<person>` as well as `agent-NN`, within the 31-character group-name limit (`scripts/fleetctl.py`); the accounts phase sets every interactive home to `0700` and installs a polkit rule that refuses network, DNS, system unit, package, user, disk, power and time actions to `agent-*` accounts (`config/polkit/10-agent-workstation-deny.rules`), and its live check proves both; the agentctl sudoers drop-in sets `use_pty` for the agent, and `env_delete` for `DISPLAY`, `XAUTHORITY` and `KRB5CCNAME` where the host runs the original sudo (sudo-rs has no `env_delete` and always resets the environment); the resources phase caps the agent's whole `user-<uid>.slice` with the agent-work ceiling instead of removing that drop-in; `agentctl shell` runs under the agent's user manager in `agent-work.slice`, `shell` and `start` export `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`, and the new `agentctl keyring-unlock` reads a hidden password and unlocks the agent's gnome-keyring on stdin; the Linux baseline installs `gnome-keyring`; and the doctor fails when `gh` or `glab` keeps a token in a plain config file and warns 14 days before a GitHub or GitLab token expires (`scripts/lib/forge_tokens.py`).
 - Fault-injection race tests and lint in Linux and macOS CI, the tagged race suite in `make go-check`, and a Go test (`tests/release/`) that builds and inspects its own binaries for the Go release targets (TSK-042).
 - Schema 3 declaration, generated Go types and layered configuration (`schema/profile.toml`, `internal/schema/`, `internal/units/catalog/gen/`, `internal/cli/`, `testdata/profiles/`, TSK-011): declares every Schema 3 field, enum, constraint, metadata entry and safety-floor rule in `schema/profile.toml`; extends the TSK-005 generator (`go generate ./...`) to type-check and atomically generate `internal/schema/types_gen.go` alongside `enums_gen.go`, `catalog_gen.go` and docs tables with rollback on rename failure and staleness checks; implements full Go profile and fleet validation proven at parity against `scripts/fleetctl.py` and `scripts/validate-fleet.py` over 79 fixtures in `testdata/profiles/` plus all example profiles; implements six-layer precedence resolution (`kit-default`, `fleet`, `machine`, `user`, `env`, `flag`) with per-layer type checking, duplicate dotted/nested key refusal, and non-configurable safety-floor refusal (exit 2 naming the rule) across every layer; wires `wskit config get|set|explain|validate` in plain and `--json` modes (preview-by-default for `set`, full key/cross-field validation with secret redaction, metadata-preserving atomic replacement with parent-directory fsync, `WSKIT_*` env layer validation on single-file validate, and running-version default for `--fleet`); and registers `golang.org/x/text` as a direct dependency for Unicode NFKC parity.
@@ -38,6 +47,8 @@ step is in [docs/maintenance/releasing.md](docs/maintenance/releasing.md).
 
 ### Changed
 
+- `handover.schema.json` accepts an empty `verify.argv` when a hand-over
+  supplies no automated verification command. Completion needs operator evidence.
 - Run the repository and Go CI workflows only for pull requests targeting `main`, pushes to `main`, and manual dispatches; a Go test (`tests/workflows/`) checks those triggers and the reported job names.
 - Versions: the Python `0.2.0-rc` line is frozen and never released as a final 0.2.0; the Go `wskit` releases as `1.0.0-alpha.N`, `-beta.N`, `-rc.N`, then `1.0.0` (`docs/maintenance/releasing.md`).
 - `.codeflow/policy.json` sets `git.security_review` and `git.dep_audit` to `warn`, as CodeFlow 3.1.1 writes them for the full tier, so the CI security review stops failing closed on a missing key.
