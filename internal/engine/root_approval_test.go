@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -161,6 +162,38 @@ func TestRootApprovalBlocksWithoutTakingLocks(t *testing.T) {
 	if failed != 1 || declined != 2 {
 		t.Errorf("hand-over reasons = %d failed, %d declined", failed, declined)
 	}
+}
+
+func TestRootCannotApplyUserUnitToHost(t *testing.T) {
+	t.Parallel()
+	e := &Engine{opts: Options{Scope: contract.ScopeUser, isRoot: func() bool { return true }}}
+	u := oneFileUnit{path: rootTestTarget}
+	err := e.Apply(t.Context(), u, contract.Plan{Unit: u.ID()})
+	if ExitCode(err) != contract.ExitRefused || !strings.Contains(err.Error(), "root cannot run user-scope units") {
+		t.Fatalf("user-scope apply as root returned exit %d (%v)", ExitCode(err), err)
+	}
+}
+
+func TestApplyRootRecordsCallerWithoutRoot(t *testing.T) {
+	t.Parallel()
+	e, u, p := rootTestEngine(t)
+	e.opts.isRoot = func() bool { return false }
+	err := e.ApplyRoot(t.Context(), u, p, ApprovalPhrase(p.Digest))
+	const reason = "root privileges required"
+	if ExitCode(err) != contract.ExitPersonMustAct || !strings.Contains(err.Error(), reason) {
+		t.Errorf("non-root apply returned exit %d (%v)", ExitCode(err), err)
+	}
+	dir := filepath.Join(e.opts.JournalDir, handoversDir)
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("hand-over entries = %v (%v)", entries, err)
+	}
+	data, err := readFileAt(filepath.Join(dir, entries[0].Name()))
+	if err != nil || !bytes.Contains(data, []byte(`"status": "blocked"`)) ||
+		!bytes.Contains(data, []byte(`"reason": "`+reason+`"`)) {
+		t.Errorf("hand-over did not record blocked status and missing root privileges: %s (%v)", data, err)
+	}
+	assertNoRootMutation(t, e, u)
 }
 
 type notifyInspector struct {

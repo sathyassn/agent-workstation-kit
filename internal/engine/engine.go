@@ -602,8 +602,8 @@ func (e *Engine) Apply(ctx context.Context, u contract.Unit, p contract.Plan) er
 	if desc.Unit != u.ID() || p.Unit != u.ID() {
 		return fmt.Errorf("%w: unit %q, description %q, plan %q", ErrUnitMismatch, u.ID(), desc.Unit, p.Unit)
 	}
-	if e.requiresRootAdmission(desc.Scope) {
-		return ErrRootApprovalRequired
+	if err := e.rootAdmissionError(desc.Scope); err != nil {
+		return err
 	}
 	return e.apply(ctx, u, desc, p, nil)
 }

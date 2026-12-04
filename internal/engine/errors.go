@@ -11,6 +11,7 @@ import (
 var (
 	// ErrRootApprovalRequired reports a root step waiting for the operator.
 	ErrRootApprovalRequired = errors.New("root approval required")
+	errRootUserScope        = errors.New("root cannot run user-scope units. Run as the target user")
 	// ErrRootInputsChanged reports a staged input or precondition that no longer matches.
 	ErrRootInputsChanged = errors.New("root plan inputs or preconditions changed")
 	// ErrActiveExecutor reports that the journal's record belongs to an
@@ -129,6 +130,7 @@ func ExitCode(err error) contract.ExitCode {
 		errors.Is(err, platform.ErrSupervisorState):
 		return contract.ExitRecoveryBlocks
 	case errors.Is(err, contract.ErrUndeclaredTarget),
+		errors.Is(err, errRootUserScope),
 		errors.Is(err, ErrRootInputsChanged),
 		errors.Is(err, ErrPackageDBPath),
 		errors.Is(err, ErrPackageDBScan),

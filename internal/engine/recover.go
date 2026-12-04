@@ -301,9 +301,9 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 		res.Action = ResumeReapplied
 		return res, nil
 	}
-	if e.requiresRootAdmission(rec.Scope) {
+	if err := e.rootAdmissionError(rec.Scope); err != nil {
 		rec.Status, rec.Claim = StatusIdle, nil
-		return res, errors.Join(ErrRootApprovalRequired, l.withJournal(bk, func() error { return e.writeRecord(rec) }))
+		return res, errors.Join(err, l.withJournal(bk, func() error { return e.writeRecord(rec) }))
 	}
 	u, p, err := resolve(ctx, rec.Unit)
 	if err != nil {
@@ -316,9 +316,9 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 	if desc.Unit != rec.Unit || u.ID() != rec.Unit || p.Unit != rec.Unit {
 		return res, fmt.Errorf("%w: resolver returned %q for %q", ErrUnitMismatch, u.ID(), rec.Unit)
 	}
-	if e.requiresRootAdmission(desc.Scope) {
+	if err := e.rootAdmissionError(desc.Scope); err != nil {
 		rec.Status, rec.Claim = StatusIdle, nil
-		return res, errors.Join(ErrRootApprovalRequired, l.withJournal(bk, func() error { return e.writeRecord(rec) }))
+		return res, errors.Join(err, l.withJournal(bk, func() error { return e.writeRecord(rec) }))
 	}
 	// Always re-inspect declared targets for OS-protected dropped attributes
 	// (such as com.apple.macl) across every digest kind. Seeding p.CannotUndo

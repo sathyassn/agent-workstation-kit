@@ -73,9 +73,15 @@ func (c rootPlanContext) digest() (contract.Digest, error) {
 	return digest(data), nil
 }
 
-func (e *Engine) requiresRootAdmission(scope contract.Scope) bool {
-	return e.opts.Scope == contract.ScopeRoot ||
-		(e.opts.Root == "" && (scope == contract.ScopeRoot || e.opts.isRoot()))
+func (e *Engine) rootAdmissionError(scope contract.Scope) error {
+	if scope == contract.ScopeUser && e.opts.Root == "" && e.opts.isRoot() {
+		return errRootUserScope
+	}
+	if e.opts.Scope == contract.ScopeRoot ||
+		(e.opts.Root == "" && (scope == contract.ScopeRoot || e.opts.isRoot())) {
+		return ErrRootApprovalRequired
+	}
+	return nil
 }
 
 func (e *Engine) rootPlanPath(digest contract.Digest) string {
@@ -166,6 +172,10 @@ func (e *Engine) BlockRootStep(unit contract.UnitID, digest contract.Digest, sud
 	if sudoFailed {
 		reason = "sudo failed"
 	}
+	return e.recordBlockedRootStep(unit, digest, reason)
+}
+
+func (e *Engine) recordBlockedRootStep(unit contract.UnitID, digest contract.Digest, reason string) error {
 	blocked := fmt.Errorf("%w: %s for %s", ErrRootApprovalRequired, reason, unit)
 	id, err := newRunID()
 	if err != nil {
@@ -207,7 +217,7 @@ func (e *Engine) ApplyRoot(ctx context.Context, u RootUnit, p contract.Plan, phr
 		return fmt.Errorf("%w: %s needs a root unit and root journal", ErrInvalidOptions, u.ID())
 	}
 	if !e.opts.isRoot() {
-		return e.BlockRootStep(u.ID(), p.Digest, true)
+		return e.recordBlockedRootStep(u.ID(), p.Digest, "root privileges required")
 	}
 	p = cloneRootPlan(p)
 	digest, err := planDigest(p)
