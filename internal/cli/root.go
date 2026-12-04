@@ -291,18 +291,11 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 	disarm := newStubCommand(contract.VerbDisarm.String(), "Disarm an armed dead-man timer")
 	disarm.Flags().String(flagRun, "", "the run ID whose timer to disarm")
 
-	config := newGroupCommand(contract.CmdConfig.String(), "Show, change and check layered configuration")
-	config.GroupID = groupConfig
+	config := newConfigCommand(opts, flags)
 	interview := newStubCommand(contract.CmdInterview.String(), "Answer questions to write a configuration")
 	interview.GroupID = groupConfig
 	migrate := newStubCommand(contract.CmdMigrate.String(), "Migrate configuration to the current schema")
 	migrate.GroupID = groupConfig
-	config.AddCommand(
-		newStubCommand(cmdConfigGet, "Show a value and the layer it comes from"),
-		newStubCommand(cmdConfigSet, "Set a value (previews unless --apply is given)"),
-		newStubCommand(contract.VerbExplain.String(), "Explain a configuration field"),
-		newStubCommand(cmdConfigVal, "Check configuration against the schema"),
-	)
 
 	return []*cobra.Command{
 		plan,
