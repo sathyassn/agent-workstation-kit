@@ -24,7 +24,7 @@ func phases(g *graph, plan Plan) []Phase {
 	}
 	byStage := make(map[contract.Stage][]contract.UnitID)
 	var afterDisarm []contract.UnitID
-	recovery := false
+	consoleRecovery := false
 	remoteGroup := g.selected[contract.UnitFirewall] || g.selected[contract.UnitSSH]
 	disarm := remoteGroup && plan.Settings.RemoteAccess
 	for _, id := range g.order {
@@ -37,15 +37,19 @@ func phases(g *graph, plan Plan) []Phase {
 			byStage[m.Stage] = append(byStage[m.Stage], id)
 		}
 		if id != contract.UnitDoctor && (m.Privilege == contract.PrivilegeRoot ||
-			m.Privilege == contract.PrivilegePackageOwner || plan.Settings.DiskEncryption == EncryptionRequired) {
-			recovery = true
+			m.Privilege == contract.PrivilegePackageOwner) {
+			consoleRecovery = true
 		}
 	}
+	encryptionRequired := plan.Settings.DiskEncryption == EncryptionRequired
 	recoveryReason := "Confirm that console recovery has been tested."
-	if plan.Settings.DiskEncryption == EncryptionRequired {
+	switch {
+	case encryptionRequired && consoleRecovery:
 		recoveryReason = "Confirm that console recovery has been tested and verify disk encryption."
+	case encryptionRequired:
+		recoveryReason = "Verify disk encryption."
 	}
-	gate(GateRecovery, recovery, recoveryReason)
+	gate(GateRecovery, consoleRecovery || encryptionRequired, recoveryReason)
 	stage(contract.StageBaseline, byStage[contract.StageBaseline])
 	stage(contract.StagePackagesUser, byStage[contract.StagePackagesUser])
 	stage(contract.StagePackages, byStage[contract.StagePackages])

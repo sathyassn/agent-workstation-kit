@@ -65,6 +65,27 @@ func TestPortableDeveloperReachesAgentStage(t *testing.T) {
 	}
 }
 
+func TestPortableDoctorWaitsForRecovery(t *testing.T) {
+	t.Parallel()
+	p := buildPlan(t, planner.Config{}, planner.Selectors{
+		Platform: "ubuntu-24.04", FormFactor: contract.FormFactorPortable,
+		Units: []contract.UnitID{contract.UnitDoctor},
+	})
+	n := Next(p, Progress{}, Source{})
+	if n.Gate == nil || *n.Gate != string(planner.GateRecovery) || n.Unit != nil ||
+		n.Handover == nil || n.Handover.Status != contract.HandoverOpen ||
+		!strings.Contains(n.Handover.Step, "disk encryption") {
+		t.Fatalf("want an open disk encryption hand-over before doctor, got %+v", n)
+	}
+	progress := Progress{Gates: map[planner.GateID]contract.Outcome{
+		planner.GateRecovery: contract.OutcomeVerified,
+	}}
+	n = Next(p, progress, Source{})
+	if n.Unit == nil || *n.Unit != contract.UnitDoctor {
+		t.Fatalf("want doctor after recovery verification, got %+v", n)
+	}
+}
+
 func TestRemoteOrderingAndDisarm(t *testing.T) {
 	t.Parallel()
 	p := buildPlan(t, planner.Config{Purpose: planner.AgentHost, Tier: planner.Full},

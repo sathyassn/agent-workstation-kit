@@ -138,6 +138,35 @@ func TestFormFactorDefaultsAndSafetyFloor(t *testing.T) {
 	}
 }
 
+func TestDoctorOnlyRecoveryGate(t *testing.T) {
+	t.Parallel()
+	for _, platform := range []string{"ubuntu-24.04", "macos-26"} {
+		for _, factor := range []contract.FormFactor{contract.FormFactorPortable, contract.FormFactorFixed} {
+			t.Run(platform+"/"+factor.String(), func(t *testing.T) {
+				p := build(t, Config{}, Selectors{
+					Platform: platform, FormFactor: factor, Units: []contract.UnitID{contract.UnitDoctor},
+				})
+				for _, phase := range p.Phases {
+					if phase.Gate == nil || *phase.Gate != GateRecovery {
+						continue
+					}
+					if factor == contract.FormFactorPortable {
+						if phase.Outcome != nil || !strings.Contains(phase.Reason, "disk encryption") ||
+							strings.Contains(phase.Reason, "console recovery") {
+							t.Errorf("want an active encryption-only recovery gate, got reason %q (skipped: %t)",
+								phase.Reason, phase.Outcome != nil && *phase.Outcome == contract.OutcomeSkipped)
+						}
+					} else if phase.Outcome == nil || *phase.Outcome != contract.OutcomeSkipped {
+						t.Error("want a skipped recovery gate on a fixed target")
+					}
+					return
+				}
+				t.Fatal("missing recovery gate")
+			})
+		}
+	}
+}
+
 func TestDependencyClosureRemovalsAndTier(t *testing.T) {
 	t.Parallel()
 	mac := Selectors{Platform: "macos-26", Units: []contract.UnitID{contract.UnitShell}}
@@ -163,6 +192,21 @@ func TestDependencyClosureRemovalsAndTier(t *testing.T) {
 	p = build(t, Config{Tier: Minimal}, Selectors{Platform: "ubuntu-26.04"})
 	if findUnit(t, p, contract.UnitRuntimes).Outcome != nil || findUnit(t, p, contract.UnitTools).Outcome == nil {
 		t.Fatal("minimal preset did not keep core runtimes independent of the standard CLI tools")
+	}
+}
+
+func TestPresetTierKeepsConfiguredAddition(t *testing.T) {
+	t.Parallel()
+	s := Selectors{Platform: "ubuntu-24.04"}
+	unit := contract.UnitTools
+	if findUnit(t, build(t, Config{Tier: Minimal}, s), unit).Outcome == nil {
+		t.Fatalf("minimal preset already selects %s", unit)
+	}
+	for _, tier := range []Tier{Minimal, Full} {
+		p := build(t, Config{Tier: tier, Add: []contract.UnitID{unit}}, s)
+		if findUnit(t, p, unit).Outcome != nil {
+			t.Errorf("%s preset dropped configured addition %s", tier, unit)
+		}
 	}
 }
 
