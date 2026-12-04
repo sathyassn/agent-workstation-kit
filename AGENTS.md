@@ -180,8 +180,8 @@ path or the export is missing, `wskit next` builds a fresh plan. Live gate
 and receipt tracking comes with stage execution.
 
 For planning inputs, `--config FILE` reads TOML with `purpose`, `tier`,
-`topology`, `add` and `remove` keys. Layered machine-profile loading is
-tracked in TSK-011.
+`topology`, `add` and `remove` keys. `wskit plan` does not read the
+layered configuration that `wskit config` manages yet; EPC-025 joins them.
 
 ### Run the doctor and act on its report
 
