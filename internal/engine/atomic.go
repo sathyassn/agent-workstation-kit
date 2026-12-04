@@ -203,7 +203,11 @@ func (e *Engine) mkdirDurable(path string) error {
 		return err
 	}
 	defer p.close()
-	err = unix.Mkdirat(p.fd(), p.name, privateMode)
+	return e.mkdirDurableAt(p)
+}
+
+func (e *Engine) mkdirDurableAt(p parent) error {
+	err := unix.Mkdirat(p.fd(), p.name, privateMode)
 	switch {
 	case err == nil:
 		e.trace(traceEntry, p.dir.Name(), p.name)
@@ -213,12 +217,34 @@ func (e *Engine) mkdirDurable(path string) error {
 			return statErr
 		}
 		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-			return fmt.Errorf("%w: %q is not a folder", ErrPathLink, path)
+			return fmt.Errorf("%w: %q is not a folder", ErrPathLink, p.path())
 		}
 	default:
-		return fmt.Errorf("create folder %q: %w", path, err)
+		return fmt.Errorf("create folder %q: %w", p.path(), err)
 	}
 	return e.syncDir(p)
+}
+
+// createTargetParents creates only missing ancestors of a declared file.
+// Empty directories can remain after undo so other files can safely use them.
+func (e *Engine) createTargetParents(dir string) error {
+	d, err := e.openTargetDir(dir)
+	if err == nil {
+		_ = d.Close()
+		return nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := e.createTargetParents(filepath.Dir(dir)); err != nil {
+		return err
+	}
+	p, err := e.openParent(dir)
+	if err != nil {
+		return err
+	}
+	defer p.close()
+	return e.mkdirDurableAt(p)
 }
 
 // checkExistingAncestors checks the deepest existing folder of path and

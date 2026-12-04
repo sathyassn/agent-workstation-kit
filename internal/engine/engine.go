@@ -465,10 +465,12 @@ func hasUnrecordedDroppedXattr(warnings []droppedWarning, recorded []string) boo
 // on the exact same canonical basis.
 func (e *Engine) finalisePlan(ctx context.Context, desc contract.Description, p contract.Plan) (contract.Plan, []droppedWarning, error) {
 	var paths []string
-	paths = append(paths, desc.OwnedPaths...)
-	for _, ch := range p.Changes {
-		if strings.HasPrefix(ch.Target, "/") {
-			paths = append(paths, ch.Target)
+	if p.Outcome == nil || *p.Outcome != contract.OutcomeSkipped {
+		paths = append(paths, desc.OwnedPaths...)
+		for _, ch := range p.Changes {
+			if strings.HasPrefix(ch.Target, "/") {
+				paths = append(paths, ch.Target)
+			}
 		}
 	}
 	slices.Sort(paths)
@@ -597,6 +599,9 @@ func (e *Engine) Apply(ctx context.Context, u contract.Unit, p contract.Plan) er
 	if desc.Unit != u.ID() || p.Unit != u.ID() {
 		return fmt.Errorf("%w: unit %q, description %q, plan %q", ErrUnitMismatch, u.ID(), desc.Unit, p.Unit)
 	}
+	if p.Outcome != nil && *p.Outcome == contract.OutcomeSkipped && len(p.Changes) == 0 {
+		return nil
+	}
 	self, err := e.opts.Inspector.Self(ctx)
 	if err != nil {
 		return fmt.Errorf("own identity: %w", err)
@@ -668,7 +673,7 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 	t := newTx(e, l, rec, desc, m)
 	step, stop := e.withGrace(ctx)
 	defer stop()
-	stepErr := e.step(step, t, u, p)
+	preflight, stepErr := e.step(step, t, u, p)
 	if errors.Is(stepErr, ErrEmptinessUnknown) {
 		// Restoring over processes that may still run could be undone by
 		// them; leave the record for a start that can empty the containment.
@@ -677,6 +682,17 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 	if stepErr != nil && errors.Is(context.Cause(step), ErrCancelled) {
 		// Leave the record: the next start empties, restores and reapplies.
 		return fmt.Errorf("%w: run %s stopped after the grace period: %w", ErrCancelled, runID, stepErr)
+	}
+	if preflight {
+		rec.Status = StatusIdle
+		if err := l.withJournal(bk, func() error { return e.writeRecord(rec) }); err != nil {
+			return errors.Join(stepErr, err)
+		}
+		err := e.writeReceipt(contract.Receipt{
+			RunID: rec.RunID, Unit: rec.Unit, PlanDigest: rec.PlanDigest,
+			Time: e.opts.Now().UTC(), Outcome: contract.OutcomeFailed,
+		})
+		return errors.Join(stepErr, err)
 	}
 	if stepErr != nil {
 		return e.failRun(bk, l, rec, m, stepErr)
@@ -697,14 +713,15 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 }
 
 // step runs the unit's Apply and Verify.
-func (e *Engine) step(ctx context.Context, t *tx, u contract.Unit, p contract.Plan) error {
+func (e *Engine) step(ctx context.Context, t *tx, u contract.Unit, p contract.Plan) (preflight bool, err error) {
 	// A latched failure (a failed event write, or a containment not proven
 	// empty) is always joined to the unit's own result, so a unit error can
 	// never hide it and let a restore run over surviving processes.
-	err := u.Apply(ctx, t, p)
+	err = u.Apply(ctx, t, p)
+	preflight = errors.Is(err, contract.ErrApplyPreflight)
 	e.fault(PointApplied)
 	if err = errors.Join(err, t.sinkErr()); err != nil {
-		return fmt.Errorf("apply %s: %w", u.ID(), err)
+		return preflight, fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
 	res, err := u.Verify(ctx, p)
 	e.fault(PointVerified)
@@ -712,9 +729,9 @@ func (e *Engine) step(ctx context.Context, t *tx, u contract.Unit, p contract.Pl
 		err = fmt.Errorf("%w: %s reported %q", ErrVerifyFailed, u.ID(), res.Outcome)
 	}
 	if err = errors.Join(err, t.sinkErr()); err != nil {
-		return fmt.Errorf("verify %s: %w", u.ID(), err)
+		return false, fmt.Errorf("verify %s: %w", u.ID(), err)
 	}
-	return nil
+	return false, nil
 }
 
 // failRun restores a failed run and closes it with a failed receipt. If the

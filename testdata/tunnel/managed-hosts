@@ -1,0 +1,6 @@
+# Managed by wskit browser-tunnel.
+Host lab
+    HostName lab.example
+
+Host lab-backup
+    HostName backup.example
