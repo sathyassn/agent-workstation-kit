@@ -34,6 +34,7 @@ import codecs
 import datetime
 import functools
 import hashlib
+import html
 import importlib.util
 import ipaddress
 import json
@@ -132,6 +133,9 @@ CACHE_LINE_CHARS = 2048
 CACHE_LINES = 4096
 SCAN_VERIFIED_MARKER = "PUBLIC_SCAN_VERIFIED=1"
 IDENTITY_VERIFIED_MARKER = _identity_mod.IDENTITY_VERIFIED_MARKER
+
+IMAGE_FILENAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\.(?:linux|macos)\.[a-z][a-z0-9]*")
+MARKDOWN_CHAR_REF_RE = re.compile(r"&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,31});")
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -1905,6 +1909,16 @@ def _split_git_lines(text: str) -> list[str]:
     return [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
 
 
+def _decode_markdown_char_ref(match: re.Match[str]) -> str:
+    reference = match.group()
+    if reference.startswith("&#"):
+        decoded = html.unescape(reference)
+    else:
+        decoded = html.entities.html5.get(reference[1:], reference)
+    # Keep the decoded view on the same Git lines as the original Markdown.
+    return decoded.replace("\r", " ").replace("\n", " ")
+
+
 # --- scanner engine ---------------------------------------------------------
 
 
@@ -1948,9 +1962,9 @@ class Scanner:
             {} if binary_exceptions is None else binary_exceptions
         )
         self.active_detectors: tuple[tuple[str, str, Callable[..., list[str]]], ...] = self._resolve_active()
-        # Cache raw content hits per (git object_id, path_ctx): (error, hits, overflow)
-        # where hits is list of (line_no, rule_id, folded_value).
-        self.object_findings: dict[str, tuple[str | None, list[tuple[int, str, str]], bool]] = {}
+        # Cache by object ID, detector path context, and Markdown status.
+        # Each hit records its line, rule, folded value, and whether it spans lines.
+        self.object_findings: dict[str, tuple[str | None, list[tuple[int, str, str, bool]], bool]] = {}
 
     def _resolve_active(self) -> tuple[tuple[str, str, Callable[..., list[str]]], ...]:
         active: list[tuple[str, str, Callable[..., list[str]]]] = []
@@ -2311,6 +2325,22 @@ class Scanner:
 
         return None, raw_hits, False
 
+    def _scan_markdown_text(
+        self, text: str, *, path: str, identity_scope: object | None
+    ) -> tuple[str | None, list[tuple[int, str, str, bool]], bool]:
+        """Scan raw Markdown and its decoded character references, including image alt text."""
+        error, hits, overflow = self._scan_text_raw(text, path=path, identity_scope=identity_scope)
+        if error or overflow or "&" not in text:
+            return error, hits, overflow
+        decoded = MARKDOWN_CHAR_REF_RE.sub(_decode_markdown_char_ref, text)
+        if decoded == text:
+            return error, hits, overflow
+        error, decoded_hits, overflow = self._scan_text_raw(
+            decoded, path=path, identity_scope=identity_scope
+        )
+        combined = list(dict.fromkeys((*hits, *decoded_hits)))
+        return error, combined[:MAX_FINDINGS], overflow or len(combined) > MAX_FINDINGS
+
     def scan_source(
         self,
         source: SourceFile,
@@ -2344,12 +2374,21 @@ class Scanner:
             for rule_id, _mode, fn in self.active_detectors
             if rule_id in (IDENTITY_RULE_ID, KEYED_LIST_RULE_ID)
         ]
+        invalid_image_name = (
+            source.path.startswith("docs/images/")
+            and not IMAGE_FILENAME_RE.fullmatch(source.path.rsplit("/", 1)[-1])
+        )
         shown = (
             redacted_path_id(source.path)
-            if (path_hits or path_errors or (self.redact_all_paths and not source.is_synthetic_ref))
+            if (
+                invalid_image_name or path_hits or path_errors
+                or (self.redact_all_paths and not source.is_synthetic_ref)
+            )
             else display_path(source.path, extra_detectors=extra_for_path)
         )
 
+        if invalid_image_name:
+            failures.append(f"{shown}:0: matched rule 'image-filename'")
         for err in path_errors:
             failures.append(f"{shown}:0: {err}")
         for rule_id in sorted({r for r, _ in unexempt_path_hits}):
@@ -2378,9 +2417,10 @@ class Scanner:
             if source.path in (".github/CODEOWNERS", "tests/public_scan_exemptions.json")
             else ""
         )
+        is_markdown = source.path.lower().endswith((".md", ".markdown"))
         scoped_identity = identity_scope is not None and not identity_scope.all_content
         cache_key = (
-            f"{source.object_id}:{path_ctx}"
+            f"{source.object_id}:{path_ctx}:{is_markdown}"
             if (source.object_id and not scoped_identity)
             else None
         )
@@ -2391,7 +2431,8 @@ class Scanner:
             except ScanConfigError as exc:
                 cached = (str(exc), [], False)
             else:
-                cached = self._scan_text_raw(
+                scan_text = self._scan_markdown_text if is_markdown else self._scan_text_raw
+                cached = scan_text(
                     text,
                     path=source.path,
                     identity_scope=identity_scope,

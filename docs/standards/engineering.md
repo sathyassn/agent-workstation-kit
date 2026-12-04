@@ -91,6 +91,8 @@ practice, relayed by the supervisor and approved as a process change.
 - Small, single-purpose pull requests.
 - An ADR for each significant decision.
 - The [review checklist](review-checklist.md) for every review.
+- The [manual-step screenshot standard](screenshots.md) for screenshots in
+  guides and hand-overs.
 - Core and safety PRs (engine, planner, schema, root units, CI authority,
   the public-safety scan) get a cross-lineage adversarial review and stress
   evidence before merge.
