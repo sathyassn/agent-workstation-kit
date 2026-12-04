@@ -310,14 +310,15 @@ verify_receipt_matches_verifier() {
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from phase_verification import agent_parent_slice_text, agent_slice_text, read_resource_receipt, receipt_resource_values
+from phase_verification import agent_parent_slice_text, agent_slice_text, read_resource_receipt, receipt_resource_values, user_slice_path, user_slice_text
 root = Path(sys.argv[2])
 command = ["apply-resource-policy-linux.sh", "--agent", "agent-01", *sys.argv[3:]]
 receipt = read_resource_receipt(root / "var/lib/agent-workstation-kit/resource-policy/receipt.tsv")
 values = receipt_resource_values(receipt, {"resources": {}}, command, "agent-01")
-for name, expected in (("agent-work.slice", agent_slice_text("agent-01", values, True)),
-                       ("agent.slice.d/50-agent-workstation-kit.conf", agent_parent_slice_text(values))):
-    actual = (root / "etc/systemd/user" / name).read_text()
+for name, expected in (("etc/systemd/user/agent-work.slice", agent_slice_text("agent-01", values, True)),
+                       ("etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf", agent_parent_slice_text(values)),
+                       (str(user_slice_path(1001)).lstrip("/"), user_slice_text("agent-01", values))):
+    actual = (root / name).read_text()
     if actual != expected:
         sys.stderr.write("EXPECTED:\n" + expected + "\nACTUAL:\n" + actual)
         raise SystemExit(1)
@@ -346,7 +347,7 @@ for expected in \
   "Would create /etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf (backup first; applies CPUWeight=50 to every user's agent.slice)" \
   'Would create /etc/systemd/user/agent-work.slice' \
   'Would replace /etc/sysctl.d/60-agent-workstation-swap.conf' \
-  'Would remove /etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf' \
+  'Would replace /etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf' \
   'Would mask tmp.mount' 'Would set vm.swappiness from 60 to 10' \
   'Would run loginctl enable-linger agent-01' 'Would run systemctl enable --now systemd-oomd.service' \
   'Would create /etc/systemd/system/user@.service.d/10-oomd-user-service-defaults.conf' \
@@ -503,7 +504,17 @@ before=$(snapshot "$host")
 policy "$host" --apply >/dev/null
 [[ -L "$host/etc/systemd/system/tmp.mount" && $(readlink "$host/etc/systemd/system/tmp.mount") == /dev/null ]] ||
   fail 'tmp.mount was not masked'
-[[ ! -e "$host/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf" ]] || fail 'old user-slice policy remains'
+# K3: the same ceiling caps the agent's whole user slice, replacing any old drop-in.
+user_slice="$host/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf"
+grep -Fxq "$(grep -E '^MemoryMax=' "$host/etc/systemd/user/agent-work.slice")" "$user_slice" ||
+  fail 'user slice does not carry the agent-work MemoryMax'
+for key in CPUQuota TasksMax MemoryHigh MemorySwapMax; do
+  grep -Fxq "$(grep -E "^$key=" "$host/etc/systemd/user/agent-work.slice")" "$user_slice" ||
+    fail "user slice does not carry the agent-work $key"
+done
+if grep -Fxq 'MemoryHigh=1K' "$user_slice" || grep -q '^ManagedOOM' "$user_slice"; then
+  fail 'user slice kept the old value or took the oomd setting'
+fi
 for override in 'user@.service.d/10-oomd-user-service-defaults.conf' '-.slice.d/10-oomd-root-slice-defaults.conf'; do
   grep -Fxq 'ManagedOOMMemoryPressure=auto' "$host/etc/systemd/system/$override" || fail "oomd default not overridden: $override"
   grep -Fxq 'ManagedOOMSwap=auto' "$host/etc/systemd/system/$override" || fail "oomd swap default not overridden: $override"
@@ -976,7 +987,7 @@ phase=before_dest
 if [ -e "$SYNC_HOST/etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf" ] ||
    [ -e "$SYNC_HOST/etc/systemd/user/agent-work.slice" ] ||
    [ -L "$SYNC_HOST/etc/systemd/system/tmp.mount" ] ||
-   [ ! -e "$SYNC_HOST/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf" ] ||
+   ! grep -Fxq 'MemoryHigh=1K' "$SYNC_HOST/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf" ||
    ! grep -Fxq 'vm.swappiness = 30' "$SYNC_HOST/etc/sysctl.d/60-agent-workstation-swap.conf"; then
   phase=after_dest
 fi
