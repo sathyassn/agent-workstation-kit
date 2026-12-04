@@ -484,6 +484,59 @@ class ScreenshotScanTests(unittest.TestCase):
                     result.failures,
                 )
 
+    def assert_alt_text_findings(self, alt_text: str, *rules: str) -> None:
+        for markup, image in (
+            ("Markdown", f"![{alt_text}](/{self.image_path})"),
+            ("HTML", f'<img src="/{self.image_path}" alt="{alt_text}">'),
+        ):
+            with self.subTest(markup=markup):
+                content = f"# Terminal shell\n\n{image}\n".encode()
+                result = self.scan(public_release.SourceFile(self.markdown_path, content))
+                self.assertEqual(
+                    [f"{self.markdown_path}:3: matched rule '{rule}'" for rule in rules],
+                    result.failures,
+                )
+                self.assertEqual([], result.warnings)
+
+    def test_rejects_zero_padded_numeric_references_in_alt_text(self) -> None:
+        for alt_text, rule in (
+            ("&#00000108;ab agent", "identity"),
+            ("&#x000006c;ab agent", "identity"),
+            ("lab&#00000064;acme.invalid", "email"),
+            ("lab&#X00000040;acme.invalid", "email"),
+        ):
+            with self.subTest(alt_text=alt_text):
+                self.assert_alt_text_findings(alt_text, rule)
+
+    def test_rejects_numeric_references_with_thousands_of_leading_zeros(self) -> None:
+        self.assert_alt_text_findings(f"&#10;&#{'0' * 5000}108;ab agent", "identity")
+
+    def test_keeps_invalid_numeric_references_from_interrupting_the_scan(self) -> None:
+        alt_text = f"&#{'9' * 5000}; &#1114112; &#x110000; &#55296; &#xDFFF; lab agent"
+        self.assert_alt_text_findings(alt_text, "identity")
+
+    def test_rejects_backslash_escaped_punctuation_in_alt_text(self) -> None:
+        for alt_text, rule in (
+            (r"lab\-agent", "identity"),
+            (r"lab\@acme\.invalid", "email"),
+            (r"lab\.acme\.internal", "private-dns"),
+        ):
+            with self.subTest(alt_text=alt_text):
+                self.assert_alt_text_findings(alt_text, rule)
+
+    def test_rejects_combined_numeric_references_and_escapes_in_alt_text(self) -> None:
+        for alt_text, rule in (
+            ("lab&#92;-agent", "identity"),
+            ("lab&#92;@acme&#92;.invalid", "email"),
+            (r"lab\&\#45\;agent", "identity"),
+            (r"lab\&\#64\;acme\&\#46\;invalid", "email"),
+        ):
+            with self.subTest(alt_text=alt_text):
+                self.assert_alt_text_findings(alt_text, rule)
+
+    def test_accepts_neutral_backslash_escaped_punctuation_in_alt_text(self) -> None:
+        self.assert_alt_text_findings(r"Bash \(default\) \& lab\@example\.com")
+
     def test_scans_markdown_alt_text_even_if_blob_already_seen_as_plain_text(self) -> None:
         content = f"![lab&#32;agent](/{self.image_path})\n".encode()
         result = self.scan(

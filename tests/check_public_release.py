@@ -41,6 +41,7 @@ import json
 import os
 import re
 import stat
+import string
 import subprocess
 import sys
 import unicodedata
@@ -135,7 +136,8 @@ SCAN_VERIFIED_MARKER = "PUBLIC_SCAN_VERIFIED=1"
 IDENTITY_VERIFIED_MARKER = _identity_mod.IDENTITY_VERIFIED_MARKER
 
 IMAGE_FILENAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\.(?:linux|macos)\.[a-z][a-z0-9]*")
-MARKDOWN_CHAR_REF_RE = re.compile(r"&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,31});")
+MARKDOWN_CHAR_REF_RE = re.compile(r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]{1,31});")
+MARKDOWN_BACKSLASH_ESCAPE_RE = re.compile(r"\\([" + re.escape(string.punctuation) + r"])")
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -1912,7 +1914,16 @@ def _split_git_lines(text: str) -> list[str]:
 def _decode_markdown_char_ref(match: re.Match[str]) -> str:
     reference = match.group()
     if reference.startswith("&#"):
-        decoded = html.unescape(reference)
+        hexadecimal = reference[2] in "xX"
+        prefix = reference[:3] if hexadecimal else "&#"
+        digits = reference[len(prefix):-1].lstrip("0") or "0"
+        # Bound the integer conversion even when the source has thousands of digits.
+        if len(digits) > (6 if hexadecimal else 7):
+            return reference
+        code_point = int(digits, 16 if hexadecimal else 10)
+        if code_point > 0x10FFFF or 0xD800 <= code_point <= 0xDFFF:
+            return reference
+        decoded = html.unescape(f"{prefix}{digits};")
     else:
         decoded = html.entities.html5.get(reference[1:], reference)
     # Keep the decoded view on the same Git lines as the original Markdown.
@@ -2328,18 +2339,25 @@ class Scanner:
     def _scan_markdown_text(
         self, text: str, *, path: str, identity_scope: object | None
     ) -> tuple[str | None, list[tuple[int, str, str, bool]], bool]:
-        """Scan raw Markdown and its decoded character references, including image alt text."""
-        error, hits, overflow = self._scan_text_raw(text, path=path, identity_scope=identity_scope)
-        if error or overflow or "&" not in text:
-            return error, hits, overflow
-        decoded = MARKDOWN_CHAR_REF_RE.sub(_decode_markdown_char_ref, text)
-        if decoded == text:
-            return error, hits, overflow
-        error, decoded_hits, overflow = self._scan_text_raw(
-            decoded, path=path, identity_scope=identity_scope
+        """Scan raw Markdown and decoded views, including image alt text."""
+        references_decoded = MARKDOWN_CHAR_REF_RE.sub(_decode_markdown_char_ref, text)
+        punctuation_unescaped = MARKDOWN_BACKSLASH_ESCAPE_RE.sub(r"\1", text)
+        # Either transformation can expose a reference or escape for the other.
+        views = (
+            text,
+            references_decoded,
+            punctuation_unescaped,
+            MARKDOWN_BACKSLASH_ESCAPE_RE.sub(r"\1", references_decoded),
+            MARKDOWN_CHAR_REF_RE.sub(_decode_markdown_char_ref, punctuation_unescaped),
         )
-        combined = list(dict.fromkeys((*hits, *decoded_hits)))
-        return error, combined[:MAX_FINDINGS], overflow or len(combined) > MAX_FINDINGS
+        hits: dict[tuple[int, str, str, bool], None] = {}
+        for view in dict.fromkeys(views):
+            error, view_hits, overflow = self._scan_text_raw(view, path=path, identity_scope=identity_scope)
+            hits.update(dict.fromkeys(view_hits))
+            overflow = overflow or len(hits) > MAX_FINDINGS
+            if error or overflow:
+                return error, list(hits)[:MAX_FINDINGS], overflow
+        return None, list(hits), False
 
     def scan_source(
         self,
