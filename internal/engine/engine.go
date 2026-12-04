@@ -683,7 +683,7 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 		// Leave the record: the next start empties, restores and reapplies.
 		return fmt.Errorf("%w: run %s stopped after the grace period: %w", ErrCancelled, runID, stepErr)
 	}
-	if preflight {
+	if preflight && len(t.Changes()) == 0 {
 		rec.Status = StatusIdle
 		if err := l.withJournal(bk, func() error { return e.writeRecord(rec) }); err != nil {
 			return errors.Join(stepErr, err)

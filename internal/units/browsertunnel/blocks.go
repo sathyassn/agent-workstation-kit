@@ -32,11 +32,15 @@ func hookBlock() managedBlock {
 func (b managedBlock) begin() string { return "# BEGIN wskit " + b.name }
 func (b managedBlock) end() string   { return "# END wskit " + b.name }
 
-const joinedLine = " (added newline)"
+const (
+	joinedLine  = " (added newline)"
+	createdFile = " (created file)"
+)
 
 type region struct {
-	start int
-	end   int
+	start   int
+	end     int
+	created bool
 }
 
 func (r region) present() bool { return r.end > r.start }
@@ -56,12 +60,17 @@ func (r region) remove(data []byte) []byte {
 	if r.present() && r.end < len(data) && data[r.start] == '\n' {
 		r.start++
 	}
-	return r.replace(data, nil)
+	out := r.replace(data, nil)
+	if r.created && len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (b managedBlock) find(data []byte) (region, error) {
 	var r region
 	start := -1
+	created := false
 	for offset := 0; offset < len(data); {
 		line, _, found := bytes.Cut(data[offset:], []byte("\n"))
 		next := offset + len(line)
@@ -70,12 +79,13 @@ func (b managedBlock) find(data []byte) (region, error) {
 		}
 		text := strings.TrimSuffix(string(line), "\r")
 		switch text {
-		case b.begin(), b.begin() + joinedLine:
+		case b.begin(), b.begin() + joinedLine, b.begin() + createdFile:
 			if start >= 0 || r.present() {
 				return region{}, fmt.Errorf("%w: duplicate %s marker", ErrConfig, b.name)
 			}
 			start = offset
-			if text != b.begin() {
+			created = text == b.begin()+createdFile
+			if text == b.begin()+joinedLine {
 				if b.top || offset == 0 {
 					return region{}, fmt.Errorf("%w: invalid %s marker", ErrConfig, b.name)
 				}
@@ -87,7 +97,7 @@ func (b managedBlock) find(data []byte) (region, error) {
 			if start < 0 {
 				return region{}, fmt.Errorf("%w: unmatched %s end marker", ErrConfig, b.name)
 			}
-			r = region{start: start, end: next}
+			r = region{start: start, end: next, created: created}
 			start = -1
 		}
 		offset = next
@@ -109,6 +119,9 @@ func (b managedBlock) edit(data []byte, enable bool) ([]byte, error) {
 		}
 		return data, nil
 	}
+	// Mark files created by the kit so removal can distinguish them from
+	// existing files, including empty files and files with older markers.
+	created := data == nil || r.created
 	if b.top && r.present() && r.start != 0 {
 		data = r.replace(data, nil)
 		r = region{}
@@ -117,7 +130,9 @@ func (b managedBlock) edit(data []byte, enable bool) ([]byte, error) {
 		r = region{start: len(data), end: len(data)}
 	}
 	marker := b.begin()
-	if !b.top && r.start > 0 && data[r.start-1] != '\n' {
+	if created {
+		marker += createdFile
+	} else if !b.top && r.start > 0 && data[r.start-1] != '\n' {
 		marker = "\n" + marker + joinedLine
 	}
 	body := marker + "\n" + b.body + b.end() + "\n"

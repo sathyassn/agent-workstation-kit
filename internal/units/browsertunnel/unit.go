@@ -131,6 +131,8 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 			skip(&p, macHookReason)
 			return p, nil
 		}
+		// As specified by SPC-002, the reason applies to the workstation
+		// hook. The plan still includes the requested client host edits.
 		p.BlockedBy = append(p.BlockedBy, macHookReason)
 	}
 	edits, err := u.edits(ctx)

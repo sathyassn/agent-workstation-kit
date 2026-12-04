@@ -223,6 +223,70 @@ func TestApplyOnFreshHomeAndRejectStalePreview(t *testing.T) {
 	assertMissing(t, u.sshConfig)
 }
 
+func TestRemoveLastManagedBlock(t *testing.T) {
+	home, e, journal := setupEngine(t)
+	add := newUnit(t, Options{
+		Home: home, OS: linuxOS, Hook: HookEnable,
+		HostChanges: []HostChange{{Action: HostSet, Alias: lab, HostName: labName}},
+	})
+	remove := newUnit(t, Options{
+		Home: home, OS: linuxOS, Hook: HookDisable,
+		HostChanges: []HostChange{{Action: HostRemove, Alias: lab}},
+	})
+	run(t, e, add, plan(t, e, add))
+	applied := make(map[string][]byte)
+	for _, path := range []string{add.hostFile, add.sshConfig, add.zshenv} {
+		data, err := os.ReadFile(path)
+		must(t, err)
+		applied[path] = data
+	}
+	for _, ch := range plan(t, e, add).Changes {
+		if ch.Action != contract.ActionNone {
+			t.Fatalf("repeat plan has change %+v", ch)
+		}
+	}
+	run(t, e, remove, plan(t, e, remove))
+	for path := range applied {
+		assertMissing(t, path)
+	}
+	undo(t, e, remove, lastReceipt(t, journal))
+	for path, want := range applied {
+		assertFile(t, path, want)
+	}
+}
+
+func TestRemoveManagedBlockPreservesExistingFiles(t *testing.T) {
+	original := []byte("# Original\n")
+	later := []byte("# Later\r\n")
+	for _, block := range []managedBlock{includeBlock(), hookBlock()} {
+		for _, tc := range []struct {
+			name          string
+			initial       []byte
+			stripOriginal bool
+			appendForeign []byte
+			want          []byte
+		}{
+			{name: "existing empty file", initial: []byte{}, want: []byte{}},
+			{name: "existing file with original bytes removed", initial: original, stripOriginal: true, want: []byte{}},
+			{name: "kit-created file with later foreign bytes", appendForeign: later, want: later},
+		} {
+			t.Run(block.name+"/"+tc.name, func(t *testing.T) {
+				data, err := block.edit(tc.initial, true)
+				must(t, err)
+				if tc.stripOriginal {
+					data = bytes.Replace(data, original, nil, 1)
+				}
+				data = append(data, tc.appendForeign...)
+				got, err := block.edit(data, false)
+				must(t, err)
+				if got == nil || !bytes.Equal(got, tc.want) {
+					t.Fatalf("remaining file bytes = %q, want %q in an existing file", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
 func TestRefusesEditAfterBackupWithoutOverwritingIt(t *testing.T) {
 	var path string
 	foreign := []byte("# Updated while apply was starting\n")
