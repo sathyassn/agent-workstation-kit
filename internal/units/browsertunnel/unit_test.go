@@ -236,7 +236,7 @@ func TestRemoveLastManagedBlock(t *testing.T) {
 	run(t, e, add, plan(t, e, add))
 	applied := make(map[string][]byte)
 	for _, path := range []string{add.hostFile, add.sshConfig, add.zshenv} {
-		data, err := os.ReadFile(path)
+		data, err := os.ReadFile(path) //nolint:gosec // test files under t.TempDir
 		must(t, err)
 		applied[path] = data
 	}
