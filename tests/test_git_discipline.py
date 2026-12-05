@@ -367,6 +367,91 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
         self.assertNotIn("GIT_INDEX_FILE", gate_env)
         self.assertEqual(gate_env["PRESERVE_ME"], "yes")
 
+    def _scan_commands(self, update: str) -> list[list[str]]:
+        (self.repo / "tests").mkdir(exist_ok=True)
+        (self.repo / "tests/check_public_release.py").write_text("", encoding="utf-8")
+        real_run = subprocess.run
+        captured: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd and cmd[0] == "git":
+                return real_run(cmd, *args, **kwargs)
+            if any(str(arg).endswith("check_public_release.py") for arg in cmd):
+                captured.append([str(arg) for arg in cmd])
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(discipline.subprocess, "run", side_effect=fake_run):
+            discipline.run_pre_push(io.StringIO(update), self.policy)
+        return captured
+
+    def test_pre_push_marks_only_registry_ref_commits_for_the_issuer_allowance(self) -> None:
+        zero = "0" * 40
+        self._git("switch", "-q", "--orphan", "codeflow/registry")
+        registry = self._commit("ids/TSK/001.toml", 'id = "TSK-001"\n', "issue: TSK-001")
+        self._git("switch", "-q", "-c", "docs/other", self.base)
+        other = self._commit("docs/other.md", "# Other\n", "docs: add other")
+
+        [cmd] = self._scan_commands(
+            f"refs/heads/codeflow/registry {registry} refs/heads/codeflow/registry {zero}\n"
+        )
+        self.assertEqual([registry], cmd[cmd.index("--commits") + 1 : cmd.index("--registry-commits")])
+        self.assertEqual([registry], cmd[cmd.index("--registry-commits") + 1 :])
+
+        # The same registry commit pushed to any other ref gets no allowance.
+        [cmd] = self._scan_commands(
+            f"refs/heads/codeflow/registry {registry} refs/heads/docs/registry-copy {zero}\n"
+        )
+        self.assertNotIn("--registry-commits", cmd)
+        [cmd] = self._scan_commands(
+            f"refs/heads/docs/other {other} refs/heads/docs/other {zero}\n"
+        )
+        self.assertNotIn("--registry-commits", cmd)
+
+        # A commit pushed to the registry ref and another ref at once is scanned in full.
+        [cmd] = self._scan_commands(
+            f"refs/heads/codeflow/registry {registry} refs/heads/codeflow/registry {zero}\n"
+            f"refs/heads/codeflow/registry {registry} refs/heads/docs/registry-copy {zero}\n"
+            f"refs/heads/docs/other {other} refs/heads/docs/other {zero}\n"
+        )
+        self.assertNotIn("--registry-commits", cmd)
+        self.assertIn(registry, cmd)
+        self.assertIn(other, cmd)
+
+        # Mixed push: only the commit reachable solely through the registry ref is marked.
+        [cmd] = self._scan_commands(
+            f"refs/heads/codeflow/registry {registry} refs/heads/codeflow/registry {zero}\n"
+            f"refs/heads/docs/other {other} refs/heads/docs/other {zero}\n"
+        )
+        self.assertEqual([registry], cmd[cmd.index("--registry-commits") + 1 :])
+
+        # Fast-forward of the registry ref: only the new commit is scanned and marked.
+        self._git("switch", "-q", "codeflow/registry")
+        registry_next = self._commit("ids/TSK/002.toml", 'id = "TSK-002"\n', "issue: TSK-002")
+        [cmd] = self._scan_commands(
+            f"refs/heads/codeflow/registry {registry_next} "
+            f"refs/heads/codeflow/registry {registry}\n"
+        )
+        self.assertEqual(
+            [registry_next], cmd[cmd.index("--commits") + 1 : cmd.index("--registry-commits")]
+        )
+        self.assertEqual([registry_next], cmd[cmd.index("--registry-commits") + 1 :])
+
+        # Deleting the registry ref pushes no commits, so nothing is scanned or marked.
+        self.assertEqual(
+            [],
+            self._scan_commands(
+                f"(delete) {zero} refs/heads/codeflow/registry {registry_next}\n"
+            ),
+        )
+        # A deletion alongside a normal push marks nothing.
+        [cmd] = self._scan_commands(
+            f"(delete) {zero} refs/heads/codeflow/registry {registry_next}\n"
+            f"refs/heads/docs/other {other} refs/heads/docs/other {zero}\n"
+        )
+        self.assertNotIn("--registry-commits", cmd)
+        self.assertIn(other, cmd)
+        self.assertNotIn(registry_next, cmd)
+
     def test_protected_ref_allows_only_exact_upstream_sync(self) -> None:
         head = self._commit(
             "README.md", "# Updated fixture\n", "docs: update fixture"

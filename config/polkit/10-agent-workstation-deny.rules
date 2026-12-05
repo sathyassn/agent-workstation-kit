@@ -1,0 +1,29 @@
+// Managed by agent-workstation-kit. Do not edit; the accounts phase replaces it.
+//
+// Agent accounts (agent-*) cannot change the network, DNS, system services,
+// packages, users, disks, power or time through polkit, even if they ever hold
+// a desktop or SSH session. Every other account and action falls through to
+// the distribution's defaults.
+polkit.addRule(function (action, subject) {
+  if (subject.user.indexOf("agent-") !== 0) {
+    return polkit.Result.NOT_HANDLED;
+  }
+  var denied = [
+    "org.freedesktop.NetworkManager.",
+    "org.freedesktop.network1.",
+    "org.freedesktop.resolve1.",
+    "org.freedesktop.systemd1.",
+    "org.freedesktop.packagekit.",
+    "io.snapcraft.",
+    "org.freedesktop.accounts.",
+    "org.freedesktop.udisks2.",
+    "org.freedesktop.login1.",
+    "org.freedesktop.timedate1."
+  ];
+  for (var i = 0; i < denied.length; i++) {
+    if (action.id.indexOf(denied[i]) === 0) {
+      return polkit.Result.NO;
+    }
+  }
+  return polkit.Result.NOT_HANDLED;
+});
