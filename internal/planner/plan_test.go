@@ -106,7 +106,12 @@ func TestFormFactorDefaultsAndSafetyFloor(t *testing.T) {
 	s.FormFactor = contract.FormFactorPortable
 	portable := build(t, c, s)
 	wantFixed := Settings{AlwaysOnServices: true, RemoteAccess: true, DiskEncryption: EncryptionWarn}
-	wantPortable := Settings{RoamingFirewall: true, DiskEncryption: EncryptionRequired, SleepAwareBackups: true}
+	// The agent-host purpose keeps incoming access on a portable workstation
+	// (SPC-001 edge cases), so form factor changes four settings here, not five.
+	wantPortable := Settings{RoamingFirewall: true, RemoteAccess: true, DiskEncryption: EncryptionRequired, SleepAwareBackups: true}
+	if got := portable.Settings.Reasons[SettingRemote]; got != "The agent-host purpose keeps incoming access on portable workstations." {
+		t.Errorf("portable agent-host remote-access reason = %q", got)
+	}
 	for _, pair := range [][2]Settings{{fixed.Settings, wantFixed}, {portable.Settings, wantPortable}} {
 		got, want := pair[0], pair[1]
 		if len(got.Reasons) != 5 {
@@ -135,6 +140,84 @@ func TestFormFactorDefaultsAndSafetyFloor(t *testing.T) {
 	c.DiskEncryption = EncryptionWarn
 	if _, err := Build(t.Context(), c, s); !errors.Is(err, ErrInput) {
 		t.Fatalf("portable encryption downgrade returned %v", err)
+	}
+}
+
+func TestPortableRemoteAccessFollowsPurpose(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		purpose Purpose
+		want    bool
+		reason  string
+	}{
+		{Developer, false, "Incoming access defaults to off on portable workstations."},
+		{AgentHost, true, "The agent-host purpose keeps incoming access on portable workstations."},
+	} {
+		t.Run(string(tc.purpose), func(t *testing.T) {
+			p := build(t, Config{Purpose: tc.purpose}, Selectors{Platform: "ubuntu-24.04", FormFactor: contract.FormFactorPortable})
+			if p.Settings.RemoteAccess != tc.want || p.Settings.Reasons[SettingRemote] != tc.reason {
+				t.Errorf("remote access = %t (%q), want %t (%q)",
+					p.Settings.RemoteAccess, p.Settings.Reasons[SettingRemote], tc.want, tc.reason)
+			}
+		})
+	}
+}
+
+func TestPortableAgentHostKeepsDisarmGate(t *testing.T) {
+	t.Parallel()
+	// Remote desktop has no macOS unit, so the macOS cases add the VPN, which
+	// waits for the disarm barrier on both platforms.
+	for _, tc := range []struct {
+		name     string
+		platform string
+		add      []contract.UnitID
+		after    []contract.UnitID
+	}{
+		{"ubuntu-24.04", "ubuntu-24.04", nil, []contract.UnitID{contract.UnitRemoteDesktop}},
+		{"ubuntu-24.04/vpn", "ubuntu-24.04", []contract.UnitID{contract.UnitVPN},
+			[]contract.UnitID{contract.UnitRemoteDesktop, contract.UnitVPN}},
+		{"macos-26", "macos-26", nil, nil},
+		{"macos-26/vpn", "macos-26", []contract.UnitID{contract.UnitVPN}, []contract.UnitID{contract.UnitVPN}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := build(t, Config{Purpose: AgentHost, Add: tc.add},
+				Selectors{Platform: tc.platform, FormFactor: contract.FormFactorPortable})
+			if !p.Settings.RemoteAccess {
+				t.Error("portable agent-host planned with remote access off")
+			}
+			disarm := -1
+			for i, phase := range p.Phases {
+				if phase.Gate != nil && *phase.Gate == GateDisarm {
+					disarm = i
+				}
+			}
+			if disarm < 1 {
+				t.Fatal("missing disarm gate")
+			}
+			if gate := p.Phases[disarm]; gate.Outcome != nil {
+				t.Fatalf("disarm gate skipped on a portable agent-host: %q", gate.Reason)
+			}
+			before := p.Phases[disarm-1]
+			for _, id := range []contract.UnitID{contract.UnitFirewall, contract.UnitSSH} {
+				if before.Stage == nil || *before.Stage != contract.StageRemote || !slices.Contains(before.Units, id) {
+					t.Errorf("%s is not in the remote stage ahead of the disarm gate", id)
+				}
+			}
+			var after []contract.UnitID
+			if next := disarm + 1; next < len(p.Phases) && p.Phases[next].Stage != nil &&
+				*p.Phases[next].Stage == contract.StageRemote {
+				after = p.Phases[next].Units
+			}
+			if len(after) != len(tc.after) {
+				t.Fatalf("units after the disarm gate = %v, want %v", after, tc.after)
+			}
+			for _, id := range tc.after {
+				if !slices.Contains(after, id) || findUnit(t, p, id).Outcome != nil {
+					t.Errorf("%s is not scheduled after the disarm gate: %v", id, after)
+				}
+			}
+			assertDependencyOrder(t, p)
+		})
 	}
 }
 

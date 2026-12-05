@@ -130,7 +130,13 @@ func (c Config) settings(factor contract.FormFactor, f factorDefaults, purpose p
 			SettingBackups:    "Fixed workstations use the standard backup timing.",
 		},
 	}
-	if f.RemoteAccess != nil {
+	// The form factor may lower incoming access only for a purpose that does
+	// not require it; an agent-host keeps it on a portable workstation.
+	switch {
+	case f.RemoteAccess == nil:
+	case purpose.RemoteAccess && !*f.RemoteAccess:
+		s.Reasons[SettingRemote] = fmt.Sprintf("The %s purpose keeps incoming access on %s workstations.", c.Purpose, factor)
+	default:
 		s.RemoteAccess = *f.RemoteAccess
 		s.Reasons[SettingRemote] = "Incoming access defaults to off on portable workstations."
 	}
