@@ -18,6 +18,8 @@ import (
 
 func TestRootExecutableAdmission(t *testing.T) {
 	t.Parallel()
+	execErr := errors.New("lab executable lookup failed")
+	trustErr := errors.New(`binary is not trusted: unsafe staged path "/opt"`)
 	cases := []struct {
 		name     string
 		uid      int
@@ -25,12 +27,27 @@ func TestRootExecutableAdmission(t *testing.T) {
 		execErr  error
 		trustErr error
 		wantErr  bool
+		// wantMsg lists the parts the refusal message must name.
+		wantMsg []string
+		// wantCause is an error the refusal must wrap besides the sentinel.
+		wantCause error
 	}{
 		{name: "non-root", uid: 1000},
 		{name: "staged", path: stagedExecutable},
-		{name: "unstaged", path: "/opt/lab/bin/wskit", wantErr: true},
-		{name: "missing executable", execErr: errors.New("missing"), wantErr: true},
-		{name: "untrusted staged path", path: stagedExecutable, trustErr: errors.New("writable"), wantErr: true},
+		{
+			name: "unstaged", path: "/opt/lab/bin/wskit", wantErr: true,
+			wantMsg: []string{"running from another path", `"/opt/lab/bin/wskit"`},
+		},
+		{
+			name: "missing executable", execErr: execErr, wantErr: true,
+			wantMsg:   []string{"cannot find the running executable", execErr.Error()},
+			wantCause: execErr,
+		},
+		{
+			name: "untrusted staged path", path: stagedExecutable, trustErr: trustErr, wantErr: true,
+			wantMsg:   []string{"staged binary check refused", `unsafe staged path "/opt"`},
+			wantCause: trustErr,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -48,6 +65,14 @@ func TestRootExecutableAdmission(t *testing.T) {
 			if tc.wantErr != errors.Is(err, errNotStagedRoot) {
 				t.Errorf("executable check returned %v", err)
 			}
+			for _, part := range tc.wantMsg {
+				if err == nil || !strings.Contains(err.Error(), part) {
+					t.Errorf("refusal %v does not name %q", err, part)
+				}
+			}
+			if tc.wantCause != nil && !errors.Is(err, tc.wantCause) {
+				t.Errorf("refusal %v does not wrap its cause %v", err, tc.wantCause)
+			}
 			if tc.uid != 0 && checks != 0 {
 				t.Errorf("checked executable for non-root")
 			}
@@ -57,11 +82,18 @@ func TestRootExecutableAdmission(t *testing.T) {
 
 func TestUnstagedRootExitsFiveBeforeCommand(t *testing.T) {
 	t.Parallel()
+	const running = "/opt/lab/bin/wskit"
+	unstaged := func() error {
+		return checkRootExecutable(0, func() (string, error) { return running, nil }, func(string) error {
+			t.Error("trusted check ran for an unstaged path")
+			return nil
+		})
+	}
 	for _, args := range [][]string{{"--help"}, {"version"}, {"--json", "unknown"}} {
 		var out, stderr bytes.Buffer
 		err := Execute(t.Context(), args, Options{
 			Stdout: &out, Stderr: &stderr, Getenv: func(string) string { return "" },
-			checkExecutable: func() error { return errNotStagedRoot },
+			checkExecutable: unstaged,
 		})
 		if ExitCodeFor(err) != contract.ExitNotStagedRoot {
 			t.Fatalf("%v exit = %d (%v)", args, ExitCodeFor(err), err)
@@ -69,10 +101,12 @@ func TestUnstagedRootExitsFiveBeforeCommand(t *testing.T) {
 		if args[0] == "--json" {
 			var result contract.CLIError
 			if err := json.Unmarshal(out.Bytes(), &result); err != nil || result.Code != contract.ExitNotStagedRoot ||
-				result.Class != string(ClassNotStagedRoot) || stderr.Len() != 0 {
+				result.Class != string(ClassNotStagedRoot) || stderr.Len() != 0 ||
+				!strings.Contains(result.Message, running) {
 				t.Fatalf("unexpected JSON refusal: %s (%v)", out.String(), err)
 			}
-		} else if out.Len() != 0 || !strings.Contains(stderr.String(), stagedExecutable) {
+		} else if out.Len() != 0 || !strings.Contains(stderr.String(), stagedExecutable) ||
+			!strings.Contains(stderr.String(), running) {
 			t.Fatalf("unexpected output from an unstaged command: %s / %s", out.String(), stderr.String())
 		}
 	}

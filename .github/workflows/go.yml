@@ -160,8 +160,9 @@ jobs:
             sudo -- "$1" version || code=$?
             test "$code" -eq 5
           }
-          expect_refusal "$build"
           sudo install -d -o root -m 0755 "$(dirname "$stage")"
+          ls -ld / /opt /opt/agent-workstation-kit /opt/agent-workstation-kit/bin
+          expect_refusal "$build"
           sudo install -o root -m 0755 "$build" "$stage"
           sudo -- "$stage" version
           sudo chmod g+w "$stage"

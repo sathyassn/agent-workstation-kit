@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"os"
 
 	"github.com/spf13/cobra"
@@ -12,7 +13,16 @@ import (
 
 const stagedExecutable = "/opt/agent-workstation-kit/bin/wskit"
 
+// errNotStagedRoot is the sentinel for every root refusal; the exit code and
+// the error class key on it. Each refusal wraps one of the causes below.
 var errNotStagedRoot = errors.New("root must run from the staged binary at " + stagedExecutable)
+
+// The three causes of a root refusal, so a person sees which one applied.
+var (
+	errExecutableUnknown   = errors.New("cannot find the running executable")
+	errExecutableElsewhere = errors.New("running from another path")
+	errStagedCheckRefused  = errors.New("staged binary check refused")
+)
 
 func checkStagedExecutable() error {
 	return checkRootExecutable(os.Geteuid(), os.Executable, engine.CheckStagedBinary)
@@ -23,8 +33,14 @@ func checkRootExecutable(uid int, executable func() (string, error), trusted fun
 		return nil
 	}
 	path, err := executable()
-	if err != nil || path != stagedExecutable || trusted(path) != nil {
-		return errNotStagedRoot
+	if err != nil {
+		return fmt.Errorf("%w: %w: %w", errNotStagedRoot, errExecutableUnknown, err)
+	}
+	if path != stagedExecutable {
+		return fmt.Errorf("%w: %w: %q", errNotStagedRoot, errExecutableElsewhere, path)
+	}
+	if err := trusted(path); err != nil {
+		return fmt.Errorf("%w: %w: %w", errNotStagedRoot, errStagedCheckRefused, err)
 	}
 	return nil
 }
