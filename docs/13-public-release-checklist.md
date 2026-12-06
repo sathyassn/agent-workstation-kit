@@ -115,6 +115,19 @@ of escape encoding fails closed. Any file containing NUL bytes is refused
 as binary unless `tests/public_scan_binary_exceptions.json` names its exact path
 and SHA-256 content hash.
 
+Markdown files (`.md` and `.markdown`) get extra decoded views, so text hidden
+in image alt text, in Markdown `![...]` or HTML `alt="..."`, is checked as a
+reader would see it. The function `_markdown_views` in
+`tests/check_public_release.py` builds them: each pass decodes HTML character
+references (named such as `&commat;`, decimal such as `&#64;`, hexadecimal such
+as `&#x40;`, with any number of leading zeros) and CommonMark backslash escapes
+(`\.`) in every view the previous pass found. It repeats until a pass finds
+nothing new, so a reference encoded twice (`&amp;#64;`) or mixed with escapes
+is decoded fully, and the scan checks the original and every view. If a fifth
+pass would still find a new view, that is, more than 4 levels of nesting, the
+file fails closed with `nested Markdown character references or escapes exceed
+maximum decode depth`.
+
 Findings print only the file, line, and rule, never the matched text. If a file
 path itself triggers a detector, the entire path is printed as `<redacted-ID>`.
 Every blocking failure path fails closed (empty or failed file listing, a

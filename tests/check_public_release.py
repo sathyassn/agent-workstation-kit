@@ -1930,6 +1930,36 @@ def _decode_markdown_char_ref(match: re.Match[str]) -> str:
     return decoded.replace("\r", " ").replace("\n", " ")
 
 
+def _markdown_views(text: str) -> tuple[str, ...]:
+    """Return the text and every view reached by repeated Markdown decoding.
+
+    Each pass decodes character references and backslash escapes in every view
+    the previous pass found, so a reference encoded twice or mixed with escapes
+    is decoded fully. Decoding stops when a pass finds no new view. If a pass
+    past MAX_DECODE_PASSES would still find one, the scan fails closed.
+    """
+    views: dict[str, None] = {text: None}
+    frontier = [text]
+    for depth in range(MAX_DECODE_PASSES + 1):
+        found: list[str] = []
+        for view in frontier:
+            for decoded in (
+                MARKDOWN_CHAR_REF_RE.sub(_decode_markdown_char_ref, view),
+                MARKDOWN_BACKSLASH_ESCAPE_RE.sub(r"\1", view),
+            ):
+                if decoded not in views:
+                    views[decoded] = None
+                    found.append(decoded)
+        if not found:
+            break
+        if depth == MAX_DECODE_PASSES:
+            raise ScanConfigError(
+                "nested Markdown character references or escapes exceed maximum decode depth"
+            )
+        frontier = found
+    return tuple(views)
+
+
 # --- scanner engine ---------------------------------------------------------
 
 
@@ -2340,18 +2370,12 @@ class Scanner:
         self, text: str, *, path: str, identity_scope: object | None
     ) -> tuple[str | None, list[tuple[int, str, str, bool]], bool]:
         """Scan raw Markdown and decoded views, including image alt text."""
-        references_decoded = MARKDOWN_CHAR_REF_RE.sub(_decode_markdown_char_ref, text)
-        punctuation_unescaped = MARKDOWN_BACKSLASH_ESCAPE_RE.sub(r"\1", text)
-        # Either transformation can expose a reference or escape for the other.
-        views = (
-            text,
-            references_decoded,
-            punctuation_unescaped,
-            MARKDOWN_BACKSLASH_ESCAPE_RE.sub(r"\1", references_decoded),
-            MARKDOWN_CHAR_REF_RE.sub(_decode_markdown_char_ref, punctuation_unescaped),
-        )
+        try:
+            views = _markdown_views(text)
+        except ScanConfigError as exc:
+            return str(exc), [], False
         hits: dict[tuple[int, str, str, bool], None] = {}
-        for view in dict.fromkeys(views):
+        for view in views:
             error, view_hits, overflow = self._scan_text_raw(view, path=path, identity_scope=identity_scope)
             hits.update(dict.fromkeys(view_hits))
             overflow = overflow or len(hits) > MAX_FINDINGS

@@ -534,6 +534,62 @@ class ScreenshotScanTests(unittest.TestCase):
             with self.subTest(alt_text=alt_text):
                 self.assert_alt_text_findings(alt_text, rule)
 
+    def test_rejects_double_encoded_references_in_alt_text(self) -> None:
+        for alt_text, rule in (
+            ("lab&amp;commat;acme.invalid", "email"),
+            ("lab.acme&amp;period;internal", "private-dns"),
+            ("&amp;#108;ab agent", "identity"),
+            ("&#38;#108;ab agent", "identity"),
+            ("lab&#38;#64;acme.invalid", "email"),
+            ("&amp;#x6c;ab agent", "identity"),
+            ("&#x26;#x6C;ab agent", "identity"),
+            ("lab&#X26;#X40;acme.invalid", "email"),
+        ):
+            with self.subTest(alt_text=alt_text):
+                self.assert_alt_text_findings(alt_text, rule)
+
+    def test_rejects_mixed_nested_references_in_alt_text(self) -> None:
+        for alt_text, rule in (
+            ("&amp;#38;#x6c;ab agent", "identity"),
+            ("lab&#x26;amp;commat;acme.invalid", "email"),
+            ("lab.acme&#38;#x26;#46;internal", "private-dns"),
+            (r"lab\&amp;#45;agent", "identity"),
+            ("lab&amp;#92;-agent", "identity"),
+        ):
+            with self.subTest(alt_text=alt_text):
+                self.assert_alt_text_findings(alt_text, rule)
+
+    def nested_ampersand_alt_text(self, depth: int) -> str:
+        # Each level wraps the ampersand once more; depth 1 is "&#108;ab agent".
+        alt_text = "&#108;ab agent"
+        for _ in range(depth - 1):
+            alt_text = "&amp;" + alt_text[1:]
+        return alt_text
+
+    def test_decodes_references_nested_up_to_the_limit(self) -> None:
+        depth = public_release.MAX_DECODE_PASSES
+        self.assert_alt_text_findings(self.nested_ampersand_alt_text(depth), "identity")
+
+    def test_fails_closed_on_references_nested_past_the_limit(self) -> None:
+        alt_text = self.nested_ampersand_alt_text(public_release.MAX_DECODE_PASSES + 1)
+        for markup, image in (
+            ("Markdown", f"![{alt_text}](/{self.image_path})"),
+            ("HTML", f'<img src="/{self.image_path}" alt="{alt_text}">'),
+        ):
+            with self.subTest(markup=markup):
+                content = f"# Terminal shell\n\n{image}\n".encode()
+                result = self.scan(public_release.SourceFile(self.markdown_path, content))
+                self.assertEqual(
+                    [
+                        "nested Markdown character references or escapes exceed"
+                        f" maximum decode depth: {self.markdown_path}"
+                    ],
+                    result.failures,
+                )
+
+    def test_accepts_neutral_nested_references_in_alt_text(self) -> None:
+        self.assert_alt_text_findings("Bash &amp;amp; zsh &#38;#x2014; default &amp;lt;shell&amp;gt;")
+
     def test_accepts_neutral_backslash_escaped_punctuation_in_alt_text(self) -> None:
         self.assert_alt_text_findings(r"Bash \(default\) \& lab\@example\.com")
 
