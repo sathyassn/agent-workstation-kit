@@ -42,10 +42,12 @@ step is in [docs/maintenance/releasing.md](docs/maintenance/releasing.md).
 - Versions: the Python `0.2.0-rc` line is frozen and never released as a final 0.2.0; the Go `wskit` releases as `1.0.0-alpha.N`, `-beta.N`, `-rc.N`, then `1.0.0` (`docs/maintenance/releasing.md`).
 - `.codeflow/policy.json` sets `git.security_review` and `git.dep_audit` to `warn`, as CodeFlow 3.1.1 writes them for the full tier, so the CI security review stops failing closed on a missing key.
 - The branch policy allows the `codeflow/` prefix, so CodeFlow can publish its ID registry branch (`codeflow/registry`).
+- The branch policy allows CodeFlow's `task/TSK-NNN-<slug>` and `plan/<slug>` branches, and a branch description may start with one `TSK-NNN` or `EPC-NNN` token; every other description stays lower-case kebab-case (`scripts/check_git_discipline.py`, `.codeflow/policy.json`, TSK-1001).
 - The repository scan allows two exact sandbox wildcards only inside CodeFlow's own folders, and skips link checks there. CodeFlow's model-evaluation skill is left out until its eval case IDs stop matching CodeFlow's own secret scan.
 
 ### Fixed
 
+- The pre-push privacy scan no longer rereads commits already on the destination remote when a pushed branch has merged `main`, so a GitHub squash commit's `Co-authored-by` trailer no longer refuses the push; commits new to the remote are still scanned in full (`scripts/check_git_discipline.py`, TSK-1001).
 - `fleetctl.py validate` now requires ASCII digits (`[0-9]`) instead of Unicode `\d` in `tooling.mise_version`, rejecting non-ASCII numerals at parity with the Go Schema 3 validator.
 - CodeFlow id reservations can be pushed again. The pre-push hook (`scripts/check_git_discipline.py`) names commits pushed only to `codeflow/registry` with the scan's new `--registry-commits` option, and for those commits alone the email and identity rules skip the `issuer` line of `ids/<KIND>/<NNN>.toml` when that line holds exactly a GitHub noreply address. Every other line, path and ref is scanned as before (TSK-008).
 - The `private-dns` check allows Go's local-time selector (the `Local` member of package `time`) as one more exact allowed value; the check is otherwise unchanged. Linear-time checks of the public scan now run million-character inputs under a 15 s deadline in a child process that is killed on a stall, and the one-second scan budget uses the best of five runs, so short bursts of host load are less likely to fail them.

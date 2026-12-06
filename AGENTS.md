@@ -323,6 +323,8 @@ verify command passes.
 ## 7. Contributing changes
 
 - Work on a `{type}/{kebab-name}` branch; never commit to `main`.
+  CodeFlow's standalone tasks use `task/TSK-NNN-<slug>`, and planning uses
+  `plan/<slug>`.
 - Use Conventional Commit subjects (`.codeflow/policy.json`), at most three
   short body bullets, and no AI attribution or emoji. Keep each commit focused,
   and mark a breaking interface or schema change explicitly.

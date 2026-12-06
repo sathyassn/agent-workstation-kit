@@ -188,7 +188,13 @@ def validate_branch(
         ):
             return
         raise DisciplineError("Dependabot branch description is invalid")
-    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", remainder):
+    # CodeFlow names a standalone task's branch task/TSK-NNN-<slug>, so a
+    # description may start with one upper-case work id; task/ requires it.
+    if branch.startswith("task/"):
+        token = r"TSK-[0-9]{3,}-"
+    else:
+        token = r"(?:(?:TSK|EPC)-[0-9]{3,}-)?"
+    if not re.fullmatch(token + r"[a-z0-9]+(?:-[a-z0-9]+)*", remainder, re.ASCII):
         raise DisciplineError("branch description must be lower-case kebab-case")
 
 
@@ -519,10 +525,23 @@ def _pushed_commits(
 ) -> list[str]:
     """Return every new commit being pushed to the destination remote."""
     commit_oid = _peel_commit(local_oid, ref_label)
+    trusted_tracking = _destination_has_tracking_refs(remote_name, remote_location)
     if not _is_zero_oid(remote_oid):
         remote_commit = _peel_commit(remote_oid, ref_label)
-        raw = git("rev-list", "--reverse", f"{remote_commit}..{commit_oid}")
-    elif _destination_has_tracking_refs(remote_name, remote_location):
+        if trusted_tracking:
+            # Commits already on the destination, such as a merged main squash
+            # commit, were scanned when they reached it.
+            raw = git(
+                "rev-list",
+                "--reverse",
+                commit_oid,
+                "--not",
+                remote_commit,
+                f"--remotes={remote_name}",
+            )
+        else:
+            raw = git("rev-list", "--reverse", f"{remote_commit}..{commit_oid}")
+    elif trusted_tracking:
         raw = git("rev-list", "--reverse", commit_oid, "--not", f"--remotes={remote_name}")
     else:
         raw = git("rev-list", "--reverse", commit_oid)

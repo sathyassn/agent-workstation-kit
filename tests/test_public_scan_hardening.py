@@ -1928,5 +1928,76 @@ class Round5ReviewRegressionTests(unittest.TestCase):
                 )
 
 
+class PushAfterMergingMainTests(unittest.TestCase):
+    """TSK-1001 AC-4: a push scans only commits not already on the destination."""
+
+    def test_merged_main_commit_is_not_rescanned_but_new_commits_are(self) -> None:
+        coauthor = join("12345+person", "@", "users.noreply", ".github", ".com")
+        leak_email = join("jdoe", "@", "acme-corp", ".com")
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            repo, public_remote = Round2ReviewRegressionTests()._make_pre_push_repo(base)
+
+            # Before hooks: the branch is on the remote, then main gains a
+            # squash commit whose trailer carries a platform address.
+            git(repo, "checkout", "-q", "-b", "docs/scan-range")
+            (repo / "first.txt").write_text("first\n", encoding="utf-8")
+            git(repo, "add", "first.txt")
+            git(repo, "commit", "-q", "-m", "docs: add first note")
+            git(repo, "push", "-q", "origin", "docs/scan-range")
+            git(repo, "checkout", "-q", "main")
+            (repo / "main.txt").write_text("main\n", encoding="utf-8")
+            git(repo, "add", "main.txt")
+            git(
+                repo,
+                "commit",
+                "-q",
+                "-m",
+                "docs: land on main (#1)",
+                "-m",
+                f"Co-authored-by: Example Person <{coauthor}>",
+            )
+            git(repo, "push", "-q", "origin", "main")
+
+            git(repo, "config", "core.hooksPath", ".codeflow/git-hooks")
+            hook_env = _install_fake_identity_bin(base)
+            git(repo, "checkout", "-q", "docs/scan-range", extra_env=hook_env)
+            git(repo, "merge", "-q", "--no-ff", "-m", "chore: merge main", "main", extra_env=hook_env)
+            (repo / "next.txt").write_text("next\n", encoding="utf-8")
+            git(repo, "add", "next.txt", extra_env=hook_env)
+            git(repo, "commit", "-q", "-m", "docs: add next note", extra_env=hook_env)
+            clean_tip = git(repo, "rev-parse", "HEAD").stdout.strip()
+
+            pushed = git(repo, "push", "origin", "docs/scan-range", check=False, extra_env=hook_env)
+            self.assertEqual(0, pushed.returncode, pushed.stdout + pushed.stderr)
+            self.assertEqual(
+                clean_tip,
+                git(public_remote, "rev-parse", "refs/heads/docs/scan-range").stdout.strip(),
+            )
+
+            # A commit new to the remote is still scanned in full.
+            (repo / "later.txt").write_text("later\n", encoding="utf-8")
+            git(repo, "add", "later.txt", extra_env=hook_env)
+            git(
+                repo,
+                "commit",
+                "-q",
+                "-m",
+                "docs: add contact",
+                "-m",
+                f"- contact {leak_email}",
+                extra_env=hook_env,
+            )
+            refused = git(repo, "push", "origin", "docs/scan-range", check=False, extra_env=hook_env)
+            combined = refused.stdout + refused.stderr
+            self.assertNotEqual(0, refused.returncode, combined)
+            self.assertIn("matched rule 'email'", combined)
+            self.assertNotIn(leak_email, combined)
+            self.assertEqual(
+                clean_tip,
+                git(public_remote, "rev-parse", "refs/heads/docs/scan-range").stdout.strip(),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
