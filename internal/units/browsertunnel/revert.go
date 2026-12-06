@@ -13,12 +13,25 @@ import (
 // Revert restores the receipt's earlier host entries and managed blocks.
 // Later edits outside the marked regions are carried into the restored files.
 func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) error {
+	edits, err := u.revertEdits(ctx, tx, r)
+	if err != nil {
+		// Nothing has been written yet, so the engine must not restore: a
+		// restore would rewrite every declared file.
+		return fmt.Errorf("%w: %w", contract.ErrApplyPreflight, err)
+	}
+	// A failure from here on can follow a written file, so it stays a plain
+	// error and the engine restores the backup.
+	return applyEdits(ctx, tx, edits)
+}
+
+// revertEdits checks the receipt and prepares every file edit. It only reads.
+func (u *Unit) revertEdits(ctx context.Context, tx contract.Tx, r contract.Receipt) ([]fileEdit, error) {
 	if r.Unit != u.ID() || r.Outcome != contract.OutcomeVerified || r.RunID == "" {
-		return fmt.Errorf("%w: revert requires a verified browser-tunnel receipt", ErrConfig)
+		return nil, fmt.Errorf("%w: revert requires a verified browser-tunnel receipt", ErrConfig)
 	}
 	files, ok := tx.(contract.FileTx)
 	if !ok {
-		return ErrTx
+		return nil, ErrTx
 	}
 	var edits []fileEdit
 	for _, ch := range slices.Backward(r.Changes) {
@@ -29,7 +42,7 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			block = includeBlock()
 		case u.zshenv:
 			if u.os != linuxOS {
-				return fmt.Errorf("%w: the hook can only be reverted on Linux", ErrConfig)
+				return nil, fmt.Errorf("%w: the hook can only be reverted on Linux", ErrConfig)
 			}
 			block = hookBlock()
 		default:
@@ -42,14 +55,14 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 					continue
 				}
 			}
-			return fmt.Errorf("%w: receipt has an unknown file %q", ErrConfig, ch.Target)
+			return nil, fmt.Errorf("%w: receipt has an unknown file %q", ErrConfig, ch.Target)
 		}
 		backup, err := files.ReadBackup(ctx, r.RunID, ch.Target)
 		if err != nil {
-			return fmt.Errorf("revert %q: %w", ch.Target, err)
+			return nil, fmt.Errorf("revert %q: %w", ch.Target, err)
 		}
 		if digest(backup) != ch.Before {
-			return fmt.Errorf("%w: backup for %q differs from the receipt", ErrDrift, ch.Target)
+			return nil, fmt.Errorf("%w: backup for %q differs from the receipt", ErrDrift, ch.Target)
 		}
 		edit, err := planEdit(ctx, ch.Target, func(cur []byte) ([]byte, error) {
 			if digest(cur) == ch.After {
@@ -61,11 +74,11 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			return block.revert(cur, backup, ch.After)
 		})
 		if err != nil {
-			return err
+			return nil, err
 		}
 		edits = append(edits, edit)
 	}
-	return applyEdits(ctx, tx, edits)
+	return edits, nil
 }
 
 func (b managedBlock) revert(cur, backup []byte, applied contract.Digest) ([]byte, error) {

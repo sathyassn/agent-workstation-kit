@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
@@ -192,10 +194,13 @@ func TestRevertRefusesForeignTargets(t *testing.T) {
 		{name: "xattr", suffix: "#xattr:com.apple.macl"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			var writes int
+			var writes, restores int
 			home, e, journal := setupEngine(t, func(p engine.Point) {
-				if p == engine.PointMutation {
+				switch p {
+				case engine.PointMutation:
 					writes++
+				case engine.PointRestoreStart, engine.PointRestoreEntry, engine.PointRestored:
+					restores++
 				}
 			})
 			u := newUnit(t, Options{Home: home, HostChanges: []HostChange{{Action: HostSet, Alias: lab, HostName: labName}}})
@@ -206,6 +211,13 @@ func TestRevertRefusesForeignTargets(t *testing.T) {
 			must(t, err)
 			config, err := readFile(t.Context(), u.sshConfig)
 			must(t, err)
+			// A restore rewrites identical bytes, so bytes alone cannot show
+			// one. A rewrite gives a new inode and drops the attribute.
+			const attr = "com.example.wskit-test"
+			if runtime.GOOS == darwinOS {
+				must(t, unix.Setxattr(u.hostFile, attr, []byte("kept"), 0))
+			}
+			stats := statFiles(t, u.hostFile, u.sshConfig)
 			// Revert reads the receipt in reverse. Put the unknown target first
 			// so the known edits have been prepared when it is reached.
 			foreignChange := contract.AppliedChange{Change: contract.Change{
@@ -213,18 +225,115 @@ func TestRevertRefusesForeignTargets(t *testing.T) {
 			}}
 			r.Changes = append([]contract.AppliedChange{foreignChange}, r.Changes...)
 			step := revertStep{Unit: u, receipt: r}
-			writes = 0
+			writes, restores = 0, 0
 			err = e.Apply(t.Context(), step, contract.Plan{Unit: u.ID()})
-			if !errors.Is(err, ErrConfig) {
-				t.Errorf("revert error = %v, want ErrConfig", err)
+			if !errors.Is(err, ErrConfig) || !errors.Is(err, contract.ErrApplyPreflight) {
+				t.Errorf("revert error = %v, want a preflight ErrConfig", err)
+			}
+			if errors.Is(err, engine.ErrApplyFailed) {
+				t.Errorf("revert error = %v, want no restore", err)
 			}
 			if writes != 0 {
 				t.Errorf("revert changed %d files, want zero", writes)
 			}
+			if restores != 0 {
+				t.Errorf("revert reached %d restore points, want zero", restores)
+			}
+			assertIdleFailed(t, journal, r.RunID)
 			assertFile(t, u.hostFile, hosts)
 			assertFile(t, u.sshConfig, config)
+			assertSameFiles(t, stats)
+			if runtime.GOOS == darwinOS {
+				buf := make([]byte, 16)
+				n, err := unix.Getxattr(u.hostFile, attr, buf)
+				if err != nil {
+					t.Errorf("host file lost its extended attribute: %v", err)
+				} else if string(buf[:n]) != "kept" {
+					t.Errorf("host file attribute = %q, want kept", buf[:n])
+				}
+			}
 			assertMissing(t, foreign.hostFile)
 		})
+	}
+}
+
+// A failure after the first write must still restore, so preflight stays
+// limited to refusals that come before any change.
+func TestRevertFailureAfterWriteRestores(t *testing.T) {
+	var u *Unit
+	var writes, restores int
+	var reverting bool
+	edited := []byte("# Edited during revert\n")
+	home, e, journal := setupEngine(t, func(p engine.Point) {
+		switch p {
+		case engine.PointMutation:
+			writes++
+			// Revert removes the Include first. Change the host file so its
+			// removal, the second write, fails.
+			if reverting && writes == 1 {
+				write(t, u.hostFile, edited)
+			}
+		case engine.PointRestoreStart:
+			restores++
+		}
+	})
+	u = newUnit(t, Options{Home: home, HostChanges: []HostChange{{Action: HostSet, Alias: lab, HostName: labName}}})
+	run(t, e, u, plan(t, e, u))
+	r := lastReceipt(t, journal)
+	hosts, err := readFile(t.Context(), u.hostFile)
+	must(t, err)
+	config, err := readFile(t.Context(), u.sshConfig)
+	must(t, err)
+	writes, reverting = 0, true
+	err = e.Apply(t.Context(), revertStep{Unit: u, receipt: r}, contract.Plan{Unit: u.ID()})
+	if !errors.Is(err, engine.ErrApplyFailed) || errors.Is(err, contract.ErrApplyPreflight) {
+		t.Errorf("revert error = %v, want a restored failure", err)
+	}
+	if writes == 0 || restores != 1 {
+		t.Errorf("revert wrote %d files and started %d restores, want writes and one restore", writes, restores)
+	}
+	assertIdleFailed(t, journal, r.RunID)
+	assertFile(t, u.hostFile, hosts)
+	assertFile(t, u.sshConfig, config)
+}
+
+func statFiles(t *testing.T, paths ...string) map[string]fs.FileInfo {
+	t.Helper()
+	stats := make(map[string]fs.FileInfo, len(paths))
+	for _, path := range paths {
+		info, err := os.Lstat(path)
+		must(t, err)
+		stats[path] = info
+	}
+	return stats
+}
+
+// assertSameFiles checks that each file keeps its inode and modification time.
+func assertSameFiles(t *testing.T, before map[string]fs.FileInfo) {
+	t.Helper()
+	for path, was := range before {
+		now, err := os.Lstat(path)
+		must(t, err)
+		if !os.SameFile(was, now) || !was.ModTime().Equal(now.ModTime()) {
+			t.Errorf("%s was rewritten", filepath.Base(path))
+		}
+	}
+}
+
+// assertIdleFailed checks that a new run ended idle with a failed receipt.
+func assertIdleFailed(t *testing.T, journal string, previous contract.RunID) {
+	t.Helper()
+	// #nosec G304 -- the journal belongs to the test.
+	data, err := os.ReadFile(filepath.Join(journal, "record.json"))
+	must(t, err)
+	var record engine.Record
+	must(t, json.Unmarshal(data, &record))
+	if record.Status != engine.StatusIdle {
+		t.Errorf("record status = %q, want idle", record.Status)
+	}
+	r := lastReceipt(t, journal)
+	if r.RunID == previous || r.Outcome != contract.OutcomeFailed {
+		t.Errorf("receipt %s outcome = %q, want a new failed receipt", r.RunID, r.Outcome)
 	}
 }
 
