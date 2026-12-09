@@ -1,0 +1,1333 @@
+.tr -\-
+.nh
+.TH "WSKIT" "1" "Dec 2026" "wskit dev" ""
+
+.SH NAME
+wskit - Set up and maintain AI agent workstations
+
+
+.SH SYNOPSIS
+\fBwskit [command] [flags]\fP
+
+
+.SH DESCRIPTION
+wskit plans, applies, verifies and reverts the setup of Ubuntu and macOS workstations for AI coding agents. Changes are previewed unless --apply is given.
+
+
+.SH OPTIONS
+\fB--apply\fP[=false]
+	make the changes; without it, commands only preview
+
+.PP
+\fB--config\fP=""
+	read configuration from this file
+
+.PP
+\fB-h\fP, \fB--help\fP[=false]
+	help for wskit
+
+.PP
+\fB--json\fP[=false]
+	write the result as versioned JSON on standard output and events as JSON lines on standard error
+
+.PP
+\fB--plain\fP[=false]
+	write plain lines with no styling and no prompts (also WSKIT_PLAIN=1)
+
+.PP
+\fB--quiet\fP[=false]
+	show only results and errors
+
+.PP
+\fB--stage\fP=
+	select one setup stage by its ID
+
+.PP
+\fB--verbose\fP[=false]
+	show more detail
+.nh
+
+.SH COMMANDS
+The options above apply to all commands, except that \fBversion\fP and the \fBcompletion\fP commands refuse the JSON option with exit status 2, because their output has no JSON form yet.
+
+.SS wskit accounts
+\fBwskit accounts\fR
+
+.PP
+The accounts unit (identity)
+
+.SS wskit accounts apply
+\fBwskit accounts apply\fR
+
+.PP
+apply the accounts unit
+
+.SS wskit accounts explain
+\fBwskit accounts explain\fR
+
+.PP
+explain the accounts unit
+
+.SS wskit accounts plan
+\fBwskit accounts plan\fR
+
+.PP
+plan the accounts unit
+
+.SS wskit accounts revert
+\fBwskit accounts revert\fR
+
+.PP
+revert the accounts unit
+
+.SS wskit accounts status
+\fBwskit accounts status\fR
+
+.PP
+status the accounts unit
+
+.SS wskit accounts verify
+\fBwskit accounts verify\fR
+
+.PP
+verify the accounts unit
+
+.SS wskit adopt
+\fBwskit adopt\fR
+
+.PP
+Adopt existing machine state into a unit
+
+.SS wskit agent-settings
+\fBwskit agent-settings\fR
+
+.PP
+The agent-settings unit (agent)
+
+.SS wskit agent-settings apply
+\fBwskit agent-settings apply\fR
+
+.PP
+apply the agent-settings unit
+
+.SS wskit agent-settings explain
+\fBwskit agent-settings explain\fR
+
+.PP
+explain the agent-settings unit
+
+.SS wskit agent-settings plan
+\fBwskit agent-settings plan\fR
+
+.PP
+plan the agent-settings unit
+
+.SS wskit agent-settings revert
+\fBwskit agent-settings revert\fR
+
+.PP
+revert the agent-settings unit
+
+.SS wskit agent-settings status
+\fBwskit agent-settings status\fR
+
+.PP
+status the agent-settings unit
+
+.SS wskit agent-settings verify
+\fBwskit agent-settings verify\fR
+
+.PP
+verify the agent-settings unit
+
+.SS wskit agentctl
+\fBwskit agentctl\fR
+
+.PP
+The agentctl unit (system)
+
+.SS wskit agentctl apply
+\fBwskit agentctl apply\fR
+
+.PP
+apply the agentctl unit
+
+.SS wskit agentctl explain
+\fBwskit agentctl explain\fR
+
+.PP
+explain the agentctl unit
+
+.SS wskit agentctl plan
+\fBwskit agentctl plan\fR
+
+.PP
+plan the agentctl unit
+
+.SS wskit agentctl revert
+\fBwskit agentctl revert\fR
+
+.PP
+revert the agentctl unit
+
+.SS wskit agentctl status
+\fBwskit agentctl status\fR
+
+.PP
+status the agentctl unit
+
+.SS wskit agentctl verify
+\fBwskit agentctl verify\fR
+
+.PP
+verify the agentctl unit
+
+.SS wskit audit-agent
+\fBwskit audit-agent\fR
+
+.PP
+The audit-agent unit (ops)
+
+.SS wskit audit-agent apply
+\fBwskit audit-agent apply\fR
+
+.PP
+apply the audit-agent unit
+
+.SS wskit audit-agent explain
+\fBwskit audit-agent explain\fR
+
+.PP
+explain the audit-agent unit
+
+.SS wskit audit-agent plan
+\fBwskit audit-agent plan\fR
+
+.PP
+plan the audit-agent unit
+
+.SS wskit audit-agent revert
+\fBwskit audit-agent revert\fR
+
+.PP
+revert the audit-agent unit
+
+.SS wskit audit-agent status
+\fBwskit audit-agent status\fR
+
+.PP
+status the audit-agent unit
+
+.SS wskit audit-agent verify
+\fBwskit audit-agent verify\fR
+
+.PP
+verify the audit-agent unit
+
+.SS wskit baseline
+\fBwskit baseline\fR
+
+.PP
+The baseline unit (system)
+
+.SS wskit baseline apply
+\fBwskit baseline apply\fR
+
+.PP
+apply the baseline unit
+
+.SS wskit baseline explain
+\fBwskit baseline explain\fR
+
+.PP
+explain the baseline unit
+
+.SS wskit baseline plan
+\fBwskit baseline plan\fR
+
+.PP
+plan the baseline unit
+
+.SS wskit baseline revert
+\fBwskit baseline revert\fR
+
+.PP
+revert the baseline unit
+
+.SS wskit baseline status
+\fBwskit baseline status\fR
+
+.PP
+status the baseline unit
+
+.SS wskit baseline verify
+\fBwskit baseline verify\fR
+
+.PP
+verify the baseline unit
+
+.SS wskit browser-tunnel
+\fBwskit browser-tunnel\fR
+
+.PP
+The browser-tunnel unit (remote)
+
+.SS wskit browser-tunnel apply
+\fBwskit browser-tunnel apply\fR
+
+.PP
+apply the browser-tunnel unit
+
+.SS wskit browser-tunnel explain
+\fBwskit browser-tunnel explain\fR
+
+.PP
+explain the browser-tunnel unit
+
+.SS wskit browser-tunnel plan
+\fBwskit browser-tunnel plan\fR
+
+.PP
+plan the browser-tunnel unit
+
+.SS wskit browser-tunnel revert
+\fBwskit browser-tunnel revert\fR
+
+.PP
+revert the browser-tunnel unit
+
+.SS wskit browser-tunnel status
+\fBwskit browser-tunnel status\fR
+
+.PP
+status the browser-tunnel unit
+
+.SS wskit browser-tunnel verify
+\fBwskit browser-tunnel verify\fR
+
+.PP
+verify the browser-tunnel unit
+
+.SS wskit completion
+\fBwskit completion\fR
+
+.PP
+Print a shell completion script
+
+.SS wskit completion bash
+\fBwskit completion bash\fR
+
+.PP
+Print the bash completion script
+
+.SS wskit completion fish
+\fBwskit completion fish\fR
+
+.PP
+Print the fish completion script
+
+.SS wskit completion zsh
+\fBwskit completion zsh\fR
+
+.PP
+Print the zsh completion script
+
+.SS wskit config
+\fBwskit config\fR
+
+.PP
+Show, change and check layered configuration
+
+.PP
+\fB--fleet-config string\fR
+
+.PP
+read fleet configuration layer from this TOML file
+
+.PP
+\fB--set stringArray\fR
+
+.PP
+override a configuration value as KEY=VALUE (repeatable)
+
+.PP
+\fB--user-config string\fR
+
+.PP
+read or write user configuration layer in this TOML file
+
+.SS wskit config explain
+\fBwskit config explain KEY\fR
+
+.PP
+Explain a configuration field
+
+.SS wskit config get
+\fBwskit config get [KEY]\fR
+
+.PP
+Show a value and the layer it comes from
+
+.SS wskit config set
+\fBwskit config set KEY VALUE\fR
+
+.PP
+Set a value (previews unless --apply is given)
+
+.SS wskit config validate
+\fBwskit config validate [PROFILE] [flags]\fR
+
+.PP
+Check configuration against the schema
+
+.PP
+\fB--expected-version string\fR
+
+.PP
+expected kit.lock version when validating with --fleet (defaults to running wskit version)
+
+.PP
+\fB--fleet\fR
+
+.PP
+validate a fleet directory as one consistent unit
+
+.PP
+\fB--ready\fR
+
+.PP
+require all apply-time decisions (approved state and no unresolved ask fields)
+
+.SS wskit disarm
+\fBwskit disarm [flags]\fR
+
+.PP
+Disarm an armed dead-man timer
+
+.PP
+\fB--run string\fR
+
+.PP
+the run ID whose timer to disarm
+
+.SS wskit doctor
+\fBwskit doctor\fR
+
+.PP
+Check the machine's health
+
+.SS wskit doctor apply
+\fBwskit doctor apply\fR
+
+.PP
+apply the doctor unit
+
+.SS wskit doctor explain
+\fBwskit doctor explain\fR
+
+.PP
+explain the doctor unit
+
+.SS wskit doctor plan
+\fBwskit doctor plan\fR
+
+.PP
+plan the doctor unit
+
+.SS wskit doctor revert
+\fBwskit doctor revert\fR
+
+.PP
+revert the doctor unit
+
+.SS wskit doctor status
+\fBwskit doctor status\fR
+
+.PP
+status the doctor unit
+
+.SS wskit doctor verify
+\fBwskit doctor verify\fR
+
+.PP
+verify the doctor unit
+
+.SS wskit explain
+\fBwskit explain\fR
+
+.PP
+Explain a unit or a configuration field
+
+.SS wskit firewall
+\fBwskit firewall\fR
+
+.PP
+The firewall unit (network)
+
+.SS wskit firewall apply
+\fBwskit firewall apply\fR
+
+.PP
+apply the firewall unit
+
+.SS wskit firewall explain
+\fBwskit firewall explain\fR
+
+.PP
+explain the firewall unit
+
+.SS wskit firewall plan
+\fBwskit firewall plan\fR
+
+.PP
+plan the firewall unit
+
+.SS wskit firewall revert
+\fBwskit firewall revert\fR
+
+.PP
+revert the firewall unit
+
+.SS wskit firewall status
+\fBwskit firewall status\fR
+
+.PP
+status the firewall unit
+
+.SS wskit firewall verify
+\fBwskit firewall verify\fR
+
+.PP
+verify the firewall unit
+
+.SS wskit git-identity
+\fBwskit git-identity\fR
+
+.PP
+The git-identity unit (identity)
+
+.SS wskit git-identity apply
+\fBwskit git-identity apply\fR
+
+.PP
+apply the git-identity unit
+
+.SS wskit git-identity explain
+\fBwskit git-identity explain\fR
+
+.PP
+explain the git-identity unit
+
+.SS wskit git-identity plan
+\fBwskit git-identity plan\fR
+
+.PP
+plan the git-identity unit
+
+.SS wskit git-identity revert
+\fBwskit git-identity revert\fR
+
+.PP
+revert the git-identity unit
+
+.SS wskit git-identity status
+\fBwskit git-identity status\fR
+
+.PP
+status the git-identity unit
+
+.SS wskit git-identity verify
+\fBwskit git-identity verify\fR
+
+.PP
+verify the git-identity unit
+
+.SS wskit help
+\fBwskit help [command]\fR
+
+.PP
+Help about any command
+
+.PP
+Help provides help for any command in the application.
+Simply type wskit help [path to command] for full details.
+
+.SS wskit indexing
+\fBwskit indexing\fR
+
+.PP
+The indexing unit (system)
+
+.SS wskit indexing apply
+\fBwskit indexing apply\fR
+
+.PP
+apply the indexing unit
+
+.SS wskit indexing explain
+\fBwskit indexing explain\fR
+
+.PP
+explain the indexing unit
+
+.SS wskit indexing plan
+\fBwskit indexing plan\fR
+
+.PP
+plan the indexing unit
+
+.SS wskit indexing revert
+\fBwskit indexing revert\fR
+
+.PP
+revert the indexing unit
+
+.SS wskit indexing status
+\fBwskit indexing status\fR
+
+.PP
+status the indexing unit
+
+.SS wskit indexing verify
+\fBwskit indexing verify\fR
+
+.PP
+verify the indexing unit
+
+.SS wskit interview
+\fBwskit interview\fR
+
+.PP
+Answer questions to write a configuration
+
+.SS wskit machine-identity
+\fBwskit machine-identity\fR
+
+.PP
+The machine-identity unit (identity)
+
+.SS wskit machine-identity apply
+\fBwskit machine-identity apply\fR
+
+.PP
+apply the machine-identity unit
+
+.SS wskit machine-identity explain
+\fBwskit machine-identity explain\fR
+
+.PP
+explain the machine-identity unit
+
+.SS wskit machine-identity plan
+\fBwskit machine-identity plan\fR
+
+.PP
+plan the machine-identity unit
+
+.SS wskit machine-identity revert
+\fBwskit machine-identity revert\fR
+
+.PP
+revert the machine-identity unit
+
+.SS wskit machine-identity status
+\fBwskit machine-identity status\fR
+
+.PP
+status the machine-identity unit
+
+.SS wskit machine-identity verify
+\fBwskit machine-identity verify\fR
+
+.PP
+verify the machine-identity unit
+
+.SS wskit mcp
+\fBwskit mcp\fR
+
+.PP
+The mcp unit (agent)
+
+.SS wskit mcp apply
+\fBwskit mcp apply\fR
+
+.PP
+apply the mcp unit
+
+.SS wskit mcp explain
+\fBwskit mcp explain\fR
+
+.PP
+explain the mcp unit
+
+.SS wskit mcp plan
+\fBwskit mcp plan\fR
+
+.PP
+plan the mcp unit
+
+.SS wskit mcp revert
+\fBwskit mcp revert\fR
+
+.PP
+revert the mcp unit
+
+.SS wskit mcp status
+\fBwskit mcp status\fR
+
+.PP
+status the mcp unit
+
+.SS wskit mcp verify
+\fBwskit mcp verify\fR
+
+.PP
+verify the mcp unit
+
+.SS wskit mesh-vpn
+\fBwskit mesh-vpn\fR
+
+.PP
+The mesh-vpn unit (network)
+
+.SS wskit mesh-vpn apply
+\fBwskit mesh-vpn apply\fR
+
+.PP
+apply the mesh-vpn unit
+
+.SS wskit mesh-vpn explain
+\fBwskit mesh-vpn explain\fR
+
+.PP
+explain the mesh-vpn unit
+
+.SS wskit mesh-vpn plan
+\fBwskit mesh-vpn plan\fR
+
+.PP
+plan the mesh-vpn unit
+
+.SS wskit mesh-vpn revert
+\fBwskit mesh-vpn revert\fR
+
+.PP
+revert the mesh-vpn unit
+
+.SS wskit mesh-vpn status
+\fBwskit mesh-vpn status\fR
+
+.PP
+status the mesh-vpn unit
+
+.SS wskit mesh-vpn verify
+\fBwskit mesh-vpn verify\fR
+
+.PP
+verify the mesh-vpn unit
+
+.SS wskit migrate
+\fBwskit migrate\fR
+
+.PP
+Migrate configuration to the current schema
+
+.SS wskit next
+\fBwskit next\fR
+
+.PP
+Show the next action for the conductor
+
+.SS wskit packages
+\fBwskit packages\fR
+
+.PP
+The packages unit (system)
+
+.SS wskit packages apply
+\fBwskit packages apply\fR
+
+.PP
+apply the packages unit
+
+.SS wskit packages explain
+\fBwskit packages explain\fR
+
+.PP
+explain the packages unit
+
+.SS wskit packages plan
+\fBwskit packages plan\fR
+
+.PP
+plan the packages unit
+
+.SS wskit packages revert
+\fBwskit packages revert\fR
+
+.PP
+revert the packages unit
+
+.SS wskit packages status
+\fBwskit packages status\fR
+
+.PP
+status the packages unit
+
+.SS wskit packages verify
+\fBwskit packages verify\fR
+
+.PP
+verify the packages unit
+
+.SS wskit packages-user
+\fBwskit packages-user\fR
+
+.PP
+The packages-user unit (system)
+
+.SS wskit packages-user apply
+\fBwskit packages-user apply\fR
+
+.PP
+apply the packages-user unit
+
+.SS wskit packages-user explain
+\fBwskit packages-user explain\fR
+
+.PP
+explain the packages-user unit
+
+.SS wskit packages-user plan
+\fBwskit packages-user plan\fR
+
+.PP
+plan the packages-user unit
+
+.SS wskit packages-user revert
+\fBwskit packages-user revert\fR
+
+.PP
+revert the packages-user unit
+
+.SS wskit packages-user status
+\fBwskit packages-user status\fR
+
+.PP
+status the packages-user unit
+
+.SS wskit packages-user verify
+\fBwskit packages-user verify\fR
+
+.PP
+verify the packages-user unit
+
+.SS wskit plan
+\fBwskit plan [flags]\fR
+
+.PP
+Show the resolved setup plan
+
+.PP
+\fB--unit units\fR
+
+.PP
+select units by ID, comma separated or repeated
+
+.SS wskit remote-desktop
+\fBwskit remote-desktop\fR
+
+.PP
+The remote-desktop unit (remote)
+
+.SS wskit remote-desktop apply
+\fBwskit remote-desktop apply\fR
+
+.PP
+apply the remote-desktop unit
+
+.SS wskit remote-desktop explain
+\fBwskit remote-desktop explain\fR
+
+.PP
+explain the remote-desktop unit
+
+.SS wskit remote-desktop plan
+\fBwskit remote-desktop plan\fR
+
+.PP
+plan the remote-desktop unit
+
+.SS wskit remote-desktop revert
+\fBwskit remote-desktop revert\fR
+
+.PP
+revert the remote-desktop unit
+
+.SS wskit remote-desktop status
+\fBwskit remote-desktop status\fR
+
+.PP
+status the remote-desktop unit
+
+.SS wskit remote-desktop verify
+\fBwskit remote-desktop verify\fR
+
+.PP
+verify the remote-desktop unit
+
+.SS wskit resource-limits
+\fBwskit resource-limits\fR
+
+.PP
+The resource-limits unit (ops)
+
+.SS wskit resource-limits apply
+\fBwskit resource-limits apply\fR
+
+.PP
+apply the resource-limits unit
+
+.SS wskit resource-limits explain
+\fBwskit resource-limits explain\fR
+
+.PP
+explain the resource-limits unit
+
+.SS wskit resource-limits plan
+\fBwskit resource-limits plan\fR
+
+.PP
+plan the resource-limits unit
+
+.SS wskit resource-limits revert
+\fBwskit resource-limits revert\fR
+
+.PP
+revert the resource-limits unit
+
+.SS wskit resource-limits status
+\fBwskit resource-limits status\fR
+
+.PP
+status the resource-limits unit
+
+.SS wskit resource-limits verify
+\fBwskit resource-limits verify\fR
+
+.PP
+verify the resource-limits unit
+
+.SS wskit resume
+\fBwskit resume [flags]\fR
+
+.PP
+Resume an interrupted run
+
+.PP
+\fB--restore-only\fR
+
+.PP
+finish restoring the interrupted step without reapplying it
+
+.SS wskit revert
+\fBwskit revert [flags]\fR
+
+.PP
+Revert to a restore point or to the baseline
+
+.PP
+\fB--to string\fR
+
+.PP
+the restore point or baseline to revert to
+
+.SS wskit runtimes
+\fBwskit runtimes\fR
+
+.PP
+The runtimes unit (agent)
+
+.SS wskit runtimes apply
+\fBwskit runtimes apply\fR
+
+.PP
+apply the runtimes unit
+
+.SS wskit runtimes explain
+\fBwskit runtimes explain\fR
+
+.PP
+explain the runtimes unit
+
+.SS wskit runtimes plan
+\fBwskit runtimes plan\fR
+
+.PP
+plan the runtimes unit
+
+.SS wskit runtimes revert
+\fBwskit runtimes revert\fR
+
+.PP
+revert the runtimes unit
+
+.SS wskit runtimes status
+\fBwskit runtimes status\fR
+
+.PP
+status the runtimes unit
+
+.SS wskit runtimes verify
+\fBwskit runtimes verify\fR
+
+.PP
+verify the runtimes unit
+
+.SS wskit setup
+\fBwskit setup [flags]\fR
+
+.PP
+Run setup by stage (previews unless --apply is given)
+
+.PP
+\fB--all\fR
+
+.PP
+run every stage in order
+
+.PP
+\fB--unit units\fR
+
+.PP
+select units by ID, comma separated or repeated
+
+.SS wskit shell
+\fBwskit shell\fR
+
+.PP
+The shell unit (agent)
+
+.SS wskit shell apply
+\fBwskit shell apply\fR
+
+.PP
+apply the shell unit
+
+.SS wskit shell explain
+\fBwskit shell explain\fR
+
+.PP
+explain the shell unit
+
+.SS wskit shell plan
+\fBwskit shell plan\fR
+
+.PP
+plan the shell unit
+
+.SS wskit shell revert
+\fBwskit shell revert\fR
+
+.PP
+revert the shell unit
+
+.SS wskit shell status
+\fBwskit shell status\fR
+
+.PP
+status the shell unit
+
+.SS wskit shell verify
+\fBwskit shell verify\fR
+
+.PP
+verify the shell unit
+
+.SS wskit snapshots
+\fBwskit snapshots\fR
+
+.PP
+The snapshots unit (data)
+
+.SS wskit snapshots apply
+\fBwskit snapshots apply\fR
+
+.PP
+apply the snapshots unit
+
+.SS wskit snapshots explain
+\fBwskit snapshots explain\fR
+
+.PP
+explain the snapshots unit
+
+.SS wskit snapshots plan
+\fBwskit snapshots plan\fR
+
+.PP
+plan the snapshots unit
+
+.SS wskit snapshots revert
+\fBwskit snapshots revert\fR
+
+.PP
+revert the snapshots unit
+
+.SS wskit snapshots status
+\fBwskit snapshots status\fR
+
+.PP
+status the snapshots unit
+
+.SS wskit snapshots verify
+\fBwskit snapshots verify\fR
+
+.PP
+verify the snapshots unit
+
+.SS wskit ssh
+\fBwskit ssh\fR
+
+.PP
+The ssh unit (remote)
+
+.SS wskit ssh apply
+\fBwskit ssh apply\fR
+
+.PP
+apply the ssh unit
+
+.SS wskit ssh explain
+\fBwskit ssh explain\fR
+
+.PP
+explain the ssh unit
+
+.SS wskit ssh plan
+\fBwskit ssh plan\fR
+
+.PP
+plan the ssh unit
+
+.SS wskit ssh revert
+\fBwskit ssh revert\fR
+
+.PP
+revert the ssh unit
+
+.SS wskit ssh status
+\fBwskit ssh status\fR
+
+.PP
+status the ssh unit
+
+.SS wskit ssh verify
+\fBwskit ssh verify\fR
+
+.PP
+verify the ssh unit
+
+.SS wskit status
+\fBwskit status\fR
+
+.PP
+Show the recorded status of every unit
+
+.SS wskit tools
+\fBwskit tools\fR
+
+.PP
+The tools unit (agent)
+
+.SS wskit tools apply
+\fBwskit tools apply\fR
+
+.PP
+apply the tools unit
+
+.SS wskit tools explain
+\fBwskit tools explain\fR
+
+.PP
+explain the tools unit
+
+.SS wskit tools plan
+\fBwskit tools plan\fR
+
+.PP
+plan the tools unit
+
+.SS wskit tools revert
+\fBwskit tools revert\fR
+
+.PP
+revert the tools unit
+
+.SS wskit tools status
+\fBwskit tools status\fR
+
+.PP
+status the tools unit
+
+.SS wskit tools verify
+\fBwskit tools verify\fR
+
+.PP
+verify the tools unit
+
+.SS wskit unmanage
+\fBwskit unmanage\fR
+
+.PP
+Stop managing a unit and keep its files
+
+.SS wskit version
+\fBwskit version\fR
+
+.PP
+Print the wskit version
+
+.SS wskit vpn
+\fBwskit vpn\fR
+
+.PP
+The vpn unit (network)
+
+.SS wskit vpn apply
+\fBwskit vpn apply\fR
+
+.PP
+apply the vpn unit
+
+.SS wskit vpn explain
+\fBwskit vpn explain\fR
+
+.PP
+explain the vpn unit
+
+.SS wskit vpn plan
+\fBwskit vpn plan\fR
+
+.PP
+plan the vpn unit
+
+.SS wskit vpn revert
+\fBwskit vpn revert\fR
+
+.PP
+revert the vpn unit
+
+.SS wskit vpn status
+\fBwskit vpn status\fR
+
+.PP
+status the vpn unit
+
+.SS wskit vpn verify
+\fBwskit vpn verify\fR
+
+.PP
+verify the vpn unit
+
+.SS wskit workloads
+\fBwskit workloads\fR
+
+.PP
+The workloads unit (system)
+
+.SS wskit workloads apply
+\fBwskit workloads apply\fR
+
+.PP
+apply the workloads unit
+
+.SS wskit workloads explain
+\fBwskit workloads explain\fR
+
+.PP
+explain the workloads unit
+
+.SS wskit workloads plan
+\fBwskit workloads plan\fR
+
+.PP
+plan the workloads unit
+
+.SS wskit workloads revert
+\fBwskit workloads revert\fR
+
+.PP
+revert the workloads unit
+
+.SS wskit workloads status
+\fBwskit workloads status\fR
+
+.PP
+status the workloads unit
+
+.SS wskit workloads verify
+\fBwskit workloads verify\fR
+
+.PP
+verify the workloads unit
+
+.SS wskit workspace
+\fBwskit workspace\fR
+
+.PP
+The workspace unit (workspace)
+
+.SS wskit workspace apply
+\fBwskit workspace apply\fR
+
+.PP
+apply the workspace unit
+
+.SS wskit workspace explain
+\fBwskit workspace explain\fR
+
+.PP
+explain the workspace unit
+
+.SS wskit workspace plan
+\fBwskit workspace plan\fR
+
+.PP
+plan the workspace unit
+
+.SS wskit workspace revert
+\fBwskit workspace revert\fR
+
+.PP
+revert the workspace unit
+
+.SS wskit workspace status
+\fBwskit workspace status\fR
+
+.PP
+status the workspace unit
+
+.SS wskit workspace verify
+\fBwskit workspace verify\fR
+
+.PP
+verify the workspace unit
+
+.SH EXIT STATUS
+.IP \(bu 2
+\fB0\fP  Done
+.IP \(bu 2
+\fB1\fP  Failed
+.IP \(bu 2
+\fB2\fP  Refused or usage error
+.IP \(bu 2
+\fB3\fP  A person must act
+.IP \(bu 2
+\fB4\fP  Blocked by recovery (an interrupted step, an active executor or an armed timer)
+.IP \(bu 2
+\fB5\fP  Root must run the staged binary
+.IP \(bu 2
+\fB6\fP  Drift found
+.IP \(bu 2
+\fB130\fP  Cancelled
