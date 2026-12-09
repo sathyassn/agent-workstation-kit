@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -430,6 +431,198 @@ class DeterministicDetectorTests(unittest.TestCase):
             [public_release.SourceFile("docs/sample.txt", (join("glpat-", "abcdef1234567890abcd") + "\n").encode())]
         )
         self.assertEqual(["docs/sample.txt:1: matched rule 'secret'"], token_hit.failures)
+
+
+class ScreenshotScanTests(unittest.TestCase):
+    image_path = "docs/images/manual-steps/terminal-shell-setting.macos.png"
+    markdown_path = "docs/terminal-shell.md"
+    image_bytes = b"\0fixture"
+
+    def scan(self, *sources: public_release.SourceFile) -> public_release.ScanResult:
+        return public_release.scan_sources(
+            sources,
+            binary_exceptions={
+                source.path: public_release.BinaryException(
+                    source.path, hashlib.sha256(self.image_bytes).hexdigest(), "fixture"
+                )
+                for source in sources
+                if source.content == self.image_bytes
+            },
+            identity_matcher=public_release._identity_mod.IdentityMatcher({"lab agent"}),
+        )
+
+    def test_rejects_image_names_without_a_step_and_os(self) -> None:
+        for name in (
+            "terminal-shell-setting.png",
+            "terminal-shell-setting.windows.png",
+            "Terminal_Shell_Setting.macos.png",
+            "terminal-shell-setting.macos.PNG",
+        ):
+            with self.subTest(name=name):
+                path = f"docs/images/manual-steps/{name}"
+                result = self.scan(public_release.SourceFile(path, self.image_bytes))
+                self.assertEqual(
+                    [f"{public_release.redacted_path_id(path)}:0: matched rule 'image-filename'"],
+                    result.failures,
+                )
+
+    def test_rejects_known_identity_in_well_formed_image_name(self) -> None:
+        path = "docs/images/lab-agent-terminal-shell-setting.linux.png"
+        result = self.scan(public_release.SourceFile(path, self.image_bytes))
+        self.assertEqual(
+            [f"{public_release.redacted_path_id(path)}:0: matched rule 'identity'"],
+            result.failures,
+        )
+
+    def test_rejects_known_identity_in_markdown_image_alt_text(self) -> None:
+        for name in ("lab agent", "lab&#32;agent"):
+            with self.subTest(name=name):
+                content = f"# Terminal shell\n\n![{name}](/{self.image_path})\n".encode()
+                result = self.scan(public_release.SourceFile(self.markdown_path, content))
+                self.assertEqual(
+                    [f"{self.markdown_path}:3: matched rule 'identity'"],
+                    result.failures,
+                )
+
+    def assert_alt_text_findings(self, alt_text: str, *rules: str) -> None:
+        for markup, image in (
+            ("Markdown", f"![{alt_text}](/{self.image_path})"),
+            ("HTML", f'<img src="/{self.image_path}" alt="{alt_text}">'),
+        ):
+            with self.subTest(markup=markup):
+                content = f"# Terminal shell\n\n{image}\n".encode()
+                result = self.scan(public_release.SourceFile(self.markdown_path, content))
+                self.assertEqual(
+                    [f"{self.markdown_path}:3: matched rule '{rule}'" for rule in rules],
+                    result.failures,
+                )
+                self.assertEqual([], result.warnings)
+
+    def test_rejects_zero_padded_numeric_references_in_alt_text(self) -> None:
+        for alt_text, rule in (
+            ("&#00000108;ab agent", "identity"),
+            ("&#x000006c;ab agent", "identity"),
+            ("lab&#00000064;acme.invalid", "email"),
+            ("lab&#X00000040;acme.invalid", "email"),
+        ):
+            with self.subTest(alt_text=alt_text):
+                self.assert_alt_text_findings(alt_text, rule)
+
+    def test_rejects_numeric_references_with_thousands_of_leading_zeros(self) -> None:
+        self.assert_alt_text_findings(f"&#10;&#{'0' * 5000}108;ab agent", "identity")
+
+    def test_keeps_invalid_numeric_references_from_interrupting_the_scan(self) -> None:
+        alt_text = f"&#{'9' * 5000}; &#1114112; &#x110000; &#55296; &#xDFFF; lab agent"
+        self.assert_alt_text_findings(alt_text, "identity")
+
+    def test_rejects_backslash_escaped_punctuation_in_alt_text(self) -> None:
+        for alt_text, rule in (
+            (r"lab\-agent", "identity"),
+            (r"lab\@acme\.invalid", "email"),
+            (r"lab\.acme\.internal", "private-dns"),
+        ):
+            with self.subTest(alt_text=alt_text):
+                self.assert_alt_text_findings(alt_text, rule)
+
+    def test_rejects_combined_numeric_references_and_escapes_in_alt_text(self) -> None:
+        for alt_text, rule in (
+            ("lab&#92;-agent", "identity"),
+            ("lab&#92;@acme&#92;.invalid", "email"),
+            (r"lab\&\#45\;agent", "identity"),
+            (r"lab\&\#64\;acme\&\#46\;invalid", "email"),
+        ):
+            with self.subTest(alt_text=alt_text):
+                self.assert_alt_text_findings(alt_text, rule)
+
+    def test_rejects_double_encoded_references_in_alt_text(self) -> None:
+        for alt_text, rule in (
+            ("lab&amp;commat;acme.invalid", "email"),
+            ("lab.acme&amp;period;internal", "private-dns"),
+            ("&amp;#108;ab agent", "identity"),
+            ("&#38;#108;ab agent", "identity"),
+            ("lab&#38;#64;acme.invalid", "email"),
+            ("&amp;#x6c;ab agent", "identity"),
+            ("&#x26;#x6C;ab agent", "identity"),
+            ("lab&#X26;#X40;acme.invalid", "email"),
+        ):
+            with self.subTest(alt_text=alt_text):
+                self.assert_alt_text_findings(alt_text, rule)
+
+    def test_rejects_mixed_nested_references_in_alt_text(self) -> None:
+        for alt_text, rule in (
+            ("&amp;#38;#x6c;ab agent", "identity"),
+            ("lab&#x26;amp;commat;acme.invalid", "email"),
+            ("lab.acme&#38;#x26;#46;internal", "private-dns"),
+            (r"lab\&amp;#45;agent", "identity"),
+            ("lab&amp;#92;-agent", "identity"),
+        ):
+            with self.subTest(alt_text=alt_text):
+                self.assert_alt_text_findings(alt_text, rule)
+
+    def nested_ampersand_alt_text(self, depth: int) -> str:
+        # Each level wraps the ampersand once more; depth 1 is "&#108;ab agent".
+        alt_text = "&#108;ab agent"
+        for _ in range(depth - 1):
+            alt_text = "&amp;" + alt_text[1:]
+        return alt_text
+
+    def test_decodes_references_nested_up_to_the_limit(self) -> None:
+        depth = public_release.MAX_DECODE_PASSES
+        self.assert_alt_text_findings(self.nested_ampersand_alt_text(depth), "identity")
+
+    def test_fails_closed_on_references_nested_past_the_limit(self) -> None:
+        alt_text = self.nested_ampersand_alt_text(public_release.MAX_DECODE_PASSES + 1)
+        for markup, image in (
+            ("Markdown", f"![{alt_text}](/{self.image_path})"),
+            ("HTML", f'<img src="/{self.image_path}" alt="{alt_text}">'),
+        ):
+            with self.subTest(markup=markup):
+                content = f"# Terminal shell\n\n{image}\n".encode()
+                result = self.scan(public_release.SourceFile(self.markdown_path, content))
+                self.assertEqual(
+                    [
+                        "nested Markdown character references or escapes exceed"
+                        f" maximum decode depth: {self.markdown_path}"
+                    ],
+                    result.failures,
+                )
+
+    def test_accepts_neutral_nested_references_in_alt_text(self) -> None:
+        self.assert_alt_text_findings("Bash &amp;amp; zsh &#38;#x2014; default &amp;lt;shell&amp;gt;")
+
+    def test_accepts_neutral_backslash_escaped_punctuation_in_alt_text(self) -> None:
+        self.assert_alt_text_findings(r"Bash \(default\) \& lab\@example\.com")
+
+    def test_scans_markdown_alt_text_even_if_blob_already_seen_as_plain_text(self) -> None:
+        content = f"![lab&#32;agent](/{self.image_path})\n".encode()
+        result = self.scan(
+            public_release.SourceFile("docs/terminal-shell.txt", content, object_id="same"),
+            public_release.SourceFile(self.markdown_path, content, object_id="same"),
+        )
+        self.assertEqual([f"{self.markdown_path}:1: matched rule 'identity'"], result.failures)
+
+    def test_accepts_step_and_os_filenames_and_neutral_alt_text(self) -> None:
+        linux_path = "docs/images/terminal-shell-setting.linux.png"
+        content = (
+            f"![Terminal shell setting with Bash selected](/{self.image_path})\n"
+            f"![Terminal shell setting with Bash selected](/{linux_path})\n"
+        ).encode()
+        result = self.scan(
+            public_release.SourceFile(self.image_path, self.image_bytes),
+            public_release.SourceFile(linux_path, self.image_bytes),
+            public_release.SourceFile(self.markdown_path, content),
+        )
+        self.assertEqual([], result.failures)
+        self.assertEqual([], result.warnings)
+
+    def test_well_formed_image_still_requires_a_binary_exception(self) -> None:
+        result = public_release.scan_sources(
+            [public_release.SourceFile(self.image_path, self.image_bytes)]
+        )
+        self.assertEqual(
+            [f"tracked file is binary, not text: {self.image_path}"],
+            result.failures,
+        )
 
 
 class DetectorModeTests(unittest.TestCase):
