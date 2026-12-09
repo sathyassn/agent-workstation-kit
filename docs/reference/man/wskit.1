@@ -338,29 +338,65 @@ Print the zsh completion script
 .PP
 Show, change and check layered configuration
 
+.PP
+\fB--fleet-config string\fR
+
+.PP
+read fleet configuration layer from this TOML file
+
+.PP
+\fB--set stringArray\fR
+
+.PP
+override a configuration value as KEY=VALUE (repeatable)
+
+.PP
+\fB--user-config string\fR
+
+.PP
+read or write user configuration layer in this TOML file
+
 .SS wskit config explain
-\fBwskit config explain\fR
+\fBwskit config explain KEY\fR
 
 .PP
 Explain a configuration field
 
 .SS wskit config get
-\fBwskit config get\fR
+\fBwskit config get [KEY]\fR
 
 .PP
 Show a value and the layer it comes from
 
 .SS wskit config set
-\fBwskit config set\fR
+\fBwskit config set KEY VALUE\fR
 
 .PP
 Set a value (previews unless --apply is given)
 
 .SS wskit config validate
-\fBwskit config validate\fR
+\fBwskit config validate [PROFILE] [flags]\fR
 
 .PP
 Check configuration against the schema
+
+.PP
+\fB--expected-version string\fR
+
+.PP
+expected kit.lock version when validating with --fleet (defaults to running wskit version)
+
+.PP
+\fB--fleet\fR
+
+.PP
+validate a fleet directory as one consistent unit
+
+.PP
+\fB--ready\fR
+
+.PP
+require all apply-time decisions (approved state and no unresolved ask fields)
 
 .SS wskit disarm
 \fBwskit disarm [flags]\fR
