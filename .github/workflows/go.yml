@@ -160,7 +160,11 @@ jobs:
             sudo -- "$1" version || code=$?
             test "$code" -eq 5
           }
-          sudo install -d -o root -m 0755 "$(dirname "$stage")"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo chown root /opt
+            sudo chmod go-w /opt
+          fi
+          sudo install -d -o root -m 0755 /opt/agent-workstation-kit "$(dirname "$stage")"
           ls -ld / /opt /opt/agent-workstation-kit /opt/agent-workstation-kit/bin
           expect_refusal "$build"
           sudo install -o root -m 0755 "$build" "$stage"
