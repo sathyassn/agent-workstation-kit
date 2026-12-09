@@ -22,7 +22,7 @@ func Generate(buildVersion string) ([]byte, error) {
 	root := cli.NewRootCommand(cli.Options{})
 	root.InitDefaultHelpCmd()
 	var sections strings.Builder
-	sections.WriteString("## COMMANDS\n\nThe options above apply to all commands.\n")
+	sections.WriteString("## COMMANDS\n\nThe options above apply to all commands, except that **version** and the **completion** commands refuse the JSON option with exit status 2, because their output has no JSON form yet.\n")
 	writeCommands(&sections, root)
 	sections.WriteString("\n## EXIT STATUS\n\n")
 	for _, code := range contract.AllExitCodes() {
