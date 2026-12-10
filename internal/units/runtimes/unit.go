@@ -1,0 +1,661 @@
+package runtimes
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+)
+
+// Check names reported by Verify.
+const (
+	CheckMiseConfig   = "runtimes.mise_config"
+	CheckMiseLockfile = "runtimes.mise_lockfile"
+	CheckPinVersions  = "runtimes.installed_pins"
+)
+
+const (
+	filePerm       fs.FileMode = 0o600
+	installTimeout             = 5 * time.Minute
+	maxCachedPlans             = 32
+	envKeyHome                 = "HOME"
+	envKeyPath                 = "PATH"
+)
+
+// FileState summarises a target file inspected without following symlinks.
+type FileState struct {
+	Exists  bool
+	Regular bool
+	Symlink bool
+	Mode    fs.FileMode
+	Data    []byte
+}
+
+// Host abstracts filesystem, mise binary discovery, pin availability checks,
+// and installed runtime probes so tests run without network or host mutation.
+type Host interface {
+	OS() string
+	HomeDir() string
+	Owner(ctx context.Context) (contract.Owner, error)
+	ReadFile(ctx context.Context, path string) (FileState, error)
+	MiseBinary(ctx context.Context) (string, error)
+	VerifyPinAvailability(ctx context.Context, pin RuntimePin) error
+	InstalledVersion(ctx context.Context, name string) (string, error)
+}
+
+// BackupReader is the optional backup-lookup capability supplied by a revert Tx.
+type BackupReader interface {
+	Backup(ref contract.BackupRef) ([]byte, bool)
+}
+
+// PinChecker verifies that a runtime's configured upstream source still serves
+// the exact pinned version and checksum.
+type PinChecker func(ctx context.Context, pin RuntimePin) error
+
+// VersionProbe reports the currently installed version of a named runtime.
+type VersionProbe func(ctx context.Context, name string) (string, error)
+
+// OSHost is the default Host backed by the local filesystem and optional
+// mise binary / pin checker / version probe hooks.
+type OSHost struct {
+	osName       string
+	homeDir      string
+	miseOverride string
+	pinChecker   PinChecker
+	versionProbe VersionProbe
+}
+
+// OSHostOption customises an OSHost.
+type OSHostOption func(*OSHost)
+
+// WithMiseBinary pins the mise binary path used by OSHost.
+func WithMiseBinary(path string) OSHostOption {
+	return func(h *OSHost) { h.miseOverride = path }
+}
+
+// WithPinChecker supplies the pin-availability check function.
+func WithPinChecker(fn PinChecker) OSHostOption {
+	return func(h *OSHost) { h.pinChecker = fn }
+}
+
+// WithVersionProbe supplies the installed-version probe function.
+func WithVersionProbe(fn VersionProbe) OSHostOption {
+	return func(h *OSHost) { h.versionProbe = fn }
+}
+
+// NewOSHost constructs an OSHost for osName ("linux" or "macos") and homeDir.
+func NewOSHost(osName, homeDir string, opts ...OSHostOption) *OSHost {
+	h := &OSHost{osName: osName, homeDir: homeDir}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
+	}
+	return h
+}
+
+// OS returns the host operating system name.
+func (h *OSHost) OS() string { return h.osName }
+
+// HomeDir returns the target account's home directory.
+func (h *OSHost) HomeDir() string { return h.homeDir }
+
+// Owner returns the current process UID/GID as a contract.Owner.
+func (h *OSHost) Owner(ctx context.Context) (contract.Owner, error) {
+	if err := ctx.Err(); err != nil {
+		return contract.Owner{}, fmt.Errorf("owner: %w", err)
+	}
+	u, err := user.Current()
+	if err != nil {
+		return contract.Owner{}, fmt.Errorf("current user: %w", err)
+	}
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return contract.Owner{}, fmt.Errorf("parse uid %q: %w", u.Uid, err)
+	}
+	gid, err := strconv.Atoi(u.Gid)
+	if err != nil {
+		return contract.Owner{}, fmt.Errorf("parse gid %q: %w", u.Gid, err)
+	}
+	return contract.Owner{UID: uid, GID: gid}, nil
+}
+
+// ReadFile inspects path with Lstat and reads its bytes if it is a regular file.
+func (h *OSHost) ReadFile(ctx context.Context, path string) (FileState, error) {
+	if err := ctx.Err(); err != nil {
+		return FileState{}, fmt.Errorf("read %s: %w", path, err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return FileState{Exists: false}, nil
+		}
+		return FileState{}, fmt.Errorf("lstat %s: %w", path, err)
+	}
+	st := FileState{
+		Exists:  true,
+		Regular: info.Mode().IsRegular(),
+		Symlink: info.Mode()&os.ModeSymlink != 0,
+		Mode:    info.Mode().Perm(),
+	}
+	if !st.Regular || st.Symlink {
+		return st, nil
+	}
+	data, err := os.ReadFile(path) //nolint:gosec // path is an owned config path under HomeDir
+	if err != nil {
+		return FileState{}, fmt.Errorf("read %s: %w", path, err)
+	}
+	st.Data = data
+	return st, nil
+}
+
+// MiseBinary locates the mise executable.
+func (h *OSHost) MiseBinary(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("locate mise: %w", err)
+	}
+	if h.miseOverride != "" {
+		if info, err := os.Stat(h.miseOverride); err == nil && !info.IsDir() {
+			return h.miseOverride, nil
+		}
+		return "", nil
+	}
+	local := filepath.Join(h.homeDir, ".local", "bin", "mise")
+	if info, err := os.Stat(local); err == nil && !info.IsDir() {
+		return local, nil
+	}
+	if found, err := exec.LookPath("mise"); err == nil {
+		return found, nil
+	}
+	return "", nil
+}
+
+// VerifyPinAvailability verifies that pin is available at its pinned version
+// and digest. When no PinChecker is configured, it fails closed with ErrPinUnavailable.
+func (h *OSHost) VerifyPinAvailability(ctx context.Context, pin RuntimePin) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("verify pin %s: %w", pin.Name, err)
+	}
+	if h.pinChecker == nil {
+		return fmt.Errorf("%w: no pin availability checker configured for %s@%s", ErrPinUnavailable, pin.Name, pin.Version)
+	}
+	return h.pinChecker(ctx, pin)
+}
+
+// InstalledVersion returns the currently installed version of name.
+func (h *OSHost) InstalledVersion(ctx context.Context, name string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("probe installed %s: %w", name, err)
+	}
+	if h.versionProbe != nil {
+		return h.versionProbe(ctx, name)
+	}
+	return "", nil
+}
+
+type planBundle struct {
+	pins         PinSet
+	miseBin      string
+	configPath   string
+	lockfilePath string
+	configData   []byte
+	lockfileData []byte
+	configBefore FileState
+	lockBefore   FileState
+	needsInstall bool
+}
+
+// Unit implements contract.Unit for contract.UnitRuntimes (EPC-013).
+type Unit struct {
+	host  Host
+	mu    sync.Mutex
+	plans map[contract.PlanID]planBundle
+	order []contract.PlanID
+}
+
+var _ contract.Unit = (*Unit)(nil)
+
+// New constructs a runtimes Unit backed by host.
+func New(host Host) *Unit {
+	return &Unit{
+		host:  host,
+		plans: make(map[contract.PlanID]planBundle),
+	}
+}
+
+// ID returns contract.UnitRuntimes.
+func (u *Unit) ID() contract.UnitID { return contract.UnitRuntimes }
+
+// Describe returns static metadata and owned paths for the runtimes unit.
+func (u *Unit) Describe(ctx context.Context) (contract.Description, error) {
+	if err := ctx.Err(); err != nil {
+		return contract.Description{}, fmt.Errorf("describe %s: %w", u.ID(), err)
+	}
+	return contract.Description{
+		Unit:           u.ID(),
+		Scope:          contract.ScopeUser,
+		DependsOn:      []contract.UnitID{contract.UnitShell},
+		Capabilities:   []contract.Capability{},
+		OwnedPaths:     []string{u.configPath(), u.lockfilePath()},
+		OwnedStateKeys: []contract.StateKey{},
+		Irreversible:   []string{},
+		DeclaredEnv:    []string{envKeyHome, envKeyPath},
+	}, nil
+}
+
+// Status reports whether the pinned mise config and lockfile are currently in
+// place on the host.
+func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
+	if err := ctx.Err(); err != nil {
+		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
+	}
+	cfgState, err := u.host.ReadFile(ctx, u.configPath())
+	if err != nil {
+		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
+	}
+	lockState, err := u.host.ReadFile(ctx, u.lockfilePath())
+	if err != nil {
+		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
+	}
+	drift := []string{}
+	if cfgState.Exists != lockState.Exists {
+		if !cfgState.Exists {
+			drift = append(drift, u.configPath()+" missing")
+		}
+		if !lockState.Exists {
+			drift = append(drift, u.lockfilePath()+" missing")
+		}
+	}
+	return contract.Status{
+		Unit:    u.ID(),
+		Applied: cfgState.Exists && lockState.Exists,
+		Drift:   drift,
+	}, nil
+}
+
+// Plan validates every runtime pin, checks mise availability and upstream pin
+// availability (failing closed if a source drops a pin), and computes the plan.
+func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, error) {
+	if err := ctx.Err(); err != nil {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+	}
+	ps, _, err := ParsePinSet(in.Config)
+	if err != nil {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+	}
+	configData, err := RenderMiseConfig(ps)
+	if err != nil {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+	}
+	lockfileData, err := RenderMiseLockfile(ps)
+	if err != nil {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+	}
+
+	// AC-1: Fail closed if any upstream source no longer serves the exact pin.
+	for _, pin := range sortedPins(ps.Pins) {
+		if err := u.host.VerifyPinAvailability(ctx, pin); err != nil {
+			return contract.Plan{}, fmt.Errorf("plan %s: pin %s@%s: %w", u.ID(), pin.Name, pin.Version, err)
+		}
+	}
+
+	miseBin, err := u.host.MiseBinary(ctx)
+	if err != nil {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+	}
+	blockers := []string{}
+	if miseBin == "" {
+		blockers = append(blockers, "mise binary not found in ~/.local/bin/mise or PATH")
+	}
+
+	cfgPath := u.configPath()
+	lockPath := u.lockfilePath()
+	cfgState, err := u.host.ReadFile(ctx, cfgPath)
+	if err != nil {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+	}
+	if cfgState.Exists && (cfgState.Symlink || !cfgState.Regular) {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a regular file", u.ID(), ErrInvalidConfig, cfgPath)
+	}
+	lockState, err := u.host.ReadFile(ctx, lockPath)
+	if err != nil {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+	}
+	if lockState.Exists && (lockState.Symlink || !lockState.Regular) {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a regular file", u.ID(), ErrInvalidConfig, lockPath)
+	}
+
+	needsInstall := false
+	for _, pin := range sortedPins(ps.Pins) {
+		got, err := u.host.InstalledVersion(ctx, pin.Name)
+		if err != nil {
+			return contract.Plan{}, fmt.Errorf("plan %s: probe %s: %w", u.ID(), pin.Name, err)
+		}
+		if got != pin.Version {
+			needsInstall = true
+		}
+	}
+
+	changes := []contract.Change{
+		fileChange(cfgPath, cfgState, configData),
+		fileChange(lockPath, lockState, lockfileData),
+	}
+	if changes[0].Action != contract.ActionNone || changes[1].Action != contract.ActionNone {
+		needsInstall = true
+	}
+
+	b := planBundle{
+		pins:         ps,
+		miseBin:      miseBin,
+		configPath:   cfgPath,
+		lockfilePath: lockPath,
+		configData:   configData,
+		lockfileData: lockfileData,
+		configBefore: cfgState,
+		lockBefore:   lockState,
+		needsInstall: needsInstall,
+	}
+	planID, planDigest := computePlanID(b)
+	u.cachePlan(planID, b)
+
+	return contract.Plan{
+		ID:          planID,
+		Unit:        u.ID(),
+		Digest:      planDigest,
+		Changes:     changes,
+		NonDefaults: []contract.ConfigKey{},
+		BlockedBy:   blockers,
+		CannotUndo:  []string{},
+	}, nil
+}
+
+// Apply re-verifies pre-apply drift and upstream pin availability, writes
+// ~/.config/mise/config.toml and ~/.config/mise/mise.lock through tx, and runs
+// locked `mise install --locked` when needed.
+func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("apply %s: %w", u.ID(), err)
+	}
+	b, err := u.lookup(p.ID)
+	if err != nil {
+		return fmt.Errorf("apply %s: %w", u.ID(), err)
+	}
+	if b.miseBin == "" {
+		return fmt.Errorf("apply %s: %w", u.ID(), ErrMiseMissing)
+	}
+
+	// Re-check file drift before mutating anything.
+	if err := verifyPreApplyState(ctx, u.host, b.configPath, b.configBefore); err != nil {
+		return fmt.Errorf("apply %s: %w", u.ID(), err)
+	}
+	if err := verifyPreApplyState(ctx, u.host, b.lockfilePath, b.lockBefore); err != nil {
+		return fmt.Errorf("apply %s: %w", u.ID(), err)
+	}
+
+	// AC-1: Re-verify every pin against its source right before mutating.
+	for _, pin := range sortedPins(b.pins.Pins) {
+		if err := u.host.VerifyPinAvailability(ctx, pin); err != nil {
+			return fmt.Errorf("apply %s: pin %s@%s: %w", u.ID(), pin.Name, pin.Version, err)
+		}
+	}
+
+	owner, err := u.host.Owner(ctx)
+	if err != nil {
+		return fmt.Errorf("apply %s: read owner: %w", u.ID(), err)
+	}
+
+	cfgPerm := filePerm
+	if b.configBefore.Exists && b.configBefore.Mode != 0 {
+		cfgPerm = b.configBefore.Mode
+	}
+	if !b.configBefore.Exists || !bytes.Equal(b.configBefore.Data, b.configData) {
+		if err := tx.WriteFile(ctx, b.configPath, b.configData, cfgPerm, owner); err != nil {
+			return fmt.Errorf("apply %s: write %s: %w", u.ID(), b.configPath, err)
+		}
+	}
+
+	lockPerm := filePerm
+	if b.lockBefore.Exists && b.lockBefore.Mode != 0 {
+		lockPerm = b.lockBefore.Mode
+	}
+	if !b.lockBefore.Exists || !bytes.Equal(b.lockBefore.Data, b.lockfileData) {
+		if err := tx.WriteFile(ctx, b.lockfilePath, b.lockfileData, lockPerm, owner); err != nil {
+			return fmt.Errorf("apply %s: write %s: %w", u.ID(), b.lockfilePath, err)
+		}
+	}
+
+	if b.needsInstall {
+		res, err := tx.Run(ctx, contract.Command{
+			Argv:               []string{b.miseBin, "install", "--locked"},
+			EnvKeys:            []string{envKeyHome, envKeyPath},
+			Dir:                filepath.Dir(b.configPath),
+			Timeout:            installTimeout,
+			PackageTransaction: true,
+		})
+		if err != nil {
+			return fmt.Errorf("apply %s: mise install: %w", u.ID(), err)
+		}
+		if res.ExitCode != 0 {
+			return fmt.Errorf("apply %s: %w: mise install --locked exited %d", u.ID(), ErrInstallFailed, res.ExitCode)
+		}
+	}
+	return nil
+}
+
+// Verify checks config.toml, mise.lock, and every pinned runtime version.
+func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
+	}
+	b, err := u.lookup(p.ID)
+	if err != nil {
+		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
+	}
+
+	var cfgIssues, lockIssues, verIssues []string
+	cfgState, err := u.host.ReadFile(ctx, b.configPath)
+	if err != nil {
+		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
+	}
+	if !cfgState.Exists || cfgState.Symlink || !cfgState.Regular || !bytes.Equal(cfgState.Data, b.configData) {
+		cfgIssues = append(cfgIssues, b.configPath+" missing or differs from pinned config")
+	}
+
+	lockState, err := u.host.ReadFile(ctx, b.lockfilePath)
+	if err != nil {
+		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
+	}
+	if !lockState.Exists || lockState.Symlink || !lockState.Regular || !bytes.Equal(lockState.Data, b.lockfileData) {
+		lockIssues = append(lockIssues, b.lockfilePath+" missing or differs from pinned lockfile")
+	}
+
+	for _, pin := range sortedPins(b.pins.Pins) {
+		got, err := u.host.InstalledVersion(ctx, pin.Name)
+		if err != nil {
+			return contract.Result{}, fmt.Errorf("verify %s: probe %s: %w", u.ID(), pin.Name, err)
+		}
+		if got != pin.Version {
+			verIssues = append(verIssues, fmt.Sprintf("%s=%q (want %q)", pin.Name, got, pin.Version))
+		}
+	}
+
+	checks := []contract.CheckResult{
+		{Name: CheckMiseConfig, OK: len(cfgIssues) == 0, Detail: detailOrOK(cfgIssues)},
+		{Name: CheckMiseLockfile, OK: len(lockIssues) == 0, Detail: detailOrOK(lockIssues)},
+		{Name: CheckPinVersions, OK: len(verIssues) == 0, Detail: detailOrOK(verIssues)},
+	}
+	outcome := contract.OutcomeVerified
+	if len(cfgIssues) > 0 || len(lockIssues) > 0 || len(verIssues) > 0 {
+		outcome = contract.OutcomeFailed
+	}
+	return contract.Result{Unit: u.ID(), Outcome: outcome, Checks: checks}, nil
+}
+
+// Revert pre-validates post-apply drift and all required backups BEFORE
+// mutating any file, then restores config.toml and mise.lock byte-for-byte.
+// It is retry-safe and idempotent if interrupted mid-revert.
+func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("revert %s: %w", u.ID(), err)
+	}
+	owner, err := u.host.Owner(ctx)
+	if err != nil {
+		return fmt.Errorf("revert %s: read owner: %w", u.ID(), err)
+	}
+	reader, _ := tx.(BackupReader)
+	preloaded := make(map[contract.BackupRef][]byte, len(r.Changes))
+	alreadyDone := make([]bool, len(r.Changes))
+
+	for i, ch := range r.Changes {
+		switch ch.Action {
+		case contract.ActionCreate:
+			cur, err := u.host.ReadFile(ctx, ch.Target)
+			if err != nil {
+				return fmt.Errorf("revert %s: read %s: %w", u.ID(), ch.Target, err)
+			}
+			if !cur.Exists {
+				alreadyDone[i] = true
+				continue
+			}
+			if cur.Symlink || !cur.Regular || (ch.After != "" && digestBytes(cur.Data) != ch.After) {
+				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
+			}
+		case contract.ActionReplace:
+			if reader == nil {
+				return fmt.Errorf("revert %s: %w: no backup reader for %s", u.ID(), ErrBackupMissing, ch.Target)
+			}
+			orig, ok := reader.Backup(ch.Backup)
+			if !ok {
+				return fmt.Errorf("revert %s: %w: backup %s for %s", u.ID(), ErrBackupMissing, ch.Backup, ch.Target)
+			}
+			preloaded[ch.Backup] = orig
+
+			cur, err := u.host.ReadFile(ctx, ch.Target)
+			if err != nil {
+				return fmt.Errorf("revert %s: read %s: %w", u.ID(), ch.Target, err)
+			}
+			if !cur.Exists || cur.Symlink || !cur.Regular {
+				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
+			}
+			if bytes.Equal(cur.Data, orig) {
+				alreadyDone[i] = true
+				continue
+			}
+			if ch.After != "" && digestBytes(cur.Data) != ch.After {
+				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
+			}
+		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
+		}
+	}
+
+	for i := len(r.Changes) - 1; i >= 0; i-- {
+		if alreadyDone[i] {
+			continue
+		}
+		ch := r.Changes[i]
+		switch ch.Action {
+		case contract.ActionCreate:
+			if err := tx.Remove(ctx, ch.Target); err != nil {
+				return fmt.Errorf("revert %s: remove %s: %w", u.ID(), ch.Target, err)
+			}
+		case contract.ActionReplace:
+			perm := filePerm
+			if cur, err := u.host.ReadFile(ctx, ch.Target); err == nil && cur.Exists && cur.Regular && cur.Mode != 0 {
+				perm = cur.Mode
+			}
+			if err := tx.WriteFile(ctx, ch.Target, preloaded[ch.Backup], perm, owner); err != nil {
+				return fmt.Errorf("revert %s: restore %s: %w", u.ID(), ch.Target, err)
+			}
+		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
+		}
+	}
+	return nil
+}
+
+func (u *Unit) configPath() string   { return filepath.Join(u.host.HomeDir(), MiseConfigRelPath) }
+func (u *Unit) lockfilePath() string { return filepath.Join(u.host.HomeDir(), MiseLockfileRelPath) }
+
+func (u *Unit) cachePlan(id contract.PlanID, b planBundle) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if _, exists := u.plans[id]; !exists {
+		if len(u.order) >= maxCachedPlans {
+			delete(u.plans, u.order[0])
+			u.order = u.order[1:]
+		}
+		u.order = append(u.order, id)
+	}
+	u.plans[id] = b
+}
+
+func (u *Unit) lookup(id contract.PlanID) (planBundle, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	b, ok := u.plans[id]
+	if !ok {
+		return planBundle{}, fmt.Errorf("%w: %s", ErrPlanUnknown, id)
+	}
+	return b, nil
+}
+
+func fileChange(target string, before FileState, want []byte) contract.Change {
+	after := digestBytes(want)
+	if !before.Exists {
+		return contract.Change{Target: target, Action: contract.ActionCreate, After: after, Risk: contract.RiskLow}
+	}
+	beforeDigest := digestBytes(before.Data)
+	if beforeDigest == after {
+		return contract.Change{Target: target, Action: contract.ActionNone, Before: beforeDigest, After: after, Risk: contract.RiskLow}
+	}
+	return contract.Change{Target: target, Action: contract.ActionReplace, Before: beforeDigest, After: after, Risk: contract.RiskLow}
+}
+
+func verifyPreApplyState(ctx context.Context, host Host, path string, planned FileState) error {
+	cur, err := host.ReadFile(ctx, path)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if cur.Exists != planned.Exists || cur.Regular != planned.Regular || cur.Symlink != planned.Symlink || !bytes.Equal(cur.Data, planned.Data) {
+		return fmt.Errorf("%w: %s changed since plan", ErrPlanDrifted, path)
+	}
+	return nil
+}
+
+func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
+	h := sha256.New()
+	_, _ = h.Write([]byte(b.configPath + "\x00" + b.lockfilePath + "\x00" + b.miseBin + "\x00"))
+	_, _ = h.Write(b.configData)
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(b.lockfileData)
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(b.configBefore.Data)
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(b.lockBefore.Data)
+	sum := hex.EncodeToString(h.Sum(nil))
+	return contract.PlanID("runtimes-" + sum[:16]), contract.Digest(sum)
+}
+
+func digestBytes(b []byte) contract.Digest {
+	sum := sha256.Sum256(b)
+	return contract.Digest(hex.EncodeToString(sum[:]))
+}
+
+func detailOrOK(issues []string) string {
+	if len(issues) == 0 {
+		return "ok"
+	}
+	return strings.Join(issues, "; ")
+}
