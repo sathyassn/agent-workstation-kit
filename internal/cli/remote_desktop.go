@@ -630,7 +630,7 @@ func resolveRemoteDesktopRootStep(ctx context.Context, opts Options, sel RootSel
 	eng, err := buildRemoteDesktopEngine(opts, shared, opts.Stderr)
 	if err != nil {
 		if os.Geteuid() != 0 && (opts.RemoteDesktop == nil || opts.RemoteDesktop.JournalDir == "") {
-			return nil, NewError(ClassPersonMustAct, fmt.Errorf("%w: root privileges required for %s", engine.ErrRootApprovalRequired, contract.UnitRemoteDesktop))
+			return nil, NewError(ClassPersonMustAct, fmt.Errorf("%w: root privileges required to open root journal for %s", engine.ErrRootApprovalRequired, contract.UnitRemoteDesktop))
 		}
 		return nil, err
 	}

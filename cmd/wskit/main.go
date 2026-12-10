@@ -26,6 +26,13 @@ func defaultOptions(stdin io.Reader, stdout, stderr io.Writer) cli.Options {
 }
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) contract.ExitCode {
-	err := cli.Execute(ctx, args, defaultOptions(stdin, stdout, stderr))
+	return runWithOptions(ctx, args, defaultOptions(stdin, stdout, stderr))
+}
+
+func runWithOptions(ctx context.Context, args []string, opts cli.Options) contract.ExitCode {
+	if opts.ResolveRootStep == nil {
+		opts.ResolveRootStep = cli.DefaultRootStepResolver(opts)
+	}
+	err := cli.Execute(ctx, args, opts)
 	return cli.ExitCodeFor(err)
 }
