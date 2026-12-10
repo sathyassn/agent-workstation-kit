@@ -559,13 +559,17 @@ def run_pre_push(
         gate_env = os.environ.copy()
         for inherited_git_key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
             gate_env.pop(inherited_git_key, None)
+        ci_gate_env = dict(gate_env)
+        # Run the optional person-name warning check once on the pushed commits
+        # below rather than twice (worktree + commits) during a single push.
+        ci_gate_env["PUBLIC_SCAN_PERSON_NAME_MODE"] = "off"
         try:
             result = subprocess.run(
                 ["make", "IDENTITY_SOURCE=local", "ci-check"],
                 cwd=ROOT,
                 check=False,
                 timeout=600,
-                env=gate_env,
+                env=ci_gate_env,
             )
         except subprocess.TimeoutExpired as exc:
             raise DisciplineError(

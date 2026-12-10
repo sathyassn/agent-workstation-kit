@@ -3,7 +3,7 @@
 Runs locally only (never in CI), warn-only (never fails a push), on changed
 prose lines only (Markdown/text docs, code comments, commit messages, and an
 optional PR body file), using presidio-analyzer with spaCy's en_core_web_sm
-model inside a hard time budget.
+model inside a single end-to-end time budget covering extraction and analysis.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -45,6 +46,7 @@ CI_ENV_VARS = (
 PROSE_EXTENSIONS = frozenset({".md", ".markdown", ".txt", ".rst", ".adoc"})
 HASH_COMMENT_EXTENSIONS = frozenset({".py", ".sh", ".bash", ".zsh", ".rb", ".toml", ".yaml", ".yml"})
 SLASH_COMMENT_EXTENSIONS = frozenset({".go", ".js", ".ts", ".tsx", ".jsx", ".c", ".h", ".cpp", ".rs"})
+BACKTICK_RAW_EXTENSIONS = frozenset({".go", ".js", ".ts", ".tsx", ".jsx"})
 
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 DIRECTIVE_PREFIXES = ("nolint", "nosec", "noqa", "type:", "pragma:", "go:", "+build", "fmt:")
@@ -100,6 +102,10 @@ if __name__ == "__main__":
 """
 
 
+class _BudgetExceededError(Exception):
+    """Internal sentinel raised when the end-to-end check exceeds its budget."""
+
+
 @dataclass(frozen=True)
 class ProseLine:
     path: str
@@ -133,154 +139,276 @@ def _is_directive_comment(text: str) -> bool:
     return any(stripped.startswith(prefix) for prefix in DIRECTIVE_PREFIXES)
 
 
+def _remaining_budget(deadline: float) -> float:
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise _BudgetExceededError()
+    return rem
+
+
+def _extract_prose_lines_from_file(path: str, content: str, changed_lines: set[int]) -> list[ProseLine]:
+    """Extract prose/comments only on changed_lines using full-file fence/string state."""
+    if not changed_lines:
+        return []
+    ext = Path(path).suffix.lower()
+    items: list[ProseLine] = []
+
+    if ext in PROSE_EXTENSIONS:
+        in_fence = False
+        fence_char = ""
+        fence_len = 0
+        for lineno, raw in enumerate(content.splitlines(), start=1):
+            stripped = raw.strip()
+            if not in_fence:
+                if stripped.startswith("```") or stripped.startswith("~~~"):
+                    ch = stripped[0]
+                    run = len(stripped) - len(stripped.lstrip(ch))
+                    in_fence = True
+                    fence_char = ch
+                    fence_len = run
+                    continue
+                if lineno in changed_lines and stripped:
+                    items.append(ProseLine(path=path, line=lineno, text=stripped))
+            else:
+                if (
+                    stripped.startswith(fence_char * fence_len)
+                    and stripped.strip(fence_char) == ""
+                ):
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+        return items
+
+    if ext in HASH_COMMENT_EXTENSIONS:
+        for lineno, raw in enumerate(content.splitlines(), start=1):
+            if lineno not in changed_lines:
+                continue
+            comment = extract_comment_from_line(path, raw)
+            if comment:
+                items.append(ProseLine(path=path, line=lineno, text=comment))
+        return items
+
+    if ext in SLASH_COMMENT_EXTENSIONS:
+        in_block_comment = False
+        in_backtick = False
+        allow_backtick = ext in BACKTICK_RAW_EXTENSIONS
+        for lineno, raw in enumerate(content.splitlines(), start=1):
+            comment_parts: list[str] = []
+            i = 0
+            n = len(raw)
+            in_single = False
+            in_double = False
+            while i < n:
+                if in_block_comment:
+                    end = raw.find("*/", i)
+                    if end == -1:
+                        comment_parts.append(raw[i:])
+                        break
+                    comment_parts.append(raw[i:end])
+                    in_block_comment = False
+                    i = end + 2
+                    continue
+                if in_backtick:
+                    end = raw.find("`", i)
+                    if end == -1:
+                        break
+                    in_backtick = False
+                    i = end + 1
+                    continue
+                ch = raw[i]
+                if in_single:
+                    if ch == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if ch == "'":
+                        in_single = False
+                    i += 1
+                    continue
+                if in_double:
+                    if ch == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if ch == '"':
+                        in_double = False
+                    i += 1
+                    continue
+                if allow_backtick and ch == "`":
+                    in_backtick = True
+                    i += 1
+                    continue
+                if ch == "'":
+                    in_single = True
+                    i += 1
+                    continue
+                if ch == '"':
+                    in_double = True
+                    i += 1
+                    continue
+                if i + 1 < n and raw[i : i + 2] == "//":
+                    comment_parts.append(raw[i + 2 :])
+                    break
+                if i + 1 < n and raw[i : i + 2] == "/*":
+                    in_block_comment = True
+                    i += 2
+                    continue
+                i += 1
+
+            if lineno in changed_lines and comment_parts:
+                body = " ".join(p.strip(" *") for p in comment_parts).strip()
+                if body and not _is_directive_comment(body):
+                    items.append(ProseLine(path=path, line=lineno, text=body))
+        return items
+
+    return []
+
+
 def extract_comment_from_line(path: str, raw_line: str) -> str | None:
-    """Extract comment prose from a single source line, or None if not a comment."""
+    """Extract comment prose from a single hash-comment source line, or None."""
     ext = Path(path).suffix.lower()
     stripped = raw_line.strip()
-    if not stripped:
+    if not stripped or ext not in HASH_COMMENT_EXTENSIONS:
         return None
-    if ext in HASH_COMMENT_EXTENSIONS:
-        if stripped.startswith("#!"):
-            return None
-        if stripped.startswith("#"):
-            body = stripped.lstrip("#").strip()
-            return None if _is_directive_comment(body) else body
-        # Trailing inline comment outside quotes (best-effort simple scan)
-        in_single = False
-        in_double = False
-        for i, ch in enumerate(raw_line):
-            if ch == "'" and not in_double:
-                in_single = not in_single
-            elif ch == '"' and not in_single:
-                in_double = not in_double
-            elif ch == "#" and not in_single and not in_double:
-                body = raw_line[i + 1 :].strip()
-                return None if _is_directive_comment(body) else body
+    if stripped.startswith("#!"):
         return None
-    if ext in SLASH_COMMENT_EXTENSIONS:
-        if stripped.startswith("//"):
-            body = stripped[2:].strip()
+    if stripped.startswith("#"):
+        body = stripped.lstrip("#").strip()
+        return None if _is_directive_comment(body) else body
+    in_single = False
+    in_double = False
+    for i, ch in enumerate(raw_line):
+        if ch == "\\" and (in_single or in_double):
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            body = raw_line[i + 1 :].strip()
             return None if _is_directive_comment(body) else body
-        if stripped.startswith("/*"):
-            body = stripped[2:].removesuffix("*/").strip(" *")
-            return None if _is_directive_comment(body) else body
-        if stripped.startswith("* "):
-            body = stripped[2:].strip()
-            return None if _is_directive_comment(body) else body
-        in_single = False
-        in_double = False
-        for i in range(len(raw_line) - 1):
-            ch = raw_line[i]
-            if ch == "'" and not in_double:
-                in_single = not in_single
-            elif ch == '"' and not in_single:
-                in_double = not in_double
-            elif not in_single and not in_double and raw_line[i : i + 2] == "//":
-                if i > 0 and raw_line[i - 1] == ":":
-                    continue  # skip https://
-                body = raw_line[i + 2 :].strip()
-                return None if _is_directive_comment(body) else body
-        return None
     return None
 
 
-def _extract_prose_from_unified_diff(diff_text: str) -> list[ProseLine]:
-    items: list[ProseLine] = []
+def _collect_changed_lines_from_diff(diff_text: str) -> dict[str, set[int]]:
+    """Parse unified-0 diff into {path: {1-based added line numbers}}.
+
+    Tracks hunk state explicitly so added lines beginning with `++` (for example
+    `+++`) are counted as content lines rather than mistaking them for file
+    headers.
+    """
+    changed: dict[str, set[int]] = {}
     cur_path: str | None = None
     cur_line = 0
-    in_fence = False
+    in_hunk = False
 
     for raw in diff_text.splitlines():
         if raw.startswith("diff --git "):
             cur_path = None
             cur_line = 0
-            in_fence = False
+            in_hunk = False
             continue
-        if raw.startswith("+++ b/"):
-            cur_path = raw[6:].strip()
-            in_fence = False
-            continue
-        if raw.startswith("+++ /dev/null"):
-            cur_path = None
-            continue
+        if not in_hunk:
+            if raw.startswith("+++ b/"):
+                cur_path = raw[6:].rstrip("\t")
+                continue
+            if raw.startswith("+++ /dev/null"):
+                cur_path = None
+                continue
         m = HUNK_RE.match(raw)
         if m:
             cur_line = int(m.group(1))
-            in_fence = False
+            in_hunk = True
             continue
-        if cur_path is None:
+        if not in_hunk or cur_path is None:
             continue
-        if raw.startswith("+") and not raw.startswith("+++"):
-            content = raw[1:]
-            ext = Path(cur_path).suffix.lower()
-            if ext in PROSE_EXTENSIONS:
-                stripped = content.strip()
-                if stripped.startswith("```") or stripped.startswith("~~~"):
-                    in_fence = not in_fence
-                elif not in_fence and stripped:
-                    items.append(ProseLine(path=cur_path, line=cur_line, text=stripped))
-            elif ext in HASH_COMMENT_EXTENSIONS or ext in SLASH_COMMENT_EXTENSIONS:
-                comment = extract_comment_from_line(cur_path, content)
-                if comment:
-                    items.append(ProseLine(path=cur_path, line=cur_line, text=comment))
+        if raw.startswith("+"):
+            changed.setdefault(cur_path, set()).add(cur_line)
             cur_line += 1
         elif raw.startswith(" "):
             cur_line += 1
-    return items
+    return changed
 
 
-def _run_git(root: Path, args: Sequence[str]) -> str:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=15,
-    )
+def _run_git(root: Path, args: Sequence[str], *, deadline: float) -> str:
+    timeout = _remaining_budget(deadline)
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.quotepath=false", *args],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise _BudgetExceededError() from exc
     if proc.returncode != 0:
         return ""
     return proc.stdout
 
 
-def extract_changed_prose_from_commits(root: Path, commits: Sequence[str]) -> list[ProseLine]:
-    """Extract changed prose lines and commit messages for the given commits."""
+def extract_changed_prose_from_commits(
+    root: Path,
+    commits: Sequence[str],
+    *,
+    deadline: float,
+) -> list[ProseLine]:
+    """Extract changed prose lines and commit messages for commits within deadline."""
     items: list[ProseLine] = []
     for sha in commits:
-        msg = _run_git(root, ["show", "-s", "--format=%B", sha])
+        msg = _run_git(root, ["show", "-s", "--format=%B", sha], deadline=deadline)
         short_sha = sha[:12]
         for idx, line in enumerate(msg.splitlines(), start=1):
             stripped = line.strip()
             if stripped and not stripped.startswith("#"):
                 items.append(ProseLine(path=f"commit:{short_sha}:message", line=idx, text=stripped))
-        diff = _run_git(root, ["diff-tree", "--root", "-p", "--unified=0", "--no-color", "--no-ext-diff", sha])
-        items.extend(_extract_prose_from_unified_diff(diff))
+        diff = _run_git(
+            root,
+            ["diff-tree", "--root", "-p", "--unified=0", "--no-color", "--no-ext-diff", sha],
+            deadline=deadline,
+        )
+        changed_by_path = _collect_changed_lines_from_diff(diff)
+        for path, lines in sorted(changed_by_path.items()):
+            ext = Path(path).suffix.lower()
+            if ext not in PROSE_EXTENSIONS and ext not in HASH_COMMENT_EXTENSIONS and ext not in SLASH_COMMENT_EXTENSIONS:
+                continue
+            blob = _run_git(root, ["show", f"{sha}:{path}"], deadline=deadline)
+            if blob:
+                items.extend(_extract_prose_lines_from_file(path, blob, lines))
     return items
 
 
-def extract_changed_prose_from_worktree(root: Path) -> list[ProseLine]:
-    """Extract changed prose lines from staged and unstaged worktree diffs."""
-    diff = _run_git(root, ["diff", "HEAD", "--unified=0", "--no-color", "--no-ext-diff"])
+def extract_changed_prose_from_worktree(root: Path, *, deadline: float) -> list[ProseLine]:
+    """Extract changed prose lines from staged and unstaged worktree diffs within deadline."""
+    diff = _run_git(root, ["diff", "HEAD", "--unified=0", "--no-color", "--no-ext-diff"], deadline=deadline)
     if not diff:
-        diff = _run_git(root, ["diff", "--unified=0", "--no-color", "--no-ext-diff"])
-    return _extract_prose_from_unified_diff(diff)
+        diff = _run_git(root, ["diff", "--unified=0", "--no-color", "--no-ext-diff"], deadline=deadline)
+    changed_by_path = _collect_changed_lines_from_diff(diff)
+    items: list[ProseLine] = []
+    for path, lines in sorted(changed_by_path.items()):
+        _remaining_budget(deadline)
+        ext = Path(path).suffix.lower()
+        if ext not in PROSE_EXTENSIONS and ext not in HASH_COMMENT_EXTENSIONS and ext not in SLASH_COMMENT_EXTENSIONS:
+            continue
+        full_path = root / path
+        if not full_path.is_file():
+            continue
+        content = full_path.read_text(encoding="utf-8", errors="replace")
+        items.extend(_extract_prose_lines_from_file(path, content, lines))
+    return items
 
 
 def extract_prose_from_pr_body(pr_body_file: Path) -> list[ProseLine]:
     """Extract non-fenced prose lines from a PR body file."""
     if not pr_body_file.is_file():
         return []
-    items: list[ProseLine] = []
-    in_fence = False
+    content = pr_body_file.read_text(encoding="utf-8", errors="replace")
+    all_lines = set(range(1, len(content.splitlines()) + 1))
+    # Use a synthetic .md suffix for fence parsing while preserving the real label.
     label = str(pr_body_file)
-    for idx, line in enumerate(pr_body_file.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
-        stripped = line.strip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
-            continue
-        if not in_fence and stripped:
-            items.append(ProseLine(path=label, line=idx, text=stripped))
-    return items
+    parsed = _extract_prose_lines_from_file("pr-body.md", content, all_lines)
+    return [ProseLine(path=label, line=it.line, text=it.text) for it in parsed]
 
 
 def _default_normalize(text: str) -> str:
@@ -294,12 +422,14 @@ def _default_digest(text: str, normalize_fn: Callable[[str], str]) -> str:
 def _invoke_analyzer(
     items: Sequence[ProseLine],
     *,
+    deadline: float,
     budget_seconds: float,
     model_name: str,
     analyzer_cmd: Sequence[str] | None,
     env: Mapping[str, str],
 ) -> tuple[dict[int, list[str]] | None, str | None]:
-    """Run the person-name analyzer in a bounded child process."""
+    """Run the person-name analyzer in a child process bounded by deadline."""
+    timeout = _remaining_budget(deadline)
     if analyzer_cmd is not None:
         cmd = list(analyzer_cmd)
     else:
@@ -319,8 +449,10 @@ def _invoke_analyzer(
             input=json.dumps(payload),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
-            timeout=budget_seconds,
+            timeout=timeout,
             env=dict(env),
         )
     except subprocess.TimeoutExpired:
@@ -370,6 +502,7 @@ def run_person_name_check(
     pr_body_file: Path | None = None,
     exemptions: Sequence[object] = (),
     normalize_fn: Callable[[str], str] | None = None,
+    format_path_fn: Callable[[str], str] | None = None,
     budget_seconds: float = DEFAULT_BUDGET_SECONDS,
     model_name: str = DEFAULT_SPACY_MODEL,
     analyzer_cmd: Sequence[str] | None = None,
@@ -378,14 +511,16 @@ def run_person_name_check(
     """Run the local warn-only person-name check on changed prose.
 
     Never raises and never returns failures; every error, timeout, missing tool,
-    or CI environment degrades to a single note without printing scanned text.
+    or CI environment degrades to a single redacted note without printing
+    scanned text.
     """
     active_env = os.environ if env is None else env
     norm = normalize_fn if normalize_fn is not None else _default_normalize
+    fmt_path = format_path_fn if format_path_fn is not None else (lambda p: p)
 
     if mode not in VALID_PERSON_NAME_MODES:
         return PersonNameResult(
-            notes=(f"person-name check skipped: unsupported mode (expected warn or off)",),
+            notes=("person-name check skipped: unsupported mode (expected warn or off)",),
         )
 
     if is_ci_environment(active_env):
@@ -398,65 +533,78 @@ def run_person_name_check(
             notes=("person-name check (mode=off): disabled by configuration",),
         )
 
-    items: list[ProseLine] = []
-    if commits:
-        items.extend(extract_changed_prose_from_commits(root, commits))
-    else:
-        items.extend(extract_changed_prose_from_worktree(root))
-    if pr_body_file is not None:
-        items.extend(extract_prose_from_pr_body(pr_body_file))
+    deadline = time.monotonic() + max(0.05, float(budget_seconds))
+    try:
+        items: list[ProseLine] = []
+        if commits:
+            items.extend(extract_changed_prose_from_commits(root, commits, deadline=deadline))
+        else:
+            items.extend(extract_changed_prose_from_worktree(root, deadline=deadline))
+        if pr_body_file is not None:
+            _remaining_budget(deadline)
+            items.extend(extract_prose_from_pr_body(pr_body_file))
 
-    if not items:
-        return PersonNameResult(
-            notes=(f"person-name check (mode={mode}, model={model_name}): no changed prose lines to inspect",),
-        )
-
-    matched_by_id, skip_note = _invoke_analyzer(
-        items,
-        budget_seconds=budget_seconds,
-        model_name=model_name,
-        analyzer_cmd=analyzer_cmd,
-        env=active_env,
-    )
-    if skip_note is not None or matched_by_id is None:
-        return PersonNameResult(notes=(f"person-name check (mode={mode}): {skip_note}",))
-
-    # Index active person-name exemptions by (path, digest) using ExemptionRecord's (path, rule, digest) key.
-    exempt_lookup: dict[tuple[str, str], tuple[str, str, str]] = {}
-    for ex in exemptions:
-        ex_rule = getattr(ex, "rule", None) or getattr(ex, "rule_id", None)
-        ex_path = getattr(ex, "path", None)
-        ex_digest = getattr(ex, "digest", None) or getattr(ex, "value_sha256", None)
-        if ex_rule == PERSON_NAME_RULE_ID and isinstance(ex_path, str) and isinstance(ex_digest, str):
-            exempt_lookup[(ex_path, ex_digest)] = (ex_path, ex_rule, ex_digest)
-
-    warnings: list[str] = []
-    applied: set[tuple[str, str, str]] = set()
-    for idx, matches in sorted(matched_by_id.items()):
-        if idx < 0 or idx >= len(items):
-            continue
-        item = items[idx]
-        unexempted = False
-        for matched_text in matches:
-            dg = _default_digest(matched_text, norm)
-            key = (item.path, dg)
-            if key in exempt_lookup:
-                applied.add(exempt_lookup[key])
-            else:
-                unexempted = True
-        if unexempted:
-            warnings.append(
-                f"{item.path}:{item.line}: {PERSON_NAME_RULE_ID} (possible person name in changed prose)"
+        if not items:
+            return PersonNameResult(
+                notes=(f"person-name check (mode={mode}, model={model_name}): no changed prose lines to inspect",),
             )
 
-    notes = (
-        f"person-name check (mode={mode}, model={model_name}): inspected {len(items)} changed prose line(s)",
-    )
-    return PersonNameResult(
-        warnings=tuple(warnings),
-        notes=notes,
-        applied_exemptions=frozenset(applied),
-    )
+        matched_by_id, skip_note = _invoke_analyzer(
+            items,
+            deadline=deadline,
+            budget_seconds=budget_seconds,
+            model_name=model_name,
+            analyzer_cmd=analyzer_cmd,
+            env=active_env,
+        )
+        if skip_note is not None or matched_by_id is None:
+            return PersonNameResult(notes=(f"person-name check (mode={mode}): {skip_note}",))
+
+        # Index active person-name exemptions by (path, digest) using ExemptionRecord's (path, rule, digest) key.
+        exempt_lookup: dict[tuple[str, str], tuple[str, str, str]] = {}
+        for ex in exemptions:
+            ex_rule = getattr(ex, "rule", None) or getattr(ex, "rule_id", None)
+            ex_path = getattr(ex, "path", None)
+            ex_digest = getattr(ex, "digest", None) or getattr(ex, "value_sha256", None)
+            if ex_rule == PERSON_NAME_RULE_ID and isinstance(ex_path, str) and isinstance(ex_digest, str):
+                exempt_lookup[(ex_path, ex_digest)] = (ex_path, ex_rule, ex_digest)
+
+        warnings: list[str] = []
+        applied: set[tuple[str, str, str]] = set()
+        for idx, matches in sorted(matched_by_id.items()):
+            if idx < 0 or idx >= len(items):
+                continue
+            item = items[idx]
+            unexempted = False
+            for matched_text in matches:
+                dg = _default_digest(matched_text, norm)
+                key = (item.path, dg)
+                if key in exempt_lookup:
+                    applied.add(exempt_lookup[key])
+                else:
+                    unexempted = True
+            if unexempted:
+                safe_loc = fmt_path(item.path)
+                warnings.append(
+                    f"{safe_loc}:{item.line}: {PERSON_NAME_RULE_ID} (possible person name in changed prose)"
+                )
+
+        notes = (
+            f"person-name check (mode={mode}, model={model_name}): inspected {len(items)} changed prose line(s)",
+        )
+        return PersonNameResult(
+            warnings=tuple(warnings),
+            notes=notes,
+            applied_exemptions=frozenset(applied),
+        )
+    except _BudgetExceededError:
+        return PersonNameResult(
+            notes=(f"person-name check (mode={mode}) skipped: exceeded {budget_seconds:.1f}s time budget",),
+        )
+    except Exception as exc:  # noqa: BLE001 - warn-only optional check must never block push
+        return PersonNameResult(
+            notes=(f"person-name check (mode={mode}) skipped: internal error ({type(exc).__name__})",),
+        )
 
 
 def load_pinned_python_tools(tools_toml_path: Path) -> dict[str, dict[str, str]]:

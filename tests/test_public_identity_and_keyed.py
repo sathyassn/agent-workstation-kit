@@ -546,6 +546,7 @@ class CIIdentityAndTamperTests(unittest.TestCase):
             shutil.copyfile(ROOT / "tests/check_public_release.py", root / "tests/check_public_release.py")
             shutil.copyfile(ROOT / "tests/public_scan_identity.py", root / "tests/public_scan_identity.py")
             shutil.copyfile(ROOT / "tests/public_scan_keyed.py", root / "tests/public_scan_keyed.py")
+            shutil.copyfile(ROOT / "tests/public_scan_person_names.py", root / "tests/public_scan_person_names.py")
             write_scan_configs(root)
             git(root, "init", "-q", "-b", "main")
             (root / "README.md").write_text("clean base\n", encoding="utf-8")
@@ -706,6 +707,7 @@ class CIIdentityAndTamperTests(unittest.TestCase):
                 shutil.copyfile(ROOT / "tests/check_public_release.py", root / "tests/check_public_release.py")
                 shutil.copyfile(ROOT / "tests/public_scan_identity.py", root / "tests/public_scan_identity.py")
                 shutil.copyfile(ROOT / "tests/public_scan_keyed.py", root / "tests/public_scan_keyed.py")
+                shutil.copyfile(ROOT / "tests/public_scan_person_names.py", root / "tests/public_scan_person_names.py")
                 write_scan_configs(root)
                 git(root, "init", "-q", "-b", "main")
                 (root / "README.md").write_text("clean\n", encoding="utf-8")
@@ -1173,6 +1175,7 @@ class CommitHookDocsAndContributorJourneyTests(unittest.TestCase):
                 shutil.copyfile(ROOT / "tests/check_public_release.py", repo / "tests/check_public_release.py")
                 shutil.copyfile(ROOT / "tests/public_scan_identity.py", repo / "tests/public_scan_identity.py")
                 shutil.copyfile(ROOT / "tests/public_scan_keyed.py", repo / "tests/public_scan_keyed.py")
+                shutil.copyfile(ROOT / "tests/public_scan_person_names.py", repo / "tests/public_scan_person_names.py")
                 # Isolate account (pwd/getlogin) and socket.gethostname in the temp repo copy
                 # so macOS/Linux CI runner hostnames or account names never pollute the journey.
                 ident_stub = (
@@ -1711,6 +1714,7 @@ class Round1ReviewRegressionTests(unittest.TestCase):
             shutil.copyfile(ROOT / "tests/check_public_release.py", root / "tests/check_public_release.py")
             shutil.copyfile(ROOT / "tests/public_scan_identity.py", root / "tests/public_scan_identity.py")
             shutil.copyfile(ROOT / "tests/public_scan_keyed.py", root / "tests/public_scan_keyed.py")
+            shutil.copyfile(ROOT / "tests/public_scan_person_names.py", root / "tests/public_scan_person_names.py")
             write_scan_configs(root)
 
             # Initialize git repo with NO local/global git user.name or user.email (like GitHub Actions runners).

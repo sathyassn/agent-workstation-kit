@@ -3169,6 +3169,9 @@ def _run(args: argparse.Namespace) -> int:
                 pr_body_file=args.pr_body_file,
                 exemptions=exemptions,
                 normalize_fn=normalize_text,
+                format_path_fn=lambda p: display_path(
+                    p, extra_detectors=extra_detectors, redact_all=redact_all_paths
+                ),
                 budget_seconds=args.person_name_budget,
             )
             warnings.extend(pn_res.warnings)
@@ -3286,6 +3289,9 @@ def _run(args: argparse.Namespace) -> int:
             pr_body_file=args.pr_body_file,
             exemptions=exemptions,
             normalize_fn=normalize_text,
+            format_path_fn=lambda p: display_path(
+                p, extra_detectors=extra_detectors, redact_all=redact_all_paths
+            ),
             budget_seconds=args.person_name_budget,
         )
         warnings.extend(pn_res.warnings)

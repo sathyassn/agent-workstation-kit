@@ -687,6 +687,7 @@ class TrustedBaseRevisionSimulationTests(unittest.TestCase):
         shutil.copyfile(ROOT / "tests/check_public_release.py", root / "tests/check_public_release.py")
         shutil.copyfile(ROOT / "tests/public_scan_identity.py", root / "tests/public_scan_identity.py")
         shutil.copyfile(ROOT / "tests/public_scan_keyed.py", root / "tests/public_scan_keyed.py")
+        shutil.copyfile(ROOT / "tests/public_scan_person_names.py", root / "tests/public_scan_person_names.py")
         write_scan_configs(root)
         git(root, "add", "-A")
         git(root, "commit", "-q", "-m", "chore: base")
@@ -808,6 +809,7 @@ class TimingSelfScanAndJourneyTests(unittest.TestCase):
             "tests/check_public_release.py",
             "tests/public_scan_identity.py",
             "tests/public_scan_keyed.py",
+            "tests/public_scan_person_names.py",
             "tests/test_public_release.py",
             "tests/test_public_scan_hardening.py",
             "tests/test_public_identity_and_keyed.py",
@@ -870,6 +872,7 @@ class TimingSelfScanAndJourneyTests(unittest.TestCase):
             shutil.copyfile(ROOT / "tests/public_scan_identity.py", repo / "tests/public_scan_identity.py")
             _install_temp_identity_stub(repo)
             shutil.copyfile(ROOT / "tests/public_scan_keyed.py", repo / "tests/public_scan_keyed.py")
+            shutil.copyfile(ROOT / "tests/public_scan_person_names.py", repo / "tests/public_scan_person_names.py")
             write_scan_configs(repo)
             git(repo, "config", "user.name", "Test Contributor")
             git(repo, "config", "user.email", "contributor@example.invalid")
@@ -1211,6 +1214,7 @@ class Round2ReviewRegressionTests(unittest.TestCase):
         shutil.copyfile(ROOT / "tests/public_scan_identity.py", repo / "tests/public_scan_identity.py")
         _install_temp_identity_stub(repo)
         shutil.copyfile(ROOT / "tests/public_scan_keyed.py", repo / "tests/public_scan_keyed.py")
+        shutil.copyfile(ROOT / "tests/public_scan_person_names.py", repo / "tests/public_scan_person_names.py")
         write_scan_configs(repo)
         git(repo, "config", "user.name", "Test Contributor")
         git(repo, "config", "user.email", "contributor@example.invalid")

@@ -129,6 +129,131 @@ class TestPersonNameCheck(unittest.TestCase):
             for secret_name in ("Marcus Vance", "Nora Sterling", "Owen Mercer", "Elena Rostova", "Clara Oswald"):
                 self.assertNotIn(secret_name, all_out)
 
+    def test_ac1_quoted_paths_plusplus_lines_existing_fences_and_go_raw_strings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            (repo / "docs").mkdir()
+            (repo / "src").mkdir()
+            # Existing fenced code block and Go raw string in commit 1
+            (repo / "docs/café note.md").write_text(
+                "# Café\n\n```text\nold fence line\n```\n",
+                encoding="utf-8",
+            )
+            (repo / "src/raw.go").write_text(
+                "package raw\n\nconst msg = `\nline one\n`\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "chore: base with fence and raw string")
+
+            # Commit 2 edits INSIDE the existing fence and Go raw string (must NOT warn),
+            # adds a +++ line followed by a real prose line (line numbers must not shift!),
+            # and uses a non-ASCII quoted path.
+            (repo / "docs/café note.md").write_text(
+                "# Café\n\n```text\nold fence line\nInside Fence Ignore Arthur Pendelton\n```\n"
+                "+++\n"
+                "Real prose mentioning Simon Vance on line 8.\n",
+                encoding="utf-8",
+            )
+            (repo / "src/raw.go").write_text(
+                "package raw\n\nconst msg = `\nline one\n// Inside Go Raw String Ignore Cora Vance\n`\n"
+                "// Real Go comment mentioning Maya Lin on line 7.\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "docs: update café note")
+            head_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+            analyzer = _write_script(Path(td), "fake_analyzer.py", FAKE_ANALYZER_SCRIPT)
+            res = pn.run_person_name_check(
+                repo,
+                mode="warn",
+                commits=[head_sha],
+                analyzer_cmd=[sys.executable, str(analyzer)],
+                format_path_fn=lambda p: "<redacted-path>" if "note.md" in p else p,
+                env=_clean_env(),
+            )
+            joined = "\n".join(res.warnings)
+            # Quoted path redacted via format_path_fn, exact line 8 (not shifted by +++)
+            self.assertIn("<redacted-path>:8: person-name", joined)
+            self.assertNotIn("café note.md", joined)
+            # Real Go comment on line 7 warns; raw string line 5 and fence line 5 do NOT
+            self.assertIn("src/raw.go:7: person-name", joined)
+            self.assertNotIn(":5: person-name", joined)
+
+    def test_ac5_cli_tracked_exemption_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            (repo / "README.md").write_text("Base\n", encoding="utf-8")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "-m", "chore: base")
+            (repo / "README.md").write_text(
+                "Base\nExempted with Ada Lovelace.\nUnexempted with Felix Ward.\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "-m", "docs: add names")
+            head_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+            digest = hashlib.sha256(cpr.normalize_text("Ada Lovelace").encode("utf-8")).hexdigest()
+            modes_file = root / "modes.json"
+            modes_data = json.loads((REPO_ROOT / "tests/public_scan_modes.json").read_text(encoding="utf-8"))
+            modes_data["modes"]["identity"] = "off"
+            modes_file.write_text(json.dumps(modes_data), encoding="utf-8")
+            exemptions_file = root / "exemptions.json"
+            exemptions_file.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "exemptions": [
+                            {
+                                "path": "README.md",
+                                "rule": "person-name",
+                                "digest": digest,
+                                "reason": "Historical example",
+                                "approved_by": "kit-team",
+                                "expires": "2027-06-10",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            analyzer = _write_script(root, "fake_analyzer.py", FAKE_ANALYZER_SCRIPT)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "tests/check_public_release.py"),
+                    "--root",
+                    str(repo),
+                    "--modes-file",
+                    str(modes_file),
+                    "--exemptions-file",
+                    str(exemptions_file),
+                    "--binary-exceptions-file",
+                    str(REPO_ROOT / "tests/public_scan_binary_exceptions.json"),
+                    "--identity-source",
+                    "local",
+                    "--commits",
+                    head_sha,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=_clean_env({"PUBLIC_SCAN_PERSON_NAME_CMD": f"{sys.executable} {analyzer}"}),
+            )
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertIn("[applied]", proc.stdout)
+            self.assertIn("README.md:3: person-name", proc.stdout)
+            self.assertNotIn("README.md:2: person-name", proc.stdout)
+            self.assertNotIn("Felix Ward", proc.stdout)
+            self.assertNotIn("Ada Lovelace", proc.stdout)
+
     def test_ac1_pr_body_file_scans_prose_only(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
@@ -310,64 +435,64 @@ class TestPersonNameCheck(unittest.TestCase):
             _git(root, "init", "--bare", str(remote))
             _git(root, "clone", str(remote), str(repo))
             _git(repo, "checkout", "-b", "feat/doc-note")
+
+            # Install the real shipped pre-push hook, policy, discipline script, and scanner.
+            for rel in (
+                ".codeflow/git-hooks/pre-push",
+                ".codeflow/policy.json",
+                "scripts/check_git_discipline.py",
+                "tests/check_public_release.py",
+                "tests/public_scan_identity.py",
+                "tests/public_scan_keyed.py",
+                "tests/public_scan_person_names.py",
+                "tests/public_scan_binary_exceptions.json",
+            ):
+                src = REPO_ROOT / rel
+                dst = repo / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(src.read_bytes())
+                dst.chmod(src.stat().st_mode)
+
+            # Configure modes (identity off for sandbox portability, person-name=warn) and empty exemptions.
+            modes_data = json.loads((REPO_ROOT / "tests/public_scan_modes.json").read_text(encoding="utf-8"))
+            modes_data["modes"]["identity"] = "off"
+            (repo / "tests/public_scan_modes.json").write_text(json.dumps(modes_data), encoding="utf-8")
+            (repo / "tests/public_scan_exemptions.json").write_text(
+                json.dumps({"schema_version": 1, "exemptions": []}), encoding="utf-8"
+            )
+            # Minimal Makefile ci-check target that verifies pre-push suppresses the duplicate worktree person-name run.
+            (repo / "Makefile").write_text(
+                "ci-check:\n\t@test \"$$PUBLIC_SCAN_PERSON_NAME_MODE\" = \"off\"\n",
+                encoding="utf-8",
+            )
             (repo / "docs").mkdir()
             (repo / "docs/note.md").write_text("# Note\n\nInitial text.\n", encoding="utf-8")
             _git(repo, "add", ".")
             _git(repo, "commit", "-m", "docs: add initial note")
             _git(repo, "push", "-u", "origin", "feat/doc-note")
 
-            # Contributor adds a sentence naming a real-looking person and pushes.
+            # Enable the shipped pre-push hook and add a commit naming a real-looking person.
+            _git(repo, "config", "core.hooksPath", ".codeflow/git-hooks")
             (repo / "docs/note.md").write_text(
                 "# Note\n\nInitial text.\nPaired with Evelyn Cross on the rollout.\n",
                 encoding="utf-8",
             )
             _git(repo, "add", "docs/note.md")
             _git(repo, "commit", "-m", "docs: update rollout note")
-            head_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
 
             analyzer = _write_script(root, "fake_analyzer.py", FAKE_ANALYZER_SCRIPT)
-            journey_modes = root / "modes.json"
-            modes_data = json.loads((REPO_ROOT / "tests/public_scan_modes.json").read_text(encoding="utf-8"))
-            modes_data["modes"]["identity"] = "off"
-            journey_modes.write_text(json.dumps(modes_data), encoding="utf-8")
-            empty_exemptions = root / "exemptions.json"
-            empty_exemptions.write_text(json.dumps({"schema_version": 1, "exemptions": []}), encoding="utf-8")
             env = _clean_env(
                 {
                     "PUBLIC_SCAN_PERSON_NAME_CMD": f"{sys.executable} {analyzer}",
                 }
             )
-            # Run the exact pre-push commit scan check_public_release.py executes.
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(REPO_ROOT / "tests/check_public_release.py"),
-                    "--root",
-                    str(repo),
-                    "--modes-file",
-                    str(journey_modes),
-                    "--exemptions-file",
-                    str(empty_exemptions),
-                    "--binary-exceptions-file",
-                    str(REPO_ROOT / "tests/public_scan_binary_exceptions.json"),
-                    "--identity-source",
-                    "local",
-                    "--commits",
-                    head_sha,
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                env=env,
-            )
-            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
-            self.assertIn("docs/note.md:4: person-name", proc.stdout)
-            self.assertNotIn("Evelyn Cross", proc.stdout)
-            self.assertIn("person-name", proc.stdout)
-
-            # Push completes cleanly because person-name is warn-only.
+            # Run a real git push through the shipped pre-push hook.
             push_res = _git(repo, "push", "origin", "feat/doc-note", env=env)
-            self.assertEqual(push_res.returncode, 0)
+            combined = push_res.stdout + "\n" + push_res.stderr
+            self.assertEqual(push_res.returncode, 0, combined)
+            self.assertIn("docs/note.md:4: person-name", combined)
+            self.assertNotIn("Evelyn Cross", combined)
+            self.assertIn("person-name check (mode=warn", combined)
 
 
 if __name__ == "__main__":
