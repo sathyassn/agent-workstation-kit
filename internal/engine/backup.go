@@ -397,6 +397,9 @@ func (e *Engine) providerNameForKey(key contract.StateKey) contract.StateProvide
 
 func (e *Engine) backupOne(dir, name, path string) (ManifestEntry, error) {
 	p, err := e.openParent(e.real(path))
+	if errors.Is(err, fs.ErrNotExist) {
+		return ManifestEntry{Path: path, Kind: KindAbsent}, nil
+	}
 	if err != nil {
 		return ManifestEntry{}, err
 	}
@@ -603,6 +606,9 @@ func (e *Engine) validateManifestForRestore(dir string, m *Manifest) error {
 // modifying anything on disk.
 func (e *Engine) validateTargetRestorable(en ManifestEntry) error {
 	p, err := e.openParent(e.real(en.Path))
+	if en.Kind == KindAbsent && errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -688,6 +694,9 @@ func (e *Engine) restoreOne(dir string, en ManifestEntry) error {
 		return err
 	}
 	p, err := e.openParent(real)
+	if en.Kind == KindAbsent && errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -745,6 +754,9 @@ func (e *Engine) restoreOne(dir string, en ManifestEntry) error {
 // extended attributes and ACLs against en.
 func (e *Engine) verifyRestoredEntry(en ManifestEntry) error {
 	p, err := e.openParent(e.real(en.Path))
+	if en.Kind == KindAbsent && errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("%w: %q: %w", ErrRestoreMismatch, en.Path, err)
 	}
