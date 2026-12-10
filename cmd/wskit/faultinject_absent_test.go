@@ -39,6 +39,26 @@ func TestReleaseBuildExcludesFaultInject(t *testing.T) {
 		t.Fatalf("positive control missing parseKillAt symbol in -tags faultinject build")
 	}
 
+	// Untagged internal/engine build must exclude faultinject symbols even
+	// before cmd/wskit links internal/engine.
+	engDefaultBin := filepath.Join(dir, "engine.default.test")
+	engDefault := exec.CommandContext(t.Context(), "go", "test", "-c", "-o", engDefaultBin, "./internal/engine") //nolint:gosec // fixed go toolchain invocation in test
+	engDefault.Dir = repoRoot
+	if out, err := engDefault.CombinedOutput(); err != nil {
+		t.Fatalf("build untagged internal/engine: %v\n%s", err, out)
+	}
+	nmDef := exec.CommandContext(t.Context(), "go", "tool", "nm", engDefaultBin) //nolint:gosec // fixed go tool nm invocation on temp binary
+	nmDef.Dir = repoRoot
+	defSyms, err := nmDef.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go tool nm untagged internal/engine: %v\n%s", err, defSyms)
+	}
+	for _, forbidden := range []string{"parseKillAt", "EnvFaultKillAt"} {
+		if strings.Contains(string(defSyms), forbidden) {
+			t.Errorf("untagged internal/engine build unexpectedly contains faultinject symbol %q", forbidden)
+		}
+	}
+
 	// Release binaries built without -tags faultinject must exclude both the
 	// symbol and the WSKIT_FAULT_KILL_AT trigger string.
 	for _, pkg := range []string{"./cmd/wskit", "./cmd/agentctl"} {
