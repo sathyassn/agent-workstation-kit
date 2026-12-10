@@ -83,9 +83,15 @@ type purposePreset struct {
 }
 
 type presetDefaults struct {
-	Resources  resourceDefaults              `toml:"resources"`
-	FormFactor map[string]formFactorDefaults `toml:"form_factor"`
-	Indexing   indexingDefaults              `toml:"indexing"`
+	Resources     resourceDefaults              `toml:"resources"`
+	FormFactor    map[string]formFactorDefaults `toml:"form_factor"`
+	Indexing      indexingDefaults              `toml:"indexing"`
+	AgentSettings agentSettingsDefaults         `toml:"agent_settings"`
+}
+
+type agentSettingsDefaults struct {
+	ClaudeInstructionsRoute        string `toml:"claude_instructions_route"`
+	ClaudeRemoveParentAgentsImport bool   `toml:"claude_remove_parent_agents_import"`
 }
 
 type resourceDefaults struct {
@@ -447,6 +453,9 @@ func ValidatePresets(cat Catalog, data []byte) []error {
 				errs = append(errs, fmt.Errorf("presets: purpose.%s names unknown unit %s", name, id))
 			}
 		}
+	}
+	if route := doc.Defaults.AgentSettings.ClaudeInstructionsRoute; route != "" && route != "claude-md-and-agents-md" && route != "off" {
+		errs = append(errs, fmt.Errorf("presets: defaults.agent_settings.claude_instructions_route has invalid value %q", route))
 	}
 	return errs
 }

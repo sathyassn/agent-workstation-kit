@@ -61,3 +61,7 @@ sleep_aware_backups = false
 [defaults.indexing]
 macos_development_volumes = "off"
 keep_spotlight = false
+
+[defaults.agent_settings]
+claude_instructions_route = "claude-md-and-agents-md"
+claude_remove_parent_agents_import = true

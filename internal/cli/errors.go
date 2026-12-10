@@ -82,6 +82,10 @@ type Error struct {
 	// ClassRefused.
 	Rule string
 	Err  error
+	// reported is true when a command already wrote its structured JSON
+	// response to stdout (for example doctor findings with exit 6), so
+	// writeError must not append a second JSON object to stdout.
+	reported bool
 }
 
 // Error returns the message of the wrapped error.

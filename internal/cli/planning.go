@@ -62,6 +62,9 @@ func newPlanCommand(opts Options, f *sharedFlags) *cobra.Command {
 		if f.apply {
 			return NewRefusal("plan-is-read-only", errors.New("plan does not accept --apply"))
 		}
+		if onlyAgentSettingsSelected(selectedUnits(cmd)) && !hasPlannerOnlyFlag(cmd) {
+			return runAgentSettingsPlan(cmd, opts, f)
+		}
 		if planFile != "" {
 			for _, flag := range []string{flagConfig, flagPlatform, flagFormFactor, flagPurpose, flagTier, flagTopology, flagUnit, flagStage, flagExportPlan} {
 				if cmd.Flags().Changed(flag) {
@@ -106,6 +109,15 @@ func newPlanCommand(opts Options, f *sharedFlags) *cobra.Command {
 		return printPlan(configRenderer(cmd, f.json), p)
 	})
 	return cmd
+}
+
+func hasPlannerOnlyFlag(cmd *cobra.Command) bool {
+	for _, flag := range []string{flagPlanFile, flagExportPlan, flagPurpose, flagTier, flagTopology, flagPlatform, flagFormFactor, flagStage} {
+		if cmd.Flags().Changed(flag) {
+			return true
+		}
+	}
+	return false
 }
 
 func newNextCommand(opts Options, f *sharedFlags) *cobra.Command {

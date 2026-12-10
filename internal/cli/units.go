@@ -56,3 +56,18 @@ func completeUnits(*cobra.Command, []string, string) ([]cobra.Completion, cobra.
 	}
 	return out, cobra.ShellCompDirectiveNoFileComp
 }
+
+// selectedUnits returns the unit IDs parsed by --unit on cmd, if any.
+func selectedUnits(cmd *cobra.Command) []contract.UnitID {
+	f := cmd.Flags().Lookup(flagUnit)
+	if f == nil || !f.Changed {
+		return nil
+	}
+	v, ok := f.Value.(*unitListValue)
+	if !ok {
+		return nil
+	}
+	out := make([]contract.UnitID, len(v.units))
+	copy(out, v.units)
+	return out
+}

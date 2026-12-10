@@ -444,6 +444,33 @@ bogus = 42
 	if errs := gen.ValidatePresets(cat, []byte(unknownNestedKey)); len(errs) == 0 || !strings.Contains(errs[0].Error(), "unknown keys") {
 		t.Fatalf("want unknown keys error for nested key, got %v", errs)
 	}
+
+	validAgentSettings := `
+schema_version = 1
+
+[tier.minimal]
+units = ["baseline"]
+
+[defaults.agent_settings]
+claude_instructions_route = "claude-md-and-agents-md"
+claude_remove_parent_agents_import = true
+`
+	if errs := gen.ValidatePresets(cat, []byte(validAgentSettings)); len(errs) > 0 {
+		t.Fatalf("valid agent_settings presets failed: %v", errs)
+	}
+
+	badAgentSettingsRoute := `
+schema_version = 1
+
+[tier.minimal]
+units = ["baseline"]
+
+[defaults.agent_settings]
+claude_instructions_route = "invalid-route"
+`
+	if errs := gen.ValidatePresets(cat, []byte(badAgentSettingsRoute)); len(errs) == 0 || !strings.Contains(errs[0].Error(), "claude_instructions_route") {
+		t.Fatalf("want invalid claude_instructions_route error, got %v", errs)
+	}
 }
 
 func TestValidateRejectsInvalidIdentifiersAndCollisions(t *testing.T) {

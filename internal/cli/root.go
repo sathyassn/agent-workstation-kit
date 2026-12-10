@@ -16,6 +16,7 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/ui"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/agentsettings"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/catalog"
 	"github.com/sathyassn/agent-workstation-kit/internal/version"
 )
@@ -248,6 +249,10 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 	if err == nil || errors.Is(err, errNextReported) {
 		return err
 	}
+	var cliErr *Error
+	if mode == ui.ModeJSON && errors.As(err, &cliErr) && cliErr.reported {
+		return err
+	}
 
 	out := ui.NewRenderer(mode, opts.Stdout, opts.Stderr)
 	if werr := out.WriteError(ToCLIError(err), programName+": "+err.Error()); werr != nil {
@@ -330,13 +335,43 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 	// is built.
 	plan := newPlanCommand(opts, flags)
 
-	setup := newStubCommand(contract.CmdSetup.String(), "Run setup by stage (previews unless --apply is given)")
+	setup := &cobra.Command{
+		Use:   contract.CmdSetup.String(),
+		Short: "Run setup by stage (previews unless --apply is given)",
+		RunE: runE(func(cmd *cobra.Command, _ []string) error {
+			if onlyAgentSettingsSelected(selectedUnits(cmd)) {
+				return runAgentSettingsApply(cmd, opts, flags)
+			}
+			return &Error{Class: ClassNotImplemented, Err: fmt.Errorf("%s: %w", cmd.CommandPath(), ErrNotImplemented)}
+		}),
+	}
 	all := setup.Flags().Bool(flagAll, false, "run every stage in order")
 	units := addUnitFlag(setup)
 	setup.Flags().String(flagPlanFile, "", "use an exported setup plan")
 	wireRootApply(setup, opts, flags, func() RootSelection {
 		return RootSelection{Stage: flags.stage.stage, Units: units.units, All: *all, Config: flags.config}
 	})
+
+	explain := &cobra.Command{
+		Use:   contract.VerbExplain.String(),
+		Short: "Explain a unit or a configuration field",
+		RunE: runE(func(cmd *cobra.Command, args []string) error {
+			if len(args) == 1 && (args[0] == contract.UnitAgentSettings.String() ||
+				args[0] == string(agentsettings.ConfigClaudeInstructionsRoute) ||
+				args[0] == string(agentsettings.ConfigClaudeRemoveParentImport)) {
+				return runAgentSettingsExplain(cmd, flags, args)
+			}
+			return &Error{Class: ClassNotImplemented, Err: fmt.Errorf("%s: %w", cmd.CommandPath(), ErrNotImplemented)}
+		}),
+	}
+
+	doctor := &cobra.Command{
+		Use:   contract.VerbDoctor.String(),
+		Short: "Check the machine's health",
+		RunE: runE(func(cmd *cobra.Command, _ []string) error {
+			return runDoctor(cmd, opts, flags)
+		}),
+	}
 
 	resume := newStubCommand(contract.VerbResume.String(), "Resume an interrupted run")
 	resume.Flags().Bool(flagRestore, false, "finish restoring the interrupted step without reapplying it")
@@ -355,10 +390,10 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 
 	return []*cobra.Command{
 		plan,
-		newStubCommand(contract.VerbExplain.String(), "Explain a unit or a configuration field"),
+		explain,
 		newStubCommand(contract.VerbStatus.String(), "Show the recorded status of every unit"),
 		newNextCommand(opts, flags),
-		newStubCommand(contract.VerbDoctor.String(), "Check the machine's health"),
+		doctor,
 		setup,
 		resume,
 		revert,
@@ -389,6 +424,10 @@ func addUnitCommands(root *cobra.Command, opts Options, flags *sharedFlags) {
 			unit = newGroupCommand(name, fmt.Sprintf("The %s unit (%s)", name, entry.Domain))
 			unit.GroupID = groupUnits
 			root.AddCommand(unit)
+		}
+		if entry.ID == contract.UnitAgentSettings {
+			unit.AddCommand(newAgentSettingsUnitVerbs(opts, flags)...)
+			continue
 		}
 		for _, v := range unitVerbs() {
 			cmd := newStubCommand(v.String(), fmt.Sprintf("%s the %s unit", v, name))

@@ -1,0 +1,30 @@
+# Curated primary sources registry (ADR 0005 section 9, SPC-001 "References").
+# Lists authoritative vendor documentation, release notes and guidance per
+# unit, capability and topic, with purpose and last-verified date.
+# `wskit explain UNIT --sources` and unit pages read from this file.
+
+schema_version = 1
+
+[[source]]
+id = "claude-code-settings"
+unit = "agent-settings"
+topic = "claude-instructions-route"
+url = "https://docs.anthropic.com/en/docs/claude-code/settings"
+purpose = "User-scope versus project-scope Claude Code settings files and plugin configuration precedence"
+last_verified = "2026-11-24"
+
+[[source]]
+id = "claude-code-memory"
+unit = "agent-settings"
+topic = "claude-instructions-route"
+url = "https://docs.anthropic.com/en/docs/claude-code/memory"
+purpose = "CLAUDE.md hierarchy, @AGENTS.md external-imports approval prompt and user-scope AGENTS.md loading via pluginConfigs.cc-plugin-agents-md@builtin.options.instructionFiles"
+last_verified = "2026-11-24"
+
+[[source]]
+id = "openai-codex-cli"
+unit = "agent-settings"
+topic = "codex-folder-trust"
+url = "https://developers.openai.com/codex/cli"
+purpose = "Codex CLI configuration homes and folder-trust prompts for workspace repositories"
+last_verified = "2026-11-24"
