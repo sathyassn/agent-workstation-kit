@@ -29,8 +29,6 @@ const (
 	// The marker is an EventCoalesced event, so a unit's own progress event
 	// with a count is never taken for one.
 	skippedText = "%d progress updates skipped"
-	// eventSchemaVersion is the schema_version of event.schema.json.
-	eventSchemaVersion = 1
 )
 
 // Sentinel errors. They are never reassigned.
@@ -532,7 +530,7 @@ func (s *Sink) replayUntil(r *bufio.Reader, from, target uint64) error {
 		if err != nil {
 			return fmt.Errorf("read up to seq %d: %w", target, err)
 		}
-		var rec logRecord
+		var rec contract.EventRecord
 		if err := json.Unmarshal(line, &rec); err != nil {
 			return fmt.Errorf("decode a line before seq %d: %w", target, err)
 		}
@@ -594,21 +592,12 @@ func (s *Sink) replayFailed(err error) {
 	s.spilled = false
 }
 
-// logRecord is one run-log line (event.schema.json).
-type logRecord struct {
-	SchemaVersion int `json:"schema_version"`
-	contract.Event
-}
-
 // encodeLine appends e as one JSON line. Encoding an Event cannot fail: its
 // fields are strings, integers, a time and a string map.
 func encodeLine(buf *bytes.Buffer, e contract.Event) {
-	if e.Data == nil {
-		e.Data = map[contract.DataKey]string{}
-	}
 	enc := json.NewEncoder(buf)
 	enc.SetEscapeHTML(false)
-	_ = enc.Encode(logRecord{SchemaVersion: eventSchemaVersion, Event: e})
+	_ = enc.Encode(contract.NewEventRecord(e))
 }
 
 // addProgress adds e to waiting as a new batch, or, when coalesce is set,

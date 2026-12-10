@@ -1,0 +1,1 @@
+{"schema_version":1,"run_id":"run-sample","stage":"agent","unit":"shell","owner":null,"root":false,"gate":null,"preview_argv":["wskit","shell","plan"],"apply_argv":["wskit","shell","apply","--apply"],"handover":null,"probe":null,"log_path":null,"blocked_by":[],"outcome":null}
