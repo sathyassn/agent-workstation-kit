@@ -303,6 +303,12 @@ func (h *OSHost) IsServiceMasked(ctx context.Context, unitName string) (bool, er
 			}
 			return false, nil
 		}
+		// systemctl is-active exits 3 for an existing inactive/dead unit;
+		// exit 4 means unit not found (or other unexpected exit status).
+		var exitErr *exec.ExitError
+		if !errors.As(activeErr, &exitErr) || exitErr.ExitCode() != 3 {
+			return false, nil
+		}
 	}
 	return true, nil
 }

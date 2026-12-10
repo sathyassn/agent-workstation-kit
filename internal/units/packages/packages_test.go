@@ -397,6 +397,11 @@ func TestMacOSRootPackagesRefusesUnpinnedRootBrewAndPlanTracksNeedsInstall(t *te
 			wantFail: true,
 		},
 		{
+			name:   "inactive-status-4-not-found-rejected",
+			script: "#!/bin/sh\nif [ \"$1\" = \"is-enabled\" ]; then echo masked; exit 1; fi\necho inactive; exit 4\n",
+			wantOK: false,
+		},
+		{
 			name:   "masked-and-inactive-accepted",
 			script: "#!/bin/sh\nif [ \"$1\" = \"is-enabled\" ]; then echo masked; exit 1; fi\necho inactive; exit 3\n",
 			wantOK: true,
