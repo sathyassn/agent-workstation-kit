@@ -86,14 +86,15 @@ type ServiceMasker interface {
 // OSHost is the default Host backed by the local filesystem and optional
 // package-manager / pin-checker / version-probe / service-masker hooks.
 type OSHost struct {
-	osName      string
-	stateDir    string
-	aptPrefsDir string
-	systemdDir  string
-	pmOverride  string
-	pinChecker  PinChecker
-	verProbe    VersionProbe
-	masker      ServiceMasker
+	osName            string
+	stateDir          string
+	aptPrefsDir       string
+	systemdDir        string
+	pmOverride        string
+	systemctlOverride string
+	pinChecker        PinChecker
+	verProbe          VersionProbe
+	masker            ServiceMasker
 }
 
 // OSHostOption customises an OSHost.
@@ -111,6 +112,12 @@ func WithSystemdDir(dir string) OSHostOption { return func(h *OSHost) { h.system
 // WithPackageManagerBinary overrides the apt-get or brew binary path.
 func WithPackageManagerBinary(path string) OSHostOption {
 	return func(h *OSHost) { h.pmOverride = path }
+}
+
+// WithSystemctlBinary enables and overrides the systemctl probe binary used by
+// IsServiceMasked to positively confirm masked + inactive unit state.
+func WithSystemctlBinary(path string) OSHostOption {
+	return func(h *OSHost) { h.systemctlOverride = path }
 }
 
 // WithPinChecker supplies the upstream pin-availability check function.
@@ -268,19 +275,33 @@ func (h *OSHost) IsServiceMasked(ctx context.Context, unitName string) (bool, er
 	if target != devNullTarget {
 		return false, nil
 	}
-	// If running against real /etc/systemd/system on a systemd host, confirm
-	// effective state via systemctl (neither active nor unmasked by override).
-	if h.systemdDir == DefaultSystemdDir {
-		if systemctl, lookErr := exec.LookPath("systemctl"); lookErr == nil {
-			out, enabledErr := exec.CommandContext(ctx, systemctl, "is-enabled", unitName).CombinedOutput() //nolint:gosec // constant unit query
-			if !strings.HasPrefix(strings.TrimSpace(string(out)), "masked") && enabledErr != nil {
-				return false, nil
+	// On a real systemd host (DefaultSystemdDir) or when WithSystemctlBinary
+	// is set, positively confirm BOTH masked enablement AND inactive/dead
+	// runtime state; never treat enabled, failed, or unknown output as safe.
+	if h.systemdDir == DefaultSystemdDir || h.systemctlOverride != "" {
+		systemctl := h.systemctlOverride
+		if systemctl == "" {
+			found, lookErr := exec.LookPath("systemctl")
+			if lookErr != nil {
+				return false, fmt.Errorf("%w: systemctl not found to verify %s", ErrMaskFailed, unitName)
 			}
-			activeOut, _ := exec.CommandContext(ctx, systemctl, "is-active", unitName).CombinedOutput() //nolint:gosec // constant unit query
-			state := strings.TrimSpace(string(activeOut))
-			if state == "active" || state == "activating" || state == "reloading" {
-				return false, nil
+			systemctl = found
+		}
+		enabledOut, enabledErr := exec.CommandContext(ctx, systemctl, "is-enabled", unitName).CombinedOutput() //nolint:gosec // constant unit query
+		enabledState := strings.TrimSpace(string(enabledOut))
+		if enabledState != "masked" && enabledState != "masked-runtime" {
+			if enabledErr != nil && enabledState == "" {
+				return false, fmt.Errorf("%w: systemctl is-enabled %s failed: %w", ErrMaskFailed, unitName, enabledErr)
 			}
+			return false, nil
+		}
+		activeOut, activeErr := exec.CommandContext(ctx, systemctl, "is-active", unitName).CombinedOutput() //nolint:gosec // constant unit query
+		activeState := strings.TrimSpace(string(activeOut))
+		if activeState != "inactive" && activeState != "dead" {
+			if activeErr != nil && activeState == "" {
+				return false, fmt.Errorf("%w: systemctl is-active %s failed: %w", ErrMaskFailed, unitName, activeErr)
+			}
+			return false, nil
 		}
 	}
 	return true, nil
@@ -311,6 +332,7 @@ type planBundle struct {
 	osName         string
 	pkgs           []PackageSpec
 	s5Masked       []string
+	maskedBefore   map[string]bool
 	pmBin          string
 	manifestPath   string
 	manifestData   []byte
@@ -463,11 +485,13 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		}
 		changes = append(changes, fileChange(aptPinsPath, aptPinsBefore, aptPinsData))
 
+		maskedBefore := make(map[string]bool, len(s5Masked))
 		for _, unitName := range s5Masked {
 			masked, err := u.host.IsServiceMasked(ctx, unitName)
 			if err != nil {
 				return contract.Plan{}, fmt.Errorf("plan %s: check mask %s: %w", u.ID(), unitName, err)
 			}
+			maskedBefore[unitName] = masked
 			maskAction := contract.ActionNone
 			if !masked {
 				maskAction = contract.ActionSet
@@ -481,30 +505,22 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		if len(s5Masked) > 0 {
 			cannotUndo = append(cannotUndo, "Linux S5 service masks ("+strings.Join(s5Masked, ", ")+") stay masked after file revert until released in S5")
 		}
-	}
 
-	needsInstall := false
-	for _, pkg := range sortedSpecs(pkgs) {
-		got, err := u.host.InstalledVersion(ctx, pkg)
-		if err != nil {
-			return contract.Plan{}, fmt.Errorf("plan %s: probe %s: %w", u.ID(), pkg.Name, err)
+		// Save maskedBefore on planBundle below.
+		b := planBundle{
+			osName:         osName,
+			pkgs:           pkgs,
+			s5Masked:       s5Masked,
+			maskedBefore:   maskedBefore,
+			pmBin:          pmBin,
+			manifestPath:   manifestPath,
+			manifestData:   manifestData,
+			manifestBefore: manifestBefore,
+			aptPinsPath:    aptPinsPath,
+			aptPinsData:    aptPinsData,
+			aptPinsBefore:  aptPinsBefore,
 		}
-		if got != pkg.Version {
-			needsInstall = true
-		}
-	}
-	if osName == OSLinux {
-		installAction := contract.ActionNone
-		if needsInstall {
-			installAction = contract.ActionSet
-			cannotUndo = append(cannotUndo, "installed APT packages remain installed after file revert; remove explicitly via apt-get if needed")
-		}
-		changes = append(changes, contract.Change{
-			Target: "apt:install",
-			Action: installAction,
-			After:  digestBytes(aptPinsData),
-			Risk:   contract.RiskMedium,
-		})
+		return u.finishPlan(ctx, b, changes, blockers, cannotUndo)
 	}
 
 	b := planBundle{
@@ -515,11 +531,42 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		manifestPath:   manifestPath,
 		manifestData:   manifestData,
 		manifestBefore: manifestBefore,
-		aptPinsPath:    aptPinsPath,
-		aptPinsData:    aptPinsData,
-		aptPinsBefore:  aptPinsBefore,
-		needsInstall:   needsInstall,
 	}
+	return u.finishPlan(ctx, b, changes, blockers, cannotUndo)
+}
+
+func (u *Unit) finishPlan(
+	ctx context.Context,
+	b planBundle,
+	changes []contract.Change,
+	blockers []string,
+	cannotUndo []string,
+) (contract.Plan, error) {
+	needsInstall := false
+	for _, pkg := range sortedSpecs(b.pkgs) {
+		got, err := u.host.InstalledVersion(ctx, pkg)
+		if err != nil {
+			return contract.Plan{}, fmt.Errorf("plan %s: probe %s: %w", u.ID(), pkg.Name, err)
+		}
+		if got != pkg.Version {
+			needsInstall = true
+		}
+	}
+	b.needsInstall = needsInstall
+	if b.osName == OSLinux {
+		installAction := contract.ActionNone
+		if needsInstall {
+			installAction = contract.ActionSet
+			cannotUndo = append(cannotUndo, "installed APT packages remain installed after file revert; remove explicitly via apt-get if needed")
+		}
+		changes = append(changes, contract.Change{
+			Target: "apt:install",
+			Action: installAction,
+			After:  digestBytes(b.aptPinsData),
+			Risk:   contract.RiskMedium,
+		})
+	}
+
 	planID, planDigest := computePlanID(b)
 	u.cachePlan(planID, b)
 
@@ -575,6 +622,19 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	}
 	if curNeedsInstall != b.needsInstall {
 		return fmt.Errorf("apply %s: %w: installed package state changed since plan", u.ID(), ErrPlanDrifted)
+	}
+
+	// M2: Recheck previewed S5 mask states BEFORE mutating anything.
+	if b.osName == OSLinux {
+		for _, unitName := range b.s5Masked {
+			curMasked, err := u.host.IsServiceMasked(ctx, unitName)
+			if err != nil {
+				return fmt.Errorf("apply %s: pre-apply mask check %s: %w", u.ID(), unitName, err)
+			}
+			if curMasked != b.maskedBefore[unitName] {
+				return fmt.Errorf("apply %s: %w: mask state of %s changed since plan", u.ID(), ErrPlanDrifted, unitName)
+			}
+		}
 	}
 
 	// AC-1: Re-verify every package pin against its source BEFORE mutating.
@@ -876,9 +936,27 @@ func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write(b.aptPinsData)
 	_, _ = h.Write([]byte{0})
+	if b.manifestBefore.Exists {
+		_, _ = h.Write([]byte("m=1:"))
+	} else {
+		_, _ = h.Write([]byte("m=0:"))
+	}
 	_, _ = h.Write(b.manifestBefore.Data)
 	_, _ = h.Write([]byte{0})
+	if b.aptPinsBefore.Exists {
+		_, _ = h.Write([]byte("p=1:"))
+	} else {
+		_, _ = h.Write([]byte("p=0:"))
+	}
 	_, _ = h.Write(b.aptPinsBefore.Data)
+	_, _ = h.Write([]byte{0})
+	for _, unitName := range b.s5Masked {
+		if b.maskedBefore[unitName] {
+			_, _ = h.Write([]byte(unitName + "=1;"))
+		} else {
+			_, _ = h.Write([]byte(unitName + "=0;"))
+		}
+	}
 	_, _ = h.Write([]byte{0})
 	if b.needsInstall {
 		_, _ = h.Write([]byte("install=1"))

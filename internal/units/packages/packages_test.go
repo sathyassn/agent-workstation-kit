@@ -351,6 +351,76 @@ func TestMacOSRootPackagesRefusesUnpinnedRootBrewAndPlanTracksNeedsInstall(t *te
 	if err := u.Apply(ctx, &revertTx{declared: map[string]bool{}}, planNeed); !errors.Is(err, packages.ErrPlanDrifted) {
 		t.Fatalf("Apply after installed state drifted = %v, want ErrPlanDrifted", err)
 	}
+
+	// M2: Mask-state change between Plan and Apply changes Plan.ID and returns ErrPlanDrifted.
+	allInstalled.Store(false)
+	planUnmasked, err := u.Plan(ctx, contract.Inputs{})
+	if err != nil {
+		t.Fatalf("planUnmasked: %v", err)
+	}
+	if err := linuxHost.MaskService(ctx, "ssh.service"); err != nil {
+		t.Fatalf("MaskService(ssh.service): %v", err)
+	}
+	planOneMasked, err := u.Plan(ctx, contract.Inputs{})
+	if err != nil {
+		t.Fatalf("planOneMasked: %v", err)
+	}
+	if planUnmasked.ID == planOneMasked.ID || planUnmasked.Digest == planOneMasked.Digest {
+		t.Fatalf("expected distinct Plan.ID/Digest when mask state changed, both got %s / %s", planUnmasked.ID, planUnmasked.Digest)
+	}
+	if err := u.Apply(ctx, &revertTx{declared: map[string]bool{}}, planUnmasked); !errors.Is(err, packages.ErrPlanDrifted) {
+		t.Fatalf("Apply after mask state drifted = %v, want ErrPlanDrifted", err)
+	}
+
+	// H2: Positive systemctl probe MUST reject enabled or failed is-active,
+	// and pass ONLY when both masked AND inactive.
+	for _, tc := range []struct {
+		name     string
+		script   string
+		wantOK   bool
+		wantFail bool
+	}{
+		{
+			name:   "enabled-rejected",
+			script: "#!/bin/sh\nif [ \"$1\" = \"is-enabled\" ]; then echo enabled; exit 0; fi\necho inactive; exit 3\n",
+			wantOK: false,
+		},
+		{
+			name:   "active-rejected",
+			script: "#!/bin/sh\nif [ \"$1\" = \"is-enabled\" ]; then echo masked; exit 1; fi\necho active; exit 0\n",
+			wantOK: false,
+		},
+		{
+			name:     "failed-is-active-rejected",
+			script:   "#!/bin/sh\nif [ \"$1\" = \"is-enabled\" ]; then echo masked; exit 1; fi\nexit 1\n",
+			wantOK:   false,
+			wantFail: true,
+		},
+		{
+			name:   "masked-and-inactive-accepted",
+			script: "#!/bin/sh\nif [ \"$1\" = \"is-enabled\" ]; then echo masked; exit 1; fi\necho inactive; exit 3\n",
+			wantOK: true,
+		},
+	} {
+		stubPath := filepath.Join(realTmp, "systemctl-"+tc.name)
+		if err := os.WriteFile(stubPath, []byte(tc.script), 0o700); err != nil { //nolint:gosec // temp stub
+			t.Fatalf("write %s: %v", stubPath, err)
+		}
+		hProbe := packages.NewOSHost(packages.OSLinux,
+			packages.WithSystemdDir(systemdDir),
+			packages.WithSystemctlBinary(stubPath),
+		)
+		got, err := hProbe.IsServiceMasked(ctx, "ssh.service")
+		if tc.wantFail {
+			if !errors.Is(err, packages.ErrMaskFailed) {
+				t.Fatalf("%s: IsServiceMasked = (%t, %v), want ErrMaskFailed", tc.name, got, err)
+			}
+			continue
+		}
+		if err != nil || got != tc.wantOK {
+			t.Fatalf("%s: IsServiceMasked = (%t, %v), want (%t, nil)", tc.name, got, err, tc.wantOK)
+		}
+	}
 }
 
 func TestApplyVerifyIdempotentReplanAndInterruptedRevertThroughRealEngine(t *testing.T) {
