@@ -55,3 +55,14 @@ disk_encryption = "warn"
 [defaults.indexing]
 macos_development_volumes = "off"
 keep_spotlight = false
+
+# Remote desktop mode and privacy defaults (TSK-048, EPC-017):
+# Share the real physical desktop where a person logs in locally (CreateDisplay 0)
+# to avoid duplicate desktops, audio stacks, and locked keyrings; blank the
+# physical screen while connected and lock it on disconnect on work machines.
+[defaults.remote_desktop]
+mode_local_login = "physical"
+mode_headless = "virtual"
+mode_reason = "Share the real console desktop where a person logs in locally so one account never gets two desktops, duplicate audio stacks, or a locked keyring; use virtual only on headless machines."
+privacy = true
+privacy_reason = "Blank the physical screen (plain blank, no fade loop) while a remote session is active and lock the screen on disconnect on work machines."

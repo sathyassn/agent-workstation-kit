@@ -104,3 +104,12 @@ implicitly.
 
 The shared project checker uses [Podman info's host security data](https://docs.podman.io/en/stable/markdown/podman-info.1.html)
 to require rootless execution, and the CLI's explicit local-engine selection.
+
+Remote desktop mode and privacy defaults (checked on Linux pilot and macOS 14+,
+2026-11-24, TSK-048): NoMachine `CreateDisplay 0` shares the console session to
+prevent duplicate desktops, audio stacks, and locked keyrings, while
+`EnableScreenBlanking 1`, `EnableScreenBlankingEffect 0`, and
+`EnableLockScreen 1` configure plain blanking and lock-on-disconnect (Wayland
+blanking does not block local input). macOS Screen Sharing High Performance mode
+requires Apple silicon on both sides, macOS 14+, UDP 5900-5902, and ~75 Mbps,
+with virtual display caps of 3840x2160 or 1920x1080 HiDPI.

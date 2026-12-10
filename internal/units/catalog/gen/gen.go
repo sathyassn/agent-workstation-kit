@@ -81,9 +81,10 @@ type purposePreset struct {
 }
 
 type presetDefaults struct {
-	Resources  resourceDefaults              `toml:"resources"`
-	FormFactor map[string]formFactorDefaults `toml:"form_factor"`
-	Indexing   indexingDefaults              `toml:"indexing"`
+	Resources     resourceDefaults              `toml:"resources"`
+	FormFactor    map[string]formFactorDefaults `toml:"form_factor"`
+	Indexing      indexingDefaults              `toml:"indexing"`
+	RemoteDesktop remoteDesktopDefaults         `toml:"remote_desktop"`
 }
 
 type resourceDefaults struct {
@@ -109,6 +110,14 @@ type formFactorDefaults struct {
 type indexingDefaults struct {
 	MacOSDevelopmentVolumes string `toml:"macos_development_volumes"`
 	KeepSpotlight           bool   `toml:"keep_spotlight"`
+}
+
+type remoteDesktopDefaults struct {
+	ModeLocalLogin string `toml:"mode_local_login"`
+	ModeHeadless   string `toml:"mode_headless"`
+	ModeReason     string `toml:"mode_reason"`
+	Privacy        bool   `toml:"privacy"`
+	PrivacyReason  string `toml:"privacy_reason"`
 }
 
 // isValidToken reports whether s matches ^[a-z][a-z0-9]*(-[a-z0-9]+)*$.
