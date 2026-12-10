@@ -5,19 +5,32 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/firewall"
 )
 
 func sha256Digest(b []byte) contract.Digest {
 	sum := sha256.Sum256(b)
 	return contract.Digest(hex.EncodeToString(sum[:]))
+}
+
+type fakeInspector struct{ id platform.ProcessIdentity }
+
+func (f fakeInspector) Self(context.Context) (platform.ProcessIdentity, error) { return f.id, nil }
+func (f fakeInspector) Alive(context.Context, platform.ProcessIdentity) (bool, error) {
+	return true, nil
 }
 
 type fakeStateProvider struct {
@@ -71,22 +84,30 @@ type fakeDeadMan struct{ armed bool }
 func (d *fakeDeadMan) IsArmed(context.Context) (bool, error) { return d.armed, nil }
 
 type fakeHost struct {
-	osName   string
-	lan      []string
-	mesh     []string
-	files    map[string][]byte
-	dirs     map[string]bool
-	services map[string]firewall.ServiceStatus
-	ufw      *fakeStateProvider
-	appfw    *fakeStateProvider
-	deadMan  *fakeDeadMan
+	osName       string
+	lan          []string
+	mesh         []string
+	listeners    []firewall.UDPListener
+	files        map[string][]byte
+	dirs         map[string]bool
+	services     map[string]firewall.ServiceStatus
+	ufw          *fakeStateProvider
+	appfw        *fakeStateProvider
+	remoteAccess bool
+	deadMan      *fakeDeadMan
 }
 
 func (h *fakeHost) OS() string                                       { return h.osName }
 func (h *fakeHost) LANInterfaces(context.Context) ([]string, error)  { return h.lan, nil }
 func (h *fakeHost) MeshInterfaces(context.Context) ([]string, error) { return h.mesh, nil }
-func (h *fakeHost) UFWProvider() contract.StateProvider              { return h.ufw }
-func (h *fakeHost) AppFirewallProvider() contract.StateProvider      { return h.appfw }
+func (h *fakeHost) UDP5353Listeners(context.Context) ([]firewall.UDPListener, error) {
+	return h.listeners, nil
+}
+func (h *fakeHost) UFWProvider() contract.StateProvider         { return h.ufw }
+func (h *fakeHost) AppFirewallProvider() contract.StateProvider { return h.appfw }
+func (h *fakeHost) RemoteAccessEnabled(context.Context) (bool, error) {
+	return h.remoteAccess, nil
+}
 func (h *fakeHost) DeadMan() firewall.DeadManGate {
 	if h.deadMan == nil {
 		return nil
@@ -184,15 +205,31 @@ func (f *fakeTx) Remove(_ context.Context, path string) error {
 	return nil
 }
 
+// SetState mirrors engine/tx.go: prefixes target with provider name, stores
+// durable snapshot bytes under BackupRef, and records After digest.
 func (f *fakeTx) SetState(ctx context.Context, p contract.StateProvider, key contract.StateKey, want contract.State) error {
 	if !f.keys[key] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetStateKey, Target: string(key)}
 	}
+	snap, err := p.Snapshot(ctx)
+	if err != nil {
+		return fmt.Errorf("snapshot %s: %w", key, err)
+	}
+	f.seq++
+	target := string(p.Name()) + ":" + string(key)
+	ref := contract.BackupRef(fmt.Sprintf("state-%d:%s", f.seq, target))
+	f.backups[ref] = bytes.Clone(snap.Data)
 	if err := p.Write(ctx, key, want); err != nil {
 		return fmt.Errorf("write state %s: %w", key, err)
 	}
 	f.changes = append(f.changes, contract.AppliedChange{
-		Change: contract.Change{Target: string(key), Action: contract.ActionSet, Risk: contract.RiskHigh},
+		Change: contract.Change{
+			Target: target,
+			Action: contract.ActionSet,
+			After:  sha256Digest([]byte(want.Value)),
+			Risk:   contract.RiskHigh,
+		},
+		Backup: ref,
 	})
 	return nil
 }
@@ -202,9 +239,27 @@ func (f *fakeTx) Service(_ context.Context, want contract.ServiceState) error {
 	if !f.keys[key] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetStateKey, Target: string(key)}
 	}
+	prevBytes, err := firewall.EncodeServiceStatus(f.host.services[want.Name])
+	if err != nil {
+		return err
+	}
+	wantBytes, err := firewall.EncodeServiceStatus(firewall.ServiceStatus{Enabled: want.Enabled, Running: want.Running})
+	if err != nil {
+		return err
+	}
+	f.seq++
+	target := "unit-masks:" + string(key)
+	ref := contract.BackupRef(fmt.Sprintf("svc-%d:%s", f.seq, target))
+	f.backups[ref] = prevBytes
 	f.host.services[want.Name] = firewall.ServiceStatus{Enabled: want.Enabled, Running: want.Running}
 	f.changes = append(f.changes, contract.AppliedChange{
-		Change: contract.Change{Target: string(key), Action: contract.ActionSet, Risk: contract.RiskMedium},
+		Change: contract.Change{
+			Target: target,
+			Action: contract.ActionSet,
+			After:  sha256Digest(wantBytes),
+			Risk:   contract.RiskMedium,
+		},
+		Backup: ref,
 	})
 	return nil
 }
@@ -248,6 +303,16 @@ func TestParseConfigValidation(t *testing.T) {
 		mesh      []string
 		wantField contract.ConfigKey
 	}{
+		{
+			name:      "explicit empty mdns value",
+			raw:       map[contract.ConfigKey]string{firewall.ConfigKeyMDNS: ""},
+			wantField: firewall.ConfigKeyMDNS,
+		},
+		{
+			name:      "explicit whitespace mdns value",
+			raw:       map[contract.ConfigKey]string{firewall.ConfigKeyMDNS: "   "},
+			wantField: firewall.ConfigKeyMDNS,
+		},
 		{
 			name:      "invalid mdns value",
 			raw:       map[contract.ConfigKey]string{firewall.ConfigKeyMDNS: "sometimes"},
@@ -353,14 +418,15 @@ func TestLinuxMDNSAllModesVerifyDriftAndExactRevert(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			h := &fakeHost{
-				osName:   "linux",
-				lan:      []string{"eth0", "wlan0"},
-				mesh:     []string{"tailscale0"},
-				files:    map[string][]byte{firewall.AvahiConfigPath: bytes.Clone(origAvahi)},
-				dirs:     map[string]bool{"/etc/avahi": true},
-				services: map[string]firewall.ServiceStatus{firewall.AvahiServiceName: {Enabled: true, Running: true}},
-				ufw:      newFakeProvider(contract.ProviderUFW, firewall.StateKeyUFWMDNS, origUFW),
-				deadMan:  &fakeDeadMan{armed: false},
+				osName:       "linux",
+				lan:          []string{"eth0", "wlan0"},
+				mesh:         []string{"tailscale0"},
+				files:        map[string][]byte{firewall.AvahiConfigPath: bytes.Clone(origAvahi)},
+				dirs:         map[string]bool{"/etc/avahi": true},
+				services:     map[string]firewall.ServiceStatus{firewall.AvahiServiceName: {Enabled: true, Running: true}},
+				ufw:          newFakeProvider(contract.ProviderUFW, firewall.StateKeyUFWMDNS, origUFW),
+				remoteAccess: true,
+				deadMan:      &fakeDeadMan{armed: false},
 			}
 			unit := firewall.New(h)
 			in := contract.Inputs{
@@ -424,13 +490,15 @@ func TestLinuxMDNSAllModesVerifyDriftAndExactRevert(t *testing.T) {
 				h.lan = []string{"eth0", "wlan0"}
 			}
 
-			// Revert restores UFW, avahi-daemon.conf, and avahi-daemon state byte-for-byte.
+			// Revert via a FRESH firewall.New(h) instance (no in-memory snapshot map)
+			// using an engine-generated RunID restores UFW, avahi, and service byte-for-byte.
+			freshUnit := firewall.New(h)
 			receipt := contract.Receipt{
-				RunID:   contract.RunID(plan.ID),
-				Unit:    unit.ID(),
+				RunID:   contract.RunID("engine-generated-run-42"),
+				Unit:    freshUnit.ID(),
 				Changes: tx.changes,
 			}
-			if err := unit.Revert(ctx, tx, receipt); err != nil {
+			if err := freshUnit.Revert(ctx, tx, receipt); err != nil {
 				t.Fatalf("Revert: %v", err)
 			}
 			if !bytes.Equal(h.files[firewall.AvahiConfigPath], origAvahi) {
@@ -444,6 +512,175 @@ func TestLinuxMDNSAllModesVerifyDriftAndExactRevert(t *testing.T) {
 				t.Fatalf("reverted avahi service = %+v, want enabled+running", h.services[firewall.AvahiServiceName])
 			}
 		})
+	}
+}
+
+func TestRealEngineApplyAndCrossInstanceRevertWithLiveStateDriftCheck(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	realTmp, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatalf("eval symlinks: %v", err)
+	}
+
+	origState, err := firewall.EncodeAppFirewallState(firewall.AppFirewallState{
+		StealthMode:          false,
+		AllowBonjourIncoming: true,
+	})
+	if err != nil {
+		t.Fatalf("EncodeAppFirewallState: %v", err)
+	}
+	appfw := newFakeProvider(contract.ProviderAppFirewall, firewall.StateKeyAppFirewallMDNS, origState)
+	h := &fakeHost{
+		osName:       "macos",
+		mesh:         []string{"utun4"},
+		appfw:        appfw,
+		remoteAccess: true,
+		deadMan:      &fakeDeadMan{armed: true},
+	}
+
+	unit := firewall.New(h)
+	plan, err := unit.Plan(ctx, contract.Inputs{
+		Platform: contract.PlatformFacts{OS: "macos"},
+		Config:   map[contract.ConfigKey]string{firewall.ConfigKeyMDNS: "off"},
+	})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+
+	journalDir := filepath.Join(realTmp, "journal")
+	lockPath := filepath.Join(realTmp, "host.lock")
+	if err := os.MkdirAll(journalDir, 0o700); err != nil {
+		t.Fatalf("mkdir journal: %v", err)
+	}
+
+	table := platformtest.NewProcessTable("boot-tsk038")
+	eng, err := engine.New(engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Scope:       contract.ScopeRoot,
+		Containment: platformtest.NewContainment(table),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-tsk038"}},
+		Providers: map[contract.StateProviderName]contract.StateProvider{
+			contract.ProviderAppFirewall: appfw,
+		},
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	if err := eng.Apply(ctx, unit, plan); err != nil {
+		t.Fatalf("engine.Apply: %v", err)
+	}
+
+	// Read the real receipt written by engine.Engine (with engine's own RunID
+	// and provider-prefixed Target "app-firewall:app-firewall:mdns").
+	receiptEntries, err := os.ReadDir(filepath.Join(journalDir, "receipts"))
+	if err != nil || len(receiptEntries) != 1 {
+		t.Fatalf("expected 1 receipt, got %v err=%v", receiptEntries, err)
+	}
+	rawReceipt, err := os.ReadFile(filepath.Join(journalDir, "receipts", receiptEntries[0].Name())) //nolint:gosec // test reads receipt under t.TempDir()
+	if err != nil {
+		t.Fatalf("read receipt: %v", err)
+	}
+	var receipt contract.Receipt
+	if err := json.Unmarshal(rawReceipt, &receipt); err != nil {
+		t.Fatalf("unmarshal receipt: %v", err)
+	}
+	if len(receipt.Changes) != 1 {
+		t.Fatalf("expected 1 state change in receipt, got %+v", receipt.Changes)
+	}
+
+	// Build a BackupReader backed by the real engine backup file on disk.
+	ch := receipt.Changes[0]
+	backupParts := strings.SplitN(string(ch.Backup), ":", 2)
+	if len(backupParts) != 2 {
+		t.Fatalf("unexpected backup ref %q", ch.Backup)
+	}
+	backupFile := filepath.Join(journalDir, "backups", backupParts[0], backupParts[1])
+	snapBytes, err := os.ReadFile(backupFile) //nolint:gosec // test reads engine backup under t.TempDir()
+	if err != nil {
+		t.Fatalf("read engine backup %s: %v", backupFile, err)
+	}
+
+	desc, err := unit.Describe(ctx)
+	if err != nil {
+		t.Fatalf("Describe: %v", err)
+	}
+	revertTx := newFakeTx(h, desc)
+	revertTx.backups[ch.Backup] = snapBytes
+
+	// Mutate live AppFirewall state after apply -> Revert MUST fail closed with ErrPlanDrifted.
+	appliedState, _ := appfw.Read(ctx, firewall.StateKeyAppFirewallMDNS)
+	driftedState, _ := firewall.EncodeAppFirewallState(firewall.AppFirewallState{
+		StealthMode:          true,
+		AllowBonjourIncoming: true,
+	})
+	_ = appfw.Write(ctx, firewall.StateKeyAppFirewallMDNS, driftedState)
+
+	freshUnit := firewall.New(h)
+	if err := freshUnit.Revert(ctx, revertTx, receipt); !errors.Is(err, firewall.ErrPlanDrifted) {
+		t.Fatalf("Revert with drifted live AppFirewall state = %v, want ErrPlanDrifted", err)
+	}
+
+	// Restore exact applied state and confirm freshUnit.Revert restores origState cleanly.
+	_ = appfw.Write(ctx, firewall.StateKeyAppFirewallMDNS, appliedState)
+	if err := freshUnit.Revert(ctx, revertTx, receipt); err != nil {
+		t.Fatalf("cross-instance Revert from real engine receipt: %v", err)
+	}
+	restored, _ := appfw.Read(ctx, firewall.StateKeyAppFirewallMDNS)
+	if restored.Value != origState.Value {
+		t.Fatalf("restored AppFirewall = %q, want %q", restored.Value, origState.Value)
+	}
+}
+
+func TestStaleNetworkFactsAndTimerFreePolicy(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	origUFW, _ := firewall.EncodeUFWState(firewall.UFWState{
+		AllowedInterfaces:    []string{},
+		DeniedMeshInterfaces: []string{"tailscale0"},
+	})
+	h := &fakeHost{
+		osName:       "linux",
+		lan:          []string{"eth0"},
+		mesh:         []string{"tailscale0"},
+		files:        map[string][]byte{firewall.AvahiConfigPath: []byte("[server]\n[publish]\n")},
+		dirs:         map[string]bool{"/etc/avahi": true},
+		services:     map[string]firewall.ServiceStatus{firewall.AvahiServiceName: {Enabled: false, Running: false}},
+		ufw:          newFakeProvider(contract.ProviderUFW, firewall.StateKeyUFWMDNS, origUFW),
+		remoteAccess: true,
+		deadMan:      nil, // no timer configured while remoteAccess=true
+	}
+	unit := firewall.New(h)
+	desc, _ := unit.Describe(ctx)
+	plan, err := unit.Plan(ctx, contract.Inputs{
+		Platform: contract.PlatformFacts{OS: "linux"},
+		Config:   map[contract.ConfigKey]string{firewall.ConfigKeyMDNS: "on"},
+	})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+
+	// 1. RemoteAccess=true with DeadMan=nil MUST fail closed with ErrDeadManNotArmed.
+	tx := newFakeTx(h, desc)
+	if err := unit.Apply(ctx, tx, plan); !errors.Is(err, firewall.ErrDeadManNotArmed) {
+		t.Fatalf("Apply with remoteAccess=true and nil DeadMan = %v, want ErrDeadManNotArmed", err)
+	}
+
+	// 2. Explicit remoteAccess=false allows timer-free apply, BUT stale LAN change
+	// between Plan and Apply MUST fail closed with ErrPlanDrifted.
+	h.remoteAccess = false
+	h.lan = []string{"eth0", "eth1"}
+	if err := unit.Apply(ctx, tx, plan); !errors.Is(err, firewall.ErrPlanDrifted) {
+		t.Fatalf("Apply after LAN changed since Plan = %v, want ErrPlanDrifted", err)
+	}
+
+	// 3. With unchanged LAN and remoteAccess=false, Apply succeeds cleanly.
+	h.lan = []string{"eth0"}
+	if err := unit.Apply(ctx, tx, plan); err != nil {
+		t.Fatalf("Apply with remoteAccess=false and matching LAN: %v", err)
 	}
 }
 
@@ -496,10 +733,12 @@ func TestMacOSMDNSAllModesAndExactRevert(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			h := &fakeHost{
-				osName:  "macos",
-				mesh:    []string{"utun4"},
-				appfw:   newFakeProvider(contract.ProviderAppFirewall, firewall.StateKeyAppFirewallMDNS, origState),
-				deadMan: &fakeDeadMan{armed: true},
+				osName:       "macos",
+				mesh:         []string{"utun4"},
+				listeners:    []firewall.UDPListener{{Process: "mDNSResponder", Address: "*:5353"}},
+				appfw:        newFakeProvider(contract.ProviderAppFirewall, firewall.StateKeyAppFirewallMDNS, origState),
+				remoteAccess: true,
+				deadMan:      &fakeDeadMan{armed: true},
 			}
 			unit := firewall.New(h)
 			in := contract.Inputs{
@@ -547,7 +786,7 @@ func TestMacOSMDNSAllModesAndExactRevert(t *testing.T) {
 			}
 
 			receipt := contract.Receipt{
-				RunID:   contract.RunID(plan.ID),
+				RunID:   contract.RunID("engine-run-mac"),
 				Unit:    unit.ID(),
 				Changes: tx.changes,
 			}
@@ -595,51 +834,69 @@ func TestDefaultOffAndPlanExplanation(t *testing.T) {
 	}
 }
 
-func TestDoctorApprovedAndUnexplained5353Fails(t *testing.T) {
+func TestDoctorApprovedAndUnexplainedLiveUDP5353FailsBothOSes(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	unscopedUFW, err := firewall.EncodeUFWState(firewall.UFWState{
-		AllowedInterfaces:    []string{},
-		DeniedMeshInterfaces: []string{"tailscale0"},
-		UnscopedMDNSOpen:     true,
-	})
-	if err != nil {
-		t.Fatalf("EncodeUFWState: %v", err)
-	}
-	h := &fakeHost{
-		osName:   "linux",
-		lan:      []string{"eth0"},
-		mesh:     []string{"tailscale0"},
-		files:    map[string][]byte{firewall.AvahiConfigPath: firewall.RenderAvahiConfig(nil, nil, []string{"tailscale0"})},
-		dirs:     map[string]bool{"/etc/avahi": true},
-		services: map[string]firewall.ServiceStatus{firewall.AvahiServiceName: {Enabled: false, Running: false}},
-		ufw:      newFakeProvider(contract.ProviderUFW, firewall.StateKeyUFWMDNS, unscopedUFW),
-	}
-	cfg, err := firewall.ParseConfig(nil, h.mesh)
-	if err != nil {
-		t.Fatalf("ParseConfig: %v", err)
-	}
-	rep, err := firewall.CheckDoctor(ctx, h, cfg)
-	if err != nil {
-		t.Fatalf("CheckDoctor: %v", err)
-	}
-	if rep.Approved || rep.OK() {
-		t.Fatalf("expected doctor to FAIL on unexplained 5353/udp rule, got %+v", rep)
-	}
-
-	// Removing the unexplained 5353/udp rule makes doctor approve firewall.mdns=off.
+	// 1. Linux: clean UFW/avahi config, BUT an unexplained live UDP 5353 listener fails doctor.
 	cleanUFW, _ := firewall.EncodeUFWState(firewall.UFWState{
 		AllowedInterfaces:    []string{},
 		DeniedMeshInterfaces: []string{"tailscale0"},
 	})
-	_ = h.ufw.Write(ctx, firewall.StateKeyUFWMDNS, cleanUFW)
-	rep2, err := firewall.CheckDoctor(ctx, h, cfg)
-	if err != nil {
-		t.Fatalf("CheckDoctor clean: %v", err)
+	linuxHost := &fakeHost{
+		osName:    "linux",
+		lan:       []string{"eth0"},
+		mesh:      []string{"tailscale0"},
+		listeners: []firewall.UDPListener{{Process: "rogue-mdns", Address: "0.0.0.0:5353"}},
+		files:     map[string][]byte{firewall.AvahiConfigPath: firewall.RenderAvahiConfig(nil, nil, []string{"tailscale0"})},
+		dirs:      map[string]bool{"/etc/avahi": true},
+		services:  map[string]firewall.ServiceStatus{firewall.AvahiServiceName: {Enabled: false, Running: false}},
+		ufw:       newFakeProvider(contract.ProviderUFW, firewall.StateKeyUFWMDNS, cleanUFW),
 	}
-	if !rep2.Approved || !rep2.OK() {
-		t.Fatalf("expected doctor Approved=true, got %+v", rep2)
+	cfg, err := firewall.ParseConfig(nil, linuxHost.mesh)
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	rep, err := firewall.CheckDoctor(ctx, linuxHost, cfg)
+	if err != nil {
+		t.Fatalf("CheckDoctor Linux live listener: %v", err)
+	}
+	if rep.Approved || rep.OK() {
+		t.Fatalf("expected Linux doctor to FAIL on unexplained live UDP 5353 listener, got %+v", rep)
+	}
+	// Stopping the rogue listener approves firewall.mdns=off.
+	linuxHost.listeners = nil
+	rep2, err := firewall.CheckDoctor(ctx, linuxHost, cfg)
+	if err != nil || !rep2.Approved || !rep2.OK() {
+		t.Fatalf("expected Linux doctor Approved=true after stopping listener, got rep=%+v err=%v", rep2, err)
+	}
+
+	// 2. macOS: clean Application Firewall, mDNSResponder alone passes, but an
+	// unexplained second live UDP 5353 listener fails doctor.
+	cleanMac, _ := firewall.EncodeAppFirewallState(firewall.AppFirewallState{
+		StealthMode:          true,
+		AllowBonjourIncoming: false,
+	})
+	macHost := &fakeHost{
+		osName: "macos",
+		listeners: []firewall.UDPListener{
+			{Process: "mDNSResponder", Address: "*:5353"},
+			{Process: "custom-mdns-daemon", Address: "0.0.0.0:5353"},
+		},
+		appfw: newFakeProvider(contract.ProviderAppFirewall, firewall.StateKeyAppFirewallMDNS, cleanMac),
+	}
+	macCfg, _ := firewall.ParseConfig(nil, nil)
+	macRep, err := firewall.CheckDoctor(ctx, macHost, macCfg)
+	if err != nil {
+		t.Fatalf("CheckDoctor macOS live listener: %v", err)
+	}
+	if macRep.Approved || macRep.OK() {
+		t.Fatalf("expected macOS doctor to FAIL on unexplained live UDP 5353 listener, got %+v", macRep)
+	}
+	macHost.listeners = []firewall.UDPListener{{Process: "mDNSResponder", Address: "*:5353"}}
+	macRep2, err := firewall.CheckDoctor(ctx, macHost, macCfg)
+	if err != nil || !macRep2.Approved || !macRep2.OK() {
+		t.Fatalf("expected macOS doctor Approved=true with only mDNSResponder, got rep=%+v err=%v", macRep2, err)
 	}
 }
 
@@ -653,14 +910,15 @@ func TestJourneyLinuxOnInterfacesPreviewApplyRevert(t *testing.T) {
 		DeniedMeshInterfaces: []string{"tailscale0"},
 	})
 	h := &fakeHost{
-		osName:   "linux",
-		lan:      []string{"eth0", "wlan0"},
-		mesh:     []string{"tailscale0"},
-		files:    map[string][]byte{firewall.AvahiConfigPath: bytes.Clone(origAvahi)},
-		dirs:     map[string]bool{"/etc/avahi": true},
-		services: map[string]firewall.ServiceStatus{firewall.AvahiServiceName: {Enabled: false, Running: false}},
-		ufw:      newFakeProvider(contract.ProviderUFW, firewall.StateKeyUFWMDNS, origUFW),
-		deadMan:  &fakeDeadMan{armed: true},
+		osName:       "linux",
+		lan:          []string{"eth0", "wlan0"},
+		mesh:         []string{"tailscale0"},
+		files:        map[string][]byte{firewall.AvahiConfigPath: bytes.Clone(origAvahi)},
+		dirs:         map[string]bool{"/etc/avahi": true},
+		services:     map[string]firewall.ServiceStatus{firewall.AvahiServiceName: {Enabled: false, Running: false}},
+		ufw:          newFakeProvider(contract.ProviderUFW, firewall.StateKeyUFWMDNS, origUFW),
+		remoteAccess: true,
+		deadMan:      &fakeDeadMan{armed: true},
 	}
 
 	unit := firewall.New(h)
@@ -672,10 +930,17 @@ func TestJourneyLinuxOnInterfacesPreviewApplyRevert(t *testing.T) {
 		},
 	}
 
-	// 1. Preview shows eth0 allowed and wlan0 + tailscale0 staying off.
+	// 1. Preview shows eth0 allowed, tailscale0 denied, wlan0 staying off, and
+	// explicit Plan.Changes for both /etc/avahi/avahi-daemon.conf and ufw:mdns.
 	rep, err := unit.Explain(ctx, in)
 	if err != nil {
 		t.Fatalf("Explain: %v", err)
+	}
+	if len(rep.AllowedInterfaces) != 1 || rep.AllowedInterfaces[0] != "eth0" {
+		t.Fatalf("Explain AllowedInterfaces = %v, want [eth0]", rep.AllowedInterfaces)
+	}
+	if len(rep.DeniedMeshInterfaces) != 1 || rep.DeniedMeshInterfaces[0] != "tailscale0" {
+		t.Fatalf("Explain DeniedMeshInterfaces = %v, want [tailscale0]", rep.DeniedMeshInterfaces)
 	}
 	joinedNotes := strings.Join(rep.Notes, "\n")
 	if !strings.Contains(joinedNotes, "wlan0") || !strings.Contains(joinedNotes, "tailscale0") {
@@ -688,6 +953,18 @@ func TestJourneyLinuxOnInterfacesPreviewApplyRevert(t *testing.T) {
 	plan, err := unit.Plan(ctx, in)
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
+	}
+	var sawAvahiReplace, sawUFWSet bool
+	for _, ch := range plan.Changes {
+		if ch.Target == firewall.AvahiConfigPath && ch.Action == contract.ActionReplace {
+			sawAvahiReplace = true
+		}
+		if ch.Target == string(firewall.StateKeyUFWMDNS) && ch.Action == contract.ActionSet {
+			sawUFWSet = true
+		}
+	}
+	if !sawAvahiReplace || !sawUFWSet {
+		t.Fatalf("Plan.Changes must preview both Avahi replace and UFW set, got %+v", plan.Changes)
 	}
 
 	// 2. Apply & Verify.
@@ -704,7 +981,7 @@ func TestJourneyLinuxOnInterfacesPreviewApplyRevert(t *testing.T) {
 	appliedBytes := bytes.Clone(h.files[firewall.AvahiConfigPath])
 	h.files[firewall.AvahiConfigPath] = append(bytes.Clone(appliedBytes), []byte("# person edit\n")...)
 	receipt := contract.Receipt{
-		RunID:   contract.RunID(plan.ID),
+		RunID:   contract.RunID("engine-run-journey"),
 		Unit:    unit.ID(),
 		Changes: tx.changes,
 	}

@@ -22,8 +22,8 @@ const (
 	planIDDigestLen = 16
 )
 
-// BackupReader is the optional transaction view Revert needs to put back a
-// file that Apply replaced.
+// BackupReader is the transaction view Revert uses to read durable file and
+// state snapshots recorded at Apply time (matching engine's BackupRef store).
 type BackupReader interface {
 	Backup(ref contract.BackupRef) ([]byte, bool)
 }
@@ -41,7 +41,7 @@ type SettingSummary struct {
 }
 
 // Report is the plan's explanation: the mDNS setting, resolved interfaces,
-// what stays off (including mesh-VPN interfaces), and OS-specific gaps.
+// what stays off (including mesh-VPN interfaces on Linux), and OS-specific gaps.
 type Report struct {
 	OS                   string
 	Setting              SettingSummary
@@ -57,6 +57,8 @@ type build struct {
 	os           string
 	cfg          Config
 	preset       PresetDefault
+	observedLAN  []string
+	observedMesh []string
 	allowIfaces  []string
 	deniedMesh   []string
 	avahiBytes   []byte
@@ -75,16 +77,8 @@ type build struct {
 type Unit struct {
 	host Host
 
-	mu        sync.Mutex
-	planned   map[contract.PlanID]*build
-	snapshots map[contract.RunID]*revertRecord
-}
-
-type revertRecord struct {
-	os           string
-	ufwSnap      *contract.Snapshot
-	appfwSnap    *contract.Snapshot
-	avahiPrevSvc *ServiceStatus
+	mu      sync.Mutex
+	planned map[contract.PlanID]*build
 }
 
 var _ contract.Unit = (*Unit)(nil)
@@ -92,9 +86,8 @@ var _ contract.Unit = (*Unit)(nil)
 // New returns a firewall unit backed by host.
 func New(host Host) *Unit {
 	return &Unit{
-		host:      host,
-		planned:   map[contract.PlanID]*build{},
-		snapshots: map[contract.RunID]*revertRecord{},
+		host:    host,
+		planned: map[contract.PlanID]*build{},
 	}
 }
 
@@ -171,6 +164,10 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	var changes []contract.Change
 	switch b.os {
 	case osLinux:
+		svcBytes, err := EncodeServiceStatus(b.avahiWantSvc)
+		if err != nil {
+			return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+		}
 		changes = append(changes,
 			contract.Change{
 				Target: AvahiConfigPath,
@@ -188,7 +185,7 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 			contract.Change{
 				Target: string(StateKeyAvahiService),
 				Action: contract.ActionSet,
-				After:  digestBytes([]byte(fmt.Sprintf("enabled=%t,running=%t", b.avahiWantSvc.Enabled, b.avahiWantSvc.Running))),
+				After:  digestBytes(svcBytes),
 				Risk:   contract.RiskMedium,
 			},
 		)
@@ -229,8 +226,9 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	return p, nil
 }
 
-// Apply enforces the EPC-015 dead-man gate (when configured), verifies no
-// pre-apply file drift, snapshots prior firewall state, and applies the plan.
+// Apply enforces the EPC-015 dead-man gate (or explicit remote-access-off),
+// rechecks live LAN/mesh topology and file state against the plan so stale
+// plans require a fresh preview, and applies the changes through tx.
 func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error {
 	if len(p.BlockedBy) > 0 {
 		return fmt.Errorf("apply %s: %w: %v", u.ID(), ErrBlocked, p.BlockedBy)
@@ -243,28 +241,33 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 		return fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
 
+	// Re-check live LAN and mesh interface topology before mutating the host.
+	liveLAN, err := u.host.LANInterfaces(ctx)
+	if err != nil {
+		return fmt.Errorf("apply %s: read LAN interfaces: %w", u.ID(), err)
+	}
+	liveMesh, err := u.host.MeshInterfaces(ctx)
+	if err != nil {
+		return fmt.Errorf("apply %s: read mesh interfaces: %w", u.ID(), err)
+	}
+	if !equalStringSlices(liveLAN, b.observedLAN) || !equalStringSlices(liveMesh, b.observedMesh) {
+		return fmt.Errorf("apply %s: %w: network interfaces changed since plan (re-run plan for a fresh preview)", u.ID(), ErrPlanDrifted)
+	}
+
 	switch b.os {
 	case osLinux:
-		return u.applyLinux(ctx, tx, p, b)
+		return u.applyLinux(ctx, tx, b)
 	case osMacOS:
-		return u.applyMacOS(ctx, tx, p, b)
+		return u.applyMacOS(ctx, tx, b)
 	default:
 		return fmt.Errorf("apply %s: %w: %q", u.ID(), ErrUnsupportedOS, b.os)
 	}
 }
 
-func (u *Unit) applyLinux(ctx context.Context, tx contract.Tx, p contract.Plan, b *build) error {
+func (u *Unit) applyLinux(ctx context.Context, tx contract.Tx, b *build) error {
 	ufwProv := u.host.UFWProvider()
 	if ufwProv == nil {
 		return fmt.Errorf("apply %s: %w: Linux host has no UFW provider", u.ID(), ErrInvalidConfig)
-	}
-	ufwSnap, err := ufwProv.Snapshot(ctx)
-	if err != nil {
-		return fmt.Errorf("apply %s: snapshot UFW: %w", u.ID(), err)
-	}
-	prevSvc, err := u.host.ServiceState(ctx, AvahiServiceName)
-	if err != nil {
-		return fmt.Errorf("apply %s: read service %s: %w", u.ID(), AvahiServiceName, err)
 	}
 
 	if b.avahiAction == contract.ActionCreate || b.avahiAction == contract.ActionReplace {
@@ -295,39 +298,21 @@ func (u *Unit) applyLinux(ctx context.Context, tx contract.Tx, p contract.Plan, 
 	}); err != nil {
 		return fmt.Errorf("apply %s: set service %s: %w", u.ID(), AvahiServiceName, err)
 	}
-
-	u.mu.Lock()
-	u.snapshots[contract.RunID(p.ID)] = &revertRecord{
-		os:           osLinux,
-		ufwSnap:      &ufwSnap,
-		avahiPrevSvc: &prevSvc,
-	}
-	u.mu.Unlock()
 	return nil
 }
 
-func (u *Unit) applyMacOS(ctx context.Context, tx contract.Tx, p contract.Plan, b *build) error {
+func (u *Unit) applyMacOS(ctx context.Context, tx contract.Tx, b *build) error {
 	prov := u.host.AppFirewallProvider()
 	if prov == nil {
 		return fmt.Errorf("apply %s: %w: macOS host has no Application Firewall provider", u.ID(), ErrInvalidConfig)
 	}
-	snap, err := prov.Snapshot(ctx)
-	if err != nil {
-		return fmt.Errorf("apply %s: snapshot Application Firewall: %w", u.ID(), err)
-	}
 	if err := tx.SetState(ctx, prov, StateKeyAppFirewallMDNS, b.appfwWant); err != nil {
 		return fmt.Errorf("apply %s: set Application Firewall state: %w", u.ID(), err)
 	}
-	u.mu.Lock()
-	u.snapshots[contract.RunID(p.ID)] = &revertRecord{
-		os:        osMacOS,
-		appfwSnap: &snap,
-	}
-	u.mu.Unlock()
 	return nil
 }
 
-// Verify reads the live firewall, avahi, and daemon state via CheckDoctor.
+// Verify reads the live firewall, avahi, daemon, and UDP 5353 listener state via CheckDoctor.
 func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, error) {
 	b, err := u.lookup(p.ID)
 	if err != nil {
@@ -345,9 +330,9 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 
 	var checkOrder []contract.CheckName
 	if b.os == osLinux {
-		checkOrder = []contract.CheckName{CheckUFWMDNS, CheckAvahiConfig, CheckAvahiService, CheckLANDrift}
+		checkOrder = []contract.CheckName{CheckUFWMDNS, CheckAvahiConfig, CheckAvahiService, CheckLANDrift, CheckMDNSListener}
 	} else {
-		checkOrder = []contract.CheckName{CheckAppFirewallMDNS}
+		checkOrder = []contract.CheckName{CheckAppFirewallMDNS, CheckMDNSListener}
 	}
 
 	checks := make([]contract.CheckResult, 0, len(checkOrder))
@@ -376,88 +361,170 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 }
 
 // Revert restores the exact pre-apply UFW/Application Firewall state,
-// /etc/avahi/avahi-daemon.conf bytes, and avahi-daemon service state, refusing
-// to clobber post-apply file edits.
+// /etc/avahi/avahi-daemon.conf bytes, and avahi-daemon service state from
+// durable receipt backups (working across process restarts and engine-generated
+// run IDs), refusing to clobber post-apply edits on any file or firewall state.
 func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) error {
 	if err := u.requireDeadMan(ctx); err != nil {
 		return fmt.Errorf("revert %s: %w", u.ID(), err)
 	}
 
-	// Pre-flight check file targets for post-apply edits before mutating anything.
+	// Pre-flight check every file and live firewall/service target for post-apply drift.
 	for _, ch := range r.Changes {
-		if ch.Target != AvahiConfigPath {
-			continue
-		}
-		if (ch.Action == contract.ActionCreate || ch.Action == contract.ActionReplace) && ch.After != "" {
-			cur, err := u.host.ReadFile(ctx, ch.Target)
-			if err != nil {
-				return fmt.Errorf("revert %s: read %s: %w", u.ID(), ch.Target, err)
-			}
-			if !cur.Exists || cur.Symlink || !cur.Regular || digestBytes(cur.Data) != ch.After {
-				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
-			}
+		if err := u.checkNoPostApplyDrift(ctx, ch); err != nil {
+			return fmt.Errorf("revert %s: %w", u.ID(), err)
 		}
 	}
-
-	u.mu.Lock()
-	rec := u.snapshots[r.RunID]
-	u.mu.Unlock()
 
 	reader, _ := tx.(BackupReader)
 	for i := len(r.Changes) - 1; i >= 0; i-- {
 		ch := r.Changes[i]
-		switch ch.Target {
-		case AvahiConfigPath:
-			switch ch.Action {
-			case contract.ActionCreate:
-				if err := tx.Remove(ctx, ch.Target); err != nil {
-					return fmt.Errorf("revert %s: remove %s: %w", u.ID(), ch.Target, err)
-				}
-			case contract.ActionReplace:
-				if reader == nil {
-					return fmt.Errorf("revert %s: %w: transaction has no backup reader for %s", u.ID(), ErrBackupMissing, ch.Target)
-				}
-				orig, ok := reader.Backup(ch.Backup)
-				if !ok {
-					return fmt.Errorf("revert %s: %w: backup %s for %s", u.ID(), ErrBackupMissing, ch.Backup, ch.Target)
-				}
-				perm := avahiFilePerm
-				if cur, err := u.host.ReadFile(ctx, ch.Target); err == nil && cur.Exists && cur.Regular && cur.Mode != 0 {
-					perm = cur.Mode
-				}
-				if err := tx.WriteFile(ctx, ch.Target, orig, perm, contract.Owner{UID: 0, GID: 0}); err != nil {
-					return fmt.Errorf("revert %s: restore %s: %w", u.ID(), ch.Target, err)
-				}
-			case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
+		switch {
+		case ch.Target == AvahiConfigPath:
+			if err := u.revertAvahiFile(ctx, tx, reader, ch); err != nil {
+				return err
 			}
-		case string(StateKeyUFWMDNS):
-			if rec == nil || rec.ufwSnap == nil {
-				return fmt.Errorf("revert %s: %w: UFW snapshot for run %s", u.ID(), ErrBackupMissing, r.RunID)
+		case matchesStateTarget(ch.Target, StateKeyUFWMDNS):
+			snapBytes, err := readDurableBackup(reader, ch)
+			if err != nil {
+				return fmt.Errorf("revert %s: %w", u.ID(), err)
 			}
-			if err := u.host.UFWProvider().Restore(ctx, *rec.ufwSnap); err != nil {
+			prov := u.host.UFWProvider()
+			if prov == nil {
+				return fmt.Errorf("revert %s: %w: Linux host has no UFW provider", u.ID(), ErrInvalidConfig)
+			}
+			if err := prov.Restore(ctx, contract.Snapshot{Provider: prov.Name(), Data: snapBytes}); err != nil {
 				return fmt.Errorf("revert %s: restore UFW: %w", u.ID(), err)
 			}
-		case string(StateKeyAvahiService):
-			if rec == nil || rec.avahiPrevSvc == nil {
-				return fmt.Errorf("revert %s: %w: avahi service state for run %s", u.ID(), ErrBackupMissing, r.RunID)
+		case matchesStateTarget(ch.Target, StateKeyAvahiService):
+			snapBytes, err := readDurableBackup(reader, ch)
+			if err != nil {
+				return fmt.Errorf("revert %s: %w", u.ID(), err)
+			}
+			prevSvc, err := DecodeServiceStatus(snapBytes)
+			if err != nil {
+				return fmt.Errorf("revert %s: decode avahi service backup: %w", u.ID(), err)
 			}
 			if err := tx.Service(ctx, contract.ServiceState{
 				Name:    AvahiServiceName,
-				Enabled: rec.avahiPrevSvc.Enabled,
-				Running: rec.avahiPrevSvc.Running,
+				Enabled: prevSvc.Enabled,
+				Running: prevSvc.Running,
 			}); err != nil {
 				return fmt.Errorf("revert %s: restore service %s: %w", u.ID(), AvahiServiceName, err)
 			}
-		case string(StateKeyAppFirewallMDNS):
-			if rec == nil || rec.appfwSnap == nil {
-				return fmt.Errorf("revert %s: %w: Application Firewall snapshot for run %s", u.ID(), ErrBackupMissing, r.RunID)
+		case matchesStateTarget(ch.Target, StateKeyAppFirewallMDNS):
+			snapBytes, err := readDurableBackup(reader, ch)
+			if err != nil {
+				return fmt.Errorf("revert %s: %w", u.ID(), err)
 			}
-			if err := u.host.AppFirewallProvider().Restore(ctx, *rec.appfwSnap); err != nil {
+			prov := u.host.AppFirewallProvider()
+			if prov == nil {
+				return fmt.Errorf("revert %s: %w: macOS host has no Application Firewall provider", u.ID(), ErrInvalidConfig)
+			}
+			if err := prov.Restore(ctx, contract.Snapshot{Provider: prov.Name(), Data: snapBytes}); err != nil {
 				return fmt.Errorf("revert %s: restore Application Firewall: %w", u.ID(), err)
 			}
 		}
 	}
 	return nil
+}
+
+func (u *Unit) checkNoPostApplyDrift(ctx context.Context, ch contract.AppliedChange) error {
+	if ch.After == "" {
+		return nil
+	}
+	switch {
+	case ch.Target == AvahiConfigPath:
+		if ch.Action != contract.ActionCreate && ch.Action != contract.ActionReplace {
+			return nil
+		}
+		cur, err := u.host.ReadFile(ctx, ch.Target)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", ch.Target, err)
+		}
+		if !cur.Exists || cur.Symlink || !cur.Regular || digestBytes(cur.Data) != ch.After {
+			return fmt.Errorf("%w: %s was modified after apply", ErrPlanDrifted, ch.Target)
+		}
+	case matchesStateTarget(ch.Target, StateKeyUFWMDNS):
+		prov := u.host.UFWProvider()
+		if prov == nil {
+			return fmt.Errorf("%w: Linux host has no UFW provider", ErrInvalidConfig)
+		}
+		live, err := prov.Read(ctx, StateKeyUFWMDNS)
+		if err != nil {
+			return fmt.Errorf("read live UFW state: %w", err)
+		}
+		if digestBytes([]byte(live.Value)) != ch.After {
+			return fmt.Errorf("%w: live UFW state changed after apply", ErrPlanDrifted)
+		}
+	case matchesStateTarget(ch.Target, StateKeyAppFirewallMDNS):
+		prov := u.host.AppFirewallProvider()
+		if prov == nil {
+			return fmt.Errorf("%w: macOS host has no Application Firewall provider", ErrInvalidConfig)
+		}
+		live, err := prov.Read(ctx, StateKeyAppFirewallMDNS)
+		if err != nil {
+			return fmt.Errorf("read live Application Firewall state: %w", err)
+		}
+		if digestBytes([]byte(live.Value)) != ch.After {
+			return fmt.Errorf("%w: live Application Firewall state changed after apply", ErrPlanDrifted)
+		}
+	case matchesStateTarget(ch.Target, StateKeyAvahiService):
+		svc, err := u.host.ServiceState(ctx, AvahiServiceName)
+		if err != nil {
+			return fmt.Errorf("read live service %s: %w", AvahiServiceName, err)
+		}
+		encoded, err := EncodeServiceStatus(svc)
+		if err != nil {
+			return err
+		}
+		if digestBytes(encoded) != ch.After {
+			return fmt.Errorf("%w: live %s service state changed after apply", ErrPlanDrifted, AvahiServiceName)
+		}
+	}
+	return nil
+}
+
+func (u *Unit) revertAvahiFile(ctx context.Context, tx contract.Tx, reader BackupReader, ch contract.AppliedChange) error {
+	switch ch.Action {
+	case contract.ActionCreate:
+		if err := tx.Remove(ctx, ch.Target); err != nil {
+			return fmt.Errorf("revert %s: remove %s: %w", u.ID(), ch.Target, err)
+		}
+	case contract.ActionReplace:
+		orig, err := readDurableBackup(reader, ch)
+		if err != nil {
+			return fmt.Errorf("revert %s: %w", u.ID(), err)
+		}
+		perm := avahiFilePerm
+		if cur, err := u.host.ReadFile(ctx, ch.Target); err == nil && cur.Exists && cur.Regular && cur.Mode != 0 {
+			perm = cur.Mode
+		}
+		if err := tx.WriteFile(ctx, ch.Target, orig, perm, contract.Owner{UID: 0, GID: 0}); err != nil {
+			return fmt.Errorf("revert %s: restore %s: %w", u.ID(), ch.Target, err)
+		}
+	case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
+	}
+	return nil
+}
+
+func readDurableBackup(reader BackupReader, ch contract.AppliedChange) ([]byte, error) {
+	if reader == nil {
+		return nil, fmt.Errorf("%w: transaction has no backup reader for %s", ErrBackupMissing, ch.Target)
+	}
+	data, ok := reader.Backup(ch.Backup)
+	if !ok {
+		return nil, fmt.Errorf("%w: backup %s for %s", ErrBackupMissing, ch.Backup, ch.Target)
+	}
+	return data, nil
+}
+
+// matchesStateTarget matches both raw state keys (e.g. "ufw:mdns") and
+// engine's provider-prefixed targets (e.g. "ufw:ufw:mdns",
+// "app-firewall:app-firewall:mdns", "unit-masks:service:avahi-daemon").
+func matchesStateTarget(target string, key contract.StateKey) bool {
+	ks := string(key)
+	return target == ks || strings.HasSuffix(target, ":"+ks)
 }
 
 // Status reports whether the live host matches the default firewall.mdns setting.
@@ -501,6 +568,10 @@ func (u *Unit) build(ctx context.Context, in contract.Inputs) (*build, error) {
 	if err != nil {
 		return nil, err
 	}
+	lanIfaces, err := u.host.LANInterfaces(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("read LAN interfaces: %w", err)
+	}
 	meshIfaces, err := u.host.MeshInterfaces(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("read mesh interfaces: %w", err)
@@ -511,16 +582,18 @@ func (u *Unit) build(ctx context.Context, in contract.Inputs) (*build, error) {
 	}
 
 	b := &build{
-		os:         osName,
-		cfg:        cfg,
-		preset:     preset,
-		deniedMesh: slices.Clone(cfg.MeshInterfaces),
+		os:           osName,
+		cfg:          cfg,
+		preset:       preset,
+		observedLAN:  sortedUniqueStrings(lanIfaces),
+		observedMesh: sortedUniqueStrings(meshIfaces),
+		deniedMesh:   slices.Clone(cfg.MeshInterfaces),
 	}
 
 	if cfg.Mode == MDNSOff {
 		b.notes = append(b.notes, preset.StopsWorking)
 	}
-	if len(b.deniedMesh) > 0 {
+	if osName == osLinux && len(b.deniedMesh) > 0 {
 		b.notes = append(b.notes, fmt.Sprintf("mDNS (5353/udp) stays off on mesh-VPN interface(s): %s", strings.Join(b.deniedMesh, ", ")))
 	}
 
@@ -538,10 +611,6 @@ func (u *Unit) build(ctx context.Context, in contract.Inputs) (*build, error) {
 }
 
 func (u *Unit) buildLinux(ctx context.Context, b *build) error {
-	lanIfaces, err := u.host.LANInterfaces(ctx)
-	if err != nil {
-		return fmt.Errorf("read LAN interfaces: %w", err)
-	}
 	meshSet := map[string]bool{}
 	for _, m := range b.deniedMesh {
 		meshSet[m] = true
@@ -553,12 +622,12 @@ func (u *Unit) buildLinux(ctx context.Context, b *build) error {
 		b.avahiWantSvc = ServiceStatus{Enabled: false, Running: false}
 		b.notes = append(b.notes, "avahi-daemon will be stopped and disabled; no kit UFW rule allows 5353/udp")
 	case MDNSOn:
-		b.allowIfaces = filterOutMesh(lanIfaces, meshSet)
+		b.allowIfaces = filterOutMesh(b.observedLAN, meshSet)
 		b.avahiWantSvc = ServiceStatus{Enabled: true, Running: true}
 	case MDNSOnInterfaces:
 		b.allowIfaces = slices.Clone(b.cfg.Interfaces)
 		b.avahiWantSvc = ServiceStatus{Enabled: true, Running: true}
-		staysOff := diffStrings(filterOutMesh(lanIfaces, meshSet), b.allowIfaces)
+		staysOff := diffStrings(filterOutMesh(b.observedLAN, meshSet), b.allowIfaces)
 		if len(staysOff) > 0 {
 			b.notes = append(b.notes, fmt.Sprintf("mDNS stays off on unlisted LAN interface(s): %s", strings.Join(staysOff, ", ")))
 		}
@@ -626,17 +695,27 @@ func (u *Unit) buildMacOS(b *build) error {
 	return nil
 }
 
+// requireDeadMan enforces EPC-015 AC-5 and AC-8: when DeadMan() is provided it
+// must be armed; when DeadMan() is nil, RemoteAccessEnabled must explicitly be
+// false (console-only path).
 func (u *Unit) requireDeadMan(ctx context.Context) error {
 	gate := u.host.DeadMan()
-	if gate == nil {
+	if gate != nil {
+		armed, err := gate.IsArmed(ctx)
+		if err != nil {
+			return fmt.Errorf("check dead-man timer: %w", err)
+		}
+		if !armed {
+			return ErrDeadManNotArmed
+		}
 		return nil
 	}
-	armed, err := gate.IsArmed(ctx)
+	remoteOn, err := u.host.RemoteAccessEnabled(ctx)
 	if err != nil {
-		return fmt.Errorf("check dead-man timer: %w", err)
+		return fmt.Errorf("check remote access policy: %w", err)
 	}
-	if !armed {
-		return ErrDeadManNotArmed
+	if remoteOn {
+		return fmt.Errorf("%w: remote access is enabled and no dead-man timer is configured", ErrDeadManNotArmed)
 	}
 	return nil
 }

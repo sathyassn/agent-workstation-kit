@@ -15,9 +15,13 @@ const (
 	CheckAvahiConfig     contract.CheckName = "avahi-config"
 	CheckAvahiService    contract.CheckName = "avahi-service"
 	CheckLANDrift        contract.CheckName = "mdns-lan-drift"
+	CheckMDNSListener    contract.CheckName = "mdns-listener"
 	CheckAppFirewallMDNS contract.CheckName = "app-firewall-mdns"
 
 	SeverityFail = "fail"
+
+	macOSMDNSProcess = "mDNSResponder"
+	linuxAvahiProc   = "avahi-daemon"
 )
 
 // Finding is one actionable issue reported by CheckDoctor.
@@ -41,9 +45,10 @@ type DoctorReport struct {
 // OK reports whether the doctor found zero issues.
 func (r DoctorReport) OK() bool { return len(r.Findings) == 0 }
 
-// CheckDoctor inspects live firewall and mDNS state on host against cfg,
-// reporting the configured value as approved when it matches and failing on
-// any unexplained 5353/udp rule, mesh-VPN exposure, or post-apply LAN drift.
+// CheckDoctor inspects live firewall, mDNS, and UDP 5353 listener state on
+// host against cfg, reporting the configured value as approved when it matches
+// and failing on any unexplained 5353/udp rule or listener, mesh-VPN exposure,
+// or post-apply LAN drift.
 func CheckDoctor(ctx context.Context, host Host, cfg Config) (DoctorReport, error) {
 	osName := host.OS()
 	switch osName {
@@ -226,9 +231,43 @@ func checkDoctorLinux(ctx context.Context, host Host, cfg Config) (DoctorReport,
 		})
 	}
 
+	// 4. Live UDP 5353 listeners (host audit check, AC-5).
+	listeners, err := host.UDP5353Listeners(ctx)
+	if err != nil {
+		return DoctorReport{}, fmt.Errorf("doctor read UDP 5353 listeners: %w", err)
+	}
+	for _, l := range listeners {
+		if cfg.Mode == MDNSOff {
+			rep.Findings = append(rep.Findings, Finding{
+				Check:    CheckMDNSListener,
+				Severity: SeverityFail,
+				Message:  fmt.Sprintf("unexplained live UDP 5353 listener %q (%s) while firewall.mdns=off", l.Process, l.Address),
+				Fix:      "Stop the service listening on 5353/udp or enable firewall.mdns explicitly.",
+			})
+			continue
+		}
+		if l.Process != linuxAvahiProc {
+			rep.Findings = append(rep.Findings, Finding{
+				Check:    CheckMDNSListener,
+				Severity: SeverityFail,
+				Message:  fmt.Sprintf("unexplained live UDP 5353 listener %q (%s) outside avahi-daemon", l.Process, l.Address),
+				Fix:      "Stop the unmanaged 5353/udp listener so only avahi-daemon serves approved interfaces.",
+			})
+			continue
+		}
+		if l.Interface != "" && (isMeshInterface(l.Interface, meshSet) || !slices.Contains(wantAllow, l.Interface)) {
+			rep.Findings = append(rep.Findings, Finding{
+				Check:    CheckMDNSListener,
+				Severity: SeverityFail,
+				Message:  fmt.Sprintf("live UDP 5353 listener %q bound to unapproved interface %q", l.Process, l.Interface),
+				Fix:      "Restrict avahi-daemon allow-interfaces to approved LAN interfaces and restart avahi-daemon.",
+			})
+		}
+	}
+
 	rep.Approved = len(rep.Findings) == 0
 	if rep.Approved {
-		rep.Summary = fmt.Sprintf("approved: firewall.mdns=%s verified on Linux (UFW, avahi-daemon.conf, avahi-daemon)", cfg.Mode)
+		rep.Summary = fmt.Sprintf("approved: firewall.mdns=%s verified on Linux (UFW, avahi-daemon.conf, avahi-daemon, UDP 5353)", cfg.Mode)
 	} else {
 		rep.Summary = fmt.Sprintf("failed: %d mDNS firewall finding(s) for firewall.mdns=%s", len(rep.Findings), cfg.Mode)
 	}
@@ -269,6 +308,23 @@ func checkDoctorMacOS(ctx context.Context, host Host, cfg Config) (DoctorReport,
 			Message:  fmt.Sprintf("Application Firewall incoming Bonjour connections allowed=%t, want %t for firewall.mdns=%s", got.AllowBonjourIncoming, want.AllowBonjourIncoming, cfg.Mode),
 			Fix:      "Run `wskit apply firewall` to align Application Firewall Bonjour incoming rules.",
 		})
+	}
+
+	// Check live UDP 5353 listeners on macOS: mDNSResponder is expected (recorded
+	// platform gap), but any other unexplained listener on 5353/udp fails.
+	listeners, err := host.UDP5353Listeners(ctx)
+	if err != nil {
+		return DoctorReport{}, fmt.Errorf("doctor read UDP 5353 listeners: %w", err)
+	}
+	for _, l := range listeners {
+		if l.Process != macOSMDNSProcess {
+			rep.Findings = append(rep.Findings, Finding{
+				Check:    CheckMDNSListener,
+				Severity: SeverityFail,
+				Message:  fmt.Sprintf("unexplained live UDP 5353 listener %q (%s) on macOS", l.Process, l.Address),
+				Fix:      "Stop the unmanaged process listening on 5353/udp; only system mDNSResponder is expected on macOS.",
+			})
+		}
 	}
 
 	rep.Approved = len(rep.Findings) == 0

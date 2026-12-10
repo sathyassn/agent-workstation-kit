@@ -64,8 +64,15 @@ func ParseConfig(raw map[contract.ConfigKey]string, hostMeshIfaces []string) (Co
 
 	mode := preset.MDNS
 	var nonDefaults []contract.ConfigKey
-	if val, ok := raw[ConfigKeyMDNS]; ok && strings.TrimSpace(val) != "" {
-		m := MDNSMode(strings.TrimSpace(val))
+	if val, ok := raw[ConfigKeyMDNS]; ok {
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" {
+			return Config{}, &ValidationError{
+				Field:   ConfigKeyMDNS,
+				Message: fmt.Sprintf("must not be empty when set (want %q, %q, or %q)", MDNSOff, MDNSOn, MDNSOnInterfaces),
+			}
+		}
+		m := MDNSMode(trimmed)
 		if !m.Valid() {
 			return Config{}, &ValidationError{
 				Field:   ConfigKeyMDNS,

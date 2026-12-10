@@ -31,8 +31,34 @@ type FileState struct {
 
 // ServiceStatus is the observed systemd service state on Linux.
 type ServiceStatus struct {
-	Enabled bool
-	Running bool
+	Enabled bool `json:"enabled"`
+	Running bool `json:"running"`
+}
+
+// EncodeServiceStatus encodes s as canonical JSON for drift/backup checks.
+func EncodeServiceStatus(s ServiceStatus) ([]byte, error) {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return nil, fmt.Errorf("encode service status: %w", err)
+	}
+	return b, nil
+}
+
+// DecodeServiceStatus decodes canonical JSON service status bytes.
+func DecodeServiceStatus(b []byte) (ServiceStatus, error) {
+	var out ServiceStatus
+	if err := json.Unmarshal(b, &out); err != nil {
+		return ServiceStatus{}, fmt.Errorf("decode service status: %w", err)
+	}
+	return out, nil
+}
+
+// UDPListener is one observed live UDP 5353 listener on the host (e.g. from
+// ss -ulnp on Linux or lsof -iUDP:5353 on macOS).
+type UDPListener struct {
+	Process   string
+	Interface string
+	Address   string
 }
 
 // UFWState is the canonical JSON state stored under StateKeyUFWMDNS for
@@ -124,8 +150,10 @@ type Host interface {
 	// currently present on the host.
 	LANInterfaces(ctx context.Context) ([]string, error)
 	// MeshInterfaces returns the mesh-VPN interfaces (e.g. tailscale0) present
-	// on the host. mDNS is always kept off every mesh interface.
+	// on the host. mDNS is always kept off every mesh interface on Linux.
 	MeshInterfaces(ctx context.Context) ([]string, error)
+	// UDP5353Listeners returns live processes listening on UDP port 5353.
+	UDP5353Listeners(ctx context.Context) ([]UDPListener, error)
 	// ReadFile reads path without following symlinks.
 	ReadFile(ctx context.Context, path string) (FileState, error)
 	// DirExists reports whether dir exists as a real directory.
@@ -136,8 +164,12 @@ type Host interface {
 	UFWProvider() contract.StateProvider
 	// AppFirewallProvider returns the macOS Application Firewall StateProvider (nil on Linux).
 	AppFirewallProvider() contract.StateProvider
-	// DeadMan returns an optional EPC-015 DeadManGate; nil skips the gate check
-	// (for example when remote access is off and no timer is used).
+	// RemoteAccessEnabled reports whether remote access is enabled on this
+	// machine. When true, DeadMan() must be non-nil and armed before Apply or
+	// Revert (EPC-015 AC-5/AC-8).
+	RemoteAccessEnabled(ctx context.Context) (bool, error)
+	// DeadMan returns the EPC-015 DeadManGate; nil is permitted only when
+	// RemoteAccessEnabled returns false.
 	DeadMan() DeadManGate
 }
 

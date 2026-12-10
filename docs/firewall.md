@@ -23,7 +23,9 @@ EPC-015 dead-man timer rules.
 - Automatic local-network discovery stops working: automatic printer discovery,
   AirPlay, and cast discovery.
 - Printers added by hand (by IP address or hostname) keep working.
-- Mesh-VPN interfaces never allow mDNS under any setting.
+- On Linux, mesh-VPN interfaces never allow mDNS under any setting; on macOS,
+  Application Firewall cannot filter mDNS per interface (see recorded gaps
+  below).
 
 ## Linux behaviour (UFW + Avahi)
 
