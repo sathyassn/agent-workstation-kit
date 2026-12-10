@@ -190,32 +190,43 @@ def _unquote_git_path(raw: str) -> str:
 
 
 def _read_worktree_file_nofollow(root: Path, rel_path: str) -> str | None:
-    """Read a regular file inside root without following any symlink component."""
+    """Read a regular file inside root via dir_fd traversal with O_NOFOLLOW."""
     rel = Path(rel_path)
-    if rel.is_absolute() or ".." in rel.parts:
+    if rel.is_absolute() or not rel.parts or ".." in rel.parts:
         return None
-    cur = root
-    for part in rel.parts:
-        cur = cur / part
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        cur_fd = os.open(root, dir_flags)
+    except OSError:
+        return None
+    try:
+        for part in rel.parts[:-1]:
+            if part in ("", "."):
+                continue
+            try:
+                next_fd = os.open(part, dir_flags | nofollow, dir_fd=cur_fd)
+            except OSError:
+                return None
+            os.close(cur_fd)
+            cur_fd = next_fd
+        final_name = rel.parts[-1]
         try:
-            st = os.lstat(cur)
+            fd = os.open(final_name, os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0), dir_fd=cur_fd)
         except OSError:
             return None
-        if stat.S_ISLNK(st.st_mode):
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                os.close(fd)
+                return None
+            with os.fdopen(fd, "rb") as handle:
+                data = handle.read()
+        except OSError:
             return None
-    if not stat.S_ISREG(st.st_mode):
-        return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(cur, flags)
-    except OSError:
-        return None
-    try:
-        with os.fdopen(fd, "rb") as handle:
-            data = handle.read()
-    except OSError:
-        return None
-    return data.decode("utf-8", errors="replace")
+        return data.decode("utf-8", errors="replace")
+    finally:
+        os.close(cur_fd)
 
 
 def _extract_prose_lines_from_file(
@@ -284,6 +295,8 @@ def _extract_prose_lines_from_file(
             in_single = False
             in_double = False
             while i < n:
+                if deadline is not None and (i & 0xFFF) == 0:
+                    _remaining_budget(deadline)
                 if in_block_comment:
                     end = raw.find("*/", i)
                     if end == -1:
@@ -420,9 +433,6 @@ def _run_git(root: Path, args: Sequence[str], *, deadline: float) -> str:
             ["git", "-c", "core.quotepath=false", *args],
             cwd=root,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             check=False,
             timeout=timeout,
         )
@@ -430,7 +440,7 @@ def _run_git(root: Path, args: Sequence[str], *, deadline: float) -> str:
         raise _BudgetExceededError() from exc
     if proc.returncode != 0:
         return ""
-    return proc.stdout
+    return proc.stdout.decode("utf-8", errors="replace")
 
 
 def extract_changed_prose_from_commits(
@@ -653,8 +663,9 @@ def run_person_name_check(
             if ex_rule == PERSON_NAME_RULE_ID and isinstance(ex_path, str) and isinstance(ex_digest, str):
                 exempt_lookup[(ex_path, ex_digest)] = (ex_path, ex_rule, ex_digest)
 
-        warnings: list[str] = []
+        pending: list[tuple[ProseLine, list[str]]] = []
         applied: set[tuple[str, str, str]] = set()
+        redacted_paths: set[str] = set()
         for idx, matches in sorted(matched_by_id.items()):
             if idx < 0 or idx >= len(items):
                 continue
@@ -668,14 +679,21 @@ def run_person_name_check(
                 else:
                     unexempted_matches.append(matched_text)
             if unexempted_matches:
+                pending.append((item, unexempted_matches))
+                norm_path = norm(item.path)
+                if any(norm(m) and norm(m) in norm_path for m in unexempted_matches):
+                    redacted_paths.add(item.path)
+
+        warnings: list[str] = []
+        for item, _ in pending:
+            if item.path in redacted_paths:
+                path_hash = hashlib.sha256(item.path.encode("utf-8")).hexdigest()[:12]
+                safe_loc = f"<redacted-{path_hash}>"
+            else:
                 safe_loc = fmt_path(item.path)
-                norm_loc = norm(safe_loc)
-                if any(norm(m) and norm(m) in norm_loc for m in unexempted_matches):
-                    path_hash = hashlib.sha256(item.path.encode("utf-8")).hexdigest()[:12]
-                    safe_loc = f"<redacted-{path_hash}>"
-                warnings.append(
-                    f"{safe_loc}:{item.line}: {PERSON_NAME_RULE_ID} (possible person name in changed prose)"
-                )
+            warnings.append(
+                f"{safe_loc}:{item.line}: {PERSON_NAME_RULE_ID} (possible person name in changed prose)"
+            )
 
         notes = (
             f"person-name check (mode={mode}, model={model_name}): inspected {len(items)} changed prose line(s)",

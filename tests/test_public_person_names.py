@@ -519,12 +519,39 @@ class TestPersonNameCheck(unittest.TestCase):
             self.assertEqual(extracted[0].line, 2)
             self.assertIn("Clara Vance", extracted[0].text)
 
-            # 2. In-process extraction honours deadline on huge Go files
+            # 2. In-process extraction honours deadline on huge Go files (many lines AND single long line)
             big_go = "// comment line\n" * 500_000
             start = time.monotonic()
             with self.assertRaises(pn._BudgetExceededError):
                 pn._extract_prose_lines_from_file("big.go", big_go, {1}, deadline=time.monotonic() + 0.02)
             self.assertLess(time.monotonic() - start, 1.0)
+
+            long_single_line = "x := " + ("a" * 4_000_000) + " // trailing comment\n"
+            start_single = time.monotonic()
+            with self.assertRaises(pn._BudgetExceededError):
+                pn._extract_prose_lines_from_file(
+                    "long.go", long_single_line, {1}, deadline=time.monotonic() + 0.01
+                )
+            self.assertLess(time.monotonic() - start_single, 1.0)
+
+            # 2b. Bare CR in commit scan does not shift Git line numbers
+            cr_repo = root / "cr-repo"
+            cr_repo.mkdir()
+            _git(cr_repo, "init", "-b", "main")
+            (cr_repo / "note.md").write_bytes(b"Unchanged\rwith bare CR and Ignore Name.\nLine two.\n")
+            _git(cr_repo, "add", "note.md")
+            _git(cr_repo, "commit", "-m", "chore: base with bare cr")
+            (cr_repo / "note.md").write_bytes(
+                b"Unchanged\rwith bare CR and Ignore Name.\nLine two with Clara Vance.\n"
+            )
+            _git(cr_repo, "add", "note.md")
+            _git(cr_repo, "commit", "-m", "docs: edit line 2")
+            cr_head = _git(cr_repo, "rev-parse", "HEAD").stdout.strip()
+            cr_items = pn.extract_changed_prose_from_commits(cr_repo, [cr_head], deadline=time.monotonic() + 5.0)
+            note_items = [it for it in cr_items if it.path == "note.md"]
+            self.assertEqual(len(note_items), 1)
+            self.assertEqual(note_items[0].line, 2)
+            self.assertIn("Clara Vance", note_items[0].text)
 
             # 3. Worktree extraction refuses symlinks pointing outside checkout
             outside = root / "outside.md"
@@ -547,10 +574,13 @@ class TestPersonNameCheck(unittest.TestCase):
             )
             self.assertEqual(res_link.warnings, ())
 
-            # 4. Warning path containing the matched person name is redacted
+            # 4. Warning path containing a matched person name is redacted across ALL lines of that path
             (repo / "docs").mkdir()
             named_file = repo / "docs/Example Person.md"
-            named_file.write_text("Reviewed with Example Person today.\n", encoding="utf-8")
+            named_file.write_text(
+                "Reviewed with Example Person today.\nFollow up with Clara Vance tomorrow.\n",
+                encoding="utf-8",
+            )
             _git(repo, "add", "docs/Example Person.md")
             res_name = pn.run_person_name_check(
                 repo,
@@ -559,9 +589,10 @@ class TestPersonNameCheck(unittest.TestCase):
                 analyzer_cmd=[sys.executable, str(analyzer)],
                 env=_clean_env(),
             )
-            self.assertEqual(len(res_name.warnings), 1)
-            self.assertNotIn("Example Person", res_name.warnings[0])
-            self.assertIn("<redacted-", res_name.warnings[0])
+            self.assertEqual(len(res_name.warnings), 2)
+            for w in res_name.warnings:
+                self.assertNotIn("Example Person", w)
+                self.assertIn("<redacted-", w)
 
 
 if __name__ == "__main__":
