@@ -2,36 +2,37 @@ package remotedesktop
 
 import "strings"
 
-// NoMachine configuration paths and keys (TSK-048 AC-1, AC-2, AC-3).
+// NoMachine configuration paths, service name, and documented keys (TSK-048 AC-1, AC-2, AC-3).
 const (
-	NoMachineServerCfgPath = "/usr/NX/etc/server.cfg"
-	NoMachineNodeCfgPath   = "/usr/NX/etc/node.cfg"
+	NoMachineServerCfgPath      = "/usr/NX/etc/server.cfg"
+	NoMachineNodeCfgPath        = "/usr/NX/etc/node.cfg"
+	MacOSNoMachineServerCfgPath = "/Applications/NoMachine.app/Contents/Frameworks/etc/server.cfg"
+	MacOSNoMachineNodeCfgPath   = "/Applications/NoMachine.app/Contents/Frameworks/etc/node.cfg"
+	NoMachineServiceName        = "nxserver"
 
 	keyCreateDisplay              = "CreateDisplay"
+	keyPhysicalDesktopSharing     = "PhysicalDesktopSharing"
 	keyEnableScreenBlanking       = "EnableScreenBlanking"
 	keyEnableScreenBlankingEffect = "EnableScreenBlankingEffect"
 	keyEnableLockScreen           = "EnableLockScreen"
 	keyAvailableSessionTypes      = "AvailableSessionTypes"
-	keyPhysicalDesktopSharing     = "PhysicalDesktopSharing"
-	keyEnableKeyringDuplicateFree = "StartKeyringDaemon"
 
 	sessionTypesPhysical = "physical-desktop"
 	sessionTypesVirtual  = "unix-desktop,physical-desktop"
 )
 
-// NoMachineServerState is the inspected subset of /usr/NX/etc/server.cfg.
+// NoMachineServerState is the inspected subset of NoMachine server.cfg.
 type NoMachineServerState struct {
 	CreateDisplay              string
+	PhysicalDesktopSharing     string
 	EnableScreenBlanking       string
 	EnableScreenBlankingEffect string
 	EnableLockScreen           string
 }
 
-// NoMachineNodeState is the inspected subset of /usr/NX/etc/node.cfg.
+// NoMachineNodeState is the inspected subset of NoMachine node.cfg.
 type NoMachineNodeState struct {
 	AvailableSessionTypes      string
-	PhysicalDesktopSharing     string
-	StartKeyringDaemon         string
 	EnableScreenBlanking       string
 	EnableScreenBlankingEffect string
 	EnableLockScreen           string
@@ -42,6 +43,7 @@ func InspectServerCfg(data []byte) NoMachineServerState {
 	kv := parseNoMachineKV(data)
 	return NoMachineServerState{
 		CreateDisplay:              kv[keyCreateDisplay],
+		PhysicalDesktopSharing:     kv[keyPhysicalDesktopSharing],
 		EnableScreenBlanking:       kv[keyEnableScreenBlanking],
 		EnableScreenBlankingEffect: kv[keyEnableScreenBlankingEffect],
 		EnableLockScreen:           kv[keyEnableLockScreen],
@@ -53,44 +55,22 @@ func InspectNodeCfg(data []byte) NoMachineNodeState {
 	kv := parseNoMachineKV(data)
 	return NoMachineNodeState{
 		AvailableSessionTypes:      kv[keyAvailableSessionTypes],
-		PhysicalDesktopSharing:     kv[keyPhysicalDesktopSharing],
-		StartKeyringDaemon:         kv[keyEnableKeyringDuplicateFree],
 		EnableScreenBlanking:       kv[keyEnableScreenBlanking],
 		EnableScreenBlankingEffect: kv[keyEnableScreenBlankingEffect],
 		EnableLockScreen:           kv[keyEnableLockScreen],
 	}
 }
 
-// RenderServerCfg updates /usr/NX/etc/server.cfg for cfg while preserving all
-// unrelated lines and comments verbatim.
+// RenderServerCfg updates NoMachine server.cfg for cfg while preserving all
+// unrelated lines and comments verbatim. PhysicalDesktopSharing and
+// CreateDisplay are set here (where NoMachine reads them) so physical mode
+// attaches to the existing console session instead of starting a second
+// desktop, audio stack, and keyring daemon.
 func RenderServerCfg(existing []byte, cfg Config) []byte {
 	createDisplay := "0"
-	if cfg.Mode == ModeVirtual {
-		createDisplay = "1"
-	}
-	blanking := "0"
-	lockScreen := "0"
-	if cfg.Privacy {
-		blanking = "1"
-		lockScreen = "1"
-	}
-	updates := []kvPair{
-		{key: keyCreateDisplay, val: createDisplay},
-		{key: keyEnableScreenBlanking, val: blanking},
-		{key: keyEnableScreenBlankingEffect, val: "0"},
-		{key: keyEnableLockScreen, val: lockScreen},
-	}
-	return updateNoMachineFile(existing, updates)
-}
-
-// RenderNodeCfg updates /usr/NX/etc/node.cfg so physical mode shares the real
-// console desktop without spawning a second keyring daemon or audio stack,
-// and applies the privacy screen-blanking/lock settings.
-func RenderNodeCfg(existing []byte, cfg Config) []byte {
-	sessionTypes := sessionTypesPhysical
 	physSharing := "1"
 	if cfg.Mode == ModeVirtual {
-		sessionTypes = sessionTypesVirtual
+		createDisplay = "1"
 		physSharing = "0"
 	}
 	blanking := "0"
@@ -100,9 +80,32 @@ func RenderNodeCfg(existing []byte, cfg Config) []byte {
 		lockScreen = "1"
 	}
 	updates := []kvPair{
-		{key: keyAvailableSessionTypes, val: sessionTypes},
+		{key: keyCreateDisplay, val: createDisplay},
 		{key: keyPhysicalDesktopSharing, val: physSharing},
-		{key: keyEnableKeyringDuplicateFree, val: "0"},
+		{key: keyEnableScreenBlanking, val: blanking},
+		{key: keyEnableScreenBlankingEffect, val: "0"},
+		{key: keyEnableLockScreen, val: lockScreen},
+	}
+	return updateNoMachineFile(existing, updates)
+}
+
+// RenderNodeCfg updates NoMachine node.cfg with documented NoMachine keys so
+// physical mode restricts AvailableSessionTypes to physical-desktop (blocking
+// unix-desktop virtual session spawns that would start a second keyring daemon)
+// and applies the privacy screen-blanking/lock settings.
+func RenderNodeCfg(existing []byte, cfg Config) []byte {
+	sessionTypes := sessionTypesPhysical
+	if cfg.Mode == ModeVirtual {
+		sessionTypes = sessionTypesVirtual
+	}
+	blanking := "0"
+	lockScreen := "0"
+	if cfg.Privacy {
+		blanking = "1"
+		lockScreen = "1"
+	}
+	updates := []kvPair{
+		{key: keyAvailableSessionTypes, val: sessionTypes},
 		{key: keyEnableScreenBlanking, val: blanking},
 		{key: keyEnableScreenBlankingEffect, val: "0"},
 		{key: keyEnableLockScreen, val: lockScreen},

@@ -82,6 +82,12 @@ func ParseConfig(osName string, localLogin bool, raw map[contract.ConfigKey]stri
 			Message: "virtual mode is not supported on macOS: Screen Sharing and NoMachine always share the physical console session",
 		}
 	}
+	if osName == osLinux && localLogin && mode == ModeVirtual {
+		return Config{}, &ValidationError{
+			Field:   ConfigKeyMode,
+			Message: "virtual mode is allowed only on headless Linux machines where no person logs in locally; use physical to share the console desktop",
+		}
+	}
 	if mode != defaultMode {
 		nonDefaults = append(nonDefaults, ConfigKeyMode)
 	}

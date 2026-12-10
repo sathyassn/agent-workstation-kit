@@ -22,15 +22,18 @@ const (
 	planIDDigestLen = 16
 )
 
-// Display server identifiers and Verify check names (TSK-048).
+// Display server identifiers, state keys, and Verify check names (TSK-048).
 const (
 	DisplayWayland = "wayland"
 	DisplayX11     = "x11"
 	DisplayAqua    = "aqua"
 
-	CheckNoMachineServer contract.CheckName = "nomachine-server-cfg"
-	CheckNoMachineNode   contract.CheckName = "nomachine-node-cfg"
-	CheckMacOSScreen     contract.CheckName = "macos-screen-sharing"
+	StateKeyNoMachineService contract.StateKey = "service:nxserver"
+
+	CheckNoMachineServer  contract.CheckName = "nomachine-server-cfg"
+	CheckNoMachineNode    contract.CheckName = "nomachine-node-cfg"
+	CheckNoMachineService contract.CheckName = "nomachine-service"
+	CheckMacOSScreen      contract.CheckName = "macos-screen-sharing"
 )
 
 // BackupReader is the transaction view Revert uses to restore pre-apply files
@@ -46,6 +49,13 @@ type FileState struct {
 	Symlink bool
 	Mode    fs.FileMode
 	Data    []byte
+}
+
+// ServiceStatus is the observed NoMachine server daemon state.
+type ServiceStatus struct {
+	Enabled        bool
+	Running        bool
+	ConfigReloaded bool
 }
 
 // MacOSScreenSharingState is the read-only Screen Sharing privacy state on macOS.
@@ -67,6 +77,9 @@ type Host interface {
 	ReadFile(ctx context.Context, path string) (FileState, error)
 	// DirExists reports whether dir exists as a real directory.
 	DirExists(ctx context.Context, dir string) (bool, error)
+	// NoMachineService reads the live nxserver daemon status (used on Linux
+	// and when NoMachine is installed on macOS).
+	NoMachineService(ctx context.Context) (ServiceStatus, error)
 	// MacOSScreenSharing reads macOS Screen Sharing curtain and lock state.
 	MacOSScreenSharing(ctx context.Context) (MacOSScreenSharingState, error)
 }
@@ -96,15 +109,18 @@ type targetFile struct {
 }
 
 type build struct {
-	os       string
-	cfg      Config
-	preset   PresetDefault
-	files    map[string]targetFile
-	order    []string
-	warnings []string
-	gaps     []string
-	notes    []string
-	blocked  []string
+	os              string
+	cfg             Config
+	preset          PresetDefault
+	serverCfgPath   string
+	nodeCfgPath     string
+	manageNoMachine bool
+	files           map[string]targetFile
+	order           []string
+	warnings        []string
+	gaps            []string
+	notes           []string
+	blocked         []string
 }
 
 // Unit implements contract.Unit for contract.UnitRemoteDesktop (TSK-048, EPC-017).
@@ -128,7 +144,8 @@ func New(host Host) *Unit {
 // ID returns contract.UnitRemoteDesktop.
 func (u *Unit) ID() contract.UnitID { return contract.UnitRemoteDesktop }
 
-// Describe declares the remote-desktop unit's root scope and managed config paths.
+// Describe declares the remote-desktop unit's root scope, managed config
+// paths, and nxserver service state key.
 func (u *Unit) Describe(ctx context.Context) (contract.Description, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Description{}, fmt.Errorf("describe %s: %w", u.ID(), err)
@@ -142,18 +159,28 @@ func (u *Unit) Describe(ctx context.Context) (contract.Description, error) {
 			DependsOn:      []contract.UnitID{contract.UnitPackages, contract.UnitFirewall},
 			Capabilities:   []contract.Capability{},
 			OwnedPaths:     []string{NoMachineServerCfgPath, NoMachineNodeCfgPath},
-			OwnedStateKeys: []contract.StateKey{},
+			OwnedStateKeys: []contract.StateKey{StateKeyNoMachineService},
 			Irreversible:   []string{},
 			DeclaredEnv:    []string{},
 		}, nil
 	case osMacOS:
+		ownedPaths := []string{}
+		ownedKeys := []contract.StateKey{}
+		hasNX, err := u.host.DirExists(ctx, filepath.Dir(MacOSNoMachineServerCfgPath))
+		if err != nil {
+			return contract.Description{}, fmt.Errorf("describe %s: %w", u.ID(), err)
+		}
+		if hasNX {
+			ownedPaths = []string{MacOSNoMachineServerCfgPath, MacOSNoMachineNodeCfgPath}
+			ownedKeys = []contract.StateKey{StateKeyNoMachineService}
+		}
 		return contract.Description{
 			Unit:           u.ID(),
 			Scope:          contract.ScopeRoot,
 			DependsOn:      []contract.UnitID{contract.UnitPackages, contract.UnitFirewall},
 			Capabilities:   []contract.Capability{},
-			OwnedPaths:     []string{},
-			OwnedStateKeys: []contract.StateKey{},
+			OwnedPaths:     ownedPaths,
+			OwnedStateKeys: ownedKeys,
 			Irreversible:   []string{},
 			DeclaredEnv:    []string{},
 		}, nil
@@ -182,20 +209,32 @@ func (u *Unit) Explain(ctx context.Context, in contract.Inputs) (Report, error) 
 	}, nil
 }
 
-// Plan validates the configuration and computes the exact file changes.
+// Plan validates the configuration and computes the exact file and service changes.
 func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, error) {
 	b, err := u.build(ctx, in)
 	if err != nil {
 		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
 	}
-	changes := make([]contract.Change, 0, len(b.order))
+	changes := make([]contract.Change, 0, len(b.order)+1)
+	anyConfigMutation := false
 	for _, path := range b.order {
 		tf := b.files[path]
+		if tf.action == contract.ActionCreate || tf.action == contract.ActionReplace {
+			anyConfigMutation = true
+		}
 		changes = append(changes, contract.Change{
 			Target: tf.path,
 			Action: tf.action,
 			Before: tf.before,
 			After:  digestBytes(tf.data),
+			Risk:   contract.RiskMedium,
+		})
+	}
+	if b.manageNoMachine && anyConfigMutation {
+		changes = append(changes, contract.Change{
+			Target: string(StateKeyNoMachineService),
+			Action: contract.ActionSet,
+			After:  digestBytes([]byte("nxserver:restarted")),
 			Risk:   contract.RiskMedium,
 		})
 	}
@@ -227,7 +266,8 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	return p, nil
 }
 
-// Apply verifies no pre-apply file drift and writes each planned config file through tx.
+// Apply verifies no pre-apply file drift, writes each planned config file
+// through tx, and restarts nxserver so blanking and lock settings take effect.
 func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error {
 	if len(p.BlockedBy) > 0 {
 		return fmt.Errorf("apply %s: %w: %v", u.ID(), ErrBlocked, p.BlockedBy)
@@ -236,6 +276,8 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	if err != nil {
 		return fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
+
+	wroteConfig := false
 	for _, c := range p.Changes {
 		if c.Action != contract.ActionCreate && c.Action != contract.ActionReplace {
 			continue
@@ -259,34 +301,70 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 		if err := tx.WriteFile(ctx, tf.path, tf.data, tf.perm, contract.Owner{UID: 0, GID: 0}); err != nil {
 			return fmt.Errorf("apply %s: write %s: %w", u.ID(), tf.path, err)
 		}
+		wroteConfig = true
+	}
+
+	if b.manageNoMachine && wroteConfig {
+		if err := tx.Service(ctx, contract.ServiceState{
+			Name:    NoMachineServiceName,
+			Enabled: true,
+			Running: true,
+		}); err != nil {
+			return fmt.Errorf("apply %s: restart %s: %w", u.ID(), NoMachineServiceName, err)
+		}
 	}
 	return nil
 }
 
-// Verify checks the live NoMachine configuration (Linux) or macOS Screen Sharing state.
+// Verify checks the live NoMachine configuration and service activation (Linux
+// and macOS when NoMachine is installed) plus macOS Screen Sharing state.
 func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, error) {
 	b, err := u.lookup(p.ID)
 	if err != nil {
 		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
 	}
-	switch b.os {
-	case osLinux:
-		return u.verifyLinux(ctx, b)
-	case osMacOS:
-		return u.verifyMacOS(ctx, b)
-	default:
-		return contract.Result{}, fmt.Errorf("verify %s: %w: %q", u.ID(), ErrUnsupportedOS, b.os)
+	var checks []contract.CheckResult
+	allOK := true
+
+	if b.manageNoMachine {
+		nxChecks, err := u.verifyNoMachine(ctx, b)
+		if err != nil {
+			return contract.Result{}, err
+		}
+		for _, c := range nxChecks {
+			if !c.OK {
+				allOK = false
+			}
+		}
+		checks = append(checks, nxChecks...)
 	}
+
+	if b.os == osMacOS {
+		macCheck, err := u.verifyMacOSScreenSharing(ctx, b)
+		if err != nil {
+			return contract.Result{}, err
+		}
+		if !macCheck.OK {
+			allOK = false
+		}
+		checks = append(checks, macCheck)
+	}
+
+	outcome := contract.OutcomeVerified
+	if !allOK {
+		outcome = contract.OutcomeFailed
+	}
+	return contract.Result{Unit: u.ID(), Outcome: outcome, Checks: checks}, nil
 }
 
-func (u *Unit) verifyLinux(ctx context.Context, b *build) (contract.Result, error) {
+func (u *Unit) verifyNoMachine(ctx context.Context, b *build) ([]contract.CheckResult, error) {
 	wantCreate := "0"
-	wantSession := sessionTypesPhysical
 	wantPhys := "1"
+	wantSession := sessionTypesPhysical
 	if b.cfg.Mode == ModeVirtual {
 		wantCreate = "1"
-		wantSession = sessionTypesVirtual
 		wantPhys = "0"
+		wantSession = sessionTypesVirtual
 	}
 	wantBlank := "0"
 	wantLock := "0"
@@ -295,17 +373,20 @@ func (u *Unit) verifyLinux(ctx context.Context, b *build) (contract.Result, erro
 		wantLock = "1"
 	}
 
-	var serverIssues, nodeIssues []string
-	srvFile, err := u.host.ReadFile(ctx, NoMachineServerCfgPath)
+	var serverIssues, nodeIssues, svcIssues []string
+	srvFile, err := u.host.ReadFile(ctx, b.serverCfgPath)
 	if err != nil {
-		return contract.Result{}, fmt.Errorf("verify read %s: %w", NoMachineServerCfgPath, err)
+		return nil, fmt.Errorf("verify read %s: %w", b.serverCfgPath, err)
 	}
 	if !srvFile.Exists || srvFile.Symlink || !srvFile.Regular {
-		serverIssues = append(serverIssues, NoMachineServerCfgPath+" is missing or not a regular file")
+		serverIssues = append(serverIssues, b.serverCfgPath+" is missing or not a regular file")
 	} else {
 		st := InspectServerCfg(srvFile.Data)
 		if st.CreateDisplay != wantCreate {
 			serverIssues = append(serverIssues, fmt.Sprintf("CreateDisplay=%q, want %q", st.CreateDisplay, wantCreate))
+		}
+		if st.PhysicalDesktopSharing != wantPhys {
+			serverIssues = append(serverIssues, fmt.Sprintf("PhysicalDesktopSharing=%q, want %q", st.PhysicalDesktopSharing, wantPhys))
 		}
 		if st.EnableScreenBlanking != wantBlank {
 			serverIssues = append(serverIssues, fmt.Sprintf("EnableScreenBlanking=%q, want %q", st.EnableScreenBlanking, wantBlank))
@@ -318,43 +399,41 @@ func (u *Unit) verifyLinux(ctx context.Context, b *build) (contract.Result, erro
 		}
 	}
 
-	nodeFile, err := u.host.ReadFile(ctx, NoMachineNodeCfgPath)
+	nodeFile, err := u.host.ReadFile(ctx, b.nodeCfgPath)
 	if err != nil {
-		return contract.Result{}, fmt.Errorf("verify read %s: %w", NoMachineNodeCfgPath, err)
+		return nil, fmt.Errorf("verify read %s: %w", b.nodeCfgPath, err)
 	}
 	if !nodeFile.Exists || nodeFile.Symlink || !nodeFile.Regular {
-		nodeIssues = append(nodeIssues, NoMachineNodeCfgPath+" is missing or not a regular file")
+		nodeIssues = append(nodeIssues, b.nodeCfgPath+" is missing or not a regular file")
 	} else {
 		st := InspectNodeCfg(nodeFile.Data)
 		if st.AvailableSessionTypes != wantSession {
 			nodeIssues = append(nodeIssues, fmt.Sprintf("AvailableSessionTypes=%q, want %q", st.AvailableSessionTypes, wantSession))
-		}
-		if st.PhysicalDesktopSharing != wantPhys {
-			nodeIssues = append(nodeIssues, fmt.Sprintf("PhysicalDesktopSharing=%q, want %q", st.PhysicalDesktopSharing, wantPhys))
-		}
-		if st.StartKeyringDaemon != "0" {
-			nodeIssues = append(nodeIssues, fmt.Sprintf("StartKeyringDaemon=%q, want \"0\"", st.StartKeyringDaemon))
 		}
 		if st.EnableScreenBlanking != wantBlank || st.EnableScreenBlankingEffect != "0" || st.EnableLockScreen != wantLock {
 			nodeIssues = append(nodeIssues, "node.cfg privacy keys do not match planned state")
 		}
 	}
 
-	checks := []contract.CheckResult{
+	svc, err := u.host.NoMachineService(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("verify %s service: %w", NoMachineServiceName, err)
+	}
+	if !svc.Running || !svc.ConfigReloaded {
+		svcIssues = append(svcIssues, fmt.Sprintf("%s running=%t reloaded=%t (restart required for blanking and lock settings)", NoMachineServiceName, svc.Running, svc.ConfigReloaded))
+	}
+
+	return []contract.CheckResult{
 		{Name: CheckNoMachineServer, OK: len(serverIssues) == 0, Detail: detailOrOK(serverIssues)},
 		{Name: CheckNoMachineNode, OK: len(nodeIssues) == 0, Detail: detailOrOK(nodeIssues)},
-	}
-	outcome := contract.OutcomeVerified
-	if len(serverIssues) > 0 || len(nodeIssues) > 0 {
-		outcome = contract.OutcomeFailed
-	}
-	return contract.Result{Unit: u.ID(), Outcome: outcome, Checks: checks}, nil
+		{Name: CheckNoMachineService, OK: len(svcIssues) == 0, Detail: detailOrOK(svcIssues)},
+	}, nil
 }
 
-func (u *Unit) verifyMacOS(ctx context.Context, b *build) (contract.Result, error) {
+func (u *Unit) verifyMacOSScreenSharing(ctx context.Context, b *build) (contract.CheckResult, error) {
 	st, err := u.host.MacOSScreenSharing(ctx)
 	if err != nil {
-		return contract.Result{}, fmt.Errorf("verify macOS Screen Sharing: %w", err)
+		return contract.CheckResult{}, fmt.Errorf("verify macOS Screen Sharing: %w", err)
 	}
 	var issues []string
 	if b.cfg.Privacy && st.Enabled {
@@ -365,24 +444,24 @@ func (u *Unit) verifyMacOS(ctx context.Context, b *build) (contract.Result, erro
 			issues = append(issues, "Screen Sharing lock-on-disconnect is not enabled")
 		}
 	}
-	outcome := contract.OutcomeVerified
-	if len(issues) > 0 {
-		outcome = contract.OutcomeFailed
-	}
-	return contract.Result{
-		Unit:    u.ID(),
-		Outcome: outcome,
-		Checks: []contract.CheckResult{
-			{Name: CheckMacOSScreen, OK: len(issues) == 0, Detail: detailOrOK(issues)},
-		},
-	}, nil
+	return contract.CheckResult{Name: CheckMacOSScreen, OK: len(issues) == 0, Detail: detailOrOK(issues)}, nil
 }
 
-// Revert restores each earlier configuration file byte-for-byte from durable
-// backups, refusing to clobber post-apply edits.
+// Revert pre-validates post-apply drift AND every required backup BEFORE
+// mutating any file, so a missing backup never causes a partial revert that
+// would block retry, then restores every file byte-for-byte and restarts
+// nxserver when NoMachine files were restored.
 func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) error {
+	reader, _ := tx.(BackupReader)
+	preloaded := make(map[contract.BackupRef][]byte, len(r.Changes))
+
+	// Pre-flight phase: verify drift AND backup availability for ALL targets
+	// before mutating any file on disk.
 	for _, ch := range r.Changes {
-		if (ch.Action == contract.ActionCreate || ch.Action == contract.ActionReplace) && ch.After != "" {
+		if ch.Action != contract.ActionCreate && ch.Action != contract.ActionReplace {
+			continue
+		}
+		if ch.After != "" {
 			cur, err := u.host.ReadFile(ctx, ch.Target)
 			if err != nil {
 				return fmt.Errorf("revert %s: read %s: %w", u.ID(), ch.Target, err)
@@ -391,17 +470,7 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
 			}
 		}
-	}
-
-	reader, _ := tx.(BackupReader)
-	for i := len(r.Changes) - 1; i >= 0; i-- {
-		ch := r.Changes[i]
-		switch ch.Action {
-		case contract.ActionCreate:
-			if err := tx.Remove(ctx, ch.Target); err != nil {
-				return fmt.Errorf("revert %s: remove %s: %w", u.ID(), ch.Target, err)
-			}
-		case contract.ActionReplace:
+		if ch.Action == contract.ActionReplace {
 			if reader == nil {
 				return fmt.Errorf("revert %s: %w: no backup reader for %s", u.ID(), ErrBackupMissing, ch.Target)
 			}
@@ -409,17 +478,53 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			if !ok {
 				return fmt.Errorf("revert %s: %w: backup %s for %s", u.ID(), ErrBackupMissing, ch.Backup, ch.Target)
 			}
+			preloaded[ch.Backup] = orig
+		}
+	}
+
+	restoredNoMachine := false
+	for i := len(r.Changes) - 1; i >= 0; i-- {
+		ch := r.Changes[i]
+		switch ch.Action {
+		case contract.ActionCreate:
+			if err := tx.Remove(ctx, ch.Target); err != nil {
+				return fmt.Errorf("revert %s: remove %s: %w", u.ID(), ch.Target, err)
+			}
+			if isNoMachinePath(ch.Target) {
+				restoredNoMachine = true
+			}
+		case contract.ActionReplace:
 			perm := cfgFilePerm
 			if cur, err := u.host.ReadFile(ctx, ch.Target); err == nil && cur.Exists && cur.Regular && cur.Mode != 0 {
 				perm = cur.Mode
 			}
-			if err := tx.WriteFile(ctx, ch.Target, orig, perm, contract.Owner{UID: 0, GID: 0}); err != nil {
+			if err := tx.WriteFile(ctx, ch.Target, preloaded[ch.Backup], perm, contract.Owner{UID: 0, GID: 0}); err != nil {
 				return fmt.Errorf("revert %s: restore %s: %w", u.ID(), ch.Target, err)
+			}
+			if isNoMachinePath(ch.Target) {
+				restoredNoMachine = true
 			}
 		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
 		}
 	}
+
+	if restoredNoMachine {
+		if err := tx.Service(ctx, contract.ServiceState{
+			Name:    NoMachineServiceName,
+			Enabled: true,
+			Running: true,
+		}); err != nil {
+			return fmt.Errorf("revert %s: restart %s: %w", u.ID(), NoMachineServiceName, err)
+		}
+	}
 	return nil
+}
+
+func isNoMachinePath(path string) bool {
+	return path == NoMachineServerCfgPath ||
+		path == NoMachineNodeCfgPath ||
+		path == MacOSNoMachineServerCfgPath ||
+		path == MacOSNoMachineNodeCfgPath
 }
 
 // Status reports whether the live host matches the default configuration.
@@ -480,10 +585,15 @@ func (u *Unit) build(ctx context.Context, in contract.Inputs) (*build, error) {
 
 	switch osName {
 	case osLinux:
+		b.serverCfgPath = NoMachineServerCfgPath
+		b.nodeCfgPath = NoMachineNodeCfgPath
+		b.manageNoMachine = true
 		if err := u.buildLinux(ctx, b); err != nil {
 			return nil, err
 		}
 	case osMacOS:
+		b.serverCfgPath = MacOSNoMachineServerCfgPath
+		b.nodeCfgPath = MacOSNoMachineNodeCfgPath
 		if err := u.buildMacOS(ctx, b); err != nil {
 			return nil, err
 		}
@@ -506,13 +616,41 @@ func (u *Unit) buildLinux(ctx context.Context, b *build) error {
 			"Wayland limit: screen blanking blanks the physical display while connected, but does not block local keyboard or mouse input on Wayland.",
 		)
 	}
+	return u.planNoMachineFiles(ctx, b)
+}
 
+func (u *Unit) buildMacOS(ctx context.Context, b *build) error {
+	st, err := u.host.MacOSScreenSharing(ctx)
+	if err != nil {
+		return fmt.Errorf("read macOS Screen Sharing: %w", err)
+	}
+	b.gaps = append(b.gaps,
+		"macOS Screen Sharing and NoMachine always share the physical console session; virtual desktops are not supported.",
+		"macOS Screen Sharing High Performance mode uses a virtual display capped at 3840x2160 or 1920x1080 HiDPI (ultrawide 5K2K monitors cannot be matched 1:1) and requires Apple silicon on both sides, macOS 14+, and UDP 5900-5902.",
+	)
+	if b.cfg.Privacy && !st.CurtainAvailable {
+		b.gaps = append(b.gaps,
+			"macOS Screen Sharing curtain mode is unavailable on this host (requires Apple Remote Desktop / MDM curtain entitlement); lock-on-disconnect still applies.",
+		)
+	}
+	hasNX, err := u.host.DirExists(ctx, filepath.Dir(b.serverCfgPath))
+	if err != nil {
+		return fmt.Errorf("check macOS NoMachine etc dir: %w", err)
+	}
+	if hasNX {
+		b.manageNoMachine = true
+		return u.planNoMachineFiles(ctx, b)
+	}
+	return nil
+}
+
+func (u *Unit) planNoMachineFiles(ctx context.Context, b *build) error {
 	targets := []struct {
 		path   string
 		render func([]byte, Config) []byte
 	}{
-		{path: NoMachineServerCfgPath, render: RenderServerCfg},
-		{path: NoMachineNodeCfgPath, render: RenderNodeCfg},
+		{path: b.serverCfgPath, render: RenderServerCfg},
+		{path: b.nodeCfgPath, render: RenderNodeCfg},
 	}
 	for _, t := range targets {
 		cur, err := u.host.ReadFile(ctx, t.path)
@@ -555,23 +693,6 @@ func (u *Unit) buildLinux(ctx context.Context, b *build) error {
 				action: action,
 			})
 		}
-	}
-	return nil
-}
-
-func (u *Unit) buildMacOS(ctx context.Context, b *build) error {
-	st, err := u.host.MacOSScreenSharing(ctx)
-	if err != nil {
-		return fmt.Errorf("read macOS Screen Sharing: %w", err)
-	}
-	b.gaps = append(b.gaps,
-		"macOS Screen Sharing and NoMachine always share the physical console session; virtual desktops are not supported.",
-		"macOS Screen Sharing High Performance mode uses a virtual display capped at 3840x2160 or 1920x1080 HiDPI (ultrawide 5K2K monitors cannot be matched 1:1) and requires Apple silicon on both sides, macOS 14+, and UDP 5900-5902.",
-	)
-	if b.cfg.Privacy && !st.CurtainAvailable {
-		b.gaps = append(b.gaps,
-			"macOS Screen Sharing curtain mode is unavailable on this host (requires Apple Remote Desktop / MDM curtain entitlement); lock-on-disconnect still applies.",
-		)
 	}
 	return nil
 }
