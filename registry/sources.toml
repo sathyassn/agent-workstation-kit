@@ -1,0 +1,168 @@
+# Curated references registry (ADR 0005 section 9, EPC-026 AC-3).
+# Authoritative vendor documentation, specifications, and advisories indexed by
+# unit, capability, and topic. `internal/registry` validates this file against
+# the unit catalog, enforces HTTPS URLs and review dates, and projects entries
+# into `contract.ExplainSource` for `wskit explain UNIT --sources` and unit docs.
+
+schema_version = 1
+review_grace_days = 30
+
+[[source]]
+id = "systemd-resource-control"
+url = "https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html"
+units = ["resource-limits"]
+capabilities = []
+topics = ["resource-limits", "cgroups", "linux"]
+purpose = "Authoritative reference for MemoryHigh, MemoryMax, MemorySwapMax, CPUWeight, and ManagedOOM slice controls."
+last_verified = "2026-11-23"
+next_review = "2027-05-23"
+
+[[source]]
+id = "systemd-oomd"
+url = "https://www.freedesktop.org/software/systemd/man/latest/systemd-oomd.service.html"
+units = ["resource-limits"]
+capabilities = []
+topics = ["resource-limits", "oomd", "linux"]
+purpose = "Documents systemd-oomd early OOM pressure handling and slice configuration."
+last_verified = "2026-11-23"
+next_review = "2027-05-23"
+
+[[source]]
+id = "systemd-cgroup-delegation"
+url = "https://systemd.io/CGROUP_DELEGATION/"
+units = ["resource-limits", "workloads"]
+capabilities = []
+topics = ["resource-limits", "cgroups", "containers", "linux"]
+purpose = "Explains cgroup v2 delegation and scope placement for user and container workloads."
+last_verified = "2026-11-23"
+next_review = "2027-05-23"
+
+[[source]]
+id = "zram-generator"
+url = "https://github.com/systemd/zram-generator"
+units = ["resource-limits"]
+capabilities = []
+topics = ["resource-limits", "swap", "linux"]
+purpose = "Upstream documentation for systemd-zram-generator configuration and sizing."
+last_verified = "2026-11-23"
+next_review = "2027-05-23"
+
+[[source]]
+id = "linux-vm-sysctl"
+url = "https://docs.kernel.org/admin-guide/sysctl/vm.html"
+units = ["resource-limits"]
+capabilities = []
+topics = ["resource-limits", "sysctl", "linux"]
+purpose = "Linux kernel documentation for vm.swappiness and memory reclaim tuning."
+last_verified = "2026-11-23"
+next_review = "2027-05-23"
+
+[[source]]
+id = "ubuntu-ufw"
+url = "https://documentation.ubuntu.com/server/how-to/security/firewalls/"
+units = ["firewall"]
+capabilities = []
+topics = ["firewall", "mdns", "security", "linux"]
+purpose = "Ubuntu Server guide for UFW rules, interface scoping, and default deny posture."
+last_verified = "2026-11-23"
+next_review = "2027-05-23"
+
+[[source]]
+id = "avahi-daemon-conf"
+url = "https://manpages.ubuntu.com/manpages/noble/en/man5/avahi-daemon.conf.5.html"
+units = ["firewall"]
+capabilities = []
+topics = ["firewall", "mdns", "linux"]
+purpose = "Manual page for avahi-daemon.conf allow-interfaces, deny-interfaces, and publish-workstation."
+last_verified = "2026-11-23"
+next_review = "2027-05-23"
+
+[[source]]
+id = "apple-application-firewall"
+url = "https://support.apple.com/en-au/guide/mac-help/mh34041/mac"
+units = ["firewall"]
+capabilities = []
+topics = ["firewall", "mdns", "security", "macos"]
+purpose = "Apple documentation for macOS Application Firewall, stealth mode, and incoming service rules."
+last_verified = "2026-11-23"
+next_review = "2027-05-23"
+
+[[source]]
+id = "apple-screen-sharing"
+url = "https://support.apple.com/en-au/guide/mac-help/-mh11848/mac"
+units = ["remote-desktop"]
+capabilities = []
+topics = ["remote-desktop", "screen-sharing", "macos"]
+purpose = "Apple Screen Sharing guide covering Standard and High Performance modes and curtain/lock behaviour."
+last_verified = "2026-11-24"
+next_review = "2027-05-24"
+
+[[source]]
+id = "nomachine-server-config"
+url = "https://kb.nomachine.com/AR02N00877"
+units = ["remote-desktop"]
+capabilities = []
+topics = ["remote-desktop", "nomachine", "linux", "macos"]
+purpose = "NoMachine knowledge base covering physical desktop sharing, screen blanking, and lock on disconnect."
+last_verified = "2026-11-24"
+next_review = "2027-05-24"
+
+[[source]]
+id = "claude-code-settings"
+url = "https://docs.anthropic.com/en/docs/claude-code/settings"
+units = ["agent-settings"]
+capabilities = []
+topics = ["agent-settings", "claude-code", "instructions"]
+purpose = "Claude Code user-scope vs project-scope settings.json precedence and configuration keys."
+last_verified = "2026-11-24"
+next_review = "2027-05-24"
+
+[[source]]
+id = "openai-codex-cli"
+url = "https://developers.openai.com/codex/cli"
+units = ["agent-settings", "tools"]
+capabilities = []
+topics = ["agent-settings", "codex", "trust"]
+purpose = "Codex CLI configuration reference including workspace folder trust in config.toml."
+last_verified = "2026-11-24"
+next_review = "2027-05-24"
+
+[[source]]
+id = "mise-install-and-lockfiles"
+url = "https://mise.jdx.dev/dev-tools/mise-lock.html"
+units = ["runtimes", "tools"]
+capabilities = []
+topics = ["runtimes", "packaging", "supply-chain"]
+purpose = "Official mise lockfile documentation for reproducible --locked runtime installs."
+last_verified = "2026-11-19"
+next_review = "2027-05-19"
+
+[[source]]
+id = "homebrew-manpage"
+url = "https://docs.brew.sh/Manpage"
+units = ["packages", "packages-user"]
+capabilities = []
+topics = ["packages", "macos"]
+purpose = "Homebrew CLI reference for non-root package ownership, formulae, and casks."
+last_verified = "2026-11-19"
+next_review = "2027-05-19"
+
+[[source]]
+id = "tailscale-grants"
+url = "https://tailscale.com/kb/1324/acl-grants"
+units = ["mesh-vpn", "ssh"]
+capabilities = []
+topics = ["mesh-vpn", "ssh", "remote-access", "security"]
+purpose = "Tailscale grants syntax and access-control reference for mesh-VPN SSH paths."
+last_verified = "2026-11-19"
+next_review = "2027-05-19"
+
+[[source]]
+id = "podman-rootless-info"
+url = "https://docs.podman.io/en/stable/markdown/podman-info.1.html"
+units = ["workloads", "doctor"]
+capabilities = []
+topics = ["containers", "security", "doctor"]
+purpose = "Podman host security metadata reference used to verify rootless execution."
+last_verified = "2026-11-19"
+next_review = "2027-05-19"

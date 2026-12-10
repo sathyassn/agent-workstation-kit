@@ -601,6 +601,8 @@ CODEOWNERS_REQUIRED_PATHS = (
     ".github/workflows/public-scan.yml",
     ".github/workflows/ci.yml",
     ".github/CODEOWNERS",
+    "registry/sources.toml",
+    "registry/tools.toml",
 )
 CODEOWNER_TOKEN = re.compile(r"^@[A-Za-z0-9](?:[A-Za-z0-9-]|/[A-Za-z0-9_-])*$")
 
