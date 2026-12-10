@@ -252,6 +252,8 @@ func cloneRootPlan(p contract.Plan) contract.Plan {
 	p.NonDefaults = slices.Clone(p.NonDefaults)
 	p.BlockedBy = slices.Clone(p.BlockedBy)
 	p.CannotUndo = slices.Clone(p.CannotUndo)
+	p.Warnings = slices.Clone(p.Warnings)
+	p.Handovers = slices.Clone(p.Handovers)
 	p.InputHashes = maps.Clone(p.InputHashes)
 	if p.Outcome != nil {
 		outcome := *p.Outcome

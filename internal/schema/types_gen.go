@@ -102,6 +102,8 @@ const (
 	SectionAccounts Section = "accounts"
 	// SectionRemote is the "remote" Section.
 	SectionRemote Section = "remote"
+	// SectionRemoteDesktop is the "remote_desktop" Section.
+	SectionRemoteDesktop Section = "remote_desktop"
 	// SectionTooling is the "tooling" Section.
 	SectionTooling Section = "tooling"
 	// SectionSourceControl is the "source_control" Section.
@@ -126,7 +128,7 @@ func (s Section) String() string { return string(s) }
 // Valid reports whether s is a known Section value.
 func (s Section) Valid() bool {
 	switch s {
-	case SectionDeployment, SectionMachine, SectionAccounts, SectionRemote, SectionTooling, SectionSourceControl, SectionCollaboration, SectionModelAuth, SectionSecurity, SectionResources, SectionBackup, SectionMaintenance:
+	case SectionDeployment, SectionMachine, SectionAccounts, SectionRemote, SectionRemoteDesktop, SectionTooling, SectionSourceControl, SectionCollaboration, SectionModelAuth, SectionSecurity, SectionResources, SectionBackup, SectionMaintenance:
 		return true
 	default:
 		return false
@@ -162,6 +164,7 @@ func AllSections() []Section {
 		SectionMachine,
 		SectionAccounts,
 		SectionRemote,
+		SectionRemoteDesktop,
 		SectionTooling,
 		SectionSourceControl,
 		SectionCollaboration,
@@ -238,6 +241,14 @@ const (
 	KeyRemoteFallbackKVM Key = "remote.fallback_kvm"
 	// KeyRemoteDesktopLockMode is the "remote.desktop_lock_mode" configuration key.
 	KeyRemoteDesktopLockMode Key = "remote.desktop_lock_mode"
+	// KeyRemoteDesktopMode is the "remote_desktop.mode" configuration key.
+	KeyRemoteDesktopMode Key = "remote_desktop.mode"
+	// KeyRemoteDesktopPrivacy is the "remote_desktop.privacy" configuration key.
+	KeyRemoteDesktopPrivacy Key = "remote_desktop.privacy"
+	// KeyRemoteDesktopHeadless is the "remote_desktop.headless" configuration key.
+	KeyRemoteDesktopHeadless Key = "remote_desktop.headless"
+	// KeyRemoteDesktopActivate is the "remote_desktop.activate" configuration key.
+	KeyRemoteDesktopActivate Key = "remote_desktop.activate"
 	// KeyToolingInstallAgents is the "tooling.install_agents" configuration key.
 	KeyToolingInstallAgents Key = "tooling.install_agents"
 	// KeyToolingGWS is the "tooling.gws" configuration key.
@@ -334,7 +345,7 @@ func (k Key) String() string { return string(k) }
 // Valid reports whether k is a known schema or safety-floor key.
 func (k Key) Valid() bool {
 	switch k {
-	case KeySchemaVersion, KeyProfile, KeyState, KeyDeploymentNamespace, KeyDeploymentContext, KeyDeploymentOwnership, KeyMachineHostname, KeyMachineDisplayName, KeyMachineUUID, KeyMachineAssetTag, KeyMachinePlatform, KeyMachineOSFamily, KeyMachineHardwareProfile, KeyMachineRole, KeyAccountsAgent, KeyAccountsHumans, KeyAccountsAdmins, KeyAccountsAdminAssignments, KeyAccountsServices, KeyAccountsOperators, KeyAccountsViewers, KeyAccountsSSHUsers, KeyAccountsMacOSProvisioning, KeyRemoteTailscaleTailnet, KeyRemoteTailscaleTags, KeyRemoteNomachinePort, KeyRemoteKVM, KeyRemotePreferredKVM, KeyRemoteFallbackKVM, KeyRemoteDesktopLockMode, KeyToolingInstallAgents, KeyToolingGWS, KeyToolingSecretsProvider, KeyToolingAntidoteRef, KeyToolingAptPackages, KeyToolingBrewFormulae, KeyToolingBrewCasks, KeyToolingMiseVersion, KeyToolingMiseSHA256, KeySourceControlGitLabHost, KeySourceControlGitLabIdentity, KeySourceControlGitLabPrincipal, KeySourceControlGitHubHost, KeySourceControlGitHubIdentity, KeySourceControlGitHubPrincipal, KeyCollaborationAtlassianSite, KeyCollaborationAtlassianIdentity, KeyCollaborationAtlassianPrincipal, KeyCollaborationAtlassianMCPAuth, KeyModelAuthCodex, KeyModelAuthClaude, KeyModelAuthGrok, KeySecurityDiskEncryptionRequired, KeySecuritySecureBootRequired, KeySecurityRemoteScope, KeySecurityEndpointManagement, KeyResourcesPolicy, KeyResourcesOSCPUReserveThreads, KeyResourcesOSMemoryReservePercent, KeyResourcesOSMemoryReserveGiB, KeyResourcesReserveFixedGiB, KeyResourcesReserveCores, KeyResourcesCPUWeight, KeyBackupTarget, KeyBackupRetentionDays, KeyMaintenanceTimezone, KeyMaintenanceUpdateWindow, KeyMaintenanceOwner, KeySafetyBackups, KeySafetyUndo, KeySafetyDeadManTimer, KeySafetySecretHandling, KeySafetyRootApprovalPhrase, KeySafetyStagedRootBinary:
+	case KeySchemaVersion, KeyProfile, KeyState, KeyDeploymentNamespace, KeyDeploymentContext, KeyDeploymentOwnership, KeyMachineHostname, KeyMachineDisplayName, KeyMachineUUID, KeyMachineAssetTag, KeyMachinePlatform, KeyMachineOSFamily, KeyMachineHardwareProfile, KeyMachineRole, KeyAccountsAgent, KeyAccountsHumans, KeyAccountsAdmins, KeyAccountsAdminAssignments, KeyAccountsServices, KeyAccountsOperators, KeyAccountsViewers, KeyAccountsSSHUsers, KeyAccountsMacOSProvisioning, KeyRemoteTailscaleTailnet, KeyRemoteTailscaleTags, KeyRemoteNomachinePort, KeyRemoteKVM, KeyRemotePreferredKVM, KeyRemoteFallbackKVM, KeyRemoteDesktopLockMode, KeyRemoteDesktopMode, KeyRemoteDesktopPrivacy, KeyRemoteDesktopHeadless, KeyRemoteDesktopActivate, KeyToolingInstallAgents, KeyToolingGWS, KeyToolingSecretsProvider, KeyToolingAntidoteRef, KeyToolingAptPackages, KeyToolingBrewFormulae, KeyToolingBrewCasks, KeyToolingMiseVersion, KeyToolingMiseSHA256, KeySourceControlGitLabHost, KeySourceControlGitLabIdentity, KeySourceControlGitLabPrincipal, KeySourceControlGitHubHost, KeySourceControlGitHubIdentity, KeySourceControlGitHubPrincipal, KeyCollaborationAtlassianSite, KeyCollaborationAtlassianIdentity, KeyCollaborationAtlassianPrincipal, KeyCollaborationAtlassianMCPAuth, KeyModelAuthCodex, KeyModelAuthClaude, KeyModelAuthGrok, KeySecurityDiskEncryptionRequired, KeySecuritySecureBootRequired, KeySecurityRemoteScope, KeySecurityEndpointManagement, KeyResourcesPolicy, KeyResourcesOSCPUReserveThreads, KeyResourcesOSMemoryReservePercent, KeyResourcesOSMemoryReserveGiB, KeyResourcesReserveFixedGiB, KeyResourcesReserveCores, KeyResourcesCPUWeight, KeyBackupTarget, KeyBackupRetentionDays, KeyMaintenanceTimezone, KeyMaintenanceUpdateWindow, KeyMaintenanceOwner, KeySafetyBackups, KeySafetyUndo, KeySafetyDeadManTimer, KeySafetySecretHandling, KeySafetyRootApprovalPhrase, KeySafetyStagedRootBinary:
 		return true
 	default:
 		return false
@@ -396,6 +407,10 @@ func AllKeys() []Key {
 		KeyRemotePreferredKVM,
 		KeyRemoteFallbackKVM,
 		KeyRemoteDesktopLockMode,
+		KeyRemoteDesktopMode,
+		KeyRemoteDesktopPrivacy,
+		KeyRemoteDesktopHeadless,
+		KeyRemoteDesktopActivate,
 		KeyToolingInstallAgents,
 		KeyToolingGWS,
 		KeyToolingSecretsProvider,
@@ -476,6 +491,10 @@ func AllProfileKeys() []Key {
 		KeyRemotePreferredKVM,
 		KeyRemoteFallbackKVM,
 		KeyRemoteDesktopLockMode,
+		KeyRemoteDesktopMode,
+		KeyRemoteDesktopPrivacy,
+		KeyRemoteDesktopHeadless,
+		KeyRemoteDesktopActivate,
 		KeyToolingInstallAgents,
 		KeyToolingGWS,
 		KeyToolingSecretsProvider,
@@ -1609,6 +1628,114 @@ func AllResourcePolicyValues() []ResourcePolicy {
 	}
 }
 
+// RemoteDesktopMode selects whether remote desktop shares the physical console session or runs a headless Linux virtual session.
+type RemoteDesktopMode string
+
+// RemoteDesktopMode values generated from schema/profile.toml.
+const (
+	// RemoteDesktopModePhysical is the "physical" RemoteDesktopMode.
+	RemoteDesktopModePhysical RemoteDesktopMode = "physical"
+	// RemoteDesktopModeVirtual is the "virtual" RemoteDesktopMode.
+	RemoteDesktopModeVirtual RemoteDesktopMode = "virtual"
+)
+
+// String returns the canonical string value of v.
+func (v RemoteDesktopMode) String() string { return string(v) }
+
+// Valid reports whether v is a known RemoteDesktopMode value.
+func (v RemoteDesktopMode) Valid() bool {
+	switch v {
+	case RemoteDesktopModePhysical, RemoteDesktopModeVirtual:
+		return true
+	default:
+		return false
+	}
+}
+
+// UnmarshalText decodes a RemoteDesktopMode and rejects unknown values.
+func (v *RemoteDesktopMode) UnmarshalText(b []byte) error {
+	val := RemoteDesktopMode(b)
+	if !val.Valid() {
+		return fmt.Errorf("%w: RemoteDesktopMode %q", ErrUnknownValue, string(b))
+	}
+	*v = val
+	return nil
+}
+
+// UnmarshalJSON decodes a RemoteDesktopMode and rejects null and unknown values.
+func (v *RemoteDesktopMode) UnmarshalJSON(b []byte) error {
+	if string(b) == "null" {
+		return fmt.Errorf("%w: RemoteDesktopMode is null", ErrUnknownValue)
+	}
+	var raw string
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return fmt.Errorf("RemoteDesktopMode: %w", err)
+	}
+	return v.UnmarshalText([]byte(raw))
+}
+
+// AllRemoteDesktopModeValues returns a fresh slice of every valid RemoteDesktopMode in schema order.
+func AllRemoteDesktopModeValues() []RemoteDesktopMode {
+	return []RemoteDesktopMode{
+		RemoteDesktopModePhysical,
+		RemoteDesktopModeVirtual,
+	}
+}
+
+// RemoteDesktopActivate selects whether NoMachine changes activate by restarting the server during apply or through an operator hand-off.
+type RemoteDesktopActivate string
+
+// RemoteDesktopActivate values generated from schema/profile.toml.
+const (
+	// RemoteDesktopActivateRestart is the "restart" RemoteDesktopActivate.
+	RemoteDesktopActivateRestart RemoteDesktopActivate = "restart"
+	// RemoteDesktopActivateHandover is the "handover" RemoteDesktopActivate.
+	RemoteDesktopActivateHandover RemoteDesktopActivate = "handover"
+)
+
+// String returns the canonical string value of v.
+func (v RemoteDesktopActivate) String() string { return string(v) }
+
+// Valid reports whether v is a known RemoteDesktopActivate value.
+func (v RemoteDesktopActivate) Valid() bool {
+	switch v {
+	case RemoteDesktopActivateRestart, RemoteDesktopActivateHandover:
+		return true
+	default:
+		return false
+	}
+}
+
+// UnmarshalText decodes a RemoteDesktopActivate and rejects unknown values.
+func (v *RemoteDesktopActivate) UnmarshalText(b []byte) error {
+	val := RemoteDesktopActivate(b)
+	if !val.Valid() {
+		return fmt.Errorf("%w: RemoteDesktopActivate %q", ErrUnknownValue, string(b))
+	}
+	*v = val
+	return nil
+}
+
+// UnmarshalJSON decodes a RemoteDesktopActivate and rejects null and unknown values.
+func (v *RemoteDesktopActivate) UnmarshalJSON(b []byte) error {
+	if string(b) == "null" {
+		return fmt.Errorf("%w: RemoteDesktopActivate is null", ErrUnknownValue)
+	}
+	var raw string
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return fmt.Errorf("RemoteDesktopActivate: %w", err)
+	}
+	return v.UnmarshalText([]byte(raw))
+}
+
+// AllRemoteDesktopActivateValues returns a fresh slice of every valid RemoteDesktopActivate in schema order.
+func AllRemoteDesktopActivateValues() []RemoteDesktopActivate {
+	return []RemoteDesktopActivate{
+		RemoteDesktopActivateRestart,
+		RemoteDesktopActivateHandover,
+	}
+}
+
 // FieldSpec holds the generated metadata and constraints for one profile field.
 type FieldSpec struct {
 	Key              Key
@@ -2140,6 +2267,70 @@ func FieldSpecs() []FieldSpec {
 			Risk:             "An unlocked physical console in a shared office exposes agent sessions.",
 			Undo:             "Update desktop_lock_mode and re-apply remote-desktop.",
 			ManualEquivalent: "Configure NoMachine / macOS Screen Sharing lock-on-disconnect settings.",
+		},
+		{
+			Key:              KeyRemoteDesktopMode,
+			Section:          SectionRemoteDesktop,
+			Name:             "mode",
+			Type:             FieldEnum,
+			EnumType:         "RemoteDesktopMode",
+			EnumValues:       []string{"physical", "virtual"},
+			Stage:            "remote",
+			What:             "Remote desktop session mode (physical console share or headless Linux virtual desktop).",
+			Why:              "Sharing the physical console prevents duplicate desktop sessions, audio stacks and login keyring daemons for one account.",
+			Options:          []string{"physical: share the local physical console session (default on desktop Linux and always on macOS)", "virtual: headless Linux virtual desktop only (requires remote_desktop.headless = true; unsupported on macOS)"},
+			Recommended:      "physical (virtual only on headless Linux hosts)",
+			Risk:             "Using virtual mode on a machine with a local console login leaves the login keyring locked and creates duplicate sessions if the same account logs in locally.",
+			Undo:             "Set remote_desktop.mode back to physical and re-apply remote-desktop, or revert the unit.",
+			ManualEquivalent: "Set CreateDisplay 0 (physical) or CreateDisplay 1 (virtual) in /usr/NX/etc/server.cfg.",
+		},
+		{
+			Key:              KeyRemoteDesktopPrivacy,
+			Section:          SectionRemoteDesktop,
+			Name:             "privacy",
+			Type:             FieldBool,
+			Stage:            "remote",
+			What:             "Enable physical screen blanking without fade effect and lock on disconnect.",
+			Why:              "Protects work workstation displays from shoulder-surfing while connected and leaves the host locked after disconnect.",
+			Options:          []string{"true: enable screen blanking without fade and lock on disconnect (default on work profiles)", "false: leave screen blanking and lock on disconnect disabled (default on personal profiles)"},
+			Recommended:      "true on work profiles; false on personal profiles unless opted in",
+			Risk:             "Disabling privacy on a shared or office desk leaves the physical monitor visible during remote sessions and unlocked after disconnect.",
+			Undo:             "Update remote_desktop.privacy and re-apply remote-desktop, or revert the unit.",
+			ManualEquivalent: "Configure EnableScreenBlanking, EnableScreenBlankingEffect and EnableLockScreen in NoMachine, or macOS High Performance Screen Sharing.",
+		},
+		{
+			Key:              KeyRemoteDesktopHeadless,
+			Section:          SectionRemoteDesktop,
+			Name:             "headless",
+			Type:             FieldBool,
+			HasDefault:       true,
+			Default:          false,
+			Stage:            "remote",
+			What:             "Declare that the Linux host has no attached physical display or local console login.",
+			Why:              "Gates remote_desktop.mode = virtual so desktop machines cannot accidentally enable a headless virtual desktop.",
+			Options:          []string{"false: machine has or may have a local console display", "true: headless Linux host without a local console session"},
+			Recommended:      "false unless the Linux host is strictly headless",
+			Risk:             "Setting headless = true on a workstation with local console logins can lead to duplicate desktop sessions and locked keyrings.",
+			Undo:             "Set remote_desktop.headless = false and switch remote_desktop.mode to physical.",
+			ManualEquivalent: "Verify no local console display is attached before setting CreateDisplay 1 in /usr/NX/etc/server.cfg.",
+		},
+		{
+			Key:              KeyRemoteDesktopActivate,
+			Section:          SectionRemoteDesktop,
+			Name:             "activate",
+			Type:             FieldEnum,
+			EnumType:         "RemoteDesktopActivate",
+			EnumValues:       []string{"restart", "handover"},
+			HasDefault:       true,
+			Default:          "restart",
+			Stage:            "remote",
+			What:             "How NoMachine server configuration changes are activated after writing files.",
+			Why:              "NoMachine reads server.cfg and node.cfg on server restart; operators can either restart during apply or defer the restart as an explicit hand-off.",
+			Options:          []string{"restart: run nxserver --restart during apply (disconnects active remote sessions)", "handover: write files only and emit a restart hand-off for the operator"},
+			Recommended:      "restart (or handover when applying over an active remote desktop session)",
+			Risk:             "Restarting disconnects active remote sessions; handover leaves new privacy settings inactive until the operator restarts NoMachine.",
+			Undo:             "Change remote_desktop.activate and re-apply, or run sudo /etc/NX/nxserver --restart.",
+			ManualEquivalent: "Run sudo /etc/NX/nxserver --restart after editing /usr/NX/etc/server.cfg and /usr/NX/etc/node.cfg.",
 		},
 		{
 			Key:              KeyToolingInstallAgents,
@@ -2959,6 +3150,7 @@ type Profile struct {
 	Machine       MachineConfig       `toml:"machine" json:"machine"`
 	Accounts      AccountsConfig      `toml:"accounts" json:"accounts"`
 	Remote        RemoteConfig        `toml:"remote" json:"remote"`
+	RemoteDesktop RemoteDesktopConfig `toml:"remote_desktop" json:"remote_desktop"`
 	Tooling       ToolingConfig       `toml:"tooling" json:"tooling"`
 	SourceControl SourceControlConfig `toml:"source_control" json:"source_control"`
 	Collaboration CollaborationConfig `toml:"collaboration" json:"collaboration"`
@@ -3010,6 +3202,14 @@ type RemoteConfig struct {
 	PreferredKVM     string          `toml:"preferred_kvm" json:"preferred_kvm"`
 	FallbackKVM      string          `toml:"fallback_kvm" json:"fallback_kvm"`
 	DesktopLockMode  DesktopLockMode `toml:"desktop_lock_mode" json:"desktop_lock_mode"`
+}
+
+// RemoteDesktopConfig holds the [remote_desktop] table of a Schema 3 machine profile.
+type RemoteDesktopConfig struct {
+	Mode     *RemoteDesktopMode     `toml:"mode,omitempty" json:"mode,omitempty"`
+	Privacy  *bool                  `toml:"privacy,omitempty" json:"privacy,omitempty"`
+	Headless *bool                  `toml:"headless,omitempty" json:"headless,omitempty"`
+	Activate *RemoteDesktopActivate `toml:"activate,omitempty" json:"activate,omitempty"`
 }
 
 // ToolingConfig holds the [tooling] table of a Schema 3 machine profile.

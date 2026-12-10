@@ -101,6 +101,16 @@ name = "ResourcePolicy"
 doc = "ResourcePolicy names the cgroup and memory-reserve policy profile."
 values = ["measured-balanced"]
 
+[[enum]]
+name = "RemoteDesktopMode"
+doc = "RemoteDesktopMode selects whether remote desktop shares the physical console session or runs a headless Linux virtual session."
+values = ["physical", "virtual"]
+
+[[enum]]
+name = "RemoteDesktopActivate"
+doc = "RemoteDesktopActivate selects whether NoMachine changes activate by restarting the server during apply or through an operator hand-off."
+values = ["restart", "handover"]
+
 # ---------------------------------------------------------------------------
 # Safety floor (non-configurable invariants refused across every layer)
 # ---------------------------------------------------------------------------
@@ -658,6 +668,70 @@ risk = "An unlocked physical console in a shared office exposes agent sessions."
 undo = "Update desktop_lock_mode and re-apply remote-desktop."
 requires = []
 manual_equivalent = "Configure NoMachine / macOS Screen Sharing lock-on-disconnect settings."
+
+# ---------------------------------------------------------------------------
+# [remote_desktop]
+# ---------------------------------------------------------------------------
+
+[[field]]
+key = "remote_desktop.mode"
+type = "enum"
+enum = "RemoteDesktopMode"
+required = false
+stage = "remote"
+what = "Remote desktop session mode (physical console share or headless Linux virtual desktop)."
+why = "Sharing the physical console prevents duplicate desktop sessions, audio stacks and login keyring daemons for one account."
+options = ["physical: share the local physical console session (default on desktop Linux and always on macOS)", "virtual: headless Linux virtual desktop only (requires remote_desktop.headless = true; unsupported on macOS)"]
+recommended = "physical (virtual only on headless Linux hosts)"
+risk = "Using virtual mode on a machine with a local console login leaves the login keyring locked and creates duplicate sessions if the same account logs in locally."
+undo = "Set remote_desktop.mode back to physical and re-apply remote-desktop, or revert the unit."
+requires = []
+manual_equivalent = "Set CreateDisplay 0 (physical) or CreateDisplay 1 (virtual) in /usr/NX/etc/server.cfg."
+
+[[field]]
+key = "remote_desktop.privacy"
+type = "bool"
+required = false
+stage = "remote"
+what = "Enable physical screen blanking without fade effect and lock on disconnect."
+why = "Protects work workstation displays from shoulder-surfing while connected and leaves the host locked after disconnect."
+options = ["true: enable screen blanking without fade and lock on disconnect (default on work profiles)", "false: leave screen blanking and lock on disconnect disabled (default on personal profiles)"]
+recommended = "true on work profiles; false on personal profiles unless opted in"
+risk = "Disabling privacy on a shared or office desk leaves the physical monitor visible during remote sessions and unlocked after disconnect."
+undo = "Update remote_desktop.privacy and re-apply remote-desktop, or revert the unit."
+requires = []
+manual_equivalent = "Configure EnableScreenBlanking, EnableScreenBlankingEffect and EnableLockScreen in NoMachine, or macOS High Performance Screen Sharing."
+
+[[field]]
+key = "remote_desktop.headless"
+type = "bool"
+required = false
+default = false
+stage = "remote"
+what = "Declare that the Linux host has no attached physical display or local console login."
+why = "Gates remote_desktop.mode = virtual so desktop machines cannot accidentally enable a headless virtual desktop."
+options = ["false: machine has or may have a local console display", "true: headless Linux host without a local console session"]
+recommended = "false unless the Linux host is strictly headless"
+risk = "Setting headless = true on a workstation with local console logins can lead to duplicate desktop sessions and locked keyrings."
+undo = "Set remote_desktop.headless = false and switch remote_desktop.mode to physical."
+requires = []
+manual_equivalent = "Verify no local console display is attached before setting CreateDisplay 1 in /usr/NX/etc/server.cfg."
+
+[[field]]
+key = "remote_desktop.activate"
+type = "enum"
+enum = "RemoteDesktopActivate"
+required = false
+default = "restart"
+stage = "remote"
+what = "How NoMachine server configuration changes are activated after writing files."
+why = "NoMachine reads server.cfg and node.cfg on server restart; operators can either restart during apply or defer the restart as an explicit hand-off."
+options = ["restart: run nxserver --restart during apply (disconnects active remote sessions)", "handover: write files only and emit a restart hand-off for the operator"]
+recommended = "restart (or handover when applying over an active remote desktop session)"
+risk = "Restarting disconnects active remote sessions; handover leaves new privacy settings inactive until the operator restarts NoMachine."
+undo = "Change remote_desktop.activate and re-apply, or run sudo /etc/NX/nxserver --restart."
+requires = []
+manual_equivalent = "Run sudo /etc/NX/nxserver --restart after editing /usr/NX/etc/server.cfg and /usr/NX/etc/node.cfg."
 
 # ---------------------------------------------------------------------------
 # [tooling]

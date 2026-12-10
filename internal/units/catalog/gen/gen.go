@@ -88,11 +88,23 @@ type presetDefaults struct {
 	Indexing      indexingDefaults              `toml:"indexing"`
 	AgentSettings agentSettingsDefaults         `toml:"agent_settings"`
 	Firewall      firewallDefaults              `toml:"firewall"`
+	RemoteDesktop remoteDesktopDefaults         `toml:"remote_desktop"`
 }
 
 type agentSettingsDefaults struct {
 	ClaudeInstructionsRoute        string `toml:"claude_instructions_route"`
 	ClaudeRemoveParentAgentsImport bool   `toml:"claude_remove_parent_agents_import"`
+}
+
+type remoteDesktopDefaults struct {
+	Mode                 string `toml:"mode"`
+	HeadlessMode         string `toml:"headless_mode"`
+	PrivacyWork          bool   `toml:"privacy_work"`
+	PrivacyPersonal      bool   `toml:"privacy_personal"`
+	ScreenBlanking       bool   `toml:"screen_blanking"`
+	ScreenBlankingEffect bool   `toml:"screen_blanking_effect"`
+	LockOnDisconnect     bool   `toml:"lock_on_disconnect"`
+	Activate             string `toml:"activate"`
 }
 
 type resourceDefaults struct {
@@ -463,6 +475,20 @@ func ValidatePresets(cat Catalog, data []byte) []error {
 	}
 	if route := doc.Defaults.AgentSettings.ClaudeInstructionsRoute; route != "" && route != "claude-md-and-agents-md" && route != "off" {
 		errs = append(errs, fmt.Errorf("presets: defaults.agent_settings.claude_instructions_route has invalid value %q", route))
+	}
+	for _, field := range []struct {
+		name string
+		val  string
+	}{
+		{name: "mode", val: doc.Defaults.RemoteDesktop.Mode},
+		{name: "headless_mode", val: doc.Defaults.RemoteDesktop.HeadlessMode},
+	} {
+		if field.val != "" && field.val != "physical" && field.val != "virtual" {
+			errs = append(errs, fmt.Errorf("presets: defaults.remote_desktop.%s = %q, want physical or virtual", field.name, field.val))
+		}
+	}
+	if act := doc.Defaults.RemoteDesktop.Activate; act != "" && act != "restart" && act != "handover" {
+		errs = append(errs, fmt.Errorf("presets: defaults.remote_desktop.activate = %q, want restart or handover", act))
 	}
 	return errs
 }

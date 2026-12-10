@@ -1083,3 +1083,27 @@ func TestParseAndValidateProfileSchemaErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestValidatePresetsRejectsInvalidRemoteDesktopMode(t *testing.T) {
+	t.Parallel()
+
+	cat, err := gen.ParseCatalog([]byte(minimalValidCatalog))
+	if err != nil {
+		t.Fatalf("ParseCatalog: %v", err)
+	}
+	badPresets := `schema_version = 1
+
+[defaults.remote_desktop]
+mode = "bogus"
+headless_mode = "virtual"
+activate = "unknown"
+`
+	errs := gen.ValidatePresets(cat, []byte(badPresets))
+	if len(errs) < 2 {
+		t.Fatalf("expected invalid remote_desktop mode and activate errors, got %v", errs)
+	}
+	joined := errs[0].Error() + "\n" + errs[1].Error()
+	if !strings.Contains(joined, "defaults.remote_desktop.mode") || !strings.Contains(joined, "defaults.remote_desktop.activate") {
+		t.Fatalf("expected mode and activate validation errors, got %v", errs)
+	}
+}

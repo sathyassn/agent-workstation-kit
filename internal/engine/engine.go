@@ -533,6 +533,8 @@ func planDigest(p contract.Plan) (contract.Digest, error) {
 		NonDefaults  []contract.ConfigKey       `json:"non_defaults"`
 		BlockedBy    []string                   `json:"blocked_by"`
 		CannotUndo   []string                   `json:"cannot_undo"`
+		Warnings     []string                   `json:"warnings,omitempty"`
+		Handovers    []string                   `json:"handovers,omitempty"`
 		Outcome      *contract.Outcome          `json:"outcome"`
 		InputHashes  map[string]contract.Digest `json:"input_hashes,omitempty"`
 		InputsDigest contract.Digest            `json:"inputs_digest,omitempty"`
@@ -543,6 +545,8 @@ func planDigest(p contract.Plan) (contract.Digest, error) {
 		NonDefaults:  nonDefaults,
 		BlockedBy:    blockedBy,
 		CannotUndo:   cannotUndo,
+		Warnings:     p.Warnings,
+		Handovers:    p.Handovers,
 		Outcome:      p.Outcome,
 		InputHashes:  p.InputHashes,
 		InputsDigest: p.InputsDigest,

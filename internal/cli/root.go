@@ -70,11 +70,12 @@ func AllShells() []Shell { return []Shell{ShellBash, ShellZsh, ShellFish} }
 // Options configures one CLI run. Zero values use the process's own streams,
 // environment and build version.
 type Options struct {
-	Stdin   io.Reader
-	Stdout  io.Writer
-	Stderr  io.Writer
-	Getenv  func(string) string
-	Version string
+	Stdin         io.Reader
+	Stdout        io.Writer
+	Stderr        io.Writer
+	Getenv        func(string) string
+	Version       string
+	RemoteDesktop *RemoteDesktopOptions
 	// ResolveRootStep loads the staged preview and unit for a root apply.
 	// A nil result leaves the request to the command's normal implementation.
 	ResolveRootStep func(context.Context, RootSelection) (*RootStep, error)
@@ -270,6 +271,13 @@ func exitStatusHelp() string {
 	return strings.TrimSuffix(help.String(), "\n")
 }
 
+func writeJSON(w io.Writer, v any) error {
+	if err := ui.NewRenderer(ui.ModeJSON, w, io.Discard).WriteResult(v, ""); err != nil {
+		return fmt.Errorf("write json: %w", err)
+	}
+	return nil
+}
+
 // NewRootCommand builds the whole command tree: SPC-001's command matrix,
 // one command per catalog unit with the unit verbs, version and completion.
 func NewRootCommand(opts Options) *cobra.Command {
@@ -427,6 +435,10 @@ func addUnitCommands(root *cobra.Command, opts Options, flags *sharedFlags) {
 		}
 		if entry.ID == contract.UnitAgentSettings {
 			unit.AddCommand(newAgentSettingsUnitVerbs(opts, flags)...)
+			continue
+		}
+		if entry.ID == contract.UnitRemoteDesktop {
+			addRemoteDesktopVerbs(unit, opts, flags)
 			continue
 		}
 		for _, v := range unitVerbs() {

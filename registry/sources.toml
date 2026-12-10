@@ -1,7 +1,8 @@
-# Curated primary sources registry (ADR 0005 section 9, SPC-001 "References").
-# Lists authoritative vendor documentation, release notes and guidance per
-# unit, setting, capability and topic, with purpose and last-verified date.
-# `wskit explain UNIT --sources` and unit pages read from this file.
+# Authoritative reference sources per unit, setting, capability and topic
+# (ADR 0005 sections 2h, 9 and 15; SPC-001 "Best-practice defaults" and
+# "References"). Each entry records a verified primary URL, its purpose, the
+# unit and settings or topic it supports, and its last-verified date
+# (YYYY-MM-DD). `wskit explain UNIT --sources` and unit pages read from here.
 
 schema_version = 1
 
@@ -35,4 +36,68 @@ unit = "firewall"
 settings = ["firewall.mdns"]
 url = "https://www.rfc-editor.org/rfc/rfc6762"
 purpose = "Work-machine default: mDNS off (5353/udp closed); keep multicast DNS closed on work machines by default and enable only on trusted non-mesh LAN interfaces"
+last_verified = "2026-12-09"
+
+[[source]]
+id = "nomachine-physical-desktop"
+unit = "remote-desktop"
+settings = ["remote_desktop.mode"]
+url = "https://knowledgebase.nomachine.com/DT11R00195"
+purpose = "NoMachine Enterprise Desktop physical-desktop sharing and display configuration (CreateDisplay 0 vs 1)"
+last_verified = "2026-12-09"
+
+[[source]]
+id = "nomachine-enterprise-desktop-features"
+unit = "remote-desktop"
+settings = ["remote_desktop.mode", "remote_desktop.privacy"]
+url = "https://www.nomachine.com/enterprise/enterprise-desktop-products/enterprise-desktop"
+purpose = "NoMachine Enterprise Desktop screen blanking, lock on disconnect and physical session features on Linux and macOS"
+last_verified = "2026-12-09"
+
+[[source]]
+id = "nomachine-trusted-users"
+unit = "remote-desktop"
+settings = ["remote_desktop.mode"]
+url = "https://kb.nomachine.com/DT04U00276"
+purpose = "NoMachine trusted users and attributable per-person access to the shared physical desktop"
+last_verified = "2026-12-09"
+
+[[source]]
+id = "nomachine-supported-os"
+unit = "remote-desktop"
+settings = ["remote_desktop.mode"]
+url = "https://www.nomachine.com/support/supported-operating-systems-and-supported-applications"
+purpose = "NoMachine supported Linux and macOS versions, desktop environments and clients"
+last_verified = "2026-12-09"
+
+[[source]]
+id = "nomachine-screen-blanking-lock"
+unit = "remote-desktop"
+settings = ["remote_desktop.privacy"]
+url = "https://kb.nomachine.com/AR07M00851"
+purpose = "NoMachine physical screen blanking, lock on disconnect and server restart requirement for configuration changes"
+last_verified = "2026-12-09"
+
+[[source]]
+id = "apple-screen-sharing-settings"
+unit = "remote-desktop"
+settings = ["remote_desktop.mode", "remote_desktop.privacy"]
+url = "https://support.apple.com/en-ie/guide/mac-help/mh11848/mac/1000"
+purpose = "macOS Screen Sharing host configuration, named-user access and Remote Management mutual exclusion"
+last_verified = "2026-12-09"
+
+[[source]]
+id = "apple-screen-sharing-client"
+unit = "remote-desktop"
+settings = ["remote_desktop.mode", "remote_desktop.privacy"]
+url = "https://support.apple.com/en-sg/guide/mac-help/mh14066/mac"
+purpose = "macOS Screen Sharing client connection flow: connect, sign in, choose Standard or High Performance and select display options"
+last_verified = "2026-12-09"
+
+[[source]]
+id = "apple-screen-sharing-mode-options"
+unit = "remote-desktop"
+settings = ["remote_desktop.mode", "remote_desktop.privacy"]
+url = "https://support.apple.com/guide/mac-help/mchl1883115d/mac"
+purpose = "macOS Screen Sharing Standard against High Performance mode requirements (Apple silicon, macOS 14+, UDP 5900 to 5902, bandwidth, Dynamic Resolution virtual displays and curtain blanking)"
 last_verified = "2026-12-09"

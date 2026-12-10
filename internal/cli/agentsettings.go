@@ -228,15 +228,6 @@ func mapAgentSettingsError(err error) error {
 	}
 }
 
-func writeJSON(w io.Writer, v any) error {
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return fmt.Errorf("write json: %w", err)
-	}
-	return nil
-}
-
 // jsonLineEventSink emits contract.Event values as event.schema.json lines on w.
 type jsonLineEventSink struct {
 	mu  sync.Mutex

@@ -106,12 +106,13 @@ type presetsRegistry struct {
 
 // SourceEntry is one curated reference record from registry/sources.toml.
 type SourceEntry struct {
-	ID           string `toml:"id"`
-	Unit         string `toml:"unit"`
-	Topic        string `toml:"topic"`
-	URL          string `toml:"url"`
-	Purpose      string `toml:"purpose"`
-	LastVerified string `toml:"last_verified"`
+	ID           string   `toml:"id"`
+	Unit         string   `toml:"unit"`
+	Topic        string   `toml:"topic"`
+	Settings     []string `toml:"settings"`
+	URL          string   `toml:"url"`
+	Purpose      string   `toml:"purpose"`
+	LastVerified string   `toml:"last_verified"`
 }
 
 type sourcesRegistry struct {

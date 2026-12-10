@@ -65,6 +65,7 @@ type presets struct {
 		Indexing      map[string]any
 		AgentSettings map[string]any `toml:"agent_settings"`
 		Firewall      map[string]any
+		RemoteDesktop map[string]any `toml:"remote_desktop"`
 	}
 }
 

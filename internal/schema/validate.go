@@ -29,64 +29,69 @@ const (
 	pathSlash  = "/"
 	doubleDash = "-"
 
-	msgUnsupportedSelection   = "unsupported selection"
-	msgHostnameNoURL          = "must be a hostname without a URL scheme/path"
-	msgSecretRejected         = "must not contain a credential or secret"
-	msgUnknownKey             = "unknown key"
-	msgUnknownTopLevelKey     = "unknown top-level key"
-	msgMustBeTOMLTable        = "must be a TOML table"
-	msgApprovedPkgList        = "must be a list of approved package names (no options, URLs or third-party taps)"
-	msgDuplicatePkg           = "duplicate package selections"
-	msgMiseVersion            = "select an explicit reviewed version with its binary digest"
-	msgMiseSHA256             = "requires the independently reviewed official platform binary SHA-256"
-	msgMacOSNoMisePin         = "macOS baseline uses Homebrew mise; do not select a second installation method"
-	msgMacOSProvisioning      = "requires macOS and local or managed selection"
-	msgNamespace              = "must be 2-8 lowercase letters/digits"
-	msgMatchProfile           = "must match profile"
-	msgHostnameFormat         = "must be <namespace>-<class>-<NNN>, for example acme-ws-001"
-	msgHostnameNamespace      = "namespace prefix must match deployment.namespace"
-	msgDisplayName            = "must be 1-64 trimmed ASCII letters, digits, single spaces, dots, underscores, or hyphens and start with a letter or digit"
-	msgUUID4                  = "must be a canonical UUIDv4 generated once per machine"
-	msgPlainValue             = "must be a canonical, trimmed printable value and cannot start with '-'"
-	msgMacOSHostClass         = "macOS hosts must use the mac class"
-	msgLinuxHostClass         = "Linux hosts cannot use the mac class"
-	msgUnixAccount            = "must be a valid Unix account name"
-	msgAgentName              = "must use agent-NN, for example agent-01"
-	msgStringArray            = "must be an array of strings"
-	msgDuplicateNames         = "contains duplicate names"
-	msgAtLeastOneHuman        = "must contain at least one named human"
-	msgAdminName              = "every administrator must use admin-NN"
-	msgServiceName            = "every service account must use svc-purpose"
-	msgServiceSeparate        = "service identities must be separate from human/admin accounts"
-	msgSSHAdminRequired       = "must include at least one declared administrator for recovery"
-	msgAgentSeparate          = "must be separate from every human/admin/service account"
-	msgAdminAssignments       = "must map each admin account to one named human"
-	msgAdminAssignKeys        = "keys must exactly match accounts.admins"
-	msgDistinctAdminOwner     = "each admin must be assigned to a different human"
-	msgWorkNamedHumanAtl      = "a shared work agent cannot use a named-human Atlassian identity"
-	msgMultiOpNamedHumanAtl   = "a multi-operator agent cannot use one person's Atlassian identity"
-	msgWorkNamedHumanModel    = "work shared homes require a workload/enterprise identity"
-	msgMultiOpNamedHumanModel = "a personal identity cannot be shared by multiple operators"
-	msgPortRange              = "must be an integer from 1 through 65535"
-	msgInventoryChoice        = "must be a non-empty inventory choice"
-	msgTailscaleTags          = "must contain at least one tag:* string"
-	msgAgentsRequired         = "Codex, Claude Code, and Grok Build are required"
-	msgAntidoteRef            = "must be ask or a reviewed release ref"
-	msgSCMIdentityRequired    = "at least one source-control identity is required"
-	msgPrincipalNone          = "must be none when the provider identity is none"
-	msgPrincipalValid         = "must be an approved non-secret principal label, not none or a URL"
-	msgAtlassianSvcAuth       = "a service account must use service-account-api-key"
-	msgAtlassianHumanAuth     = "a named human must use oauth-2.1"
-	msgAtlassianUnused        = "an unused Atlassian integration must set principal and MCP auth to none"
-	msgAtlassianPrincipal     = "must be a 6-30 character alphanumeric service-account name or, for named-human, an approved label/email address"
-	msgAtlassianSiteNone      = "must be none when Atlassian is unused"
-	msgAtlassianSiteReq       = "an enabled Atlassian identity requires a site hostname"
-	msgBaselineTrue           = "must be true for this baseline"
-	msgReserveFixedRange      = "must be a positive number below 1000000"
-	msgReserveFixedConflict   = "cannot be combined with resources.os_memory_reserve_percent"
-	msgPositiveInt            = "must be a positive integer"
-	msgNonEmptyString         = "must be a non-empty string"
-	msgIANATimezone           = "must be a recognised IANA timezone"
+	msgUnsupportedSelection         = "unsupported selection"
+	msgHostnameNoURL                = "must be a hostname without a URL scheme/path"
+	msgSecretRejected               = "must not contain a credential or secret"
+	msgUnknownKey                   = "unknown key"
+	msgUnknownTopLevelKey           = "unknown top-level key"
+	msgMustBeTOMLTable              = "must be a TOML table"
+	msgApprovedPkgList              = "must be a list of approved package names (no options, URLs or third-party taps)"
+	msgDuplicatePkg                 = "duplicate package selections"
+	msgMiseVersion                  = "select an explicit reviewed version with its binary digest"
+	msgMiseSHA256                   = "requires the independently reviewed official platform binary SHA-256"
+	msgMacOSNoMisePin               = "macOS baseline uses Homebrew mise; do not select a second installation method"
+	msgMacOSProvisioning            = "requires macOS and local or managed selection"
+	msgNamespace                    = "must be 2-8 lowercase letters/digits"
+	msgMatchProfile                 = "must match profile"
+	msgHostnameFormat               = "must be <namespace>-<class>-<NNN>, for example acme-ws-001"
+	msgHostnameNamespace            = "namespace prefix must match deployment.namespace"
+	msgDisplayName                  = "must be 1-64 trimmed ASCII letters, digits, single spaces, dots, underscores, or hyphens and start with a letter or digit"
+	msgUUID4                        = "must be a canonical UUIDv4 generated once per machine"
+	msgPlainValue                   = "must be a canonical, trimmed printable value and cannot start with '-'"
+	msgMacOSHostClass               = "macOS hosts must use the mac class"
+	msgLinuxHostClass               = "Linux hosts cannot use the mac class"
+	msgUnixAccount                  = "must be a valid Unix account name"
+	msgAgentName                    = "must use agent-NN, for example agent-01"
+	msgStringArray                  = "must be an array of strings"
+	msgDuplicateNames               = "contains duplicate names"
+	msgAtLeastOneHuman              = "must contain at least one named human"
+	msgAdminName                    = "every administrator must use admin-NN"
+	msgServiceName                  = "every service account must use svc-purpose"
+	msgServiceSeparate              = "service identities must be separate from human/admin accounts"
+	msgSSHAdminRequired             = "must include at least one declared administrator for recovery"
+	msgAgentSeparate                = "must be separate from every human/admin/service account"
+	msgAdminAssignments             = "must map each admin account to one named human"
+	msgAdminAssignKeys              = "keys must exactly match accounts.admins"
+	msgDistinctAdminOwner           = "each admin must be assigned to a different human"
+	msgWorkNamedHumanAtl            = "a shared work agent cannot use a named-human Atlassian identity"
+	msgMultiOpNamedHumanAtl         = "a multi-operator agent cannot use one person's Atlassian identity"
+	msgWorkNamedHumanModel          = "work shared homes require a workload/enterprise identity"
+	msgMultiOpNamedHumanModel       = "a personal identity cannot be shared by multiple operators"
+	msgPortRange                    = "must be an integer from 1 through 65535"
+	msgInventoryChoice              = "must be a non-empty inventory choice"
+	msgTailscaleTags                = "must contain at least one tag:* string"
+	msgAgentsRequired               = "Codex, Claude Code, and Grok Build are required"
+	msgAntidoteRef                  = "must be ask or a reviewed release ref"
+	msgSCMIdentityRequired          = "at least one source-control identity is required"
+	msgPrincipalNone                = "must be none when the provider identity is none"
+	msgPrincipalValid               = "must be an approved non-secret principal label, not none or a URL"
+	msgAtlassianSvcAuth             = "a service account must use service-account-api-key"
+	msgAtlassianHumanAuth           = "a named human must use oauth-2.1"
+	msgAtlassianUnused              = "an unused Atlassian integration must set principal and MCP auth to none"
+	msgAtlassianPrincipal           = "must be a 6-30 character alphanumeric service-account name or, for named-human, an approved label/email address"
+	msgAtlassianSiteNone            = "must be none when Atlassian is unused"
+	msgAtlassianSiteReq             = "an enabled Atlassian identity requires a site hostname"
+	msgBaselineTrue                 = "must be true for this baseline"
+	msgReserveFixedRange            = "must be a positive number below 1000000"
+	msgReserveFixedConflict         = "cannot be combined with resources.os_memory_reserve_percent"
+	msgPositiveInt                  = "must be a positive integer"
+	msgNonEmptyString               = "must be a non-empty string"
+	msgIANATimezone                 = "must be a recognised IANA timezone"
+	msgMustBeBool                   = "must be a boolean"
+	msgRemoteDesktopMode            = "must be physical or virtual"
+	msgRemoteDesktopActivate        = "must be restart or handover"
+	msgRemoteDesktopVirtualMacOS    = "virtual mode is not supported on macOS"
+	msgRemoteDesktopVirtualHeadless = "virtual mode requires remote_desktop.headless = true on Linux"
 
 	// RedactText replaces secret-like or rejected principal values in output.
 	RedactText = "[REDACTED]"
@@ -235,6 +240,7 @@ func ValidateRaw(profile map[string]any, ready bool) []Issue {
 	machine := asTable(profile[SectionMachine.String()])
 	accounts := asTable(profile[SectionAccounts.String()])
 	remote := asTable(profile[SectionRemote.String()])
+	remoteDesktop := asTable(profile[SectionRemoteDesktop.String()])
 	tooling := asTable(profile[SectionTooling.String()])
 	scm := asTable(profile[SectionSourceControl.String()])
 	collab := asTable(profile[SectionCollaboration.String()])
@@ -253,6 +259,7 @@ func ValidateRaw(profile map[string]any, ready bool) []Issue {
 	acctIssues, humans := validateAccounts(accounts)
 	issues = append(issues, acctIssues...)
 	issues = append(issues, validateRemote(remote)...)
+	issues = append(issues, validateRemoteDesktop(remoteDesktop, machine)...)
 	issues = append(issues, validateToolingCore(tooling)...)
 	issues = append(issues, validateSourceControl(scm)...)
 	issues = append(issues, validateCollaboration(collab, profileKind, humans)...)
@@ -322,7 +329,11 @@ func validateStructure(
 
 	for _, sec := range AllSections() {
 		secName := sec.String()
-		tbl := asTable(profile[secName])
+		rawSec, present := profile[secName]
+		if !present && len(sectionRequired[sec]) == 0 {
+			continue
+		}
+		tbl := asTable(rawSec)
 		if tbl == nil {
 			issues = append(issues, Issue{Path: secName, Message: msgMustBeTOMLTable})
 			continue
@@ -705,6 +716,73 @@ func validateRemote(remote map[string]any) []Issue {
 			Path:    KeyRemoteTailscaleTags.String(),
 			Message: msgTailscaleTags,
 		})
+	}
+	return issues
+}
+
+func validateRemoteDesktop(rd, machine map[string]any) []Issue {
+	if rd == nil {
+		return nil
+	}
+	var issues []Issue
+	var mode string
+	var hasMode bool
+	if raw, exists := rd[fieldName(KeyRemoteDesktopMode)]; exists {
+		s, ok := raw.(string)
+		if !ok || !RemoteDesktopMode(s).Valid() {
+			issues = append(issues, Issue{
+				Path:    KeyRemoteDesktopMode.String(),
+				Message: msgRemoteDesktopMode,
+			})
+		} else {
+			mode = s
+			hasMode = true
+		}
+	}
+	if raw, exists := rd[fieldName(KeyRemoteDesktopPrivacy)]; exists {
+		if _, ok := raw.(bool); !ok {
+			issues = append(issues, Issue{
+				Path:    KeyRemoteDesktopPrivacy.String(),
+				Message: msgMustBeBool,
+			})
+		}
+	}
+	var headless bool
+	if raw, exists := rd[fieldName(KeyRemoteDesktopHeadless)]; exists {
+		b, ok := raw.(bool)
+		if !ok {
+			issues = append(issues, Issue{
+				Path:    KeyRemoteDesktopHeadless.String(),
+				Message: msgMustBeBool,
+			})
+		} else {
+			headless = b
+		}
+	}
+	if raw, exists := rd[fieldName(KeyRemoteDesktopActivate)]; exists {
+		if s, ok := raw.(string); !ok || !RemoteDesktopActivate(s).Valid() {
+			issues = append(issues, Issue{
+				Path:    KeyRemoteDesktopActivate.String(),
+				Message: msgRemoteDesktopActivate,
+			})
+		}
+	}
+	if hasMode && mode == RemoteDesktopModeVirtual.String() {
+		plat, _ := machine[fieldName(KeyMachinePlatform)].(string)
+		switch Platform(plat) {
+		case PlatformMacOS:
+			issues = append(issues, Issue{
+				Path:    KeyRemoteDesktopMode.String(),
+				Message: msgRemoteDesktopVirtualMacOS,
+			})
+		case PlatformLinux:
+			if !headless {
+				issues = append(issues, Issue{
+					Path:    KeyRemoteDesktopMode.String(),
+					Message: msgRemoteDesktopVirtualHeadless,
+				})
+			}
+		}
 	}
 	return issues
 }
@@ -1547,6 +1625,31 @@ func validatePartialCrossField(flat map[string]any) []Issue {
 				Path:    KeyToolingMiseVersion.String(),
 				Message: msgMacOSNoMisePin,
 			})
+		}
+		if rdMode, okM := getStr(KeyRemoteDesktopMode); okM && rdMode == RemoteDesktopModeVirtual.String() {
+			if plat == PlatformMacOS.String() {
+				issues = append(issues, Issue{
+					Path:    KeyRemoteDesktopMode.String(),
+					Message: msgRemoteDesktopVirtualMacOS,
+				})
+			} else if plat == PlatformLinux.String() {
+				headless, _ := flat[KeyRemoteDesktopHeadless.String()].(bool)
+				if !headless {
+					issues = append(issues, Issue{
+						Path:    KeyRemoteDesktopMode.String(),
+						Message: msgRemoteDesktopVirtualHeadless,
+					})
+				}
+			}
+		}
+	} else if rdMode, okM := getStr(KeyRemoteDesktopMode); okM && rdMode == RemoteDesktopModeVirtual.String() {
+		if rawH, exists := flat[KeyRemoteDesktopHeadless.String()]; exists {
+			if headless, okH := rawH.(bool); okH && !headless {
+				issues = append(issues, Issue{
+					Path:    KeyRemoteDesktopMode.String(),
+					Message: msgRemoteDesktopVirtualHeadless,
+				})
+			}
 		}
 	}
 

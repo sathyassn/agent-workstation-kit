@@ -70,3 +70,20 @@ claude_remove_parent_agents_import = true
 mdns = "off"
 mdns_reason = "Keep multicast DNS (5353/udp) closed on work machines so the host does not advertise itself or accept unsolicited LAN discovery unless explicitly enabled."
 mdns_source = "mdns-firewall-default"
+
+# Remote desktop mode and privacy defaults (TSK-048, EPC-017).
+# Local-login hosts share the physical console session (NoMachine CreateDisplay 0)
+# so one account never runs two desktops, audio stacks or keyring daemons;
+# virtual mode is only for headless Linux hosts and is refused on macOS.
+# Privacy is on by default for work machines: plain screen blanking with no fade
+# effect (EnableScreenBlanking 1, EnableScreenBlankingEffect 0) and lock on
+# disconnect (EnableLockScreen 1).
+[defaults.remote_desktop]
+mode = "physical"
+headless_mode = "virtual"
+privacy_work = true
+privacy_personal = false
+screen_blanking = true
+screen_blanking_effect = false
+lock_on_disconnect = true
+activate = "restart"

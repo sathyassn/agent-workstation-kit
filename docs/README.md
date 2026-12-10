@@ -103,6 +103,7 @@ restating changing product choices, field definitions, or operating rules.
 | Draft a handoff and check readiness for a fleet machine | [Guided fleet setup](runbooks/guided-fleet-setup.md) |
 | Plan, preview, apply and resume each setup scope | [Automated and resumable setup](runbooks/resumable-setup.md) |
 | Accept remote access to a Mac (listener, pairing, Screen Sharing) | [Remote Mac](runbooks/remote-mac.md) |
+| Configure remote desktop mode, privacy and client options (NoMachine, Screen Sharing) | [Remote desktop mode, privacy and client settings](runbooks/remote-desktop.md) |
 | Stage reviewed macOS inputs | [Root-owned macOS snapshots](runbooks/stage-approved-macos-snapshots.md) |
 | Record first-node evidence | [First Linux pilot](runbooks/first-linux-pilot.md) |
 | Accept Minisforum MS-S1 Max hardware | [MS-S1 Max acceptance](hardware/minisforum-ms-s1-max.md) |

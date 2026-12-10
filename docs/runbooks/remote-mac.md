@@ -81,7 +81,10 @@ disposable file only if selected and permitted. Record each result separately;
 GUI control does not prove file transfer. Viewer settings can capture system
 shortcuts and trackpad gestures, so test their local/remote destination before
 operating destructive shortcuts. Clipboard and transfer features depend on the
-selected mode, versions and policy.
+selected mode, versions and policy. For numbered client steps comparing
+Standard against High Performance mode (Apple silicon, macOS 14+, UDP 5900 to
+5902, Dynamic Resolution caps and curtain behaviour), see
+[remote desktop mode, privacy and client settings](remote-desktop.md#macos-screen-sharing-standard-against-high-performance-mode).
 
 ## Reconnect, sleep and recovery outcomes
 

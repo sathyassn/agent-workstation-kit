@@ -70,6 +70,12 @@ Although macOS can expose VNC compatibility, the uniform Windows/Linux baseline
 remains NoMachine; do not enable a separate VNC password merely to avoid the
 supported client. Screen Sharing and Remote Management cannot both be enabled.
 
+For mode and privacy settings (`physical` against `virtual`, screen blanking
+without fade, lock on disconnect, Wayland input limits and macOS curtain gaps)
+plus numbered client steps for NoMachine and macOS Screen Sharing (Standard
+against High Performance mode), follow the
+[remote desktop runbook](runbooks/remote-desktop.md).
+
 ## SSH
 
 - Enable SSH/Remote Login only after Tailscale access and console recovery work.

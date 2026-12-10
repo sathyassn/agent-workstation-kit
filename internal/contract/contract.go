@@ -223,6 +223,8 @@ type Plan struct {
 	NonDefaults  []ConfigKey       `json:"non_defaults"`
 	BlockedBy    []string          `json:"blocked_by"`
 	CannotUndo   []string          `json:"cannot_undo"`
+	Warnings     []string          `json:"warnings,omitempty"`
+	Handovers    []string          `json:"handovers,omitempty"`
 	Outcome      *Outcome          `json:"outcome"`
 	InputHashes  map[string]Digest `json:"input_hashes,omitempty"`
 	InputsDigest Digest            `json:"inputs_digest,omitempty"`
