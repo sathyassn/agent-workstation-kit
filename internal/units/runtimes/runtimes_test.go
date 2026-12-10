@@ -164,12 +164,18 @@ func TestPinValidationAndMiseLockfileFormat(t *testing.T) {
 	lockText := string(lockBytes)
 	for _, want := range []string{
 		"lockfile_version = 1",
+		"[tools.node.platforms.linux-arm64]",
+		`url = "https://nodejs.org/dist/v22.16.0/node-v22.16.0-linux-arm64.tar.gz"`,
+		`checksum = "sha256:1725602e9fb150eb8b8220a899085190e1c04d1a5f3862b01c3dc1dfce0157f9"`,
 		"[tools.node.platforms.linux-x64]",
 		`url = "https://nodejs.org/dist/v22.16.0/node-v22.16.0-linux-x64.tar.gz"`,
 		`checksum = "sha256:fb870226119d47378fa9c92c4535389c72dae14fcc7b47e6fdcc82c43de5a547"`,
 		"[tools.node.platforms.macos-arm64]",
 		`url = "https://nodejs.org/dist/v22.16.0/node-v22.16.0-darwin-arm64.tar.gz"`,
-		`checksum = "sha256:aaf7fc3c936f1b359bc312b63638e41f258689ac2303966ad932cda18c54ea00"`,
+		`checksum = "sha256:1d7f34ec4c03e12d8b33481e5c4560432d7dc31a0ef3ff5a4d9a8ada7cf6ecc9"`,
+		"[tools.node.platforms.macos-x64]",
+		`url = "https://nodejs.org/dist/v22.16.0/node-v22.16.0-darwin-x64.tar.gz"`,
+		`checksum = "sha256:838d400f7e66c804e5d11e2ecb61d6e9e878611146baff69d6a2def3cc23f4ac"`,
 	} {
 		if !strings.Contains(lockText, want) {
 			t.Fatalf("lockfile missing %q:\n%s", want, lockText)

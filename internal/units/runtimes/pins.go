@@ -84,7 +84,7 @@ func DefaultPinSet() PinSet {
 					{
 						Platform: PlatformLinuxARM64,
 						URL:      "https://nodejs.org/dist/v22.16.0/node-v22.16.0-linux-arm64.tar.gz",
-						SHA256:   "eab80cb88f8fda1e65f5e8d0420c9809bdb320b03fd34976ab7161b6e703b910",
+						SHA256:   "1725602e9fb150eb8b8220a899085190e1c04d1a5f3862b01c3dc1dfce0157f9",
 					},
 					{
 						Platform: PlatformLinuxX64,
@@ -94,12 +94,12 @@ func DefaultPinSet() PinSet {
 					{
 						Platform: PlatformMacOSARM64,
 						URL:      "https://nodejs.org/dist/v22.16.0/node-v22.16.0-darwin-arm64.tar.gz",
-						SHA256:   "aaf7fc3c936f1b359bc312b63638e41f258689ac2303966ad932cda18c54ea00",
+						SHA256:   "1d7f34ec4c03e12d8b33481e5c4560432d7dc31a0ef3ff5a4d9a8ada7cf6ecc9",
 					},
 					{
 						Platform: PlatformMacOSX64,
 						URL:      "https://nodejs.org/dist/v22.16.0/node-v22.16.0-darwin-x64.tar.gz",
-						SHA256:   "5c34638f2c0e3f3aaa7b3a94b58304765a169730da1896ebba8515ea4d987a9c",
+						SHA256:   "838d400f7e66c804e5d11e2ecb61d6e9e878611146baff69d6a2def3cc23f4ac",
 					},
 				},
 			},
