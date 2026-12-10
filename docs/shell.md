@@ -12,8 +12,11 @@ block in `~/.zshrc` and copies `~/.zsh_plugins.txt` from the embedded dotfiles.
   outside the markers stay byte-identical.
 - **`~/.zsh_plugins.txt`:** Pinned antidote plugin bundle from
   `dotfiles/zsh_plugins.txt`.
-- **`shell.prompt` option:** `default` (built-in prompt), `starship` (loads
-  `starship init zsh` when installed, inside the interactive guard), or `none`.
+- **`shell.prompt` option:** `default`, `starship` (loads `starship init zsh`
+  when installed, inside the interactive guard), or `none`. Today `default` and
+  `none` render identical managed blocks (neither loads `starship`); both are
+  accepted so profiles can distinguish the kit default from an explicit no-prompt
+  override.
 
 ## Agent-shell guard (`CLAUDECODE`)
 
@@ -25,19 +28,30 @@ Interactive extras (`antidote` plugins, `compinit`, prompt integration,
 `SHARE_HISTORY`, and interactive aliases `ll`/`gst`) are wrapped in:
 
 ```zsh
-if [[ -o interactive && -z "${CLAUDECODE:-}" && -z "${AGENT_NONINTERACTIVE:-}" ]]; then
+if [[ -o interactive && -z "${CLAUDECODE+x}" && -z "${AGENT_NONINTERACTIVE+x}" ]]; then
   ...
 fi
 ```
 
-When `CLAUDECODE` (or `AGENT_NONINTERACTIVE`) is set, interactive extras do not
-load, keeping agent tool shells fast and predictable.
+When `CLAUDECODE` or `AGENT_NONINTERACTIVE` is set in the environment (even to
+an empty string such as `CLAUDECODE=`), interactive extras do not load, keeping
+agent tool shells fast and predictable.
 
 ## How to verify and undo
 
-- **Verify:** Run `wskit verify shell` (checks the managed block, the
-  `CLAUDECODE` guard, and `~/.zsh_plugins.txt`), or test directly with
-  `CLAUDECODE=1 zsh -f -i -c 'source ~/.zshrc; alias ll'` (exits non-zero when
-  extras are skipped).
-- **Undo:** Run `wskit revert shell` to restore `~/.zshrc` byte-for-byte from
-  its pre-apply backup and remove `~/.zsh_plugins.txt` if `apply` created it.
+- **Verify:** Once live CLI wiring lands under `EPC-003`, run `wskit verify shell`
+  (checks the managed block, the `CLAUDECODE` guard, and `~/.zsh_plugins.txt`).
+  To test the managed block directly in isolation without running unrelated lines
+  from your `~/.zshrc`:
+
+  ```zsh
+  CLAUDECODE=1 zsh -f -i -c '
+    eval "$(awk "/^# BEGIN wskit-shell$/{f=1;next}/^# END wskit-shell$/{f=0}f" ~/.zshrc)"
+    alias ll 2>/dev/null
+  '
+  ```
+
+  This exits non-zero when interactive extras are skipped.
+- **Undo:** Once live CLI wiring lands under `EPC-003`, run `wskit revert shell`
+  to restore `~/.zshrc` byte-for-byte from its pre-apply backup and remove
+  `~/.zsh_plugins.txt` if `apply` created it.

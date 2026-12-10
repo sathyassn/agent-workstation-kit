@@ -29,8 +29,9 @@ func (f fakeInspector) Alive(context.Context, platform.ProcessIdentity) (bool, e
 }
 
 type revertTx struct {
-	declared map[string]bool
-	backups  map[contract.BackupRef][]byte
+	declared      map[string]bool
+	backups       map[contract.BackupRef][]byte
+	failWriteOnce bool
 }
 
 var (
@@ -49,6 +50,10 @@ func (r *revertTx) Backup(ref contract.BackupRef) ([]byte, bool) {
 func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm fs.FileMode, _ contract.Owner) error {
 	if !r.declared[path] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
+	}
+	if r.failWriteOnce {
+		r.failWriteOnce = false
+		return errors.New("injected write interruption")
 	}
 	if err := os.WriteFile(path, data, perm); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
@@ -193,21 +198,55 @@ func TestExistingZshrcPreservesForeignContentThroughRealEngineAndExactRevert(t *
 		t.Fatalf("unmarshal receipt: %v", err)
 	}
 
+	// Load durable backup bytes from the real engine backup manifest on disk.
+	backupDir := filepath.Join(journalDir, "backups", string(receipt.RunID))
+	rawManifest, err := os.ReadFile(filepath.Join(backupDir, "manifest.json")) //nolint:gosec // manifest under t.TempDir()
+	if err != nil {
+		t.Fatalf("read backup manifest: %v", err)
+	}
+	var manifest engine.Manifest
+	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
+		t.Fatalf("unmarshal backup manifest: %v", err)
+	}
+	copyByPath := map[string]string{}
+	for _, en := range manifest.Entries {
+		if en.Kind == engine.KindFile && en.Data != "" {
+			copyByPath[en.Path] = en.Data
+		}
+	}
+
 	desc, _ := unit.Describe(ctx)
-	rtx := &revertTx{declared: map[string]bool{}, backups: map[contract.BackupRef][]byte{}}
+	rtx := &revertTx{declared: map[string]bool{}, backups: map[contract.BackupRef][]byte{}, failWriteOnce: true}
 	for _, p := range desc.OwnedPaths {
 		rtx.declared[p] = true
 	}
 	for _, ch := range receipt.Changes {
 		if ch.Action == contract.ActionReplace {
-			rtx.backups[ch.Backup] = origZshrc
+			copyName, ok := copyByPath[ch.Target]
+			if !ok {
+				t.Fatalf("no durable backup entry in manifest for %s", ch.Target)
+			}
+			backupBytes, err := os.ReadFile(filepath.Join(backupDir, copyName)) //nolint:gosec // backup file under t.TempDir()
+			if err != nil {
+				t.Fatalf("read durable backup %s: %v", copyName, err)
+			}
+			rtx.backups[ch.Backup] = backupBytes
 		}
 	}
 
-	// Cross-instance Revert restores .zshrc byte-for-byte and removes newly created .zsh_plugins.txt.
+	// Simulate an interrupted Revert: .zsh_plugins.txt is removed, then .zshrc
+	// restore fails mid-way. Retrying Revert MUST accept the already-absent
+	// plugin file instead of failing with ErrPlanDrifted, restore .zshrc
+	// byte-for-byte, and be idempotent on a subsequent repeat call.
 	freshUnit := shell.New(host)
+	if err := freshUnit.Revert(ctx, rtx, receipt); err == nil {
+		t.Fatal("expected injected interruption on first Revert")
+	}
+	if _, err := os.Stat(pluginsPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected .zsh_plugins.txt already removed before interruption, got err=%v", err)
+	}
 	if err := freshUnit.Revert(ctx, rtx, receipt); err != nil {
-		t.Fatalf("Revert: %v", err)
+		t.Fatalf("retry Revert after interruption: %v", err)
 	}
 	restoredZshrc, err := os.ReadFile(zshrcPath) //nolint:gosec // temp file under t.TempDir()
 	if err != nil {
@@ -219,6 +258,9 @@ func TestExistingZshrcPreservesForeignContentThroughRealEngineAndExactRevert(t *
 	if _, err := os.Stat(pluginsPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected .zsh_plugins.txt removed on revert, got err=%v", err)
 	}
+	if err := freshUnit.Revert(ctx, rtx, receipt); err != nil {
+		t.Fatalf("idempotent repeat Revert: %v", err)
+	}
 }
 
 func TestZshSubshellSkipsInteractiveExtrasWhenCLAUDECODESet(t *testing.T) {
@@ -228,36 +270,74 @@ func TestZshSubshellSkipsInteractiveExtrasWhenCLAUDECODESet(t *testing.T) {
 		t.Skip("zsh not installed on test host")
 	}
 
-	body, err := shell.RenderBlockBody(shell.PromptDefault)
+	body, err := shell.RenderBlockBody(shell.PromptStarship)
 	if err != nil {
 		t.Fatalf("RenderBlockBody: %v", err)
 	}
 	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	starshipStub := filepath.Join(binDir, "starship")
+	if err := os.WriteFile(starshipStub, []byte("#!/bin/sh\necho 'STARSHIP_MARKER=1'\n"), 0o700); err != nil { //nolint:gosec // executable test stub in temp dir
+		t.Fatalf("write starship stub: %v", err)
+	}
 	rcFile := filepath.Join(tmp, "test.zshrc")
 	if err := os.WriteFile(rcFile, []byte(body), 0o600); err != nil {
 		t.Fatalf("write test.zshrc: %v", err)
 	}
 
-	// 1. With CLAUDECODE=1 (even in an interactive -i zsh), interactive aliases (ll) MUST NOT load.
-	cmdAgent := exec.Command(zshPath, "-f", "-i", "-c", fmt.Sprintf("source %q; alias ll 2>/dev/null || echo NO_EXTRAS", rcFile)) //nolint:gosec // constant zsh invocation on temp file
-	cmdAgent.Env = []string{"HOME=" + tmp, "PATH=/usr/bin:/bin", "CLAUDECODE=1"}
-	outAgent, err := cmdAgent.CombinedOutput()
-	if err != nil {
-		t.Fatalf("zsh with CLAUDECODE=1 failed: %v\n%s", err, outAgent)
-	}
-	if !strings.Contains(string(outAgent), "NO_EXTRAS") {
-		t.Fatalf("expected interactive extras skipped when CLAUDECODE=1, got:\n%s", outAgent)
+	probeScript := fmt.Sprintf(
+		"source %q; "+
+			"if alias ll >/dev/null 2>&1; then echo LL=ON; else echo LL=OFF; fi; "+
+			"echo STARSHIP=${STARSHIP_MARKER:-OFF}; "+
+			"if (( $+functions[compdef] )); then echo COMPINIT=ON; else echo COMPINIT=OFF; fi",
+		rcFile,
+	)
+
+	// 1. Both CLAUDECODE=1 and empty CLAUDECODE= (variable present) MUST skip
+	// interactive extras (ll, starship, compinit) even in an interactive -i zsh.
+	for _, tc := range []struct {
+		name string
+		env  string
+	}{
+		{name: "non-empty", env: "CLAUDECODE=1"},
+		{name: "empty-present", env: "CLAUDECODE="},
+	} {
+		home := filepath.Join(tmp, "home-"+tc.name)
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", home, err)
+		}
+		cmdAgent := exec.Command(zshPath, "-f", "-i", "-c", probeScript) //nolint:gosec // constant zsh invocation on temp file
+		cmdAgent.Env = []string{"HOME=" + home, "PATH=" + binDir + ":/usr/bin:/bin", tc.env}
+		outAgent, err := cmdAgent.CombinedOutput()
+		if err != nil {
+			t.Fatalf("zsh (%s) failed: %v\n%s", tc.name, err, outAgent)
+		}
+		s := string(outAgent)
+		if !strings.Contains(s, "LL=OFF") || !strings.Contains(s, "STARSHIP=OFF") || !strings.Contains(s, "COMPINIT=OFF") {
+			t.Fatalf("expected all interactive extras skipped for %s, got:\n%s", tc.name, s)
+		}
+		if _, err := os.Stat(filepath.Join(home, ".cache", "zsh", "zcompdump")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected no zcompdump created for %s, got err=%v", tc.name, err)
+		}
 	}
 
-	// 2. Without CLAUDECODE in an interactive -i zsh, interactive alias ll MUST load.
-	cmdHuman := exec.Command(zshPath, "-f", "-i", "-c", fmt.Sprintf("source %q; alias ll", rcFile)) //nolint:gosec // constant zsh invocation on temp file
-	cmdHuman.Env = []string{"HOME=" + tmp, "PATH=/usr/bin:/bin"}
+	// 2. Without CLAUDECODE in an interactive -i zsh, ll, starship, and compinit MUST load.
+	humanHome := filepath.Join(tmp, "home-human")
+	if err := os.MkdirAll(humanHome, 0o700); err != nil {
+		t.Fatalf("mkdir humanHome: %v", err)
+	}
+	cmdHuman := exec.Command(zshPath, "-f", "-i", "-c", probeScript) //nolint:gosec // constant zsh invocation on temp file
+	cmdHuman.Env = []string{"HOME=" + humanHome, "PATH=" + binDir + ":/usr/bin:/bin"}
 	outHuman, err := cmdHuman.CombinedOutput()
 	if err != nil {
 		t.Fatalf("zsh interactive human shell failed: %v\n%s", err, outHuman)
 	}
-	if !strings.Contains(string(outHuman), "ls -lah") {
-		t.Fatalf("expected ll alias in interactive human shell, got:\n%s", outHuman)
+	sHuman := string(outHuman)
+	if !strings.Contains(sHuman, "LL=ON") || !strings.Contains(sHuman, "STARSHIP=1") || !strings.Contains(sHuman, "COMPINIT=ON") {
+		t.Fatalf("expected ll, starship, and compinit active in interactive human shell, got:\n%s", sHuman)
 	}
 }
 

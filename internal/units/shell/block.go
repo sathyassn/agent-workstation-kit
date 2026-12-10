@@ -24,7 +24,7 @@ const (
 	ZshrcFilename   = ".zshrc"
 	PluginsFilename = ".zsh_plugins.txt"
 
-	agentGuardCondition = `if [[ -o interactive && -z "${CLAUDECODE:-}" && -z "${AGENT_NONINTERACTIVE:-}" ]]; then`
+	agentGuardCondition = `if [[ -o interactive && -z "${CLAUDECODE+x}" && -z "${AGENT_NONINTERACTIVE+x}" ]]; then`
 )
 
 // PromptMode selects the interactive prompt setup inside the guarded block.

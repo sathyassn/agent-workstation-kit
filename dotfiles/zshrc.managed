@@ -31,7 +31,7 @@ fi
 # Interactive-only extras (plugins, completion, prompt, history sharing,
 # aliases) load only in interactive human shells and are skipped when an agent
 # harness marks its tool shell (CLAUDECODE or AGENT_NONINTERACTIVE).
-if [[ -o interactive && -z "${CLAUDECODE:-}" && -z "${AGENT_NONINTERACTIVE:-}" ]]; then
+if [[ -o interactive && -z "${CLAUDECODE+x}" && -z "${AGENT_NONINTERACTIVE+x}" ]]; then
   if [[ -r "$HOME/.antidote/antidote.zsh" ]]; then
     source "$HOME/.antidote/antidote.zsh"
     antidote load "$HOME/.zsh_plugins.txt"

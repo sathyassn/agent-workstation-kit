@@ -366,6 +366,9 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 
 // Revert pre-validates post-apply drift and all required backups BEFORE
 // mutating any file, then restores ~/.zshrc and ~/.zsh_plugins.txt byte-for-byte.
+// It is retry-safe and idempotent if interrupted mid-revert: a created file
+// that is already absent or a replaced file that already matches its backup is
+// treated as completed rather than drift.
 func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) error {
 	owner, err := u.host.Owner(ctx)
 	if err != nil {
@@ -373,21 +376,23 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 	}
 	reader, _ := tx.(BackupReader)
 	preloaded := make(map[contract.BackupRef][]byte, len(r.Changes))
+	alreadyDone := make([]bool, len(r.Changes))
 
-	for _, ch := range r.Changes {
-		if ch.Action != contract.ActionCreate && ch.Action != contract.ActionReplace {
-			continue
-		}
-		if ch.After != "" {
+	for i, ch := range r.Changes {
+		switch ch.Action {
+		case contract.ActionCreate:
 			cur, err := u.host.ReadFile(ctx, ch.Target)
 			if err != nil {
 				return fmt.Errorf("revert %s: read %s: %w", u.ID(), ch.Target, err)
 			}
-			if !cur.Exists || cur.Symlink || !cur.Regular || digestBytes(cur.Data) != ch.After {
+			if !cur.Exists {
+				alreadyDone[i] = true
+				continue
+			}
+			if cur.Symlink || !cur.Regular || (ch.After != "" && digestBytes(cur.Data) != ch.After) {
 				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
 			}
-		}
-		if ch.Action == contract.ActionReplace {
+		case contract.ActionReplace:
 			if reader == nil {
 				return fmt.Errorf("revert %s: %w: no backup reader for %s", u.ID(), ErrBackupMissing, ch.Target)
 			}
@@ -396,10 +401,29 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 				return fmt.Errorf("revert %s: %w: backup %s for %s", u.ID(), ErrBackupMissing, ch.Backup, ch.Target)
 			}
 			preloaded[ch.Backup] = orig
+
+			cur, err := u.host.ReadFile(ctx, ch.Target)
+			if err != nil {
+				return fmt.Errorf("revert %s: read %s: %w", u.ID(), ch.Target, err)
+			}
+			if !cur.Exists || cur.Symlink || !cur.Regular {
+				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
+			}
+			if bytes.Equal(cur.Data, orig) {
+				alreadyDone[i] = true
+				continue
+			}
+			if ch.After != "" && digestBytes(cur.Data) != ch.After {
+				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
+			}
+		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
 		}
 	}
 
 	for i := len(r.Changes) - 1; i >= 0; i-- {
+		if alreadyDone[i] {
+			continue
+		}
 		ch := r.Changes[i]
 		switch ch.Action {
 		case contract.ActionCreate:
