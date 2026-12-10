@@ -5,9 +5,21 @@ import (
 	"fmt"
 )
 
-// This file defines the plain JSON value types for the published CLI schemas
-// that do not already have a Go contract type in contract.go: next, handover,
-// failure, explain and error (SPC-001 "Interfaces and formats").
+// EventRecord is one versioned line of the run log or JSON event stream.
+type EventRecord struct {
+	SchemaVersion int `json:"schema_version"`
+	Event
+}
+
+const eventSchemaVersion = 1
+
+// NewEventRecord builds the event.schema.json representation of an event.
+func NewEventRecord(event Event) EventRecord {
+	if event.Data == nil {
+		event.Data = map[DataKey]string{}
+	}
+	return EventRecord{SchemaVersion: eventSchemaVersion, Event: event}
+}
 
 // HandoverStatus is the lifecycle state of a human hand-over.
 type HandoverStatus string
