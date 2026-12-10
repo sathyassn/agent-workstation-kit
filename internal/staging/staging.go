@@ -189,7 +189,11 @@ func Stage(ctx context.Context, baseDir string, bundle Bundle, owner OwnerPolicy
 		verified = append(verified, verifiedFile{rel: rel, data: data, sum: got, mode: mode})
 	}
 
-	// 2. Validate baseDir ancestor chain BEFORE creating or writing anything.
+	// 2. Validate existing ancestors of baseDir (no symlinks, valid ownership)
+	// BEFORE calling MkdirAll or writing anything.
+	if err := verifyExistingAncestors(ctx, baseDir, owner); err != nil {
+		return "", err
+	}
 	if err := ensureRealDirOrCreate(baseDir); err != nil {
 		return "", err
 	}
@@ -298,6 +302,8 @@ func verifyExactReleaseManifest(releaseDir string, verified []verifiedFile) erro
 	}
 	seen := make(map[string]bool, len(verified))
 
+	const specialModeBits = fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
+
 	err := filepath.WalkDir(releaseDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -308,6 +314,9 @@ func verifyExactReleaseManifest(releaseDir string, verified []verifiedFile) erro
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("%w: symlink %s inside staged release", ErrReleaseConflict, path)
+		}
+		if info.Mode()&specialModeBits != 0 {
+			return fmt.Errorf("%w: %s has disallowed special mode bits %v", ErrReleaseConflict, path, info.Mode()&specialModeBits)
 		}
 		if info.Mode().Perm()&0o022 != 0 {
 			return fmt.Errorf("%w: %s has group/other write mode %#o", ErrReleaseConflict, path, info.Mode().Perm())
@@ -329,8 +338,8 @@ func verifyExactReleaseManifest(releaseDir string, verified []verifiedFile) erro
 		if !ok {
 			return fmt.Errorf("%w: unexpected extra file %s in reused release", ErrReleaseConflict, rel)
 		}
-		if info.Mode().Perm() != want.mode {
-			return fmt.Errorf("%w: mode mismatch on %s (%#o != %#o)", ErrReleaseConflict, rel, info.Mode().Perm(), want.mode)
+		if info.Mode()&(fs.ModePerm|specialModeBits) != want.mode {
+			return fmt.Errorf("%w: mode mismatch on %s (%#o != %#o)", ErrReleaseConflict, rel, info.Mode()&(fs.ModePerm|specialModeBits), want.mode)
 		}
 		data, err := readRegularFile(path)
 		if err != nil {
@@ -433,6 +442,46 @@ func acquireStagingLock(baseDir string) (func(), error) {
 		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
 		_ = f.Close()
 	}, nil
+}
+
+// verifyExistingAncestors walks up from target to the deepest existing
+// ancestor, refusing any symlink along the existing ancestor chain and
+// verifying ownership via owner.VerifyChain BEFORE any MkdirAll occurs.
+func verifyExistingAncestors(ctx context.Context, target string, owner OwnerPolicy) error {
+	clean := filepath.Clean(target)
+	cur := clean
+	for {
+		info, err := os.Lstat(cur)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return fmt.Errorf("%w: ancestor %s is a symlink or not a directory", ErrUntrustedCurrent, cur)
+			}
+			// Check every existing ancestor above cur is also not a symlink.
+			anc := filepath.Dir(cur)
+			for anc != cur && anc != "/" && anc != "." {
+				if aInfo, aErr := os.Lstat(anc); aErr == nil && aInfo.Mode()&os.ModeSymlink != 0 {
+					return fmt.Errorf("%w: ancestor %s is a symlink", ErrUntrustedCurrent, anc)
+				}
+				next := filepath.Dir(anc)
+				if next == anc {
+					break
+				}
+				anc = next
+			}
+			if err := owner.VerifyChain(ctx, cur); err != nil {
+				return fmt.Errorf("verify existing ancestor %s: %w", cur, err)
+			}
+			return nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("lstat ancestor %s: %w", cur, err)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil
+		}
+		cur = parent
+	}
 }
 
 func ensureRealDirOrCreate(dir string) error {

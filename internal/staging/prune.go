@@ -33,9 +33,10 @@ type PruneReport struct {
 }
 
 type protectedEntry struct {
-	version string
-	reason  string
-	info    os.FileInfo
+	version      string
+	reason       string
+	lstatInfo    os.FileInfo
+	resolvedInfo os.FileInfo
 }
 
 // validatePrunePolicy fails closed on any malformed protection metadata so a
@@ -66,8 +67,15 @@ func buildProtectedEntries(releasesDir, current string, policy PrunePolicy) []pr
 		if ver == "" {
 			return
 		}
-		info, _ := os.Lstat(filepath.Join(releasesDir, ver))
-		out = append(out, protectedEntry{version: ver, reason: reason, info: info})
+		p := filepath.Join(releasesDir, ver)
+		lInfo, _ := os.Lstat(p)
+		rInfo, _ := os.Stat(p)
+		out = append(out, protectedEntry{
+			version:      ver,
+			reason:       reason,
+			lstatInfo:    lInfo,
+			resolvedInfo: rInfo,
+		})
 	}
 	add(current, "active current release")
 	if policy.ArmedTimerActive {
@@ -79,16 +87,21 @@ func buildProtectedEntries(releasesDir, current string, policy PrunePolicy) []pr
 	return out
 }
 
-// matchProtected compares both exact version name AND os.SameFile against
-// protected directories so case-insensitive filesystems (APFS/HFS+) cannot
-// bypass protection with alternate casing.
+// matchProtected compares exact version name AND os.SameFile against both
+// lstat and resolved (os.Stat) protected directories so case-insensitive
+// filesystems and symlinked protected release aliases protect their real target.
 func matchProtected(releasesDir, version string, protected []protectedEntry) (string, bool) {
-	candInfo, _ := os.Lstat(filepath.Join(releasesDir, version))
+	candPath := filepath.Join(releasesDir, version)
+	candLstat, _ := os.Lstat(candPath)
+	candStat, _ := os.Stat(candPath)
 	for _, p := range protected {
 		if version == p.version {
 			return p.reason, true
 		}
-		if candInfo != nil && p.info != nil && os.SameFile(candInfo, p.info) {
+		if candLstat != nil && p.lstatInfo != nil && os.SameFile(candLstat, p.lstatInfo) {
+			return p.reason, true
+		}
+		if candStat != nil && p.resolvedInfo != nil && os.SameFile(candStat, p.resolvedInfo) {
 			return p.reason, true
 		}
 	}

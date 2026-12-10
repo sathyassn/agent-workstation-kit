@@ -56,8 +56,12 @@ func TestStageCandidateChainBeforeSwapAndExactManifestReuse(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
-	srcDir := filepath.Join(tmp, "src")
-	baseDir := filepath.Join(tmp, "opt-kit")
+	realTmp, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatalf("eval symlinks: %v", err)
+	}
+	srcDir := filepath.Join(realTmp, "src")
+	baseDir := filepath.Join(realTmp, "opt-kit")
 	if err := os.MkdirAll(srcDir, 0o700); err != nil {
 		t.Fatalf("mkdir src: %v", err)
 	}
@@ -65,8 +69,29 @@ func TestStageCandidateChainBeforeSwapAndExactManifestReuse(t *testing.T) {
 	binPath, binSum := writeSource(t, srcDir, "wskit-v1", []byte("#!/bin/sh\necho v1\n"))
 	dataPath, dataSum := writeSource(t, srcDir, "data.toml", []byte("schema_version = 1\n"))
 
+	// 0. Symlinked ancestor of baseDir MUST fail closed BEFORE MkdirAll creates anything.
+	realParent := filepath.Join(realTmp, "real-parent")
+	symParent := filepath.Join(realTmp, "sym-parent")
+	if err := os.MkdirAll(realParent, 0o700); err != nil {
+		t.Fatalf("mkdir realParent: %v", err)
+	}
+	if err := os.Symlink(realParent, symParent); err != nil {
+		t.Fatalf("symlink parent: %v", err)
+	}
+	symBase := filepath.Join(symParent, "nested", "opt-kit")
+	_, err = staging.Stage(ctx, symBase, staging.Bundle{
+		Version: "1.0.0-alpha.1",
+		Files:   []staging.FileSpec{{RelPath: staging.BinaryRelPath, SourcePath: binPath, SHA256: binSum, Mode: 0o755}},
+	}, fakeOwnerPolicy{})
+	if !errors.Is(err, staging.ErrUntrustedCurrent) {
+		t.Fatalf("symlinked ancestor Stage = %v, want ErrUntrustedCurrent", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(realParent, "nested")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("Stage created nested dir through symlinked ancestor: statErr=%v", statErr)
+	}
+
 	// 1. Checksum mismatch fails closed BEFORE creating releases/ or swapping current.
-	_, err := staging.Stage(ctx, baseDir, staging.Bundle{
+	_, err = staging.Stage(ctx, baseDir, staging.Bundle{
 		Version: "1.0.0-alpha.1",
 		Files: []staging.FileSpec{
 			{RelPath: staging.BinaryRelPath, SourcePath: binPath, SHA256: strings.Repeat("0", 64), Mode: 0o755},
@@ -135,8 +160,12 @@ func TestPruneProtectsCurrentPointTimerSameFileAndRejectsBadMetadata(t *testing.
 	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
-	srcDir := filepath.Join(tmp, "src")
-	baseDir := filepath.Join(tmp, "opt-kit")
+	realTmp, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatalf("eval symlinks: %v", err)
+	}
+	srcDir := filepath.Join(realTmp, "src")
+	baseDir := filepath.Join(realTmp, "opt-kit")
 	if err := os.MkdirAll(srcDir, 0o700); err != nil {
 		t.Fatalf("mkdir src: %v", err)
 	}
@@ -179,10 +208,25 @@ func TestPruneProtectsCurrentPointTimerSameFileAndRejectsBadMetadata(t *testing.
 	}
 
 	// On case-insensitive volumes (macOS APFS), alternate-cased PruneRelease("1.0.0-ALPHA.1")
-	// MUST STILL be refused via os.SameFile!
-	if err := staging.PruneRelease(ctx, baseDir, "1.0.0-ALPHA.1", policy); !errors.Is(err, staging.ErrPruneBlocked) {
-		t.Logf("note: case-sensitive filesystem or SameFile check: %v", err)
+	// MUST fail with ErrPruneBlocked via os.SameFile.
+	lowerInfo, lErr := os.Lstat(filepath.Join(baseDir, staging.ReleasesDirName, "1.0.0-alpha.1"))
+	upperInfo, uErr := os.Lstat(filepath.Join(baseDir, staging.ReleasesDirName, "1.0.0-ALPHA.1"))
+	if lErr == nil && uErr == nil && os.SameFile(lowerInfo, upperInfo) {
+		if err := staging.PruneRelease(ctx, baseDir, "1.0.0-ALPHA.1", policy); !errors.Is(err, staging.ErrPruneBlocked) {
+			t.Fatalf("case-alias PruneRelease(1.0.0-ALPHA.1) = %v, want ErrPruneBlocked", err)
+		}
 	}
+
+	// Symlinked protected release alias protects its real target directory on all OSes.
+	aliasLink := filepath.Join(baseDir, staging.ReleasesDirName, "1.0.0-alpha.9")
+	if err := os.Symlink("1.0.0-alpha.3", aliasLink); err != nil {
+		t.Fatalf("symlink alias: %v", err)
+	}
+	aliasPolicy := staging.PrunePolicy{PointReleases: []string{"1.0.0-alpha.9"}}
+	if err := staging.PruneRelease(ctx, baseDir, "1.0.0-alpha.3", aliasPolicy); !errors.Is(err, staging.ErrPruneBlocked) {
+		t.Fatalf("PruneRelease of symlink-protected target 1.0.0-alpha.3 = %v, want ErrPruneBlocked", err)
+	}
+	_ = os.Remove(aliasLink)
 
 	// Bulk Prune removes ONLY 1.0.0-alpha.3 and leaves protected releases + non-version dir intact.
 	rep, err := staging.Prune(ctx, baseDir, policy)
@@ -197,7 +241,7 @@ func TestPruneProtectsCurrentPointTimerSameFileAndRejectsBadMetadata(t *testing.
 	}
 
 	// Symlinked releases/ root MUST fail closed before deletion.
-	symBase := filepath.Join(tmp, "sym-base")
+	symBase := filepath.Join(realTmp, "sym-base")
 	if err := os.MkdirAll(symBase, 0o700); err != nil {
 		t.Fatalf("mkdir symBase: %v", err)
 	}
