@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -147,6 +148,10 @@ type verifiedFile struct {
 func Stage(ctx context.Context, baseDir string, bundle Bundle, owner OwnerPolicy) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", fmt.Errorf("stage: %w", err)
+	}
+	baseDir, err := validateBaseDir(baseDir)
+	if err != nil {
+		return "", err
 	}
 	if owner == nil {
 		owner = OSOwnerPolicy{}
@@ -444,11 +449,28 @@ func acquireStagingLock(baseDir string) (func(), error) {
 	}, nil
 }
 
+// validateBaseDir rejects empty paths and any raw ".." path segment so
+// ancestor checks and MkdirAll always operate on the exact same path without
+// symlink/parent-traversal divergence.
+func validateBaseDir(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", fmt.Errorf("%w: baseDir must not be empty", ErrInvalidPath)
+	}
+	if slices.Contains(strings.Split(raw, string(filepath.Separator)), "..") ||
+		(filepath.Separator != '/' && slices.Contains(strings.Split(raw, "/"), "..")) {
+		return "", fmt.Errorf("%w: baseDir %q must not contain '..' segments", ErrInvalidPath, raw)
+	}
+	return filepath.Clean(raw), nil
+}
+
 // verifyExistingAncestors walks up from target to the deepest existing
 // ancestor, refusing any symlink along the existing ancestor chain and
 // verifying ownership via owner.VerifyChain BEFORE any MkdirAll occurs.
 func verifyExistingAncestors(ctx context.Context, target string, owner OwnerPolicy) error {
-	clean := filepath.Clean(target)
+	clean, err := validateBaseDir(target)
+	if err != nil {
+		return err
+	}
 	cur := clean
 	for {
 		info, err := os.Lstat(cur)

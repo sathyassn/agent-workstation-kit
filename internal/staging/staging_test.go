@@ -252,3 +252,47 @@ func TestPruneProtectsCurrentPointTimerSameFileAndRejectsBadMetadata(t *testing.
 		t.Fatalf("Prune on symlinked releases/ = %v, want ErrPruneBlocked", err)
 	}
 }
+
+func TestStageRejectsRawDotDotAfterSymlinkInBaseDir(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	realTmp, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+
+	// Create a symlink pointing into nested/target so raw "<realTmp>/link/../escaped"
+	// would diverge between filepath.Clean ("<realTmp>/escaped") and kernel traversal
+	// ("<realTmp>/nested/escaped").
+	nested := filepath.Join(realTmp, "nested")
+	target := filepath.Join(nested, "target")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatalf("mkdir target: %v", err)
+	}
+	link := filepath.Join(realTmp, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("symlink link: %v", err)
+	}
+
+	srcDir := filepath.Join(realTmp, "src")
+	if err := os.MkdirAll(srcDir, 0o700); err != nil {
+		t.Fatalf("mkdir src: %v", err)
+	}
+	binPath, binSum := writeSource(t, srcDir, "wskit", []byte("bin"))
+	bundle := staging.Bundle{
+		Version: "1.0.0-alpha.1",
+		Files:   []staging.FileSpec{{RelPath: "bin/wskit", SourcePath: binPath, SHA256: binSum, Mode: 0o755}},
+	}
+
+	rawBase := link + string(filepath.Separator) + ".." + string(filepath.Separator) + "escaped"
+	if _, err := staging.Stage(ctx, rawBase, bundle, fakeOwnerPolicy{}); !errors.Is(err, staging.ErrInvalidPath) {
+		t.Fatalf("Stage with raw '..' after symlink = %v, want ErrInvalidPath", err)
+	}
+	if _, err := os.Lstat(filepath.Join(nested, "escaped")); !os.IsNotExist(err) {
+		t.Fatalf("escaped dir was created inside symlink target parent: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(realTmp, "escaped")); !os.IsNotExist(err) {
+		t.Fatalf("escaped dir was created in realTmp: %v", err)
+	}
+}
