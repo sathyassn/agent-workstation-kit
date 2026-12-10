@@ -127,3 +127,56 @@ jobs:
 
       - name: Run golangci-lint with fault injection
         run: go tool golangci-lint run --build-tags faultinject ./...
+
+  root-staging:
+    name: Go root staging (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - macos-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go from go.mod
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Check staged binary admission as root
+        shell: bash
+        run: |
+          build="$RUNNER_TEMP/wskit"
+          stage=/opt/agent-workstation-kit/bin/wskit
+          go build -o "$build" ./cmd/wskit
+          expect_refusal() {
+            local code=0
+            sudo -- "$1" version || code=$?
+            test "$code" -eq 5
+          }
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo chown root /opt
+            sudo chmod go-w /opt
+          fi
+          sudo install -d -o root -m 0755 /opt/agent-workstation-kit "$(dirname "$stage")"
+          ls -ld / /opt /opt/agent-workstation-kit /opt/agent-workstation-kit/bin
+          expect_refusal "$build"
+          sudo install -o root -m 0755 "$build" "$stage"
+          sudo -- "$stage" version
+          sudo chmod g+w "$stage"
+          expect_refusal "$stage"
+          sudo chmod g-w "$stage"
+          sudo chmod g+w "$(dirname "$stage")"
+          expect_refusal "$stage"
+          sudo chmod g-w "$(dirname "$stage")"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            sudo chmod +a "everyone allow write" "$stage"
+            expect_refusal "$stage"
+            sudo chmod -N "$stage"
+          fi

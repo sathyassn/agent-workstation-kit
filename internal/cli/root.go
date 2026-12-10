@@ -25,18 +25,19 @@ import (
 const (
 	programName = "wskit"
 
-	flagJSON    = "json"
-	flagPlain   = "plain"
-	flagVerbose = "verbose"
-	flagQuiet   = "quiet"
-	flagApply   = "apply"
-	flagConfig  = "config"
-	flagStage   = "stage"
-	flagTo      = "to"
-	flagAll     = "all"
-	flagUnit    = "unit"
-	flagRestore = "restore-only"
-	flagRun     = "run"
+	flagJSON        = "json"
+	flagPlain       = "plain"
+	flagVerbose     = "verbose"
+	flagQuiet       = "quiet"
+	flagApply       = "apply"
+	flagApprovePlan = "approve-plan"
+	flagConfig      = "config"
+	flagStage       = "stage"
+	flagTo          = "to"
+	flagAll         = "all"
+	flagUnit        = "unit"
+	flagRestore     = "restore-only"
+	flagRun         = "run"
 
 	cmdVersion    = "version"
 	cmdCompletion = "completion"
@@ -70,6 +71,10 @@ type Options struct {
 	Stderr  io.Writer
 	Getenv  func(string) string
 	Version string
+	// ResolveRootStep loads the staged preview and unit for a root apply.
+	// A nil result leaves the request to the command's normal implementation.
+	ResolveRootStep func(context.Context, RootSelection) (*RootStep, error)
+	checkExecutable func() error
 }
 
 func (o Options) withDefaults() Options {
@@ -88,19 +93,23 @@ func (o Options) withDefaults() Options {
 	if o.Version == "" {
 		o.Version = version.String()
 	}
+	if o.checkExecutable == nil {
+		o.checkExecutable = checkStagedExecutable
+	}
 	return o
 }
 
 // sharedFlags holds the flags every command shares, declared once on the
 // root (ADR 0005 section 2b, "CLI conventions").
 type sharedFlags struct {
-	json    bool
-	plain   bool
-	verbose bool
-	quiet   bool
-	apply   bool
-	config  string
-	stage   stageValue
+	json        bool
+	plain       bool
+	verbose     bool
+	quiet       bool
+	apply       bool
+	approvePlan string
+	config      string
+	stage       stageValue
 }
 
 // outputFlagsFor reads --json and --plain from args the way cobra parses
@@ -179,6 +188,17 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 
 	flags := outputFlagsFor(opts, args)
 	mode := ui.SelectMode(flags.json, flags.plain, opts.Getenv, isTerminal(opts.Stdout), isTerminal(opts.Stderr))
+	if err := opts.checkExecutable(); err != nil {
+		refusal := NewError(ClassNotStagedRoot, err)
+		if mode == ui.ModeTUI {
+			mode = ui.ModePlain
+		}
+		out := ui.NewRenderer(mode, opts.Stdout, opts.Stderr)
+		if werr := out.WriteError(ToCLIError(refusal), programName+": "+refusal.Error()); werr != nil {
+			return errors.Join(refusal, werr)
+		}
+		return refusal
+	}
 	if mode == ui.ModeTUI {
 		// fang styles help and errors and prints the error itself. Signals
 		// stay with the caller, so they reach the engine's one cancel path.
@@ -254,7 +274,7 @@ func NewRootCommand(opts Options) *cobra.Command {
 	// ADR 0005: setup [--all | --stage S | --unit U]. Marked once setup has
 	// a parent, because --stage is inherited from the root.
 	findChild(root, contract.CmdSetup.String()).MarkFlagsMutuallyExclusive(flagAll, flagStage, flagUnit)
-	addUnitCommands(root)
+	addUnitCommands(root, opts, flags)
 	root.AddCommand(newVersionCommand(opts.Version, flags), newCompletionCommand(flags))
 	return root
 }
@@ -266,6 +286,7 @@ func addSharedFlags(root *cobra.Command, f *sharedFlags) {
 	pf.BoolVar(&f.verbose, flagVerbose, false, "show more detail")
 	pf.BoolVar(&f.quiet, flagQuiet, false, "show only results and errors")
 	pf.BoolVar(&f.apply, flagApply, false, "make the changes; without it, commands only preview")
+	pf.StringVar(&f.approvePlan, flagApprovePlan, "", "approve a root plan with the first 12 characters of its digest")
 	pf.StringVar(&f.config, flagConfig, "", "read configuration from this file")
 	pf.Var(&f.stage, flagStage, "select one setup stage by its ID")
 	root.MarkFlagsMutuallyExclusive(flagVerbose, flagQuiet)
@@ -282,8 +303,11 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 	addUnitFlag(plan)
 
 	setup := newStubCommand(contract.CmdSetup.String(), "Run setup by stage (previews unless --apply is given)")
-	setup.Flags().Bool(flagAll, false, "run every stage in order")
-	addUnitFlag(setup)
+	all := setup.Flags().Bool(flagAll, false, "run every stage in order")
+	units := addUnitFlag(setup)
+	wireRootApply(setup, opts, flags, func() RootSelection {
+		return RootSelection{Stage: flags.stage.stage, Units: units.units, All: *all, Config: flags.config}
+	})
 
 	resume := newStubCommand(contract.VerbResume.String(), "Resume an interrupted run")
 	resume.Flags().Bool(flagRestore, false, "finish restoring the interrupted step without reapplying it")
@@ -328,7 +352,7 @@ func unitVerbs() []contract.Verb {
 
 // addUnitCommands adds `wskit UNIT VERB` for every catalog unit. A unit whose
 // ID is also a top-level command (doctor) gets its verbs on that command.
-func addUnitCommands(root *cobra.Command) {
+func addUnitCommands(root *cobra.Command, opts Options, flags *sharedFlags) {
 	for _, entry := range catalog.Entries() {
 		name := entry.ID.String()
 		unit := findChild(root, name)
@@ -338,7 +362,13 @@ func addUnitCommands(root *cobra.Command) {
 			root.AddCommand(unit)
 		}
 		for _, v := range unitVerbs() {
-			unit.AddCommand(newStubCommand(v.String(), fmt.Sprintf("%s the %s unit", v, name)))
+			cmd := newStubCommand(v.String(), fmt.Sprintf("%s the %s unit", v, name))
+			if v == contract.VerbApply {
+				wireRootApply(cmd, opts, flags, func() RootSelection {
+					return RootSelection{Units: []contract.UnitID{entry.ID}, Config: flags.config}
+				})
+			}
+			unit.AddCommand(cmd)
 		}
 	}
 }
