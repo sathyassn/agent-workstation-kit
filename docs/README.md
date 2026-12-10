@@ -75,6 +75,7 @@ restating changing product choices, field definitions, or operating rules.
 | Linux configuration phases | [Linux setup](02-linux-setup.md) |
 | macOS configuration phases | [macOS setup](03-macos-setup.md) |
 | Local users, privileges, and `agentctl` | [Accounts and access](04-accounts-and-access.md) |
+| Local account topologies and safe archives | [Accounts unit](accounts.md) |
 | Installed developer tools | [Development tooling](05-tooling.md) |
 | GitHub, GitLab, Atlassian, and model identities | [Agent and provider identities](06-agent-and-source-control-identities.md) |
 | Host security and resource controls | [Security and resource controls](07-security-and-resources.md) |
