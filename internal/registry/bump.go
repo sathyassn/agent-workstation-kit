@@ -22,6 +22,11 @@ const (
 	StageVetting       BumpStage = "vetting"
 	StagePermission    BumpStage = "permission"
 	StagePinRecord     BumpStage = "pin-record"
+
+	fieldVersion    = "version"
+	fieldSum        = "sum"
+	fieldLastReview = "last_review"
+	fieldNextReview = "next_review"
 )
 
 // Sentinel errors returned by the pin-bump pipeline.
@@ -36,13 +41,14 @@ var (
 	ErrVettingFailed = errors.New("vetting check failed")
 	// ErrPermissionRequired is returned when a pin change lacks required human PR approval.
 	ErrPermissionRequired = errors.New("human-merged PR approval required")
-	// ErrUnknownTool is returned when the requested tool ID is absent from registry/tools.toml.
-	ErrUnknownTool = errors.New("unknown tool id in registry")
+	// ErrUnknownTool is returned when the requested tool ID is absent or mismatched.
+	ErrUnknownTool = errors.New("unknown or mismatched tool id in registry")
 )
 
 var (
 	exactPlainSemver = regexp.MustCompile(`^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$`)
 	sha256Pin        = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	hexCommitSHA     = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
 )
 
 // Candidate is a newer version discovered during StageLookup.
@@ -87,10 +93,15 @@ type PermissionPolicy struct {
 	Reasons                          []string
 }
 
-// PRApproval records the human-merged PR evidence required before a pin change
-// is written to registry/tools.toml (EPC-026 AC-1).
+// PRApproval records the human-merged PR evidence bound to the exact tool,
+// version, checksum, and PR head revision before a pin change is written to
+// registry/tools.toml (EPC-026 AC-1).
 type PRApproval struct {
+	ToolID                   string
+	Version                  string
+	Sum                      string
 	PRNumber                 int
+	PRHeadSHA                string
 	HumanReviewer            string
 	HumanMergedBy            string
 	ExplicitOperatorApproved bool
@@ -172,8 +183,9 @@ func ValidatePinSum(sum string) error {
 }
 
 // EvaluateBump runs the lookup -> compatibility -> vetting -> permission stages
-// of ADR 0005 section 9. If any check fails, KeptCurrentPin is true and the
-// exact refusal reasons are returned; AutoMergeAllowed is always false.
+// of ADR 0005 section 9. Checksum/signature verification runs and fails closed
+// BEFORE RunSmoke so an unverified artefact is never executed. If any check
+// fails, KeptCurrentPin is true and exact refusal reasons are returned.
 func EvaluateBump(ctx context.Context, req BumpRequest) (BumpResult, error) {
 	res := BumpResult{
 		ToolID:         req.Entry.ID,
@@ -192,12 +204,18 @@ func EvaluateBump(ctx context.Context, req BumpRequest) (BumpResult, error) {
 		return res, fmt.Errorf("lookup %s: %w", req.Entry.ID, err)
 	}
 	res.Candidate = cand
+	if cand.ToolID != req.Entry.ID {
+		msg := fmt.Sprintf("lookup returned tool %q, want %q", cand.ToolID, req.Entry.ID)
+		res.Reasons = append(res.Reasons, msg)
+		return res, fmt.Errorf("%w: %s", ErrUnknownTool, msg)
+	}
 	if err := ValidateExactPin(cand.Version); err != nil {
 		res.Reasons = append(res.Reasons, err.Error())
 		return res, err
 	}
 
-	// Stage 2: Compatibility (all 4 must pass, or current pin stays).
+	// Stage 2: Compatibility.
+	// Checksum/signature MUST succeed BEFORE RunSmoke is ever invoked.
 	res.StageReached = StageCompatibility
 	var compatErrs []string
 	for _, wantPlat := range req.RequiredPlatforms {
@@ -212,10 +230,17 @@ func EvaluateBump(ctx context.Context, req BumpRequest) (BumpResult, error) {
 		}
 		compatErrs = append(compatErrs, note)
 	}
+	checksumOK := true
 	if err := ValidatePinSum(cand.Sum); err != nil {
 		compatErrs = append(compatErrs, err.Error())
+		checksumOK = false
 	} else if err := req.Verifier.VerifyChecksum(ctx, cand); err != nil {
 		compatErrs = append(compatErrs, fmt.Sprintf("checksum/signature verification failed: %v", err))
+		checksumOK = false
+	}
+	if !checksumOK {
+		res.Reasons = append(res.Reasons, compatErrs...)
+		return res, fmt.Errorf("%w: %s", ErrCompatibilityFailed, strings.Join(compatErrs, "; "))
 	}
 	if err := req.Smoke.RunSmoke(ctx, cand); err != nil {
 		compatErrs = append(compatErrs, fmt.Sprintf("fixture smoke test failed: %v", err))
@@ -247,8 +272,7 @@ func EvaluateBump(ctx context.Context, req BumpRequest) (BumpResult, error) {
 
 	// Stage 4: Permission (every pin change lands through a human-merged PR).
 	res.StageReached = StagePermission
-	perm := buildPermissionPolicy(cand, req.Boundary)
-	res.Permission = perm
+	res.Permission = buildPermissionPolicy(cand, req.Boundary)
 	res.KeptCurrentPin = false
 	return res, nil
 }
@@ -281,11 +305,27 @@ func buildPermissionPolicy(cand Candidate, boundary SensitiveBoundary) Permissio
 	}
 }
 
-// ValidatePRApproval verifies that approval satisfies policy before a pin
-// change may be recorded in registry/tools.toml (EPC-026 AC-1).
-func ValidatePRApproval(policy PermissionPolicy, approval PRApproval) error {
+// ValidatePRApproval verifies that res reached StagePermission and that
+// approval matches the exact tool, version, checksum, PR head SHA, human
+// review/merge, and explicit operator approval rules (EPC-026 AC-1).
+func ValidatePRApproval(res BumpResult, approval PRApproval) error {
+	if res.KeptCurrentPin || res.StageReached != StagePermission {
+		return fmt.Errorf("%w: bump result did not pass lookup, compatibility, and vetting", ErrPermissionRequired)
+	}
+	if approval.ToolID != res.ToolID {
+		return fmt.Errorf("%w: approval tool %q does not match bump tool %q", ErrPermissionRequired, approval.ToolID, res.ToolID)
+	}
+	if approval.Version != res.Candidate.Version {
+		return fmt.Errorf("%w: approval version %q does not match candidate %q", ErrPermissionRequired, approval.Version, res.Candidate.Version)
+	}
+	if approval.Sum != res.Candidate.Sum {
+		return fmt.Errorf("%w: approval sum does not match verified candidate sum", ErrPermissionRequired)
+	}
 	if approval.PRNumber <= 0 {
 		return fmt.Errorf("%w: positive pull request number required", ErrPermissionRequired)
+	}
+	if !hexCommitSHA.MatchString(approval.PRHeadSHA) {
+		return fmt.Errorf("%w: valid lowercase hex PR head SHA required", ErrPermissionRequired)
 	}
 	if strings.TrimSpace(approval.HumanReviewer) == "" {
 		return fmt.Errorf("%w: human reviewer required", ErrPermissionRequired)
@@ -293,7 +333,7 @@ func ValidatePRApproval(policy PermissionPolicy, approval PRApproval) error {
 	if strings.TrimSpace(approval.HumanMergedBy) == "" {
 		return fmt.Errorf("%w: human merger required (automated merge is forbidden)", ErrPermissionRequired)
 	}
-	if policy.RequiresExplicitOperatorApproval && !approval.ExplicitOperatorApproved {
+	if res.Permission.RequiresExplicitOperatorApproval && !approval.ExplicitOperatorApproved {
 		return fmt.Errorf("%w: explicit operator approval in the PR is required for this sensitive tool", ErrPermissionRequired)
 	}
 	if strings.TrimSpace(approval.ChangelogEntry) == "" {
@@ -302,10 +342,17 @@ func ValidatePRApproval(policy PermissionPolicy, approval PRApproval) error {
 	return nil
 }
 
-// UpdateToolPin updates the version, sum, last_review, and next_review fields
-// of the single [[tool]] block matching toolID in toolsTOML, preserving all
-// other entries and comments verbatim, and validates the resulting TOML.
-func UpdateToolPin(toolsTOML []byte, toolID, newVersion, newSum, lastReview, nextReview string) ([]byte, error) {
+// ApplyApprovedBump records an evaluated and human-approved bump in
+// registry/tools.toml (StagePinRecord). It locates the full [[tool]] block
+// regardless of field order (e.g. version before id), preserves inline
+// comments and all other blocks, and verifies all four pin fields (version,
+// sum, last_review, next_review) were updated.
+func ApplyApprovedBump(toolsTOML []byte, res BumpResult, approval PRApproval, lastReview, nextReview string) ([]byte, error) {
+	if err := ValidatePRApproval(res, approval); err != nil {
+		return nil, err
+	}
+	newVersion := res.Candidate.Version
+	newSum := res.Candidate.Sum
 	if err := ValidateExactPin(newVersion); err != nil {
 		return nil, err
 	}
@@ -325,55 +372,33 @@ func UpdateToolPin(toolsTOML []byte, toolID, newVersion, newSum, lastReview, nex
 	}
 
 	lines := strings.Split(strings.TrimSuffix(string(toolsTOML), "\n"), "\n")
-	inTool := false
-	matchedBlock := false
-	foundTool := false
-	out := make([]string, 0, len(lines))
-
-	for _, raw := range lines {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "[[tool]]" {
-			inTool = true
-			matchedBlock = false
-			out = append(out, raw)
-			continue
-		}
-		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-			inTool = false
-			matchedBlock = false
-			out = append(out, raw)
-			continue
-		}
-		if inTool {
-			if k, v, ok := strings.Cut(trimmed, "="); ok {
-				key := strings.TrimSpace(k)
-				val := strings.Trim(strings.TrimSpace(v), `"`)
-				if key == "id" && val == toolID {
-					matchedBlock = true
-					foundTool = true
-				}
-				if matchedBlock {
-					switch key {
-					case "version":
-						out = append(out, fmt.Sprintf(`version = %q`, newVersion))
-						continue
-					case "sum":
-						out = append(out, fmt.Sprintf(`sum = %q`, newSum))
-						continue
-					case "last_review":
-						out = append(out, fmt.Sprintf(`last_review = %q`, lastReview))
-						continue
-					case "next_review":
-						out = append(out, fmt.Sprintf(`next_review = %q`, nextReview))
-						continue
-					}
-				}
-			}
-		}
-		out = append(out, raw)
+	start, end, found := findToolBlockRange(lines, res.ToolID)
+	if !found {
+		return nil, fmt.Errorf("%w: %q", ErrUnknownTool, res.ToolID)
 	}
-	if !foundTool {
-		return nil, fmt.Errorf("%w: %q", ErrUnknownTool, toolID)
+
+	wantValues := map[string]string{
+		fieldVersion:    newVersion,
+		fieldSum:        newSum,
+		fieldLastReview: lastReview,
+		fieldNextReview: nextReview,
+	}
+	updatedFields := map[string]bool{}
+	out := slices.Clone(lines)
+	for i := start + 1; i < end; i++ {
+		key, inlineComment, ok := parseTOMLAssignmentKeyAndComment(out[i])
+		if !ok {
+			continue
+		}
+		if newVal, managed := wantValues[key]; managed && !updatedFields[key] {
+			out[i] = fmt.Sprintf(`%s = %q%s`, key, newVal, inlineComment)
+			updatedFields[key] = true
+		}
+	}
+	for _, reqField := range []string{fieldVersion, fieldSum, fieldLastReview, fieldNextReview} {
+		if !updatedFields[reqField] {
+			return nil, fmt.Errorf("tool %q block missing required field %q", res.ToolID, reqField)
+		}
 	}
 
 	updated := []byte(strings.Join(out, "\n") + "\n")
@@ -382,4 +407,82 @@ func UpdateToolPin(toolsTOML []byte, toolID, newVersion, newSum, lastReview, nex
 		return nil, fmt.Errorf("re-decode updated tools.toml: %w", err)
 	}
 	return updated, nil
+}
+
+func findToolBlockRange(lines []string, toolID string) (start, end int, found bool) {
+	for i := 0; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) != "[[tool]]" {
+			continue
+		}
+		blockEnd := len(lines)
+		for j := i + 1; j < len(lines); j++ {
+			t := strings.TrimSpace(lines[j])
+			if strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]") {
+				blockEnd = j
+				break
+			}
+		}
+		for j := i + 1; j < blockEnd; j++ {
+			t := strings.TrimSpace(lines[j])
+			if t == "" || strings.HasPrefix(t, "#") {
+				continue
+			}
+			if k, rest, ok := strings.Cut(t, "="); ok && strings.TrimSpace(k) == "id" {
+				valPart, _ := splitTOMLValueAndComment(strings.TrimSpace(rest))
+				if strings.Trim(strings.TrimSpace(valPart), `"`) == toolID {
+					return i, blockEnd, true
+				}
+			}
+		}
+		i = blockEnd - 1
+	}
+	return 0, 0, false
+}
+
+func parseTOMLAssignmentKeyAndComment(raw string) (key, inlineComment string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return "", "", false
+	}
+	k, rest, found := strings.Cut(trimmed, "=")
+	if !found {
+		return "", "", false
+	}
+	_, comment := splitTOMLValueAndComment(strings.TrimSpace(rest))
+	return strings.TrimSpace(k), comment, true
+}
+
+func splitTOMLValueAndComment(rest string) (value, comment string) {
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(rest); i++ {
+		ch := rest[i]
+		if inQuote {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inQuote = true
+			continue
+		}
+		if ch == '#' {
+			// Preserve leading whitespace before '#'.
+			wsStart := i
+			for wsStart > 0 && (rest[wsStart-1] == ' ' || rest[wsStart-1] == '\t') {
+				wsStart--
+			}
+			return rest[:wsStart], rest[wsStart:]
+		}
+	}
+	return rest, ""
 }

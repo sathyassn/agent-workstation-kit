@@ -651,6 +651,29 @@ def codeowners_issues(root: Path) -> list[str]:
     return issues
 
 
+def registry_pin_governance_issues(root: Path) -> list[str]:
+    """Verify registry/tools.toml has exact pins only (no latest/range/wildcard)."""
+    import tomllib
+
+    tools_path = root / "registry/tools.toml"
+    if not tools_path.is_file():
+        return []
+    issues: list[str] = []
+    data = tomllib.loads(tools_path.read_text(encoding="utf-8"))
+    for entry in data.get("tool", []):
+        tid = entry.get("id", "<unknown>")
+        ver = str(entry.get("version", "")).strip()
+        lower = ver.lower()
+        if (
+            not ver
+            or lower in {"latest", "stable", "nightly", "canary", "next", "main", "master", "head"}
+            or any(ch in ver for ch in "*^~><=|, ")
+            or ".x" in lower
+        ):
+            issues.append(f"registry/tools.toml tool {tid!r} uses non-exact/floating version {ver!r}")
+    return issues
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -733,6 +756,7 @@ def main(argv: list[str] | None = None) -> int:
 
     failures.extend(workflow_action_pin_issues(ROOT))
     failures.extend(codeowners_issues(ROOT))
+    failures.extend(registry_pin_governance_issues(ROOT))
     failures.extend(agents_manual_issues(ROOT))
     failures.extend(fleetctl_run_apply_issues(ROOT))
 
