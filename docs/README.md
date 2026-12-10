@@ -116,6 +116,7 @@ restating changing product choices, field definitions, or operating rules.
 | Work in this repository as an agent | [Agent operating manual](../AGENTS.md) |
 | Write a new decision record | [Decision template](decisions/template.md) |
 | Meet the engineering standard for a pull request | [Engineering standard](standards/engineering.md) |
+| Prepare a manual-step screenshot | [Manual-step screenshots](standards/screenshots.md) |
 | Review a pull request | [Review checklist](standards/review-checklist.md) |
 
 ## Design decisions and evidence

@@ -13,6 +13,7 @@ step is in [docs/maintenance/releasing.md](docs/maintenance/releasing.md).
 
 ### Added
 
+- A standard for capturing, sanitising and naming manual-step screenshots, and public-safety checks for image filenames and alt text in Markdown, including character references and backslash escapes (TSK-049).
 - Generated `wskit(1)` with commands, flags and exit statuses from the CLI. Go tests check that the reference page is current. Release staging writes a version-matched manual under `share/man/man1/`.
 - Go setup planning and conductor previews (TSK-012). `wskit plan` resolves
   supported platforms, presets, account roles, dependencies and gates, and
@@ -62,6 +63,7 @@ step is in [docs/maintenance/releasing.md](docs/maintenance/releasing.md).
 
 ### Fixed
 
+- The public-safety scan now decodes Markdown character references and backslash escapes repeatedly, so alt text encoded twice or mixed with escapes (`&amp;#64;`, `&#38;#x40;`) is checked; nesting deeper than 4 levels fails closed (`tests/check_public_release.py`, TSK-049).
 - `fleetctl.py validate` now requires ASCII digits (`[0-9]`) instead of Unicode `\d` in `tooling.mise_version`, rejecting non-ASCII numerals at parity with the Go Schema 3 validator.
 - CodeFlow id reservations can be pushed again. The pre-push hook (`scripts/check_git_discipline.py`) names commits pushed only to `codeflow/registry` with the scan's new `--registry-commits` option, and for those commits alone the email and identity rules skip the `issuer` line of `ids/<KIND>/<NNN>.toml` when that line holds exactly a GitHub noreply address. Every other line, path and ref is scanned as before (TSK-008).
 - The `private-dns` check allows Go's local-time selector (the `Local` member of package `time`) as one more exact allowed value; the check is otherwise unchanged. Linear-time checks of the public scan now run million-character inputs under a 15 s deadline in a child process that is killed on a stall, and the one-second scan budget uses the best of five runs, so short bursts of host load are less likely to fail them.
