@@ -10,7 +10,7 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/registry"
 )
 
-func TestEmbeddedSourcesValidAndCoversCoreUnits(t *testing.T) {
+func TestEmbeddedSourcesValidAndCoversCoreUnitsAndCapabilities(t *testing.T) {
 	t.Parallel()
 	s, err := registry.LoadEmbeddedSources()
 	if err != nil {
@@ -38,6 +38,13 @@ func TestEmbeddedSourcesValidAndCoversCoreUnits(t *testing.T) {
 		}
 	}
 
+	// Verify real capability lookups on embedded registry/sources.toml.
+	for _, capID := range []string{"CAP-001", "CAP-002", "CAP-003"} {
+		if got := registry.SourcesForCapability(s, capID); len(got) == 0 {
+			t.Errorf("expected at least one source for capability %s", capID)
+		}
+	}
+
 	// Verify ExplainSource marshals cleanly inside contract.Explain.
 	exp := contract.Explain{
 		SchemaVersion: 1,
@@ -55,12 +62,34 @@ func TestEmbeddedSourcesValidAndCoversCoreUnits(t *testing.T) {
 	}
 }
 
+func TestRenderUnitSourcesMarkdownEscapesParentheses(t *testing.T) {
+	t.Parallel()
+	s := registry.Sources{
+		SchemaVersion: 1,
+		Entries: []registry.SourceEntry{
+			{
+				ID:           "paren-url",
+				URL:          "https://example.com/docs/a)b(c)",
+				Units:        []string{"firewall"},
+				Purpose:      "URL with parentheses",
+				LastVerified: "2026-11-24",
+				NextReview:   "2027-05-24",
+			},
+		},
+	}
+	md := registry.RenderUnitSourcesMarkdown(s, contract.UnitFirewall)
+	if !strings.Contains(md, "(https://example.com/docs/a%29b%28c%29)") {
+		t.Fatalf("expected escaped parentheses in Markdown destination, got:\n%s", md)
+	}
+}
+
 func TestParseSourcesRejectsInvalidDocuments(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name    string
-		toml    string
-		wantSub string
+		name      string
+		toml      string
+		wantSub   string
+		forbidSub string
 	}{
 		{
 			name: "unknown key",
@@ -78,6 +107,20 @@ next_review = "2027-05-24"
 			wantSub: "unknown keys",
 		},
 		{
+			name: "review_grace_days overflow bound",
+			toml: `schema_version = 1
+review_grace_days = 106752
+[[source]]
+id = "ok-src"
+url = "https://example.com/docs"
+units = ["firewall"]
+purpose = "Test"
+last_verified = "2026-11-24"
+next_review = "2027-05-24"
+`,
+			wantSub: "review_grace_days",
+		},
+		{
 			name: "non-https url",
 			toml: `schema_version = 1
 review_grace_days = 30
@@ -89,21 +132,66 @@ purpose = "Test"
 last_verified = "2026-11-24"
 next_review = "2027-05-24"
 `,
-			wantSub: "https",
+			wantSub:   "https",
+			forbidSub: "http://example.com/docs",
 		},
 		{
-			name: "embedded credentials in url",
+			name: "empty hostname with port",
 			toml: `schema_version = 1
 review_grace_days = 30
 [[source]]
-id = "bad-creds"
-url = "https://user@example.com/docs"
+id = "empty-host"
+url = "https://:443/docs"
 units = ["firewall"]
 purpose = "Test"
 last_verified = "2026-11-24"
 next_review = "2027-05-24"
 `,
-			wantSub: "credentials",
+			wantSub:   "non-empty hostname",
+			forbidSub: ":443/docs",
+		},
+		{
+			name: "embedded credentials in url never echoed",
+			toml: `schema_version = 1
+review_grace_days = 30
+[[source]]
+id = "bad-creds"
+url = "https://secretuser@example.com/docs"
+units = ["firewall"]
+purpose = "Test"
+last_verified = "2026-11-24"
+next_review = "2027-05-24"
+`,
+			wantSub:   "credentials",
+			forbidSub: "secretuser",
+		},
+		{
+			name: "blank capability rejected",
+			toml: `schema_version = 1
+review_grace_days = 30
+[[source]]
+id = "blank-cap"
+url = "https://example.com/docs"
+capabilities = [" "]
+purpose = "Test"
+last_verified = "2026-11-24"
+next_review = "2027-05-24"
+`,
+			wantSub: "invalid capability",
+		},
+		{
+			name: "blank topic rejected",
+			toml: `schema_version = 1
+review_grace_days = 30
+[[source]]
+id = "blank-topic"
+url = "https://example.com/docs"
+topics = [""]
+purpose = "Test"
+last_verified = "2026-11-24"
+next_review = "2027-05-24"
+`,
+			wantSub: "invalid topic",
 		},
 		{
 			name: "unknown unit id",
@@ -181,14 +269,18 @@ next_review = "2027-05-24"
 				joined.WriteString(e.Error())
 				joined.WriteByte('\n')
 			}
-			if !strings.Contains(joined.String(), tc.wantSub) {
-				t.Fatalf("errors = %q, want substring %q", joined.String(), tc.wantSub)
+			errText := joined.String()
+			if !strings.Contains(errText, tc.wantSub) {
+				t.Fatalf("errors = %q, want substring %q", errText, tc.wantSub)
+			}
+			if tc.forbidSub != "" && strings.Contains(errText, tc.forbidSub) {
+				t.Fatalf("errors = %q must not echo %q", errText, tc.forbidSub)
 			}
 		})
 	}
 }
 
-func TestCheckReviewFreshnessWarnAndFail(t *testing.T) {
+func TestCheckReviewFreshnessWarnFailAndLargeGraceNoOverflow(t *testing.T) {
 	t.Parallel()
 	s := registry.Sources{
 		SchemaVersion:   1,
@@ -209,5 +301,16 @@ func TestCheckReviewFreshnessWarnAndFail(t *testing.T) {
 	}
 	if findings[1].ID != "fail-overdue" || findings[1].Severity != registry.ReviewSeverityFail {
 		t.Fatalf("finding[1] = %+v, want fail-overdue fail", findings[1])
+	}
+
+	// Large ReviewGraceDays (106752 days would overflow time.Duration) stays warn without overflow.
+	largeGrace := registry.Sources{
+		SchemaVersion:   1,
+		ReviewGraceDays: 106752,
+		Entries:         []registry.SourceEntry{{ID: "overdue", NextReview: "2027-04-15"}},
+	}
+	largeFindings := registry.CheckReviewFreshness(largeGrace, now)
+	if len(largeFindings) != 1 || largeFindings[0].Severity != registry.ReviewSeverityWarn {
+		t.Fatalf("large grace findings = %+v, want single warn without overflow", largeFindings)
 	}
 }

@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/url"
@@ -15,13 +16,17 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 )
 
-// Review finding severities for overdue registry/sources.toml entries.
+// Review finding severities and bounds for registry/sources.toml entries.
 const (
 	ReviewSeverityWarn = "warn"
 	ReviewSeverityFail = "fail"
+	MaxReviewGraceDays = 3650
 )
 
-var sourceIDPattern = regexp.MustCompile(`^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$`)
+var (
+	sourceIDPattern     = regexp.MustCompile(`^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$`)
+	capabilityIDPattern = regexp.MustCompile(`^CAP-\d{3}$`)
+)
 
 // Sources is the decoded registry/sources.toml document (EPC-026 AC-3).
 type Sources struct {
@@ -66,8 +71,8 @@ func ParseSources(data []byte) (Sources, []error) {
 	if doc.SchemaVersion != 1 {
 		add("registry/sources.toml schema_version = %d, want 1", doc.SchemaVersion)
 	}
-	if doc.ReviewGraceDays < 0 {
-		add("registry/sources.toml review_grace_days = %d, must be >= 0", doc.ReviewGraceDays)
+	if doc.ReviewGraceDays < 0 || doc.ReviewGraceDays > MaxReviewGraceDays {
+		add("registry/sources.toml review_grace_days = %d, must be between 0 and %d", doc.ReviewGraceDays, MaxReviewGraceDays)
 	}
 	if len(doc.Entries) == 0 {
 		add("registry/sources.toml has no [[source]] entries")
@@ -98,15 +103,25 @@ func ParseSources(data []byte) (Sources, []error) {
 				add("%s: unknown unit %q", label, u)
 			}
 		}
+		for _, capID := range e.Capabilities {
+			if !capabilityIDPattern.MatchString(capID) {
+				add("%s: invalid capability %q (want CAP-NNN)", label, capID)
+			}
+		}
+		for _, topic := range e.Topics {
+			if !sourceIDPattern.MatchString(topic) {
+				add("%s: invalid topic %q (want lowercase kebab-case)", label, topic)
+			}
+		}
 		if strings.TrimSpace(e.Purpose) == "" {
 			add("%s: purpose is required", label)
 		}
 
-		lv, lvErr := time.Parse("2006-01-02", e.LastVerified)
+		lv, lvErr := time.Parse(time.DateOnly, e.LastVerified)
 		if lvErr != nil {
 			add("%s: last_verified %q is not YYYY-MM-DD", label, e.LastVerified)
 		}
-		nr, nrErr := time.Parse("2006-01-02", e.NextReview)
+		nr, nrErr := time.Parse(time.DateOnly, e.NextReview)
 		if nrErr != nil {
 			add("%s: next_review %q is not YYYY-MM-DD", label, e.NextReview)
 		}
@@ -118,23 +133,25 @@ func ParseSources(data []byte) (Sources, []error) {
 	return doc, errs
 }
 
+// validateSourceURL validates raw without echoing raw URL contents in error
+// messages so malformed URLs with embedded credentials are never leaked.
 func validateSourceURL(raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed != raw {
-		return fmt.Errorf("url %q must be non-empty without surrounding whitespace", raw)
+		return errors.New("url must be non-empty without surrounding whitespace")
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return fmt.Errorf("invalid url %q: %w", raw, err)
+		return errors.New("url is malformed")
 	}
 	if u.Scheme != "https" {
-		return fmt.Errorf("url %q must use https scheme", raw)
+		return errors.New("url must use https scheme")
 	}
-	if u.Host == "" {
-		return fmt.Errorf("url %q must include a host", raw)
+	if u.Hostname() == "" {
+		return errors.New("url must include a non-empty hostname")
 	}
 	if u.User != nil {
-		return fmt.Errorf("url %q must not embed credentials", raw)
+		return errors.New("url must not embed credentials")
 	}
 	return nil
 }
@@ -153,34 +170,38 @@ func LoadEmbeddedSources() (Sources, error) {
 	return doc, nil
 }
 
-// CheckReviewFreshness compares each entry's next_review date against now:
-// overdue entries within ReviewGraceDays warn; entries past the grace period fail.
+// CheckReviewFreshness compares each entry's next_review date against now
+// using calendar-day arithmetic (immune to time.Duration overflow): overdue
+// entries within ReviewGraceDays warn; entries past the grace period fail.
 func CheckReviewFreshness(s Sources, now time.Time) []ReviewFinding {
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-	grace := time.Duration(s.ReviewGraceDays) * 24 * time.Hour
+	graceDays := s.ReviewGraceDays
+	if graceDays < 0 {
+		graceDays = 0
+	}
 	var findings []ReviewFinding
 	for _, e := range s.Entries {
-		nr, err := time.Parse("2006-01-02", e.NextReview)
+		nr, err := time.Parse(time.DateOnly, e.NextReview)
 		if err != nil {
 			continue
 		}
 		if !today.After(nr) {
 			continue
 		}
-		deadline := nr.Add(grace)
+		deadline := nr.AddDate(0, 0, graceDays)
 		if today.After(deadline) {
 			findings = append(findings, ReviewFinding{
 				ID:         e.ID,
 				NextReview: e.NextReview,
 				Severity:   ReviewSeverityFail,
-				Message:    fmt.Sprintf("source %q review overdue past %d-day grace period (next_review=%s)", e.ID, s.ReviewGraceDays, e.NextReview),
+				Message:    fmt.Sprintf("source %q review overdue past %d-day grace period (next_review=%s)", e.ID, graceDays, e.NextReview),
 			})
 		} else {
 			findings = append(findings, ReviewFinding{
 				ID:         e.ID,
 				NextReview: e.NextReview,
 				Severity:   ReviewSeverityWarn,
-				Message:    fmt.Sprintf("source %q review overdue within %d-day grace period (next_review=%s)", e.ID, s.ReviewGraceDays, e.NextReview),
+				Message:    fmt.Sprintf("source %q review overdue within %d-day grace period (next_review=%s)", e.ID, graceDays, e.NextReview),
 			})
 		}
 	}
@@ -231,7 +252,8 @@ func SourcesForTopic(s Sources, topic string) []contract.ExplainSource {
 }
 
 // RenderUnitSourcesMarkdown renders the authoritative sources section for a
-// unit's documentation page (EPC-026 AC-3).
+// unit's documentation page (EPC-026 AC-3), escaping parentheses in Markdown
+// link destinations.
 func RenderUnitSourcesMarkdown(s Sources, unit contract.UnitID) string {
 	sources := SourcesForUnit(s, unit)
 	if len(sources) == 0 {
@@ -240,9 +262,16 @@ func RenderUnitSourcesMarkdown(s Sources, unit contract.UnitID) string {
 	var b strings.Builder
 	b.WriteString("## Primary sources\n\n")
 	for _, src := range sources {
-		b.WriteString("- [" + src.URL + "](" + src.URL + ") — " + src.Purpose + " (verified " + src.LastVerified + ")\n")
+		dest := escapeMarkdownDestination(src.URL)
+		label := strings.ReplaceAll(src.URL, "]", `\]`)
+		b.WriteString("- [" + label + "](" + dest + ") — " + src.Purpose + " (verified " + src.LastVerified + ")\n")
 	}
 	return b.String()
+}
+
+func escapeMarkdownDestination(rawURL string) string {
+	replacer := strings.NewReplacer("(", "%28", ")", "%29", " ", "%20")
+	return replacer.Replace(rawURL)
 }
 
 func (e SourceEntry) toExplainSource() contract.ExplainSource {
