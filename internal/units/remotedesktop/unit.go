@@ -188,6 +188,29 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	return detail.Plan, nil
 }
 
+// CheckPreconditions implements engine.RootUnit. It re-evaluates the live host
+// against the engine's verified staged inputs while locks are held, refuses
+// drift from the approved plan, and binds the staged plan digest for Apply and
+// VerifyDetail in a fresh process.
+func (u *Unit) CheckPreconditions(ctx context.Context, p contract.Plan) error {
+	if p.StagedInputs == nil {
+		return fmt.Errorf("%w: missing staged inputs for root apply", ErrPlanUnknown)
+	}
+	detail, err := u.PlanDetail(ctx, *p.StagedInputs)
+	if err != nil {
+		return err
+	}
+	if detail.Plan.ID != p.ID || !slices.Equal(detail.Plan.Changes, p.Changes) {
+		return fmt.Errorf("%w: live host state changed since preview", ErrPlanUnknown)
+	}
+	u.mu.Lock()
+	if ps, ok := u.planned[detail.Plan.Digest]; ok && p.Digest != "" {
+		u.planned[p.Digest] = ps
+	}
+	u.mu.Unlock()
+	return nil
+}
+
 // PlanDetail resolves settings, computes exact target file changes, collects
 // warnings, activation hand-offs and platform gaps, and renders human-readable
 // plan text.

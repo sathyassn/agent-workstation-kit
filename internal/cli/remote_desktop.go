@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +20,11 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
 	"github.com/sathyassn/agent-workstation-kit/internal/schema"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/remotedesktop"
+)
+
+var (
+	_ engine.RootUnit = (*remotedesktop.Unit)(nil)
+	_ engine.RootUnit = (*cliRevertUnit)(nil)
 )
 
 const (
@@ -35,6 +43,7 @@ type RemoteDesktopOptions struct {
 	JournalDir  string
 	HostLock    string
 	Root        string
+	Scope       contract.Scope
 	Containment engine.Containment
 	Inspector   engine.ProcessInspector
 	Sink        contract.Sink
@@ -97,13 +106,25 @@ func addRemoteDesktopVerbs(unit *cobra.Command, opts Options, shared *sharedFlag
 	name := contract.UnitRemoteDesktop.String()
 	applyCmd := newRemoteDesktopApplyCmd(name, opts, shared)
 	wireRootApply(applyCmd, opts, shared, func() RootSelection {
-		return RootSelection{Units: []contract.UnitID{contract.UnitRemoteDesktop}, Config: shared.config}
+		return RootSelection{
+			Units:  []contract.UnitID{contract.UnitRemoteDesktop},
+			Verb:   contract.VerbApply,
+			Config: shared.config,
+		}
+	})
+	revertCmd := newRemoteDesktopRevertCmd(name, opts, shared)
+	wireRootApply(revertCmd, opts, shared, func() RootSelection {
+		return RootSelection{
+			Units:  []contract.UnitID{contract.UnitRemoteDesktop},
+			Verb:   contract.VerbRevert,
+			Config: shared.config,
+		}
 	})
 	unit.AddCommand(
 		newRemoteDesktopPlanCmd(name, opts, shared),
 		applyCmd,
 		newRemoteDesktopVerifyCmd(name, opts, shared),
-		newRemoteDesktopRevertCmd(name, opts, shared),
+		revertCmd,
 		newRemoteDesktopStatusCmd(name, opts, shared),
 		newRemoteDesktopExplainCmd(name, opts, shared),
 	)
@@ -123,6 +144,11 @@ func newRemoteDesktopPlanCmd(name string, opts Options, shared *sharedFlags) *co
 			if err != nil {
 				return mapRemoteDesktopError(err)
 			}
+			staged, err := stageRemoteDesktopRootPreview(cmd.Context(), opts, shared, u, inputs, detail.Plan, cmd.ErrOrStderr())
+			if err != nil {
+				return err
+			}
+			detail.Plan = staged
 			if shared.json {
 				return writeJSON(cmd.OutOrStdout(), versionedPlanJSON{
 					SchemaVersion: rdSchemaVersion,
@@ -149,6 +175,11 @@ func newRemoteDesktopApplyCmd(name string, opts Options, shared *sharedFlags) *c
 				return mapRemoteDesktopError(err)
 			}
 			if !shared.apply {
+				staged, err := stageRemoteDesktopRootPreview(cmd.Context(), opts, shared, u, inputs, detail.Plan, cmd.ErrOrStderr())
+				if err != nil {
+					return err
+				}
+				detail.Plan = staged
 				if shared.json {
 					return writeJSON(cmd.OutOrStdout(), versionedPlanJSON{
 						SchemaVersion: rdSchemaVersion,
@@ -245,33 +276,36 @@ func newRemoteDesktopRevertCmd(name string, opts Options, shared *sharedFlags) *
 				filePaths = append(filePaths, f.Path)
 			}
 			if !shared.apply {
+				planDigest := snap.PlanDigest
+				if shouldStageRemoteDesktopRoot(opts) {
+					eng, err := buildRemoteDesktopEngine(opts, shared, cmd.ErrOrStderr())
+					if err != nil {
+						return err
+					}
+					ru := newCLIRevertUnit(u, opts, inputs, snap, filePaths)
+					staged, err := eng.StageRootPlan(cmd.Context(), ru, inputs, "")
+					if err != nil {
+						return mapRemoteDesktopError(err)
+					}
+					planDigest = staged.Digest
+				}
 				if shared.json {
 					return writeJSON(cmd.OutOrStdout(), remoteDesktopRevertJSON{
 						SchemaVersion: rdSchemaVersion,
 						Applied:       false,
 						Unit:          contract.UnitRemoteDesktop,
-						PlanDigest:    snap.PlanDigest,
+						PlanDigest:    planDigest,
 						Files:         filePaths,
 					})
 				}
-				return writeRemoteDesktopRevertPlain(cmd.OutOrStdout(), false, snap.PlanDigest, filePaths)
+				return writeRemoteDesktopRevertPlain(cmd.OutOrStdout(), false, planDigest, filePaths)
 			}
 
 			eng, err := buildRemoteDesktopEngine(opts, shared, cmd.ErrOrStderr())
 			if err != nil {
 				return err
 			}
-			receipt := contract.Receipt{
-				RunID:      "cli-revert",
-				Unit:       contract.UnitRemoteDesktop,
-				PlanDigest: snap.PlanDigest,
-				Outcome:    contract.OutcomeVerified,
-			}
-			ru := &cliRevertUnit{
-				inner:   u,
-				receipt: receipt,
-				files:   filePaths,
-			}
+			ru := newCLIRevertUnit(u, opts, inputs, snap, filePaths)
 			revPlan, err := eng.Plan(cmd.Context(), ru, inputs)
 			if err != nil {
 				return mapRemoteDesktopError(err)
@@ -385,6 +419,7 @@ func newRemoteDesktopExplainCmd(name string, opts Options, shared *sharedFlags) 
 
 func buildRemoteDesktopUnitAndInputs(opts Options, shared *sharedFlags) (*remotedesktop.Unit, contract.Inputs, error) {
 	resOpts := schema.ResolveOptions{Getenv: opts.Getenv}
+	var stagedFiles map[string][]byte
 	if shared.config != "" {
 		raw, err := schema.LoadRawFile(shared.config)
 		if err != nil {
@@ -395,6 +430,11 @@ func buildRemoteDesktopUnitAndInputs(opts Options, shared *sharedFlags) (*remote
 		} else if len(issues) > 0 {
 			return nil, contract.Inputs{}, NewRefusal(ruleSchemaValidation, &schema.ValidationError{Issues: issues})
 		}
+		rawBytes, err := os.ReadFile(shared.config) //nolint:gosec // user-supplied --config path already validated above
+		if err != nil {
+			return nil, contract.Inputs{}, NewRefusal(ruleSchemaValidation, err)
+		}
+		stagedFiles = map[string][]byte{filepath.Clean(shared.config): rawBytes}
 		resOpts.Machine = &schema.LayerSource{Path: shared.config, Data: raw}
 	}
 
@@ -458,6 +498,7 @@ func buildRemoteDesktopUnitAndInputs(opts Options, shared *sharedFlags) (*remote
 	}
 	inputs := contract.Inputs{
 		Config: cfg,
+		Files:  stagedFiles,
 		Platform: contract.PlatformFacts{
 			OS:   platOS,
 			Arch: runtime.GOARCH,
@@ -515,12 +556,7 @@ func buildRemoteDesktopEngine(opts Options, shared *sharedFlags, stderr io.Write
 	if sink == nil && shared.json {
 		sink = &jsonEventSink{w: stderr}
 	}
-	scope := contract.ScopeRoot
-	if root != "" {
-		// Hermetic test root runs non-root; real hosts (root == "") keep ScopeRoot
-		// so Wave 1 TSK-024 root admission gates unapproved mutations.
-		scope = contract.ScopeUser
-	}
+	scope := remoteDesktopEngineScope(opts)
 	eng, err := engine.New(engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    hostLock,
@@ -534,6 +570,138 @@ func buildRemoteDesktopEngine(opts Options, shared *sharedFlags, stderr io.Write
 		return nil, &Error{Class: ClassFailed, Err: fmt.Errorf("create engine: %w", err)}
 	}
 	return eng, nil
+}
+
+func remoteDesktopEngineScope(opts Options) contract.Scope {
+	if opts.RemoteDesktop != nil {
+		if opts.RemoteDesktop.Scope != "" {
+			return opts.RemoteDesktop.Scope
+		}
+		if opts.RemoteDesktop.Root != "" {
+			// Hermetic test root runs non-root; real hosts (root == "") keep ScopeRoot
+			// so Wave 1 TSK-024 root admission gates unapproved mutations.
+			return contract.ScopeUser
+		}
+	}
+	return contract.ScopeRoot
+}
+
+func shouldStageRemoteDesktopRoot(opts Options) bool {
+	return remoteDesktopEngineScope(opts) == contract.ScopeRoot && os.Geteuid() == 0
+}
+
+func stageRemoteDesktopRootPreview(
+	ctx context.Context,
+	opts Options,
+	shared *sharedFlags,
+	u engine.RootUnit,
+	inputs contract.Inputs,
+	fallback contract.Plan,
+	stderr io.Writer,
+) (contract.Plan, error) {
+	if !shouldStageRemoteDesktopRoot(opts) {
+		return fallback, nil
+	}
+	eng, err := buildRemoteDesktopEngine(opts, shared, stderr)
+	if err != nil {
+		return contract.Plan{}, err
+	}
+	staged, err := eng.StageRootPlan(ctx, u, inputs, "")
+	if err != nil {
+		return contract.Plan{}, mapRemoteDesktopError(err)
+	}
+	return staged, nil
+}
+
+func resolveRemoteDesktopRootStep(ctx context.Context, opts Options, sel RootSelection) (*RootStep, error) {
+	if remoteDesktopEngineScope(opts) != contract.ScopeRoot {
+		return nil, nil
+	}
+	shared := &sharedFlags{
+		config:      sel.Config,
+		json:        sel.JSON,
+		apply:       true,
+		approvePlan: sel.ApprovePlan,
+	}
+	u, inputs, err := buildRemoteDesktopUnitAndInputs(opts, shared)
+	if err != nil {
+		return nil, err
+	}
+	eng, err := buildRemoteDesktopEngine(opts, shared, opts.Stderr)
+	if err != nil {
+		if os.Geteuid() != 0 && (opts.RemoteDesktop == nil || opts.RemoteDesktop.JournalDir == "") {
+			return nil, NewError(ClassPersonMustAct, fmt.Errorf("%w: root privileges required for %s", engine.ErrRootApprovalRequired, contract.UnitRemoteDesktop))
+		}
+		return nil, err
+	}
+
+	if sel.Verb == contract.VerbRevert {
+		snap, err := readRemoteDesktopSnapshot(ctx, opts, inputs)
+		if err != nil {
+			return nil, mapRemoteDesktopError(err)
+		}
+		filePaths := make([]string, 0, len(snap.Files))
+		for _, f := range snap.Files {
+			filePaths = append(filePaths, f.Path)
+		}
+		ru := newCLIRevertUnit(u, opts, inputs, snap, filePaths)
+		plan, err := eng.FindRootPlan(sel.ApprovePlan)
+		if err != nil || plan.Unit != contract.UnitRemoteDesktop {
+			plan = contract.Plan{Unit: contract.UnitRemoteDesktop}
+		}
+		afterRevert := func(context.Context) error {
+			if sel.JSON {
+				return writeJSON(opts.Stdout, remoteDesktopRevertJSON{
+					SchemaVersion: rdSchemaVersion,
+					Applied:       true,
+					Unit:          contract.UnitRemoteDesktop,
+					PlanDigest:    snap.PlanDigest,
+					Files:         filePaths,
+				})
+			}
+			return writeRemoteDesktopRevertPlain(opts.Stdout, true, snap.PlanDigest, filePaths)
+		}
+		return &RootStep{
+			Engine:     eng,
+			Unit:       ru,
+			Plan:       plan,
+			AfterApply: afterRevert,
+		}, nil
+	}
+
+	plan, err := eng.FindRootPlan(sel.ApprovePlan)
+	if err != nil || plan.Unit != contract.UnitRemoteDesktop {
+		plan = contract.Plan{Unit: contract.UnitRemoteDesktop}
+	}
+	afterApply := func(applyCtx context.Context) error {
+		detail, err := u.PlanDetail(applyCtx, inputs)
+		if err != nil {
+			return mapRemoteDesktopError(err)
+		}
+		rep, err := u.VerifyDetail(applyCtx, plan)
+		if err != nil {
+			return mapRemoteDesktopError(err)
+		}
+		if sel.JSON {
+			return writeJSON(opts.Stdout, remoteDesktopApplyJSON{
+				SchemaVersion:     rdSchemaVersion,
+				Applied:           true,
+				Plan:              plan,
+				Outcome:           rep.Result.Outcome,
+				FilesOK:           rep.FilesOK,
+				Activated:         rep.Activated,
+				ActivationPending: rep.ActivationPending,
+				LiveObserved:      rep.LiveObserved,
+			})
+		}
+		return writeRemoteDesktopApplyPlain(opts.Stdout, detail, plan, rep)
+	}
+	return &RootStep{
+		Engine:     eng,
+		Unit:       u,
+		Plan:       plan,
+		AfterApply: afterApply,
+	}, nil
 }
 
 func readRemoteDesktopSnapshot(ctx context.Context, opts Options, inputs contract.Inputs) (*remotedesktop.RevertSnapshot, error) {
@@ -703,8 +871,50 @@ func (s *jsonEventSink) Deliver(e contract.Event) {
 // backups, journal locking and containment cover the revert cleanly.
 type cliRevertUnit struct {
 	inner   *remotedesktop.Unit
+	opts    Options
+	inputs  contract.Inputs
 	receipt contract.Receipt
 	files   []string
+}
+
+func newCLIRevertUnit(u *remotedesktop.Unit, opts Options, inputs contract.Inputs, snap *remotedesktop.RevertSnapshot, files []string) *cliRevertUnit {
+	return &cliRevertUnit{
+		inner:  u,
+		opts:   opts,
+		inputs: inputs,
+		receipt: contract.Receipt{
+			RunID:      "cli-revert",
+			Unit:       contract.UnitRemoteDesktop,
+			PlanDigest: snap.PlanDigest,
+			Outcome:    contract.OutcomeVerified,
+		},
+		files: files,
+	}
+}
+
+func (r *cliRevertUnit) CheckPreconditions(ctx context.Context, p contract.Plan) error {
+	snap, err := readRemoteDesktopSnapshot(ctx, r.opts, r.inputs)
+	if err != nil {
+		return err
+	}
+	if snap.PlanDigest != r.receipt.PlanDigest {
+		return fmt.Errorf("%w: snapshot digest changed since revert preview", remotedesktop.ErrRevertDigestMismatch)
+	}
+	files := make([]string, 0, len(snap.Files))
+	for _, f := range snap.Files {
+		files = append(files, f.Path)
+	}
+	if !slices.Equal(files, r.files) {
+		return fmt.Errorf("%w: snapshot target list changed since revert preview", remotedesktop.ErrRevertDigestMismatch)
+	}
+	fresh, err := r.Plan(ctx, r.inputs)
+	if err != nil {
+		return err
+	}
+	if fresh.ID != p.ID || !slices.Equal(fresh.Changes, p.Changes) {
+		return fmt.Errorf("%w: revert plan changed since preview", remotedesktop.ErrRevertDigestMismatch)
+	}
+	return nil
 }
 
 func (r *cliRevertUnit) ID() contract.UnitID { return r.inner.ID() }

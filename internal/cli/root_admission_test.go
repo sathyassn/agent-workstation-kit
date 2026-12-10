@@ -14,6 +14,7 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/contract/contracttest"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/remotedesktop"
 )
 
 func TestRootExecutableAdmission(t *testing.T) {
@@ -174,5 +175,89 @@ func TestRootCLIRecordsMissingPrivilege(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Join(journal, "handovers"))
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("hand-over was not persisted: %v (%v)", entries, err)
+	}
+}
+
+func TestDefaultRootStepResolverRoutesRemoteDesktop(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("this journey exercises an unsuccessful privilege hand-over")
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(dir, "root")
+	paths := remotedesktop.DefaultLinuxPaths()
+	for _, p := range []string{paths.ServerCfg, paths.NodeCfg, paths.SnapshotFile} {
+		if err := os.MkdirAll(filepath.Join(root, filepath.Dir(filepath.Clean(p))), 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	origServer := []byte("CreateDisplay 1\n#EnableLockScreen 0\n")
+	if err := os.WriteFile(filepath.Join(root, filepath.Clean(paths.ServerCfg)), origServer, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, filepath.Clean(paths.NodeCfg)), []byte("#EnableScreenBlanking 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	table := platformtest.NewProcessTable("boot-rd")
+	journal := filepath.Join(dir, "journal")
+	baseOpts := Options{
+		Getenv: func(k string) string {
+			if k == "WSKIT_PROFILE" {
+				return "work"
+			}
+			return ""
+		},
+		RemoteDesktop: &RemoteDesktopOptions{
+			UnitOptions: remotedesktop.Options{
+				Platform: remotedesktop.PlatformLinux,
+				Root:     root,
+			},
+			JournalDir:  journal,
+			HostLock:    filepath.Join(dir, "host.lock"),
+			Root:        root,
+			Scope:       contract.ScopeRoot,
+			Inspector:   table.Inspector(table.Spawn()),
+			Containment: platformtest.NewContainment(table),
+		},
+	}
+
+	for i, args := range [][]string{
+		{"--json", "remote-desktop", "apply", "--apply", "--approve-plan", "0123456789ab"},
+		{"--json", "setup", "--unit", "remote-desktop", "--apply", "--approve-plan", "0123456789ab"},
+	} {
+		var out, stderr bytes.Buffer
+		opts := baseOpts
+		opts.Stdout = &out
+		opts.Stderr = &stderr
+		opts.ResolveRootStep = DefaultRootStepResolver(opts)
+
+		err := Execute(t.Context(), args, opts)
+		if ExitCodeFor(err) != contract.ExitPersonMustAct {
+			t.Fatalf("case %d (%v) exit = %d, want %d (%v)", i, args, ExitCodeFor(err), contract.ExitPersonMustAct, err)
+		}
+		var blocked contract.CLIError
+		if err := json.Unmarshal(out.Bytes(), &blocked); err != nil || blocked.Class != string(ClassPersonMustAct) ||
+			!strings.Contains(blocked.Message, "root privileges required") {
+			t.Fatalf("case %d unexpected JSON error: %s (%v)", i, out.String(), err)
+		}
+	}
+
+	entries, err := os.ReadDir(filepath.Join(journal, "handovers"))
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("expected 2 persisted hand-overs, got %d (%v)", len(entries), err)
+	}
+	gotServer, err := os.ReadFile(filepath.Join(root, filepath.Clean(paths.ServerCfg))) //nolint:gosec // test fixture
+	if err != nil || !bytes.Equal(gotServer, origServer) {
+		t.Fatalf("server.cfg mutated during refused root apply: %v", err)
+	}
+
+	// Non-wired selections fall through cleanly to the existing command handler.
+	step, err := DefaultRootStepResolver(baseOpts)(t.Context(), RootSelection{Stage: contract.StagePackages})
+	if err != nil || step != nil {
+		t.Fatalf("expected (nil, nil) for non-wired stage, got (%v, %v)", step, err)
 	}
 }

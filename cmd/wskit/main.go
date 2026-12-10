@@ -15,11 +15,17 @@ func main() {
 	os.Exit(int(code))
 }
 
-func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) contract.ExitCode {
-	err := cli.Execute(ctx, args, cli.Options{
+func defaultOptions(stdin io.Reader, stdout, stderr io.Writer) cli.Options {
+	opts := cli.Options{
 		Stdin:  stdin,
 		Stdout: stdout,
 		Stderr: stderr,
-	})
+	}
+	opts.ResolveRootStep = cli.DefaultRootStepResolver(opts)
+	return opts
+}
+
+func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) contract.ExitCode {
+	err := cli.Execute(ctx, args, defaultOptions(stdin, stdout, stderr))
 	return cli.ExitCodeFor(err)
 }

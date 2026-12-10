@@ -151,6 +151,53 @@ func (e *Engine) ReadRootPlan(digest contract.Digest) (contract.Plan, error) {
 	return staged.Plan, err
 }
 
+// FindRootPlan looks up a staged root plan by its full digest or its unique
+// 12-character approval phrase without exposing staged input bytes.
+func (e *Engine) FindRootPlan(phrase string) (contract.Plan, error) {
+	if validDigest(contract.Digest(phrase)) {
+		return e.ReadRootPlan(contract.Digest(phrase))
+	}
+	if len(phrase) != approvalPhraseLength || !isLowerHex(phrase) {
+		return contract.Plan{}, fmt.Errorf("%w: invalid approval phrase", ErrRootInputsChanged)
+	}
+	entries, err := os.ReadDir(filepath.Join(e.opts.JournalDir, rootPlansDir))
+	if err != nil {
+		return contract.Plan{}, fmt.Errorf("%w: cannot read staged root plans", ErrRootInputsChanged)
+	}
+	var match contract.Digest
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if len(name) != sha256.Size*2+len(jsonExt) || filepath.Ext(name) != jsonExt {
+			continue
+		}
+		stem := contract.Digest(name[:len(name)-len(jsonExt)])
+		if !validDigest(stem) || string(stem[:approvalPhraseLength]) != phrase {
+			continue
+		}
+		if match != "" {
+			return contract.Plan{}, fmt.Errorf("%w: ambiguous approval phrase", ErrRootInputsChanged)
+		}
+		match = stem
+	}
+	if match == "" {
+		return contract.Plan{}, fmt.Errorf("%w: no staged plan matches approval phrase", ErrRootInputsChanged)
+	}
+	return e.ReadRootPlan(match)
+}
+
+func isLowerHex(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
 func (e *Engine) readRootBundle(digest contract.Digest) (rootPlanBundle, error) {
 	var staged rootPlanBundle
 	if !validDigest(digest) {

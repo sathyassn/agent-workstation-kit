@@ -2372,3 +2372,72 @@ func TestRevertSpecialModeBitsAndLegacySnapshotCompatibility(t *testing.T) {
 		}
 	})
 }
+
+func TestUnitCheckPreconditionsForRootApply(t *testing.T) {
+	t.Parallel()
+	var _ engine.RootUnit = (*remotedesktop.Unit)(nil)
+
+	root := t.TempDir()
+	paths := remotedesktop.DefaultLinuxPaths()
+	seedFile(t, root, paths.ServerCfg, []byte("CreateDisplay 1\n#EnableLockScreen 0\n"), 0o600)
+	seedFile(t, root, paths.NodeCfg, []byte("#EnableScreenBlanking 0\n#EnableScreenBlankingEffect 1\n"), 0o600)
+
+	inputs := contract.Inputs{
+		Config:   map[contract.ConfigKey]string{remotedesktop.KeyProfile: "work", remotedesktop.KeyActivate: "handover"},
+		Platform: contract.PlatformFacts{OS: "linux", Arch: "amd64"},
+	}
+
+	previewUnit, err := remotedesktop.New(remotedesktop.Options{
+		Platform: remotedesktop.PlatformLinux,
+		Root:     root,
+	})
+	if err != nil {
+		t.Fatalf("preview New: %v", err)
+	}
+	planned, err := previewUnit.Plan(context.Background(), inputs)
+	if err != nil {
+		t.Fatalf("preview Plan: %v", err)
+	}
+
+	// Simulate a staged root plan in a fresh process with a recomputed staged digest.
+	freshUnit, err := remotedesktop.New(remotedesktop.Options{
+		Platform: remotedesktop.PlatformLinux,
+		Root:     root,
+	})
+	if err != nil {
+		t.Fatalf("fresh New: %v", err)
+	}
+	stagedPlan := planned
+	stagedPlan.Digest = contract.Digest(strings.Repeat("a", 64))
+	if err := freshUnit.CheckPreconditions(context.Background(), stagedPlan); !errors.Is(err, remotedesktop.ErrPlanUnknown) {
+		t.Fatalf("CheckPreconditions without StagedInputs err = %v, want ErrPlanUnknown", err)
+	}
+
+	stagedInputs := inputs
+	stagedPlan.StagedInputs = &stagedInputs
+	if err := freshUnit.CheckPreconditions(context.Background(), stagedPlan); err != nil {
+		t.Fatalf("CheckPreconditions matching live host failed: %v", err)
+	}
+
+	desc, err := freshUnit.Describe(context.Background())
+	if err != nil {
+		t.Fatalf("Describe: %v", err)
+	}
+	fakeTx := contracttest.NewFakeTx(desc, contracttest.NewFakeSink(32))
+	if err := freshUnit.Apply(context.Background(), fakeTx, stagedPlan); err != nil {
+		t.Fatalf("Apply after CheckPreconditions failed: %v", err)
+	}
+
+	// Drift in a managed file between preview and root apply must fail closed.
+	seedFile(t, root, paths.ServerCfg, []byte("CreateDisplay 1\n# modified externally\n"), 0o600)
+	driftedUnit, err := remotedesktop.New(remotedesktop.Options{
+		Platform: remotedesktop.PlatformLinux,
+		Root:     root,
+	})
+	if err != nil {
+		t.Fatalf("drifted New: %v", err)
+	}
+	if err := driftedUnit.CheckPreconditions(context.Background(), stagedPlan); !errors.Is(err, remotedesktop.ErrPlanUnknown) {
+		t.Fatalf("CheckPreconditions after live drift err = %v, want ErrPlanUnknown", err)
+	}
+}

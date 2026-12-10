@@ -386,3 +386,42 @@ func TestRootResumeUsesOnlyApprovedInputs(t *testing.T) {
 		})
 	}
 }
+
+func TestFindRootPlanByShortAndFullDigest(t *testing.T) {
+	t.Parallel()
+	e, _, p := rootTestEngine(t)
+
+	byShort, err := e.FindRootPlan(ApprovalPhrase(p.Digest))
+	if err != nil {
+		t.Fatalf("FindRootPlan(short): %v", err)
+	}
+	if byShort.Digest != p.Digest || byShort.Unit != p.Unit || byShort.InputsDigest != p.InputsDigest {
+		t.Fatalf("FindRootPlan(short) = %+v, want digest %s", byShort, p.Digest)
+	}
+
+	byFull, err := e.FindRootPlan(string(p.Digest))
+	if err != nil {
+		t.Fatalf("FindRootPlan(full): %v", err)
+	}
+	if byFull.Digest != p.Digest {
+		t.Fatalf("FindRootPlan(full) = %s, want %s", byFull.Digest, p.Digest)
+	}
+
+	for _, bad := range []string{"", "short", strings.ToUpper(ApprovalPhrase(p.Digest)), "zzzzzzzzzzzz", "000000000000"} {
+		if _, err := e.FindRootPlan(bad); !errors.Is(err, ErrRootInputsChanged) {
+			t.Errorf("FindRootPlan(%q) err = %v, want ErrRootInputsChanged", bad, err)
+		}
+	}
+
+	// Ambiguous 12-character prefix must fail closed.
+	colliding := contract.Digest(ApprovalPhrase(p.Digest) + strings.Repeat("a", 52))
+	if colliding == p.Digest {
+		colliding = contract.Digest(ApprovalPhrase(p.Digest) + strings.Repeat("b", 52))
+	}
+	if err := e.writeJSON(e.rootPlanPath(colliding), rootPlanBundle{Plan: p}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.FindRootPlan(ApprovalPhrase(p.Digest)); !errors.Is(err, ErrRootInputsChanged) {
+		t.Fatalf("FindRootPlan(ambiguous) err = %v, want ErrRootInputsChanged", err)
+	}
+}
