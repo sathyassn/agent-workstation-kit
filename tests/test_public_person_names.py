@@ -534,6 +534,14 @@ class TestPersonNameCheck(unittest.TestCase):
                 )
             self.assertLess(time.monotonic() - start_single, 1.0)
 
+            escaped_line = 's := "' + (r'\"' * 2_000_000) + '" // trailing comment\n'
+            start_esc = time.monotonic()
+            with self.assertRaises(pn._BudgetExceededError):
+                pn._extract_prose_lines_from_file(
+                    "escaped.go", escaped_line, {1}, deadline=time.monotonic() + 0.01
+                )
+            self.assertLess(time.monotonic() - start_esc, 1.0)
+
             # 2b. Bare CR in commit scan does not shift Git line numbers
             cr_repo = root / "cr-repo"
             cr_repo.mkdir()

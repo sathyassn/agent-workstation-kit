@@ -211,8 +211,14 @@ def _read_worktree_file_nofollow(root: Path, rel_path: str) -> str | None:
             os.close(cur_fd)
             cur_fd = next_fd
         final_name = rel.parts[-1]
+        open_flags = (
+            os.O_RDONLY
+            | nofollow
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
         try:
-            fd = os.open(final_name, os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0), dir_fd=cur_fd)
+            fd = os.open(final_name, open_flags, dir_fd=cur_fd)
         except OSError:
             return None
         try:
@@ -294,9 +300,11 @@ def _extract_prose_lines_from_file(
             n = len(raw)
             in_single = False
             in_double = False
+            next_check = 4096
             while i < n:
-                if deadline is not None and (i & 0xFFF) == 0:
+                if deadline is not None and i >= next_check:
                     _remaining_budget(deadline)
+                    next_check = i + 4096
                 if in_block_comment:
                     end = raw.find("*/", i)
                     if end == -1:
