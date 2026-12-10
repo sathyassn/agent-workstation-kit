@@ -29,6 +29,7 @@ const (
 
 const (
 	filePerm       fs.FileMode = 0o600
+	dirPerm        fs.FileMode = 0o700
 	installTimeout             = 5 * time.Minute
 	maxCachedPlans             = 32
 	envKeyHome                 = "HOME"
@@ -51,6 +52,7 @@ type Host interface {
 	HomeDir() string
 	Owner(ctx context.Context) (contract.Owner, error)
 	ReadFile(ctx context.Context, path string) (FileState, error)
+	EnsureDir(ctx context.Context, path string, perm fs.FileMode) error
 	MiseBinary(ctx context.Context) (string, error)
 	VerifyPinAvailability(ctx context.Context, pin RuntimePin) error
 	InstalledVersion(ctx context.Context, name string) (string, error)
@@ -160,6 +162,37 @@ func (h *OSHost) ReadFile(ctx context.Context, path string) (FileState, error) {
 	}
 	st.Data = data
 	return st, nil
+}
+
+// EnsureDir creates dir (and any missing parents under HomeDir) after
+// verifying that no existing ancestor component is a symlink.
+func (h *OSHost) EnsureDir(ctx context.Context, dir string, perm fs.FileMode) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("ensure dir %s: %w", dir, err)
+	}
+	clean := filepath.Clean(dir)
+	cur := clean
+	for {
+		info, err := os.Lstat(cur)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return fmt.Errorf("%w: %s is a symlink or not a directory", ErrInvalidConfig, cur)
+			}
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("lstat %s: %w", cur, err)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if err := os.MkdirAll(clean, perm); err != nil {
+		return fmt.Errorf("mkdir %s: %w", clean, err)
+	}
+	return nil
 }
 
 // MiseBinary locates the mise executable.
@@ -323,6 +356,16 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 
 	cfgPath := u.configPath()
 	lockPath := u.lockfilePath()
+	miseDir := filepath.Dir(cfgPath)
+	miseDirState, err := u.host.ReadFile(ctx, miseDir)
+	if err != nil {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+	}
+	if !miseDirState.Exists {
+		blockers = append(blockers, miseDir+" directory does not exist (create with mode 0700 before apply)")
+	} else if miseDirState.Symlink || miseDirState.Regular {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a directory", u.ID(), ErrInvalidConfig, miseDir)
+	}
 	cfgState, err := u.host.ReadFile(ctx, cfgPath)
 	if err != nil {
 		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
@@ -356,6 +399,16 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	if changes[0].Action != contract.ActionNone || changes[1].Action != contract.ActionNone {
 		needsInstall = true
 	}
+	installAction := contract.ActionNone
+	if needsInstall {
+		installAction = contract.ActionSet
+	}
+	changes = append(changes, contract.Change{
+		Target: "mise:install",
+		Action: installAction,
+		After:  digestBytes(lockfileData),
+		Risk:   contract.RiskMedium,
+	})
 
 	b := planBundle{
 		pins:         ps,
@@ -415,6 +468,11 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	owner, err := u.host.Owner(ctx)
 	if err != nil {
 		return fmt.Errorf("apply %s: read owner: %w", u.ID(), err)
+	}
+
+	// Ensure ~/.config/mise exists on fresh homes before engine.Tx.WriteFile.
+	if err := u.host.EnsureDir(ctx, filepath.Dir(b.configPath), dirPerm); err != nil {
+		return fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
 
 	cfgPerm := filePerm
@@ -541,6 +599,9 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			if !ok {
 				return fmt.Errorf("revert %s: %w: backup %s for %s", u.ID(), ErrBackupMissing, ch.Backup, ch.Target)
 			}
+			if ch.Before != "" && digestBytes(orig) != ch.Before {
+				return fmt.Errorf("revert %s: %w: backup %s for %s does not match receipt before digest", u.ID(), ErrChecksumMismatch, ch.Backup, ch.Target)
+			}
 			preloaded[ch.Backup] = orig
 
 			cur, err := u.host.ReadFile(ctx, ch.Target)
@@ -644,6 +705,12 @@ func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
 	_, _ = h.Write(b.configBefore.Data)
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write(b.lockBefore.Data)
+	_, _ = h.Write([]byte{0})
+	if b.needsInstall {
+		_, _ = h.Write([]byte("install=1"))
+	} else {
+		_, _ = h.Write([]byte("install=0"))
+	}
 	sum := hex.EncodeToString(h.Sum(nil))
 	return contract.PlanID("runtimes-" + sum[:16]), contract.Digest(sum)
 }

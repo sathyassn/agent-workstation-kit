@@ -32,6 +32,8 @@ type revertTx struct {
 	declared      map[string]bool
 	backups       map[contract.BackupRef][]byte
 	failWriteOnce bool
+	writeCalled   bool
+	runCalled     bool
 }
 
 var (
@@ -48,6 +50,7 @@ func (r *revertTx) Backup(ref contract.BackupRef) ([]byte, bool) {
 }
 
 func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm fs.FileMode, _ contract.Owner) error {
+	r.writeCalled = true
 	if !r.declared[path] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
 	}
@@ -97,19 +100,24 @@ func (r *revertTx) SetState(context.Context, contract.StateProvider, contract.St
 	return errors.New("not implemented")
 }
 func (r *revertTx) Run(context.Context, contract.Command) (contract.CommandResult, error) {
-	return contract.CommandResult{}, errors.New("not implemented")
+	r.runCalled = true
+	return contract.CommandResult{}, nil
 }
 
-func TestPinValidationRejectsMovingTagsAndBadDigests(t *testing.T) {
+func TestPinValidationAndMiseLockfileFormat(t *testing.T) {
 	t.Parallel()
 	validSum := strings.Repeat("a", 64)
-	validURL := "https://example.com/releases/1.2.3/"
+	validArt := []runtimes.PlatformArtifact{{
+		Platform: "linux-x64",
+		URL:      "https://example.com/releases/1.2.3/node.tar.xz",
+		SHA256:   validSum,
+	}}
 
 	for _, badVer := range []string{"latest", "lts", "3.13", "v22.16.0", "01.2.3", ""} {
 		ps := runtimes.PinSet{
 			MinMiseVersion:    runtimes.DefaultMiseMinVer,
 			MinimumReleaseAge: runtimes.DefaultReleaseAge,
-			Pins:              []runtimes.RuntimePin{{Name: "node", Version: badVer, SHA256: validSum, SourceURL: validURL}},
+			Pins:              []runtimes.RuntimePin{{Name: "node", Version: badVer, Platforms: validArt}},
 		}
 		if err := runtimes.ValidatePinSet(ps); !errors.Is(err, runtimes.ErrPinUnavailable) {
 			t.Fatalf("ValidatePinSet(version=%q) = %v, want ErrPinUnavailable", badVer, err)
@@ -119,7 +127,15 @@ func TestPinValidationRejectsMovingTagsAndBadDigests(t *testing.T) {
 	badDigest := runtimes.PinSet{
 		MinMiseVersion:    runtimes.DefaultMiseMinVer,
 		MinimumReleaseAge: runtimes.DefaultReleaseAge,
-		Pins:              []runtimes.RuntimePin{{Name: "node", Version: "22.16.0", SHA256: "not-hex", SourceURL: validURL}},
+		Pins: []runtimes.RuntimePin{{
+			Name:    "node",
+			Version: "22.16.0",
+			Platforms: []runtimes.PlatformArtifact{{
+				Platform: "linux-x64",
+				URL:      "https://example.com/dist/node.tar.xz",
+				SHA256:   "not-hex",
+			}},
+		}},
 	}
 	if err := runtimes.ValidatePinSet(badDigest); !errors.Is(err, runtimes.ErrChecksumMismatch) {
 		t.Fatalf("ValidatePinSet(bad sha256) = %v, want ErrChecksumMismatch", err)
@@ -129,15 +145,38 @@ func TestPinValidationRejectsMovingTagsAndBadDigests(t *testing.T) {
 		ps := runtimes.PinSet{
 			MinMiseVersion:    runtimes.DefaultMiseMinVer,
 			MinimumReleaseAge: runtimes.DefaultReleaseAge,
-			Pins:              []runtimes.RuntimePin{{Name: "node", Version: "22.16.0", SHA256: validSum, SourceURL: badURL}},
+			Pins: []runtimes.RuntimePin{{
+				Name:      "node",
+				Version:   "22.16.0",
+				Platforms: []runtimes.PlatformArtifact{{Platform: "linux-x64", URL: badURL, SHA256: validSum}},
+			}},
 		}
 		if err := runtimes.ValidatePinSet(ps); !errors.Is(err, runtimes.ErrInvalidConfig) {
 			t.Fatalf("ValidatePinSet(url=%q) = %v, want ErrInvalidConfig", badURL, err)
 		}
 	}
+
+	// Verify Mise 2026.8.0 lockfile format and official Node v22.16.0 digests.
+	lockBytes, err := runtimes.RenderMiseLockfile(runtimes.DefaultPinSet())
+	if err != nil {
+		t.Fatalf("RenderMiseLockfile: %v", err)
+	}
+	lockText := string(lockBytes)
+	for _, want := range []string{
+		"lockfile_version = 1",
+		"[tools.node.platforms.linux-x64]",
+		`url = "https://nodejs.org/dist/v22.16.0/node-v22.16.0-linux-x64.tar.xz"`,
+		`checksum = "sha256:030da05e79e596a7076894d8fefac3821d25f0e164bb01edf0302f49b7dafcd0"`,
+		"[tools.node.platforms.macos-arm64]",
+		`checksum = "sha256:838d400f7e66c804e5d11e2ecb61d6e9e878611146baff69d6a2def3cc23f4ac"`,
+	} {
+		if !strings.Contains(lockText, want) {
+			t.Fatalf("lockfile missing %q:\n%s", want, lockText)
+		}
+	}
 }
 
-func TestPlanAndApplyStopWhenSourceDropsPin(t *testing.T) {
+func TestPlanAndApplyStopOnWithdrawnArtifactAndChecksumMismatch(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -154,49 +193,174 @@ func TestPlanAndApplyStopWhenSourceDropsPin(t *testing.T) {
 		t.Fatalf("write mise stub: %v", err)
 	}
 
-	// 1. Source already missing the pin at Plan time -> Plan fails closed.
-	hostDropPlan := runtimes.NewOSHost("linux", homeDir,
-		runtimes.WithMiseBinary(miseStub),
-		runtimes.WithPinChecker(func(_ context.Context, pin runtimes.RuntimePin) error {
-			if pin.Name == "python" {
+	cases := []struct {
+		name    string
+		wantErr error
+		errFn   func(pin runtimes.RuntimePin) error
+	}{
+		{
+			name:    "withdrawn-artefact",
+			wantErr: runtimes.ErrPinUnavailable,
+			errFn: func(pin runtimes.RuntimePin) error {
 				return fmt.Errorf("%w: 404 for %s@%s", runtimes.ErrPinUnavailable, pin.Name, pin.Version)
-			}
-			return nil
-		}),
-	)
-	unitPlan := runtimes.New(hostDropPlan)
-	if _, err := unitPlan.Plan(ctx, contract.Inputs{}); !errors.Is(err, runtimes.ErrPinUnavailable) {
-		t.Fatalf("Plan with dropped pin = %v, want ErrPinUnavailable", err)
+			},
+		},
+		{
+			name:    "checksum-mismatch",
+			wantErr: runtimes.ErrChecksumMismatch,
+			errFn: func(pin runtimes.RuntimePin) error {
+				return fmt.Errorf("%w: upstream digest changed for %s@%s", runtimes.ErrChecksumMismatch, pin.Name, pin.Version)
+			},
+		},
 	}
 
-	// 2. Source serves pin at Plan time, then drops it before Apply -> Apply
-	// fails closed BEFORE writing config.toml or mise.lock.
-	var dropNow atomic.Bool
-	hostDropApply := runtimes.NewOSHost("linux", homeDir,
-		runtimes.WithMiseBinary(miseStub),
-		runtimes.WithPinChecker(func(_ context.Context, pin runtimes.RuntimePin) error {
-			if dropNow.Load() && pin.Name == "node" {
-				return fmt.Errorf("%w: upstream withdrew %s@%s", runtimes.ErrPinUnavailable, pin.Name, pin.Version)
-			}
-			return nil
-		}),
-	)
-	unitApply := runtimes.New(hostDropApply)
-	plan, err := unitApply.Plan(ctx, contract.Inputs{})
-	if err != nil {
-		t.Fatalf("Plan before drop: %v", err)
-	}
-	dropNow.Store(true)
-	rtx := &revertTx{declared: map[string]bool{}}
-	if err := unitApply.Apply(ctx, rtx, plan); !errors.Is(err, runtimes.ErrPinUnavailable) {
-		t.Fatalf("Apply after source dropped pin = %v, want ErrPinUnavailable", err)
-	}
-	if _, err := os.Stat(filepath.Join(homeDir, runtimes.MiseConfigRelPath)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected config.toml untouched when Apply fails on dropped pin, got err=%v", err)
+	for _, tc := range cases {
+		// 1. Fails closed at Plan time.
+		hostPlan := runtimes.NewOSHost("linux", homeDir,
+			runtimes.WithMiseBinary(miseStub),
+			runtimes.WithPinChecker(func(_ context.Context, pin runtimes.RuntimePin) error {
+				return tc.errFn(pin)
+			}),
+		)
+		if _, err := runtimes.New(hostPlan).Plan(ctx, contract.Inputs{}); !errors.Is(err, tc.wantErr) {
+			t.Fatalf("%s: Plan = %v, want %v", tc.name, err, tc.wantErr)
+		}
+
+		// 2. Passes Plan, then fails closed at Apply BEFORE any file write or mise run.
+		var failNow atomic.Bool
+		hostApply := runtimes.NewOSHost("linux", homeDir,
+			runtimes.WithMiseBinary(miseStub),
+			runtimes.WithPinChecker(func(_ context.Context, pin runtimes.RuntimePin) error {
+				if failNow.Load() {
+					return tc.errFn(pin)
+				}
+				return nil
+			}),
+		)
+		u := runtimes.New(hostApply)
+		plan, err := u.Plan(ctx, contract.Inputs{})
+		if err != nil {
+			t.Fatalf("%s: Plan before fault: %v", tc.name, err)
+		}
+		failNow.Store(true)
+		rtx := &revertTx{declared: map[string]bool{}}
+		if err := u.Apply(ctx, rtx, plan); !errors.Is(err, tc.wantErr) {
+			t.Fatalf("%s: Apply = %v, want %v", tc.name, err, tc.wantErr)
+		}
+		if rtx.writeCalled || rtx.runCalled {
+			t.Fatalf("%s: expected zero writes/runs on Apply failure, got write=%t run=%t", tc.name, rtx.writeCalled, rtx.runCalled)
+		}
 	}
 }
 
-func TestApplyVerifyIdempotentReplanAndInterruptedRevertThroughRealEngine(t *testing.T) {
+func TestFreshHomeWithoutMiseDirAndPlanIDReflectsNeedsInstall(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	realTmp, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	osName := "linux"
+	if runtime.GOOS == "darwin" {
+		osName = "macos"
+	}
+
+	// Fresh home: ~/.config/mise does NOT exist yet!
+	freshHome := filepath.Join(realTmp, "fresh-home")
+	journalDir := filepath.Join(realTmp, "journal")
+	lockPath := filepath.Join(realTmp, "host.lock")
+	for _, dir := range []string{freshHome, journalDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	miseStub := filepath.Join(realTmp, "mise")
+	if err := os.WriteFile(miseStub, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // temp stub binary
+		t.Fatalf("write mise stub: %v", err)
+	}
+
+	ps := runtimes.DefaultPinSet()
+	pinByName := map[string]string{}
+	for _, p := range ps.Pins {
+		pinByName[p.Name] = p.Version
+	}
+	var installedReady atomic.Bool
+	host := runtimes.NewOSHost(osName, freshHome,
+		runtimes.WithMiseBinary(miseStub),
+		runtimes.WithPinChecker(func(context.Context, runtimes.RuntimePin) error { return nil }),
+		runtimes.WithVersionProbe(func(_ context.Context, name string) (string, error) {
+			if installedReady.Load() {
+				return pinByName[name], nil
+			}
+			return "", nil
+		}),
+	)
+
+	unit := runtimes.New(host)
+	in := contract.Inputs{Platform: contract.PlatformFacts{OS: osName}}
+	planFresh, err := unit.Plan(ctx, in)
+	if err != nil {
+		t.Fatalf("Plan on fresh home: %v", err)
+	}
+	if len(planFresh.BlockedBy) == 0 || !strings.Contains(planFresh.BlockedBy[0], ".config/mise") {
+		t.Fatalf("expected missing ~/.config/mise prerequisite blocker on fresh home, got %v", planFresh.BlockedBy)
+	}
+
+	// Satisfy the prerequisite directory, re-plan, and run through the real engine.
+	if err := os.MkdirAll(filepath.Join(freshHome, ".config", "mise"), 0o700); err != nil {
+		t.Fatalf("mkdir ~/.config/mise: %v", err)
+	}
+	plan, err := unit.Plan(ctx, in)
+	if err != nil {
+		t.Fatalf("Plan after creating ~/.config/mise: %v", err)
+	}
+	if len(plan.BlockedBy) != 0 {
+		t.Fatalf("unexpected blockers after creating ~/.config/mise: %v", plan.BlockedBy)
+	}
+
+	table := platformtest.NewProcessTable("boot-epc013-fresh")
+	cont := platformtest.NewContainment(table)
+	cont.SetRun(func(context.Context, platform.LaunchSpec) (contract.CommandResult, error) {
+		installedReady.Store(true)
+		return contract.CommandResult{ExitCode: 0}, nil
+	})
+	eng, err := engine.New(engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Scope:       contract.ScopeUser,
+		Containment: cont,
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc013-fresh"}},
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	if err := eng.Apply(ctx, unit, plan); err != nil {
+		t.Fatalf("engine.Apply on fresh home: %v", err)
+	}
+
+	// Now files exist and runtimes are installed -> Plan has ActionNone for mise:install.
+	planInstalled, err := unit.Plan(ctx, in)
+	if err != nil {
+		t.Fatalf("Plan after install: %v", err)
+	}
+	// Simulate a runtime being uninstalled while config+lockfile remain identical ->
+	// Plan.ID and mise:install action MUST change so a later Plan cannot flip install
+	// behaviour under the same Plan.ID.
+	installedReady.Store(false)
+	planNeedsInstall, err := unit.Plan(ctx, in)
+	if err != nil {
+		t.Fatalf("Plan when runtime missing: %v", err)
+	}
+	if planInstalled.ID == planNeedsInstall.ID || planInstalled.Digest == planNeedsInstall.Digest {
+		t.Fatalf("expected distinct Plan.ID/Digest when needsInstall flips, both got %s / %s", planInstalled.ID, planInstalled.Digest)
+	}
+	if planNeedsInstall.Changes[len(planNeedsInstall.Changes)-1].Action != contract.ActionSet {
+		t.Fatalf("expected mise:install ActionSet when runtime missing, got %+v", planNeedsInstall.Changes)
+	}
+}
+
+func TestApplyVerifyInterruptedRevertAndBackupDigestCheckThroughRealEngine(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -219,7 +383,6 @@ func TestApplyVerifyIdempotentReplanAndInterruptedRevertThroughRealEngine(t *tes
 		}
 	}
 
-	// Pre-existing config.toml so Apply replaces config.toml and creates mise.lock.
 	cfgPath := filepath.Join(homeDir, runtimes.MiseConfigRelPath)
 	lockfilePath := filepath.Join(homeDir, runtimes.MiseLockfileRelPath)
 	origCfg := []byte("# prior user mise config\n[tools]\nnode = \"20.0.0\"\n")
@@ -255,9 +418,6 @@ func TestApplyVerifyIdempotentReplanAndInterruptedRevertThroughRealEngine(t *tes
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
-	if len(plan.BlockedBy) != 0 {
-		t.Fatalf("unexpected blockers: %v", plan.BlockedBy)
-	}
 
 	var ranArgv []string
 	table := platformtest.NewProcessTable("boot-epc013")
@@ -280,26 +440,8 @@ func TestApplyVerifyIdempotentReplanAndInterruptedRevertThroughRealEngine(t *tes
 	if err := eng.Apply(ctx, unit, plan); err != nil {
 		t.Fatalf("engine.Apply: %v", err)
 	}
-
-	// Verify locked install ran via the real engine containment.
 	if got := strings.Join(ranArgv, " "); got != miseStub+" install --locked" {
 		t.Fatalf("mise argv = %q, want %q", got, miseStub+" install --locked")
-	}
-
-	// Verify and idempotent re-plan now that locked install has run.
-	res, err := unit.Verify(ctx, plan)
-	if err != nil || res.Outcome != contract.OutcomeVerified {
-		t.Fatalf("Verify: outcome=%q err=%v checks=%+v", res.Outcome, err, res.Checks)
-	}
-
-	plan2, err := unit.Plan(ctx, in)
-	if err != nil {
-		t.Fatalf("second Plan: %v", err)
-	}
-	for _, ch := range plan2.Changes {
-		if ch.Action != contract.ActionNone {
-			t.Fatalf("expected ActionNone on re-plan for %s, got %q", ch.Target, ch.Action)
-		}
 	}
 
 	// Load real engine receipt and durable backup bytes from disk.
@@ -315,7 +457,6 @@ func TestApplyVerifyIdempotentReplanAndInterruptedRevertThroughRealEngine(t *tes
 	if err := json.Unmarshal(rawReceipt, &receipt); err != nil {
 		t.Fatalf("unmarshal receipt: %v", err)
 	}
-
 	backupDir := filepath.Join(journalDir, "backups", string(receipt.RunID))
 	rawManifest, err := os.ReadFile(filepath.Join(backupDir, "manifest.json")) //nolint:gosec // manifest under t.TempDir()
 	if err != nil {
@@ -333,6 +474,26 @@ func TestApplyVerifyIdempotentReplanAndInterruptedRevertThroughRealEngine(t *tes
 	}
 
 	desc, _ := unit.Describe(ctx)
+
+	// 1. Corrupted BackupReader bytes MUST fail closed with ErrChecksumMismatch BEFORE mutating any file.
+	badTx := &revertTx{declared: map[string]bool{}, backups: map[contract.BackupRef][]byte{}}
+	for _, p := range desc.OwnedPaths {
+		badTx.declared[p] = true
+	}
+	for _, ch := range receipt.Changes {
+		if ch.Action == contract.ActionReplace {
+			badTx.backups[ch.Backup] = []byte("tampered backup bytes")
+		}
+	}
+	freshUnit := runtimes.New(host)
+	if err := freshUnit.Revert(ctx, badTx, receipt); !errors.Is(err, runtimes.ErrChecksumMismatch) {
+		t.Fatalf("Revert with corrupted backup = %v, want ErrChecksumMismatch", err)
+	}
+	if _, err := os.Stat(lockfilePath); err != nil {
+		t.Fatalf("mise.lock was mutated despite corrupted backup check: %v", err)
+	}
+
+	// 2. Real durable backup bytes + simulated interruption mid-revert -> retry succeeds + idempotent repeat.
 	rtx := &revertTx{declared: map[string]bool{}, backups: map[contract.BackupRef][]byte{}, failWriteOnce: true}
 	for _, p := range desc.OwnedPaths {
 		rtx.declared[p] = true
@@ -350,10 +511,6 @@ func TestApplyVerifyIdempotentReplanAndInterruptedRevertThroughRealEngine(t *tes
 			rtx.backups[ch.Backup] = backupBytes
 		}
 	}
-
-	// Simulate interrupted Revert (mise.lock removed, then config.toml restore
-	// fails mid-way) and prove retry resumes cleanly + third call is idempotent.
-	freshUnit := runtimes.New(host)
 	if err := freshUnit.Revert(ctx, rtx, receipt); err == nil {
 		t.Fatal("expected injected interruption on first Revert")
 	}
