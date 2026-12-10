@@ -190,6 +190,7 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 	opts = opts.withDefaults()
 	root := NewRootCommand(opts)
 	root.SetArgs(args)
+	root.Long += exitStatusHelp()
 
 	flags := outputFlagsFor(opts, args)
 	mode := ui.SelectMode(flags.json, flags.plain, opts.Getenv, isTerminal(opts.Stdout), isTerminal(opts.Stderr))
@@ -253,6 +254,15 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 		return errors.Join(err, werr)
 	}
 	return err
+}
+
+func exitStatusHelp() string {
+	var help strings.Builder
+	help.WriteString("\n\nExit status:\n")
+	for _, code := range contract.AllExitCodes() {
+		_, _ = fmt.Fprintf(&help, "  %3d  %s\n", code, code.Description()) //nolint:forbidigo // format CLI help
+	}
+	return strings.TrimSuffix(help.String(), "\n")
 }
 
 // NewRootCommand builds the whole command tree: SPC-001's command matrix,
@@ -449,9 +459,7 @@ func newCompletionCommand(flags *sharedFlags) *cobra.Command {
 	return completion
 }
 
-// writeCompletion prints sh's completion script. The man page ADR 0005
-// section 2b asks for alongside completions is deferred to TSK-039 under
-// EPC-003, the CLI epic, which adds its generator to the registry.
+// writeCompletion prints sh's completion script.
 func writeCompletion(root *cobra.Command, sh Shell, w io.Writer) error {
 	var err error
 	switch sh {

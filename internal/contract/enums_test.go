@@ -3,10 +3,21 @@ package contract_test
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 )
+
+func TestExitCodeDescriptions(t *testing.T) {
+	t.Parallel()
+
+	for _, code := range contract.AllExitCodes() {
+		if strings.TrimSpace(code.Description()) == "" {
+			t.Errorf("exit code %d has no description", code)
+		}
+	}
+}
 
 func TestEnumsValidAndString(t *testing.T) {
 	t.Parallel()
