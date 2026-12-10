@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"slices"
@@ -94,12 +95,17 @@ type StateManifest struct {
 	PasswordSetHandover   string   `json:"password_set_handover"`
 }
 
+// CommandRunner executes one OS command (used by OSHost's default native
+// account-creation path; injectable for unit tests).
+type CommandRunner func(ctx context.Context, argv []string) error
+
 // OSHost is the default Host backed by the local filesystem and an AccountManager.
 type OSHost struct {
 	osName     string
 	stateDir   string
 	archiveDir string
 	mgr        AccountManager
+	cmdRunner  CommandRunner
 }
 
 // OSHostOption customises an OSHost.
@@ -113,6 +119,10 @@ func WithArchiveDir(dir string) OSHostOption { return func(h *OSHost) { h.archiv
 
 // WithAccountManager injects the AccountManager implementation.
 func WithAccountManager(m AccountManager) OSHostOption { return func(h *OSHost) { h.mgr = m } }
+
+// WithCommandRunner injects the command runner used by OSHost's native
+// BuildCreateAccountCommands execution path.
+func WithCommandRunner(fn CommandRunner) OSHostOption { return func(h *OSHost) { h.cmdRunner = fn } }
 
 // NewOSHost constructs an OSHost for osName ("linux" or "macos").
 func NewOSHost(osName string, opts ...OSHostOption) *OSHost {
@@ -199,13 +209,34 @@ func (h *OSHost) LookupAccount(ctx context.Context, name string) (AccountState, 
 	return st, nil
 }
 
-// CreateAccount creates a local account via the configured AccountManager.
+// CreateAccount creates a local account via the configured AccountManager, or
+// via BuildCreateAccountCommands + the host command runner when no custom
+// AccountManager is injected (EPC-014 AC-1).
 func (h *OSHost) CreateAccount(ctx context.Context, name string, disabledPassword bool, groups []string) error {
-	if h.mgr == nil {
-		return fmt.Errorf("%w: no account manager configured", ErrInvalidConfig)
+	if h.mgr != nil {
+		if err := h.mgr.Create(ctx, name, disabledPassword, groups); err != nil {
+			return fmt.Errorf("create account %s: %w", name, err)
+		}
+		return nil
 	}
-	if err := h.mgr.Create(ctx, name, disabledPassword, groups); err != nil {
-		return fmt.Errorf("create account %s: %w", name, err)
+	cmds, err := BuildCreateAccountCommands(h.osName, name, disabledPassword, groups)
+	if err != nil {
+		return fmt.Errorf("build create commands for %s: %w", name, err)
+	}
+	runner := h.cmdRunner
+	if runner == nil {
+		runner = func(runCtx context.Context, argv []string) error {
+			cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...) //nolint:gosec // trusted static system binary from BuildCreateAccountCommands
+			if out, runErr := cmd.CombinedOutput(); runErr != nil {
+				return fmt.Errorf("%s failed: %w (%s)", argv[0], runErr, strings.TrimSpace(string(out)))
+			}
+			return nil
+		}
+	}
+	for _, argv := range cmds {
+		if err := runner(ctx, argv); err != nil {
+			return fmt.Errorf("create account %s (%s): %w", name, argv[0], err)
+		}
 	}
 	return nil
 }
@@ -451,17 +482,9 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 		return fmt.Errorf("apply %s: %w: account %s existence changed since plan", u.ID(), ErrPlanDrifted, b.cfg.WorkingUser)
 	}
 
-	if b.createdWorking {
-		disabledPassword := b.osName == OSMacOS
-		if err := u.host.CreateAccount(ctx, b.cfg.WorkingUser, disabledPassword, b.cfg.ExtraGroups); err != nil {
-			return fmt.Errorf("apply %s: %w", u.ID(), err)
-		}
-	} else if len(b.cfg.ExtraGroups) > 0 && !hasAllGroups(curAcct.Groups, b.cfg.ExtraGroups) {
-		if err := u.host.EnsureGroups(ctx, b.cfg.WorkingUser, b.cfg.ExtraGroups); err != nil {
-			return fmt.Errorf("apply %s: %w", u.ID(), err)
-		}
-	}
-
+	// Record intended account/group state in the transaction BEFORE mutating
+	// host account/group state so a failure or interruption is always durable
+	// and recoverable through the engine (EPC-014 AC-2, AC-4).
 	if !b.manifestBefore.Exists || !bytes.Equal(b.manifestBefore.Data, b.manifestData) {
 		owner, err := u.host.Owner(ctx)
 		if err != nil {
@@ -473,6 +496,29 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 		}
 		if err := tx.WriteFile(ctx, b.manifestPath, b.manifestData, perm, owner); err != nil {
 			return fmt.Errorf("apply %s: write %s: %w", u.ID(), b.manifestPath, err)
+		}
+	}
+
+	// AC-8: Surface keyring/keychain warning BEFORE the password hand-over.
+	tx.Emit(contract.Event{
+		Unit: u.ID(),
+		Kind: contract.EventWarning,
+		Text: PasswordChangeWarning(b.osName, b.cfg.WorkingUser),
+	})
+	tx.Emit(contract.Event{
+		Unit: u.ID(),
+		Kind: contract.EventHandover,
+		Text: AdminHandover(b.osName, b.cfg.AdminUser, "passwd "+b.cfg.WorkingUser),
+	})
+
+	if b.createdWorking {
+		disabledPassword := b.osName == OSMacOS
+		if err := u.host.CreateAccount(ctx, b.cfg.WorkingUser, disabledPassword, b.cfg.ExtraGroups); err != nil {
+			return fmt.Errorf("apply %s: %w", u.ID(), err)
+		}
+	} else if len(b.cfg.ExtraGroups) > 0 && !hasAllGroups(curAcct.Groups, b.cfg.ExtraGroups) {
+		if err := u.host.EnsureGroups(ctx, b.cfg.WorkingUser, b.cfg.ExtraGroups); err != nil {
+			return fmt.Errorf("apply %s: %w", u.ID(), err)
 		}
 	}
 	return nil
@@ -552,7 +598,7 @@ func (u *Unit) RemoveAccountSafely(ctx context.Context, manifest StateManifest, 
 	if !curAcct.Exists {
 		return nil
 	}
-	if err := VerifyArchive(archive, manifest.WorkingUser, curAcct.HomeDir); err != nil {
+	if err := VerifyArchive(archive, u.host.ArchiveDir(), manifest.WorkingUser, curAcct.HomeDir); err != nil {
 		return fmt.Errorf("remove account %s: %w", manifest.WorkingUser, err)
 	}
 	if err := u.host.DeleteAccount(ctx, manifest.WorkingUser); err != nil {
@@ -653,8 +699,7 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 				return fmt.Errorf("revert %s: %w", u.ID(), err)
 			}
 			if curAcct.Exists {
-				archivePath := filepath.Join(u.host.ArchiveDir(), appliedManifest.WorkingUser+".tar.gz")
-				rec, err := LoadArchiveRecord(archivePath)
+				rec, err := LoadArchiveRecord(u.host.ArchiveDir(), appliedManifest.WorkingUser)
 				if err != nil {
 					return fmt.Errorf("revert %s: %w", u.ID(), err)
 				}
