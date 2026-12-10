@@ -25,9 +25,13 @@ const (
 	ReleasesDirName = "releases"
 	CurrentLinkName = "current"
 	BinaryRelPath   = "bin/wskit"
+	stagingLockName = ".staging.lock"
 )
 
-var sha256HexPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var (
+	sha256HexPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	strictSemverNoLZ = regexp.MustCompile(`^v?(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$`)
+)
 
 // FileSpec describes one file to stage into releases/<version>/<RelPath>.
 type FileSpec struct {
@@ -47,15 +51,16 @@ type Bundle struct {
 type OwnerPolicy interface {
 	// EnsureRootOwned sets or verifies root ownership on path.
 	EnsureRootOwned(ctx context.Context, path string) error
-	// VerifyChain verifies that every path from baseDir through relPath is
-	// owned by root (UID 0) and not group/world-writable.
+	// VerifyChain verifies that every path component from "/" down to path
+	// is root-owned (UID 0), not group/world-writable, and contains no symlinks.
 	VerifyChain(ctx context.Context, path string) error
 }
 
-// OSOwnerPolicy enforces real POSIX UID 0 ownership and mode & 0o022 == 0.
+// OSOwnerPolicy enforces real POSIX UID 0 ownership, no symlinks, and mode & 0o022 == 0.
 type OSOwnerPolicy struct{}
 
-// EnsureRootOwned checks that path is owned by UID 0 and strips group/other write bits.
+// EnsureRootOwned checks that path is not a symlink, is owned by UID 0, and
+// has no group/other write bits.
 func (OSOwnerPolicy) EnsureRootOwned(ctx context.Context, path string) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("ensure root ownership %s: %w", path, err)
@@ -64,16 +69,20 @@ func (OSOwnerPolicy) EnsureRootOwned(ctx context.Context, path string) error {
 	if err := unix.Lstat(path, &st); err != nil {
 		return fmt.Errorf("lstat %s: %w", path, err)
 	}
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		return fmt.Errorf("%w: %s must not be a symlink", ErrOwnershipInvalid, path)
+	}
 	if st.Uid != 0 {
 		return fmt.Errorf("%w: %s is owned by uid %d, want 0", ErrOwnershipInvalid, path, st.Uid)
 	}
-	if st.Mode&0o022 != 0 && st.Mode&unix.S_IFMT != unix.S_IFLNK {
+	if st.Mode&0o022 != 0 {
 		return fmt.Errorf("%w: %s has mode %#o (group/other write forbidden)", ErrOwnershipInvalid, path, st.Mode&0o777)
 	}
 	return nil
 }
 
-// VerifyChain walks every ancestor from "/" down to path and checks UID 0 and no group/other write.
+// VerifyChain walks every ancestor from "/" down to path and checks UID 0,
+// no symlinks, and no group/other write bits.
 func (OSOwnerPolicy) VerifyChain(ctx context.Context, path string) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("verify ownership chain %s: %w", path, err)
@@ -96,11 +105,15 @@ func (OSOwnerPolicy) VerifyChain(ctx context.Context, path string) error {
 	return nil
 }
 
-// ValidateReleaseVersion checks that version is an exact semver pin with no
-// path separators or traversal segments.
+// ValidateReleaseVersion checks that version is an exact SemVer 2.0.0 pin
+// (no leading zeros in numeric identifiers such as 01.2.3) with no path
+// separators or traversal segments.
 func ValidateReleaseVersion(version string) error {
 	if err := registry.ValidateExactPin(version); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidVersion, err)
+	}
+	if !strictSemverNoLZ.MatchString(version) {
+		return fmt.Errorf("%w: %q has leading zeros or invalid semver", ErrInvalidVersion, version)
 	}
 	if strings.ContainsAny(version, `/\`) || strings.Contains(version, "..") || strings.HasPrefix(version, ".") {
 		return fmt.Errorf("%w: %q contains disallowed path characters", ErrInvalidVersion, version)
@@ -120,9 +133,17 @@ func ValidateRelPath(rel string) (string, error) {
 	return clean, nil
 }
 
-// Stage verifies every file checksum in bundle, stages the release into
-// <baseDir>/releases/<version>/, verifies ownership through owner, and swaps
-// <baseDir>/current atomically.
+type verifiedFile struct {
+	rel  string
+	data []byte
+	sum  string
+	mode fs.FileMode
+}
+
+// Stage verifies every file checksum in bundle, validates staging ancestors
+// BEFORE writing, stages the release into <baseDir>/releases/<version>/ under
+// the staging lock, verifies the candidate ownership chain BEFORE swapping
+// <baseDir>/current, and swaps current atomically.
 func Stage(ctx context.Context, baseDir string, bundle Bundle, owner OwnerPolicy) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", fmt.Errorf("stage: %w", err)
@@ -137,12 +158,7 @@ func Stage(ctx context.Context, baseDir string, bundle Bundle, owner OwnerPolicy
 		return "", fmt.Errorf("%w: bundle has no files", ErrInvalidPath)
 	}
 
-	// Verify every source file's SHA-256 BEFORE creating or mutating any release directory.
-	type verifiedFile struct {
-		rel  string
-		data []byte
-		mode fs.FileMode
-	}
+	// 1. Verify every source file's SHA-256 BEFORE touching the staging tree.
 	verified := make([]verifiedFile, 0, len(bundle.Files))
 	seenRel := map[string]bool{}
 	for _, f := range bundle.Files {
@@ -161,8 +177,7 @@ func Stage(ctx context.Context, baseDir string, bundle Bundle, owner OwnerPolicy
 		if err != nil {
 			return "", fmt.Errorf("read source %s: %w", rel, err)
 		}
-		sum := sha256.Sum256(data)
-		got := hex.EncodeToString(sum[:])
+		got := sha256Hex(data)
 		if got != f.SHA256 {
 			return "", fmt.Errorf("%w: %s got %s, want %s", ErrChecksumMismatch, rel, got, f.SHA256)
 		}
@@ -170,74 +185,58 @@ func Stage(ctx context.Context, baseDir string, bundle Bundle, owner OwnerPolicy
 		if mode == 0 {
 			mode = 0o644
 		}
-		// Strip any group/other write bits.
 		mode &^= 0o022
-		verified = append(verified, verifiedFile{rel: rel, data: data, mode: mode})
+		verified = append(verified, verifiedFile{rel: rel, data: data, sum: got, mode: mode})
 	}
+
+	// 2. Validate baseDir ancestor chain BEFORE creating or writing anything.
+	if err := ensureRealDirOrCreate(baseDir); err != nil {
+		return "", err
+	}
+	if err := owner.VerifyChain(ctx, baseDir); err != nil {
+		return "", fmt.Errorf("verify baseDir chain %s: %w", baseDir, err)
+	}
+
+	// 3. Serialise Stage with Prune via advisory lockfile under baseDir.
+	unlock, err := acquireStagingLock(baseDir)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 
 	releasesDir := filepath.Join(baseDir, ReleasesDirName)
-	if err := os.MkdirAll(releasesDir, 0o755); err != nil { //nolint:gosec // 0755 required for non-root traversal of staged tree
-		return "", fmt.Errorf("create releases dir: %w", err)
+	if err := ensureRealDirOrCreate(releasesDir); err != nil {
+		return "", err
 	}
+	if err := owner.VerifyChain(ctx, releasesDir); err != nil {
+		return "", fmt.Errorf("verify releases chain %s: %w", releasesDir, err)
+	}
+
 	releaseDir := filepath.Join(releasesDir, bundle.Version)
 
-	// If releaseDir already exists, verify it matches byte-for-byte (idempotent) or fail closed.
+	// 4. Reuse existing release ONLY if exact manifest matches (no extra files,
+	// no symlinks, exact modes and hashes); otherwise stage into a fresh temp dir.
 	if info, err := os.Lstat(releaseDir); err == nil {
-		if !info.IsDir() {
-			return "", fmt.Errorf("%w: %s is not a directory", ErrReleaseConflict, releaseDir)
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", fmt.Errorf("%w: %s is not a real directory", ErrReleaseConflict, releaseDir)
 		}
-		for _, vf := range verified {
-			existing, rerr := readRegularFile(filepath.Join(releaseDir, vf.rel))
-			if rerr != nil || sha256Hex(existing) != sha256Hex(vf.data) {
-				return "", fmt.Errorf("%w: %s differs on %s", ErrReleaseConflict, bundle.Version, vf.rel)
-			}
+		if err := verifyExactReleaseManifest(releaseDir, verified); err != nil {
+			return "", err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf("lstat %s: %w", releaseDir, err)
 	} else {
-		nonce, err := randomHex(8)
-		if err != nil {
-			return "", err
-		}
-		tmpDir := filepath.Join(releasesDir, "."+bundle.Version+".tmp-"+nonce)
-		if err := os.Mkdir(tmpDir, 0o755); err != nil { //nolint:gosec // 0755 staged release dir
-			return "", fmt.Errorf("mkdir temp release dir: %w", err)
-		}
-		cleanup := true
-		defer func() {
-			if cleanup {
-				_ = os.RemoveAll(tmpDir)
-			}
-		}()
-
-		for _, vf := range verified {
-			dst := filepath.Join(tmpDir, vf.rel)
-			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil { //nolint:gosec // 0755 subdir inside staged release
-				return "", fmt.Errorf("mkdir parent for %s: %w", vf.rel, err)
-			}
-			if err := writeFileSynced(dst, vf.data, vf.mode); err != nil {
-				return "", err
-			}
-			if err := owner.EnsureRootOwned(ctx, dst); err != nil {
-				return "", fmt.Errorf("ensure root ownership on %s: %w", vf.rel, err)
-			}
-		}
-		if err := owner.EnsureRootOwned(ctx, tmpDir); err != nil {
-			return "", fmt.Errorf("ensure root ownership on release dir %s: %w", bundle.Version, err)
-		}
-		if err := syncDir(tmpDir); err != nil {
-			return "", err
-		}
-		if err := os.Rename(tmpDir, releaseDir); err != nil {
-			return "", fmt.Errorf("commit staged release %s: %w", bundle.Version, err)
-		}
-		cleanup = false
-		if err := syncDir(releasesDir); err != nil {
+		if err := stageNewReleaseDir(ctx, releasesDir, releaseDir, bundle.Version, verified, owner); err != nil {
 			return "", err
 		}
 	}
 
-	// Atomically swap <baseDir>/current -> releases/<version>.
+	// 5. Verify candidate release chain BEFORE swapping current symlink.
+	if err := owner.VerifyChain(ctx, releaseDir); err != nil {
+		return "", fmt.Errorf("verify candidate release chain %s: %w", releaseDir, err)
+	}
+
+	// 6. Atomically swap <baseDir>/current -> releases/<version>.
 	if err := swapCurrentSymlink(baseDir, filepath.Join(ReleasesDirName, bundle.Version)); err != nil {
 		return "", err
 	}
@@ -247,11 +246,126 @@ func Stage(ctx context.Context, baseDir string, bundle Bundle, owner OwnerPolicy
 	return releaseDir, nil
 }
 
-// VerifyCurrentChain verifies that <baseDir>/current resolves under
-// <baseDir>/releases/<version> and that the ownership policy holds for the chain.
+func stageNewReleaseDir(ctx context.Context, releasesDir, releaseDir, version string, verified []verifiedFile, owner OwnerPolicy) error {
+	nonce, err := randomHex(8)
+	if err != nil {
+		return err
+	}
+	tmpDir := filepath.Join(releasesDir, "."+version+".tmp-"+nonce)
+	if err := os.Mkdir(tmpDir, 0o755); err != nil { //nolint:gosec // 0755 staged release dir
+		return fmt.Errorf("mkdir temp release dir: %w", err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
+
+	for _, vf := range verified {
+		dst := filepath.Join(tmpDir, vf.rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil { //nolint:gosec // 0755 subdir inside staged release
+			return fmt.Errorf("mkdir parent for %s: %w", vf.rel, err)
+		}
+		// O_CREATE|O_EXCL rejects case-insensitive destination collisions on APFS/HFS+.
+		if err := writeFileExclusiveSynced(dst, vf.data, vf.mode); err != nil {
+			return err
+		}
+		if err := owner.EnsureRootOwned(ctx, dst); err != nil {
+			return fmt.Errorf("ensure root ownership on %s: %w", vf.rel, err)
+		}
+	}
+	if err := owner.EnsureRootOwned(ctx, tmpDir); err != nil {
+		return fmt.Errorf("ensure root ownership on release dir %s: %w", version, err)
+	}
+	if err := syncDir(tmpDir); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpDir, releaseDir); err != nil {
+		return fmt.Errorf("commit staged release %s: %w", version, err)
+	}
+	cleanup = false
+	return syncDir(releasesDir)
+}
+
+// verifyExactReleaseManifest walks releaseDir without following symlinks and
+// proves the on-disk tree matches verified exactly: no symlinks, no extra
+// files, no group/other write bits, exact file modes, and exact SHA-256 sums.
+func verifyExactReleaseManifest(releaseDir string, verified []verifiedFile) error {
+	wantByRel := make(map[string]verifiedFile, len(verified))
+	for _, vf := range verified {
+		wantByRel[vf.rel] = vf
+	}
+	seen := make(map[string]bool, len(verified))
+
+	err := filepath.WalkDir(releaseDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return fmt.Errorf("lstat %s: %w", path, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink %s inside staged release", ErrReleaseConflict, path)
+		}
+		if info.Mode().Perm()&0o022 != 0 {
+			return fmt.Errorf("%w: %s has group/other write mode %#o", ErrReleaseConflict, path, info.Mode().Perm())
+		}
+		if path == releaseDir {
+			return nil
+		}
+		rel, err := filepath.Rel(releaseDir, path)
+		if err != nil {
+			return fmt.Errorf("rel %s: %w", path, err)
+		}
+		if info.IsDir() {
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: non-regular entry %s inside staged release", ErrReleaseConflict, rel)
+		}
+		want, ok := wantByRel[rel]
+		if !ok {
+			return fmt.Errorf("%w: unexpected extra file %s in reused release", ErrReleaseConflict, rel)
+		}
+		if info.Mode().Perm() != want.mode {
+			return fmt.Errorf("%w: mode mismatch on %s (%#o != %#o)", ErrReleaseConflict, rel, info.Mode().Perm(), want.mode)
+		}
+		data, err := readRegularFile(path)
+		if err != nil {
+			return err
+		}
+		if sha256Hex(data) != want.sum {
+			return fmt.Errorf("%w: content mismatch on %s", ErrReleaseConflict, rel)
+		}
+		seen[rel] = true
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("verify reused release manifest: %w", err)
+	}
+	for rel := range wantByRel {
+		if !seen[rel] {
+			return fmt.Errorf("%w: missing expected file %s in reused release", ErrReleaseConflict, rel)
+		}
+	}
+	return nil
+}
+
+// VerifyCurrentChain verifies that <baseDir>/current is a symlink resolving
+// directly under <baseDir>/releases/<version> and that neither baseDir,
+// releases/, nor the resolved release chain contains symlinks or non-root owners.
 func VerifyCurrentChain(ctx context.Context, baseDir string, owner OwnerPolicy) error {
 	if owner == nil {
 		owner = OSOwnerPolicy{}
+	}
+	if err := ensureNotSymlinkDir(baseDir); err != nil {
+		return fmt.Errorf("%w: %w", ErrUntrustedCurrent, err)
+	}
+	releasesPath := filepath.Join(baseDir, ReleasesDirName)
+	if err := ensureNotSymlinkDir(releasesPath); err != nil {
+		return fmt.Errorf("%w: %w", ErrUntrustedCurrent, err)
 	}
 	currentLink := filepath.Join(baseDir, CurrentLinkName)
 	info, err := os.Lstat(currentLink)
@@ -265,7 +379,7 @@ func VerifyCurrentChain(ctx context.Context, baseDir string, owner OwnerPolicy) 
 	if err != nil {
 		return fmt.Errorf("%w: resolve %s: %w", ErrUntrustedCurrent, currentLink, err)
 	}
-	releasesRoot, err := filepath.EvalSymlinks(filepath.Join(baseDir, ReleasesDirName))
+	releasesRoot, err := filepath.EvalSymlinks(releasesPath)
 	if err != nil {
 		return fmt.Errorf("%w: resolve releases root: %w", ErrUntrustedCurrent, err)
 	}
@@ -305,6 +419,50 @@ func CurrentRelease(baseDir string) (string, error) {
 	return ver, nil
 }
 
+func acquireStagingLock(baseDir string) (func(), error) {
+	lockPath := filepath.Join(baseDir, stagingLockName)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600) //nolint:gosec // lockfile inside verified baseDir
+	if err != nil {
+		return nil, fmt.Errorf("open staging lock: %w", err)
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("acquire staging lock: %w", err)
+	}
+	return func() {
+		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
+func ensureRealDirOrCreate(dir string) error {
+	info, err := os.Lstat(dir)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("%w: %s is a symlink or not a directory", ErrUntrustedCurrent, dir)
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("lstat %s: %w", dir, err)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // 0755 staged tree dir
+		return fmt.Errorf("mkdir %s: %w", dir, err)
+	}
+	return nil
+}
+
+func ensureNotSymlinkDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("lstat %s: %w", dir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%s is a symlink or not a real directory", dir)
+	}
+	return nil
+}
+
 func swapCurrentSymlink(baseDir, target string) error {
 	nonce, err := randomHex(8)
 	if err != nil {
@@ -336,9 +494,12 @@ func readRegularFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-func writeFileSynced(path string, data []byte, mode fs.FileMode) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode) //nolint:gosec // path is inside private staging temp dir
+func writeFileExclusiveSynced(path string, data []byte, mode fs.FileMode) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode) //nolint:gosec // O_EXCL inside private staging temp dir
 	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("%w: destination collision at %s", ErrInvalidPath, path)
+		}
 		return fmt.Errorf("open %s: %w", path, err)
 	}
 	if _, err := f.Write(data); err != nil {

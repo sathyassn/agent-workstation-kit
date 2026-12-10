@@ -17,8 +17,8 @@ type PrunePolicy struct {
 	// ArmedTimerActive reports whether a dead-man timer is currently armed.
 	ArmedTimerActive bool
 	// ArmedTimerRelease is the release version named by the armed dead-man timer.
-	// When ArmedTimerActive is true and ArmedTimerRelease is empty, Prune fails
-	// closed and removes nothing.
+	// When ArmedTimerActive is true and ArmedTimerRelease is empty or invalid,
+	// Prune fails closed and removes nothing.
 	ArmedTimerRelease string
 	// KeepRecent optionally retains the N lexicographically newest releases in
 	// addition to protected releases.
@@ -32,9 +32,73 @@ type PruneReport struct {
 	Kept    map[string]string
 }
 
+type protectedEntry struct {
+	version string
+	reason  string
+	info    os.FileInfo
+}
+
+// validatePrunePolicy fails closed on any malformed protection metadata so a
+// typo or corrupt timer record can never cause a needed release to be pruned.
+func validatePrunePolicy(policy PrunePolicy) error {
+	if policy.KeepRecent < 0 {
+		return fmt.Errorf("%w: keep_recent must be >= 0", ErrPruneBlocked)
+	}
+	for _, v := range policy.PointReleases {
+		if err := ValidateReleaseVersion(v); err != nil {
+			return fmt.Errorf("%w: invalid rollback point release %q: %w", ErrPruneBlocked, v, err)
+		}
+	}
+	if policy.ArmedTimerActive {
+		if strings.TrimSpace(policy.ArmedTimerRelease) == "" {
+			return fmt.Errorf("%w: dead-man timer is armed with an unknown release", ErrPruneBlocked)
+		}
+		if err := ValidateReleaseVersion(policy.ArmedTimerRelease); err != nil {
+			return fmt.Errorf("%w: invalid armed-timer release %q: %w", ErrPruneBlocked, policy.ArmedTimerRelease, err)
+		}
+	}
+	return nil
+}
+
+func buildProtectedEntries(releasesDir, current string, policy PrunePolicy) []protectedEntry {
+	var out []protectedEntry
+	add := func(ver, reason string) {
+		if ver == "" {
+			return
+		}
+		info, _ := os.Lstat(filepath.Join(releasesDir, ver))
+		out = append(out, protectedEntry{version: ver, reason: reason, info: info})
+	}
+	add(current, "active current release")
+	if policy.ArmedTimerActive {
+		add(policy.ArmedTimerRelease, "referenced by armed dead-man timer")
+	}
+	for _, pv := range policy.PointReleases {
+		add(pv, "referenced by advertised rollback point")
+	}
+	return out
+}
+
+// matchProtected compares both exact version name AND os.SameFile against
+// protected directories so case-insensitive filesystems (APFS/HFS+) cannot
+// bypass protection with alternate casing.
+func matchProtected(releasesDir, version string, protected []protectedEntry) (string, bool) {
+	candInfo, _ := os.Lstat(filepath.Join(releasesDir, version))
+	for _, p := range protected {
+		if version == p.version {
+			return p.reason, true
+		}
+		if candInfo != nil && p.info != nil && os.SameFile(candInfo, p.info) {
+			return p.reason, true
+		}
+	}
+	return "", false
+}
+
 // PruneRelease removes one specific staged release version under baseDir,
-// failing closed with ErrPruneBlocked if version is referenced by current, an
-// advertised rollback point, or an armed dead-man timer (EPC-026 AC-2).
+// serialised with Stage via the staging lock, verifying releases/ is not a
+// symlink, and failing closed with ErrPruneBlocked if version is referenced by
+// current, an advertised rollback point, or an armed dead-man timer (EPC-026 AC-2).
 func PruneRelease(ctx context.Context, baseDir, version string, policy PrunePolicy) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("prune %s: %w", version, err)
@@ -42,50 +106,93 @@ func PruneRelease(ctx context.Context, baseDir, version string, policy PrunePoli
 	if err := ValidateReleaseVersion(version); err != nil {
 		return err
 	}
-	if policy.ArmedTimerActive && strings.TrimSpace(policy.ArmedTimerRelease) == "" {
-		return fmt.Errorf("%w: dead-man timer is armed with an unknown release", ErrPruneBlocked)
+	if err := validatePrunePolicy(policy); err != nil {
+		return err
 	}
+	if err := ensureNotSymlinkDir(baseDir); err != nil {
+		return fmt.Errorf("%w: %w", ErrPruneBlocked, err)
+	}
+	releasesDir := filepath.Join(baseDir, ReleasesDirName)
+	if err := ensureNotSymlinkDir(releasesDir); err != nil {
+		return fmt.Errorf("%w: %w", ErrPruneBlocked, err)
+	}
+
+	unlock, err := acquireStagingLock(baseDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	cur, err := CurrentRelease(baseDir)
 	if err != nil {
 		return fmt.Errorf("prune %s: %w", version, err)
 	}
-	if reason, protected := protectedReason(version, cur, policy); protected {
+	protected := buildProtectedEntries(releasesDir, cur, policy)
+	if reason, isProt := matchProtected(releasesDir, version, protected); isProt {
 		return fmt.Errorf("%w: %s is protected (%s)", ErrPruneBlocked, version, reason)
 	}
-	target := filepath.Join(baseDir, ReleasesDirName, version)
+
+	target := filepath.Join(releasesDir, version)
+	if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: %s is a symlink, refusing to prune", ErrPruneBlocked, target)
+	}
 	if err := os.RemoveAll(target); err != nil {
 		return fmt.Errorf("remove staged release %s: %w", version, err)
 	}
-	return syncDir(filepath.Join(baseDir, ReleasesDirName))
+	return syncDir(releasesDir)
 }
 
-// Prune removes every unprotected staged release under <baseDir>/releases/,
-// preserving current, every advertised rollback point release, any release
-// named by an armed dead-man timer, and up to KeepRecent newest releases.
+// Prune removes every unprotected valid-version staged release under
+// <baseDir>/releases/, serialised with Stage via the staging lock, verifying
+// releases/ is not a symlink, and preserving current, every advertised rollback
+// point release, any release named by an armed dead-man timer, and up to
+// KeepRecent newest releases.
 func Prune(ctx context.Context, baseDir string, policy PrunePolicy) (PruneReport, error) {
 	if err := ctx.Err(); err != nil {
 		return PruneReport{}, fmt.Errorf("prune: %w", err)
 	}
-	if policy.ArmedTimerActive && strings.TrimSpace(policy.ArmedTimerRelease) == "" {
-		return PruneReport{}, fmt.Errorf("%w: dead-man timer is armed with an unknown release; refusing to prune", ErrPruneBlocked)
+	if err := validatePrunePolicy(policy); err != nil {
+		return PruneReport{}, err
 	}
+	if err := ensureNotSymlinkDir(baseDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return PruneReport{Kept: map[string]string{}}, nil
+		}
+		return PruneReport{}, fmt.Errorf("%w: %w", ErrPruneBlocked, err)
+	}
+
+	unlock, err := acquireStagingLock(baseDir)
+	if err != nil {
+		return PruneReport{}, err
+	}
+	defer unlock()
+
+	releasesDir := filepath.Join(baseDir, ReleasesDirName)
+	if err := ensureNotSymlinkDir(releasesDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return PruneReport{Kept: map[string]string{}}, nil
+		}
+		return PruneReport{}, fmt.Errorf("%w: %w", ErrPruneBlocked, err)
+	}
+
 	cur, err := CurrentRelease(baseDir)
 	if err != nil {
 		return PruneReport{}, fmt.Errorf("prune: %w", err)
 	}
+	protected := buildProtectedEntries(releasesDir, cur, policy)
 
-	releasesDir := filepath.Join(baseDir, ReleasesDirName)
 	entries, err := os.ReadDir(releasesDir)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return PruneReport{Kept: map[string]string{}}, nil
-		}
 		return PruneReport{}, fmt.Errorf("readdir %s: %w", releasesDir, err)
 	}
 
 	var versions []string
 	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+		// Restrict bulk prune strictly to real directories with valid release versions.
+		if e.Type()&os.ModeSymlink != 0 || !e.IsDir() {
+			continue
+		}
+		if err := ValidateReleaseVersion(e.Name()); err != nil {
 			continue
 		}
 		versions = append(versions, e.Name())
@@ -105,7 +212,7 @@ func Prune(ctx context.Context, baseDir string, policy PrunePolicy) (PruneReport
 
 	rep := PruneReport{Kept: map[string]string{}}
 	for _, v := range versions {
-		if reason, protected := protectedReason(v, cur, policy); protected {
+		if reason, isProt := matchProtected(releasesDir, v, protected); isProt {
 			rep.Kept[v] = reason
 			continue
 		}
@@ -124,17 +231,4 @@ func Prune(ctx context.Context, baseDir string, policy PrunePolicy) (PruneReport
 		}
 	}
 	return rep, nil
-}
-
-func protectedReason(version, current string, policy PrunePolicy) (string, bool) {
-	if current != "" && version == current {
-		return "active current release", true
-	}
-	if policy.ArmedTimerActive && version == policy.ArmedTimerRelease {
-		return "referenced by armed dead-man timer", true
-	}
-	if slices.Contains(policy.PointReleases, version) {
-		return "referenced by advertised rollback point", true
-	}
-	return "", false
 }
