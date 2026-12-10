@@ -33,6 +33,7 @@ type revertTx struct {
 	backups       map[contract.BackupRef][]byte
 	failWriteOnce bool
 	runCalled     bool
+	runFunc       func(context.Context, contract.Command) (contract.CommandResult, error)
 }
 
 var (
@@ -97,8 +98,11 @@ func (r *revertTx) Check(context.Context, contract.CheckSpec) (contract.CheckRes
 func (r *revertTx) SetState(context.Context, contract.StateProvider, contract.StateKey, contract.State) error {
 	return errors.New("not implemented")
 }
-func (r *revertTx) Run(context.Context, contract.Command) (contract.CommandResult, error) {
+func (r *revertTx) Run(ctx context.Context, cmd contract.Command) (contract.CommandResult, error) {
 	r.runCalled = true
+	if r.runFunc != nil {
+		return r.runFunc(ctx, cmd)
+	}
 	return contract.CommandResult{}, nil
 }
 
@@ -232,6 +236,120 @@ func TestLinuxMasksSSHAndNoMachineBeforeInstallAndRefusesUnmasked(t *testing.T) 
 	}
 	if rtx.runCalled {
 		t.Fatal("apt-get was invoked despite failed S5 mask guard")
+	}
+
+	// H2: Even when apt-get install FAILS (non-zero exit), post-install mask
+	// check MUST still run and report ErrMaskFailed if a service became unmasked.
+	hostPostFail := packages.NewOSHost(packages.OSLinux,
+		packages.WithStateDir(stateDir),
+		packages.WithAPTPrefsDir(aptDir),
+		packages.WithSystemdDir(systemdDir),
+		packages.WithPackageManagerBinary(aptStub),
+		packages.WithPinChecker(func(context.Context, packages.PackageSpec) error { return nil }),
+	)
+	uPost := packages.New(hostPostFail)
+	planPost, err := uPost.Plan(ctx, contract.Inputs{})
+	if err != nil {
+		t.Fatalf("Plan post-fail: %v", err)
+	}
+	// M2: Verify Plan surfaces lasting mask + apt:install changes and CannotUndo.
+	if len(planPost.CannotUndo) < 2 {
+		t.Fatalf("expected CannotUndo to list lasting masks and packages, got %v", planPost.CannotUndo)
+	}
+	descPost, _ := uPost.Describe(ctx)
+	rtxPost := &revertTx{
+		declared: map[string]bool{},
+		runFunc: func(context.Context, contract.Command) (contract.CommandResult, error) {
+			// Simulate a broken package postinst unmasking ssh.service before failing.
+			_ = os.Remove(filepath.Join(systemdDir, "ssh.service"))
+			return contract.CommandResult{ExitCode: 100}, nil
+		},
+	}
+	for _, p := range descPost.OwnedPaths {
+		rtxPost.declared[p] = true
+	}
+	applyErr := uPost.Apply(ctx, rtxPost, planPost)
+	if !errors.Is(applyErr, packages.ErrInstallFailed) || !errors.Is(applyErr, packages.ErrMaskFailed) {
+		t.Fatalf("expected BOTH ErrInstallFailed and ErrMaskFailed when failed install unmasks ssh.service, got: %v", applyErr)
+	}
+}
+
+func TestMacOSRootPackagesRefusesUnpinnedRootBrewAndPlanTracksNeedsInstall(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	realTmp, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	stateDir := filepath.Join(realTmp, "state")
+	aptDir := filepath.Join(realTmp, "apt")
+	systemdDir := filepath.Join(realTmp, "systemd")
+	for _, d := range []string{stateDir, aptDir, systemdDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	// H1: macOS root packages unit MUST NOT invoke unpinned brew as root.
+	macHost := packages.NewOSHost(packages.OSMacOS,
+		packages.WithStateDir(stateDir),
+		packages.WithPinChecker(func(context.Context, packages.PackageSpec) error { return nil }),
+	)
+	macUnit := packages.New(macHost)
+	macPlan, err := macUnit.Plan(ctx, contract.Inputs{Platform: contract.PlatformFacts{OS: packages.OSMacOS}})
+	if err != nil {
+		t.Fatalf("macOS Plan: %v", err)
+	}
+	if len(macPlan.BlockedBy) == 0 || !strings.Contains(macPlan.BlockedBy[0], "packages-user") {
+		t.Fatalf("expected macOS blocker directing to packages-user, got %v", macPlan.BlockedBy)
+	}
+	rtxMac := &revertTx{declared: map[string]bool{}}
+	if err := macUnit.Apply(ctx, rtxMac, macPlan); !errors.Is(err, packages.ErrUnsupportedMacOSRootBrew) {
+		t.Fatalf("macOS Apply = %v, want ErrUnsupportedMacOSRootBrew", err)
+	}
+	if rtxMac.runCalled {
+		t.Fatal("brew was invoked as root on macOS")
+	}
+
+	// M1: Flipping installed versions changes Plan.ID/Digest and triggers ErrPlanDrifted at Apply.
+	aptStub := filepath.Join(realTmp, "apt-get")
+	if err := os.WriteFile(aptStub, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // temp stub
+		t.Fatalf("write apt stub: %v", err)
+	}
+	verByName := map[string]string{}
+	for _, p := range packages.DefaultLinuxPackages() {
+		verByName[p.Name] = p.Version
+	}
+	var allInstalled atomic.Bool
+	linuxHost := packages.NewOSHost(packages.OSLinux,
+		packages.WithStateDir(stateDir),
+		packages.WithAPTPrefsDir(aptDir),
+		packages.WithSystemdDir(systemdDir),
+		packages.WithPackageManagerBinary(aptStub),
+		packages.WithPinChecker(func(context.Context, packages.PackageSpec) error { return nil }),
+		packages.WithVersionProbe(func(_ context.Context, pkg packages.PackageSpec) (string, error) {
+			if allInstalled.Load() {
+				return verByName[pkg.Name], nil
+			}
+			return "", nil
+		}),
+	)
+	u := packages.New(linuxHost)
+	planNeed, err := u.Plan(ctx, contract.Inputs{})
+	if err != nil {
+		t.Fatalf("planNeed: %v", err)
+	}
+	allInstalled.Store(true)
+	planDone, err := u.Plan(ctx, contract.Inputs{})
+	if err != nil {
+		t.Fatalf("planDone: %v", err)
+	}
+	if planNeed.ID == planDone.ID || planNeed.Digest == planDone.Digest {
+		t.Fatalf("expected distinct Plan.ID/Digest when needsInstall flips, both got %s / %s", planNeed.ID, planNeed.Digest)
+	}
+	if err := u.Apply(ctx, &revertTx{declared: map[string]bool{}}, planNeed); !errors.Is(err, packages.ErrPlanDrifted) {
+		t.Fatalf("Apply after installed state drifted = %v, want ErrPlanDrifted", err)
 	}
 }
 

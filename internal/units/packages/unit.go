@@ -75,7 +75,9 @@ type PinChecker func(ctx context.Context, pkg PackageSpec) error
 // VersionProbe reports the currently installed version of pkg.
 type VersionProbe func(ctx context.Context, pkg PackageSpec) (string, error)
 
-// ServiceMasker overrides systemd service masking in tests.
+// ServiceMasker controls and inspects Linux systemd service/socket mask and
+// effective active state. IsMasked must return true ONLY when the unit is
+// effectively masked AND inactive (not running or listening).
 type ServiceMasker interface {
 	IsMasked(ctx context.Context, unitName string) (bool, error)
 	Mask(ctx context.Context, unitName string) error
@@ -240,7 +242,10 @@ func (h *OSHost) InstalledVersion(ctx context.Context, pkg PackageSpec) (string,
 	return "", nil
 }
 
-// IsServiceMasked reports whether systemd unitName is masked (symlink -> /dev/null).
+// IsServiceMasked reports whether systemd unitName is effectively masked and
+// inactive. When no ServiceMasker is injected, it verifies both the /dev/null
+// symlink and (when systemctl is present on Linux) that the unit is masked and
+// not active/listening.
 func (h *OSHost) IsServiceMasked(ctx context.Context, unitName string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, fmt.Errorf("check mask %s: %w", unitName, err)
@@ -260,7 +265,25 @@ func (h *OSHost) IsServiceMasked(ctx context.Context, unitName string) (bool, er
 		}
 		return false, fmt.Errorf("readlink %s: %w", linkPath, err)
 	}
-	return target == devNullTarget, nil
+	if target != devNullTarget {
+		return false, nil
+	}
+	// If running against real /etc/systemd/system on a systemd host, confirm
+	// effective state via systemctl (neither active nor unmasked by override).
+	if h.systemdDir == DefaultSystemdDir {
+		if systemctl, lookErr := exec.LookPath("systemctl"); lookErr == nil {
+			out, enabledErr := exec.CommandContext(ctx, systemctl, "is-enabled", unitName).CombinedOutput() //nolint:gosec // constant unit query
+			if !strings.HasPrefix(strings.TrimSpace(string(out)), "masked") && enabledErr != nil {
+				return false, nil
+			}
+			activeOut, _ := exec.CommandContext(ctx, systemctl, "is-active", unitName).CombinedOutput() //nolint:gosec // constant unit query
+			state := strings.TrimSpace(string(activeOut))
+			if state == "active" || state == "activating" || state == "reloading" {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
 }
 
 // MaskService masks unitName by linking <systemdDir>/<unitName> -> /dev/null.
@@ -398,7 +421,9 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
 	}
 	blockers := []string{}
-	if pmBin == "" {
+	if osName == OSMacOS {
+		blockers = append(blockers, ErrUnsupportedMacOSRootBrew.Error())
+	} else if pmBin == "" {
 		blockers = append(blockers, "package manager binary not found")
 	}
 
@@ -418,6 +443,7 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	}
 
 	changes := []contract.Change{fileChange(manifestPath, manifestBefore, manifestData)}
+	cannotUndo := []string{}
 
 	var aptPinsPath string
 	var aptPinsData []byte
@@ -436,6 +462,25 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 			return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a regular file", u.ID(), ErrInvalidConfig, aptPinsPath)
 		}
 		changes = append(changes, fileChange(aptPinsPath, aptPinsBefore, aptPinsData))
+
+		for _, unitName := range s5Masked {
+			masked, err := u.host.IsServiceMasked(ctx, unitName)
+			if err != nil {
+				return contract.Plan{}, fmt.Errorf("plan %s: check mask %s: %w", u.ID(), unitName, err)
+			}
+			maskAction := contract.ActionNone
+			if !masked {
+				maskAction = contract.ActionSet
+			}
+			changes = append(changes, contract.Change{
+				Target: "systemd:mask:" + unitName,
+				Action: maskAction,
+				Risk:   contract.RiskMedium,
+			})
+		}
+		if len(s5Masked) > 0 {
+			cannotUndo = append(cannotUndo, "Linux S5 service masks ("+strings.Join(s5Masked, ", ")+") stay masked after file revert until released in S5")
+		}
 	}
 
 	needsInstall := false
@@ -447,6 +492,19 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		if got != pkg.Version {
 			needsInstall = true
 		}
+	}
+	if osName == OSLinux {
+		installAction := contract.ActionNone
+		if needsInstall {
+			installAction = contract.ActionSet
+			cannotUndo = append(cannotUndo, "installed APT packages remain installed after file revert; remove explicitly via apt-get if needed")
+		}
+		changes = append(changes, contract.Change{
+			Target: "apt:install",
+			Action: installAction,
+			After:  digestBytes(aptPinsData),
+			Risk:   contract.RiskMedium,
+		})
 	}
 
 	b := planBundle{
@@ -472,7 +530,7 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		Changes:     changes,
 		NonDefaults: []contract.ConfigKey{},
 		BlockedBy:   blockers,
-		CannotUndo:  []string{},
+		CannotUndo:  cannotUndo,
 	}, nil
 }
 
@@ -487,6 +545,9 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	if err != nil {
 		return fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
+	if b.osName == OSMacOS {
+		return fmt.Errorf("apply %s: %w", u.ID(), ErrUnsupportedMacOSRootBrew)
+	}
 	if b.pmBin == "" {
 		return fmt.Errorf("apply %s: %w", u.ID(), ErrPackageManagerMissing)
 	}
@@ -498,6 +559,22 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 		if err := verifyPreApplyState(ctx, u.host, b.aptPinsPath, b.aptPinsBefore); err != nil {
 			return fmt.Errorf("apply %s: %w", u.ID(), err)
 		}
+	}
+
+	// M1: Re-check installed package versions at Apply time so drift cannot
+	// flip needsInstall relative to the approved plan.
+	curNeedsInstall := false
+	for _, pkg := range sortedSpecs(b.pkgs) {
+		got, err := u.host.InstalledVersion(ctx, pkg)
+		if err != nil {
+			return fmt.Errorf("apply %s: probe %s: %w", u.ID(), pkg.Name, err)
+		}
+		if got != pkg.Version {
+			curNeedsInstall = true
+		}
+	}
+	if curNeedsInstall != b.needsInstall {
+		return fmt.Errorf("apply %s: %w: installed package state changed since plan", u.ID(), ErrPlanDrifted)
 	}
 
 	// AC-1: Re-verify every package pin against its source BEFORE mutating.
@@ -549,30 +626,33 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 		}
 	}
 
+	var installErr error
 	if b.needsInstall {
-		cmd := buildInstallCommand(b)
+		cmd := buildLinuxAPTInstallCommand(b)
 		res, err := tx.Run(ctx, cmd)
 		if err != nil {
-			return fmt.Errorf("apply %s: install: %w", u.ID(), err)
-		}
-		if res.ExitCode != 0 {
-			return fmt.Errorf("apply %s: %w: package manager exited %d", u.ID(), ErrInstallFailed, res.ExitCode)
+			installErr = fmt.Errorf("apply %s: install: %w", u.ID(), err)
+		} else if res.ExitCode != 0 {
+			installErr = fmt.Errorf("apply %s: %w: package manager exited %d", u.ID(), ErrInstallFailed, res.ExitCode)
 		}
 	}
 
-	// AC-2 post-install check: confirm guarded services STAYED masked after install.
+	// AC-2 post-install check: ALWAYS confirm guarded services stayed effectively
+	// masked and inactive after install, EVEN IF apt-get install failed.
+	var maskErr error
 	if b.osName == OSLinux {
 		for _, unitName := range b.s5Masked {
 			masked, err := u.host.IsServiceMasked(ctx, unitName)
 			if err != nil {
-				return fmt.Errorf("apply %s: post-install mask check %s: %w", u.ID(), unitName, err)
+				maskErr = errors.Join(maskErr, fmt.Errorf("apply %s: post-install mask check %s: %w", u.ID(), unitName, err))
+				continue
 			}
 			if !masked {
-				return fmt.Errorf("apply %s: %w: %s was unmasked during install before S5", u.ID(), ErrMaskFailed, unitName)
+				maskErr = errors.Join(maskErr, fmt.Errorf("apply %s: %w: %s is unmasked or active after install before S5", u.ID(), ErrMaskFailed, unitName))
 			}
 		}
 	}
-	return nil
+	return errors.Join(installErr, maskErr)
 }
 
 // Verify checks the guard manifest, APT pins (Linux), installed package
@@ -679,6 +759,9 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			if !ok {
 				return fmt.Errorf("revert %s: %w: backup %s for %s", u.ID(), ErrBackupMissing, ch.Backup, ch.Target)
 			}
+			if ch.Before != "" && digestBytes(orig) != ch.Before {
+				return fmt.Errorf("revert %s: %w: backup %s for %s does not match receipt before digest", u.ID(), ErrChecksumMismatch, ch.Backup, ch.Target)
+			}
 			preloaded[ch.Backup] = orig
 
 			cur, err := u.host.ReadFile(ctx, ch.Target)
@@ -726,27 +809,14 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 func (u *Unit) manifestPath() string { return filepath.Join(u.host.StateDir(), GuardManifestFilename) }
 func (u *Unit) aptPinsPath() string  { return filepath.Join(u.host.APTPrefsDir(), APTPinsFilename) }
 
-func buildInstallCommand(b planBundle) contract.Command {
-	if b.osName == OSLinux {
-		argv := []string{b.pmBin, pmSubcmdInstall, "-y", "--no-install-recommends"}
-		for _, p := range sortedSpecs(b.pkgs) {
-			argv = append(argv, p.Name+"="+p.Version)
-		}
-		return contract.Command{
-			Argv:               argv,
-			EnvKeys:            []string{envKeyPath, envKeyDebian},
-			Dir:                filepath.Dir(b.manifestPath),
-			Timeout:            installTimeout,
-			PackageTransaction: true,
-		}
-	}
-	argv := []string{b.pmBin, pmSubcmdInstall}
+func buildLinuxAPTInstallCommand(b planBundle) contract.Command {
+	argv := []string{b.pmBin, pmSubcmdInstall, "-y", "--no-install-recommends"}
 	for _, p := range sortedSpecs(b.pkgs) {
-		argv = append(argv, p.Name)
+		argv = append(argv, p.Name+"="+p.Version)
 	}
 	return contract.Command{
 		Argv:               argv,
-		EnvKeys:            []string{envKeyPath},
+		EnvKeys:            []string{envKeyPath, envKeyDebian},
 		Dir:                filepath.Dir(b.manifestPath),
 		Timeout:            installTimeout,
 		PackageTransaction: true,
@@ -809,6 +879,12 @@ func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
 	_, _ = h.Write(b.manifestBefore.Data)
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write(b.aptPinsBefore.Data)
+	_, _ = h.Write([]byte{0})
+	if b.needsInstall {
+		_, _ = h.Write([]byte("install=1"))
+	} else {
+		_, _ = h.Write([]byte("install=0"))
+	}
 	sum := hex.EncodeToString(h.Sum(nil))
 	return contract.PlanID("packages-" + sum[:16]), contract.Digest(sum)
 }
