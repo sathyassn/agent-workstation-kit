@@ -428,4 +428,94 @@ if path_is_root_controlled relative/path; then
   exit 1
 fi
 
+# Host audit UFW mDNS approval: declared non-mesh LAN 5353/udp passes,
+# unexplained 5353/udp (off, undeclared interface, any interface, or tailscale0) fails.
+# shellcheck source=../scripts/lib/common.sh
+source "$repo_dir/scripts/lib/common.sh"
+if printf '%s\n' \
+  'ufw allow in on tailscale0 to any port 22 proto tcp' \
+  'ufw allow in on eth0 to any port 5353 proto udp' \
+  | first_unsafe_ufw_rule 4000 'eth0' >/dev/null; then
+  printf 'Expected declared mDNS 5353/udp rule on eth0 to be approved.\n' >&2
+  exit 1
+fi
+if ! printf '%s\n' \
+  'ufw allow in on eth0 to any port 5353 proto udp' \
+  | first_unsafe_ufw_rule 4000 '' >/dev/null; then
+  printf 'Expected unexplained 5353/udp rule under mdns=off to fail.\n' >&2
+  exit 1
+fi
+if ! printf '%s\n' \
+  'ufw allow in on wlan0 to any port 5353 proto udp' \
+  | first_unsafe_ufw_rule 4000 'eth0' >/dev/null; then
+  printf 'Expected unexplained 5353/udp rule on wlan0 to fail.\n' >&2
+  exit 1
+fi
+if ! printf '%s\n' \
+  'ufw allow in on tailscale0 to any port 5353 proto udp' \
+  | first_unsafe_ufw_rule 4000 'tailscale0 eth0' >/dev/null; then
+  printf 'Expected 5353/udp rule on tailscale0 to always fail.\n' >&2
+  exit 1
+fi
+if ! printf '%s\n' \
+  'ufw allow 5353/udp' \
+  | first_unsafe_ufw_rule 4000 'eth0' >/dev/null; then
+  printf 'Expected global 5353/udp rule on any interface to fail.\n' >&2
+  exit 1
+fi
+
+# validate-host.sh missing flag values must emit clear diagnostics (no printf option error).
+missing_mode_err=$("$repo_dir/scripts/validate-host.sh" --mdns-mode 2>&1 || true)
+grep -Fq -- '--mdns-mode requires a value.' <<<"$missing_mode_err"
+if grep -Fq 'invalid option' <<<"$missing_mode_err"; then
+  printf 'Unexpected printf option error on --mdns-mode: %s\n' "$missing_mode_err" >&2
+  exit 1
+fi
+missing_iface_err=$("$repo_dir/scripts/validate-host.sh" --mdns-interface 2>&1 || true)
+grep -Fq -- '--mdns-interface requires a value.' <<<"$missing_iface_err"
+if grep -Fq 'invalid option' <<<"$missing_iface_err"; then
+  printf 'Unexpected printf option error on --mdns-interface: %s\n' "$missing_iface_err" >&2
+  exit 1
+fi
+
+# Avahi config check in common.sh: matches valid config, rejects missing publish-workstation=no or tailscale0.
+printf '[server]\nallow-interfaces=eth0\ndeny-interfaces=tailscale0\n[publish]\npublish-workstation=no\n' \
+  | avahi_config_matches_mdns on-interfaces 'eth0'
+if printf '[server]\nallow-interfaces=eth0,tailscale0\n[publish]\npublish-workstation=no\n' \
+  | avahi_config_matches_mdns on-interfaces 'eth0'; then
+  printf 'Expected tailscale0 in avahi allow-interfaces to fail.\n' >&2
+  exit 1
+fi
+if printf '[server]\nallow-interfaces=eth0\n[publish]\npublish-workstation=yes\n' \
+  | avahi_config_matches_mdns on-interfaces 'eth0'; then
+  printf 'Expected publish-workstation=yes to fail.\n' >&2
+  exit 1
+fi
+printf '[server]\ndeny-interfaces=tailscale0\n[publish]\npublish-workstation=no\n' \
+  | avahi_config_matches_mdns off ''
+if printf '[server]\nallow-interfaces=eth0\n[publish]\npublish-workstation=no\n' \
+  | avahi_config_matches_mdns off ''; then
+  printf 'Expected non-empty allow-interfaces under mdns=off to fail.\n' >&2
+  exit 1
+fi
+
+# Avahi systemd state check: empty/failed query fails closed; off requires
+# inactive + disabled/masked/static/not-found; on/on-interfaces require active + enabled.
+avahi_service_state_matches_mdns off inactive disabled
+avahi_service_state_matches_mdns off inactive masked-runtime
+avahi_service_state_matches_mdns on-interfaces active enabled
+avahi_service_state_matches_mdns on active enabled-runtime
+if avahi_service_state_matches_mdns off '' ''; then
+  printf 'Expected failed/empty systemd query to fail closed under mdns=off.\n' >&2
+  exit 1
+fi
+if avahi_service_state_matches_mdns off active disabled; then
+  printf 'Expected active avahi-daemon to fail under mdns=off.\n' >&2
+  exit 1
+fi
+if avahi_service_state_matches_mdns on-interfaces inactive enabled; then
+  printf 'Expected inactive avahi-daemon to fail under on-interfaces.\n' >&2
+  exit 1
+fi
+
 printf 'Shell behavior tests passed.\n'

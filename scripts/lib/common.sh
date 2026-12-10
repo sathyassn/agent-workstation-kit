@@ -98,7 +98,7 @@ command_exists() {
 }
 
 ufw_rule_is_unsafe() {
-  local rule=$1 nomachine_port=${2:-4000}
+  local rule=$1 nomachine_port=${2:-4000} mdns_interfaces=${3:-} iface
   case "$rule" in
     'ufw allow out '*|'ufw limit out '*)
       return 1
@@ -107,6 +107,10 @@ ufw_rule_is_unsafe() {
       [[ "$rule" == "ufw allow in on tailscale0 to any port 22 proto tcp"* ]] && return 1
       [[ "$rule" == "ufw allow in on tailscale0 to any port $nomachine_port proto tcp"* ]] && return 1
       [[ "$rule" == "ufw allow in on tailscale0 to any port $nomachine_port proto udp"* ]] && return 1
+      for iface in $mdns_interfaces; do
+        [[ "$iface" == tailscale* || "$iface" == lo || "$iface" == lo0 ]] && continue
+        [[ "$rule" == "ufw allow in on $iface to any port 5353 proto udp"* ]] && return 1
+      done
       return 0
       ;;
   esac
@@ -114,9 +118,9 @@ ufw_rule_is_unsafe() {
 }
 
 first_unsafe_ufw_rule() {
-  local nomachine_port=$1 rule
+  local nomachine_port=$1 mdns_interfaces=${2:-} rule
   while IFS= read -r rule; do
-    if ufw_rule_is_unsafe "$rule" "$nomachine_port"; then
+    if ufw_rule_is_unsafe "$rule" "$nomachine_port" "$mdns_interfaces"; then
       printf '%s\n' "$rule"
       return 0
     fi
@@ -137,6 +141,85 @@ ufw_default_policies_are_safe() {
   local defaults=$1
   grep -Eq '^[[:space:]]*DEFAULT_INPUT_POLICY="?DROP"?[[:space:]]*$' <<<"$defaults" &&
     grep -Eq '^[[:space:]]*DEFAULT_FORWARD_POLICY="?DROP"?[[:space:]]*$' <<<"$defaults"
+}
+
+# Check avahi-daemon.conf content on stdin against MODE (off|on|on-interfaces)
+# and space-separated IFACES. Requires publish-workstation=no, forbids any
+# tailscale* interface in allow-interfaces, and checks allow-interfaces matches
+# IFACES (empty when off, exact set when on/on-interfaces).
+avahi_config_matches_mdns() {
+  local mode=$1 expected_ifaces=${2:-}
+  awk -v mode="$mode" -v exp_list="$expected_ifaces" '
+    BEGIN { section = ""; pub_no = 0; allow_val = "" }
+    /^[[:space:]]*([#;].*)?$/ { next }
+    /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
+      s = $0
+      gsub(/^[[:space:]]*\[|\][[:space:]]*$/, "", s)
+      section = tolower(s)
+      next
+    }
+    {
+      idx = index($0, "=")
+      if (idx == 0) next
+      k = tolower(substr($0, 1, idx - 1))
+      v = substr($0, idx + 1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      if (section == "publish" && k == "publish-workstation" && tolower(v) == "no") pub_no = 1
+      if (section == "server" && k == "allow-interfaces") allow_val = v
+    }
+    END {
+      if (!pub_no) exit 1
+      n_got = split(allow_val, got_arr, ",")
+      got_count = 0
+      for (i = 1; i <= n_got; i++) {
+        g = got_arr[i]
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", g)
+        if (g == "") continue
+        if (g ~ /^tailscale/) exit 1
+        got[g] = 1
+        got_count++
+      }
+      if (mode == "off") {
+        if (got_count != 0) exit 1
+        exit 0
+      }
+      n_exp = split(exp_list, exp_arr, " ")
+      exp_count = 0
+      for (i = 1; i <= n_exp; i++) {
+        if (exp_arr[i] == "") continue
+        exp_set[exp_arr[i]] = 1
+        exp_count++
+      }
+      if (got_count != exp_count) exit 1
+      for (k in exp_set) {
+        if (!(k in got)) exit 1
+      }
+      exit 0
+    }'
+}
+
+# Check avahi-daemon systemd active and unit-file states against MODE
+# (off|on|on-interfaces). Empty states indicate a failed systemd query and
+# always fail closed.
+avahi_service_state_matches_mdns() {
+  local mode=$1 active_state=$2 enabled_state=$3
+  [[ -n "$active_state" && -n "$enabled_state" ]] || return 1
+  if [[ "$mode" == off ]]; then
+    case "$active_state" in
+      inactive|dead) ;;
+      *) return 1 ;;
+    esac
+    case "$enabled_state" in
+      disabled|masked|masked-runtime|static|not-found) return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
+  [[ "$active_state" == active ]] || return 1
+  case "$enabled_state" in
+    enabled|enabled-runtime) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 sudo_policy_has_command_grants() {

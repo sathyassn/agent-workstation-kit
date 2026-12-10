@@ -87,6 +87,7 @@ type presetDefaults struct {
 	FormFactor    map[string]formFactorDefaults `toml:"form_factor"`
 	Indexing      indexingDefaults              `toml:"indexing"`
 	AgentSettings agentSettingsDefaults         `toml:"agent_settings"`
+	Firewall      firewallDefaults              `toml:"firewall"`
 }
 
 type agentSettingsDefaults struct {
@@ -118,6 +119,12 @@ type formFactorDefaults struct {
 type indexingDefaults struct {
 	MacOSDevelopmentVolumes string `toml:"macos_development_volumes"`
 	KeepSpotlight           bool   `toml:"keep_spotlight"`
+}
+
+type firewallDefaults struct {
+	MDNS       string `toml:"mdns"`
+	MDNSReason string `toml:"mdns_reason"`
+	MDNSSource string `toml:"mdns_source"`
 }
 
 // isValidToken reports whether s matches ^[a-z][a-z0-9]*(-[a-z0-9]+)*$.

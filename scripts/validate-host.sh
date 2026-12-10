@@ -6,12 +6,62 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$script_dir/lib/common.sh"
 
-agent_account=${1:-}
-nomachine_port=${2:-4000}
+agent_account=''
+nomachine_port=4000
+mdns_mode=off
+mdns_interfaces=()
+positional=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mdns-mode)
+      [[ $# -ge 2 ]] || { printf '%s\n' '--mdns-mode requires a value.' >&2; exit 2; }
+      mdns_mode=$2
+      shift 2
+      ;;
+    --mdns-interface)
+      [[ $# -ge 2 ]] || { printf '%s\n' '--mdns-interface requires a value.' >&2; exit 2; }
+      mdns_interfaces+=("$2")
+      shift 2
+      ;;
+    --)
+      shift
+      positional+=("$@")
+      break
+      ;;
+    -*)
+      printf 'Unknown option: %s\n' "$1" >&2
+      exit 2
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+agent_account=${positional[0]:-}
+nomachine_port=${positional[1]:-4000}
 failures=0
 warnings=0
 
 [[ "$nomachine_port" =~ ^[0-9]+$ ]] || { printf 'NoMachine port must be numeric.\n' >&2; exit 2; }
+case "$mdns_mode" in
+  off|on|on-interfaces) ;;
+  *) printf 'firewall.mdns: must be one of off, on, on-interfaces (got %s).\n' "$mdns_mode" >&2; exit 2 ;;
+esac
+for iface in "${mdns_interfaces[@]}"; do
+  if [[ "$iface" == tailscale* || "$iface" == lo || "$iface" == lo0 || ! "$iface" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,14}$ ]]; then
+    printf 'firewall.mdns_interfaces: invalid or forbidden interface %s.\n' "$iface" >&2
+    exit 2
+  fi
+done
+if [[ "$mdns_mode" == on-interfaces && ${#mdns_interfaces[@]} -eq 0 ]]; then
+  printf 'firewall.mdns_interfaces: must list at least one non-mesh LAN interface for on-interfaces.\n' >&2
+  exit 2
+fi
+mdns_iface_list=''
+if [[ "$mdns_mode" != off && ${#mdns_interfaces[@]} -gt 0 ]]; then
+  mdns_iface_list="${mdns_interfaces[*]}"
+fi
 
 pass() { printf 'PASS %s\n' "$*"; }
 warn() { printf 'WARN %s\n' "$*"; warnings=$((warnings + 1)); }
@@ -84,8 +134,10 @@ if [[ $(uname -s) == Linux ]]; then
     fi
 
     if ufw_status=$(ufw status 2>/dev/null); then
+      ufw_active=false
       if grep -Fxq 'Status: active' <<<"$ufw_status"; then
         pass 'UFW is active'
+        ufw_active=true
       else
         fail 'UFW is not active'
       fi
@@ -96,10 +148,66 @@ if [[ $(uname -s) == Linux ]]; then
         ufw_inspected=false
       fi
       unsafe_ufw_rule=''
-      if unsafe_ufw_rule=$(sed -n '/^ufw /p' <<<"$ufw_added" | first_unsafe_ufw_rule "$nomachine_port"); then
+      mdns_ok=$ufw_active
+      if unsafe_ufw_rule=$(sed -n '/^ufw /p' <<<"$ufw_added" | first_unsafe_ufw_rule "$nomachine_port" "$mdns_iface_list"); then
         fail "UFW has an unapproved inbound/forward accept rule: $unsafe_ufw_rule"
+        mdns_ok=false
       elif [[ "$ufw_inspected" == true ]]; then
-        pass 'UFW persisted inbound/forward accept rules are restricted to tailscale0'
+        if [[ "$mdns_mode" == off ]]; then
+          pass 'UFW persisted inbound/forward accept rules are restricted to tailscale0'
+        else
+          pass "UFW persisted inbound/forward accept rules match tailscale0 and declared mDNS ($mdns_mode: $mdns_iface_list)"
+        fi
+      else
+        mdns_ok=false
+      fi
+      if [[ "$mdns_mode" != off ]]; then
+        if [[ ${#mdns_interfaces[@]} -eq 0 ]]; then
+          fail "mDNS mode $mdns_mode requires --mdns-interface values to verify expected 5353/udp rules"
+          mdns_ok=false
+        fi
+        for iface in "${mdns_interfaces[@]}"; do
+          if ufw_status_allows_in 5353/udp "$iface" <<<"$ufw_status"; then
+            pass "UFW allows 5353/udp on $iface"
+          else
+            fail "UFW lacks expected 5353/udp allow on $iface"
+            mdns_ok=false
+          fi
+        done
+      fi
+      avahi_conf=/etc/avahi/avahi-daemon.conf
+      if [[ -r "$avahi_conf" ]]; then
+        if avahi_config_matches_mdns "$mdns_mode" "$mdns_iface_list" <"$avahi_conf"; then
+          pass "Avahi configuration matches firewall.mdns=$mdns_mode"
+        else
+          fail "Avahi configuration in $avahi_conf does not match firewall.mdns=$mdns_mode"
+          mdns_ok=false
+        fi
+      elif [[ "$mdns_mode" != off ]]; then
+        fail "Avahi configuration $avahi_conf is missing for firewall.mdns=$mdns_mode"
+        mdns_ok=false
+      fi
+      avahi_active_state=''
+      avahi_enabled_state=''
+      if command -v systemctl >/dev/null 2>&1; then
+        avahi_active_state=$(systemctl is-active avahi-daemon 2>/dev/null | head -n 1 || true)
+        avahi_enabled_state=$(systemctl is-enabled avahi-daemon 2>/dev/null | head -n 1 || true)
+      fi
+      if [[ -z "$avahi_active_state" || -z "$avahi_enabled_state" ]]; then
+        fail 'cannot determine avahi-daemon systemd state'
+        mdns_ok=false
+      elif avahi_service_state_matches_mdns "$mdns_mode" "$avahi_active_state" "$avahi_enabled_state"; then
+        pass "avahi-daemon systemd state ($avahi_enabled_state/$avahi_active_state) matches firewall.mdns=$mdns_mode"
+      else
+        fail "avahi-daemon systemd state ($avahi_enabled_state/$avahi_active_state) does not match firewall.mdns=$mdns_mode"
+        mdns_ok=false
+      fi
+      if [[ "$mdns_ok" == true ]]; then
+        if [[ "$mdns_mode" == off ]]; then
+          pass 'firewall mDNS setting is approved (off)'
+        else
+          pass "firewall mDNS setting is approved ($mdns_mode: $mdns_iface_list)"
+        fi
       fi
       if [[ -r /etc/default/ufw ]] && ufw_default_policies_are_safe "$(< /etc/default/ufw)"; then
         pass 'UFW default incoming and routed policies are DROP'

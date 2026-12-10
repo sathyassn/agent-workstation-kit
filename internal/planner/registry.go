@@ -64,6 +64,7 @@ type presets struct {
 		Resources     map[string]any
 		Indexing      map[string]any
 		AgentSettings map[string]any `toml:"agent_settings"`
+		Firewall      map[string]any
 	}
 }
 

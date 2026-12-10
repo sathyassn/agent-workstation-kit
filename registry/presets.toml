@@ -65,3 +65,8 @@ keep_spotlight = false
 [defaults.agent_settings]
 claude_instructions_route = "claude-md-and-agents-md"
 claude_remove_parent_agents_import = true
+
+[defaults.firewall]
+mdns = "off"
+mdns_reason = "Keep multicast DNS (5353/udp) closed on work machines so the host does not advertise itself or accept unsolicited LAN discovery unless explicitly enabled."
+mdns_source = "mdns-firewall-default"

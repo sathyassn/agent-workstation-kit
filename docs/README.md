@@ -79,6 +79,7 @@ restating changing product choices, field definitions, or operating rules.
 | Agent CLI user-scope settings, Claude instructions route and Codex folder trust | [Agent settings](agent-settings.md) |
 | GitHub, GitLab, Atlassian, and model identities | [Agent and provider identities](06-agent-and-source-control-identities.md) |
 | Host security and resource controls | [Security and resource controls](07-security-and-resources.md) |
+| Firewall unit and `mdns` setting | [Firewall unit](units/firewall.md) |
 | Network, remote desktop, KVM, and file movement | [Network, remote access, and files](08-network-remote-access-and-files.md) |
 | Acceptance, burn-in, and maintenance | [Validation and operations](09-validation-and-operations.md) |
 | Human/script/setup-agent boundaries | [Responsibility matrix](10-human-script-agent-matrix.md) |

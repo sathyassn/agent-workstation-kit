@@ -1,6 +1,6 @@
 # Curated primary sources registry (ADR 0005 section 9, SPC-001 "References").
 # Lists authoritative vendor documentation, release notes and guidance per
-# unit, capability and topic, with purpose and last-verified date.
+# unit, setting, capability and topic, with purpose and last-verified date.
 # `wskit explain UNIT --sources` and unit pages read from this file.
 
 schema_version = 1
@@ -28,3 +28,11 @@ topic = "codex-folder-trust"
 url = "https://developers.openai.com/codex/cli"
 purpose = "Codex CLI configuration homes and folder-trust prompts for workspace repositories"
 last_verified = "2026-11-24"
+
+[[source]]
+id = "mdns-firewall-default"
+unit = "firewall"
+settings = ["firewall.mdns"]
+url = "https://www.rfc-editor.org/rfc/rfc6762"
+purpose = "Work-machine default: mDNS off (5353/udp closed); keep multicast DNS closed on work machines by default and enable only on trusted non-mesh LAN interfaces"
+last_verified = "2026-12-09"
