@@ -1,0 +1,422 @@
+{
+    "schema_version": 1,
+    "digest": "3c824bfdc898786f831993728ffd40e1af891c8e3cc297472fb94b7ee2a2e7d2",
+    "preview_only": true,
+    "platform": {
+        "id": "macos-26",
+        "os": "darwin",
+        "arch": "arm64",
+        "os_version": "26"
+    },
+    "purpose": "developer",
+    "tier": "standard",
+    "form_factor": "fixed",
+    "topology": "single",
+    "settings": {
+        "always_on_services": true,
+        "roaming_firewall": false,
+        "remote_access": false,
+        "disk_encryption": "warn",
+        "sleep_aware_backups": false,
+        "reasons": {
+            "always_on_services": "Fixed workstations can run services while unattended.",
+            "disk_encryption": "Disk encryption is recommended on fixed workstations.",
+            "remote_access": "The purpose determines the default for incoming access.",
+            "roaming_firewall": "Fixed workstations use the standard network defaults.",
+            "sleep_aware_backups": "Fixed workstations use the standard backup timing."
+        }
+    },
+    "accounts": {
+        "admin": "setup-user",
+        "people": [
+            "setup-user"
+        ],
+        "agent": "setup-user",
+        "package_owner": "setup-user",
+        "ssh": [],
+        "conductor_before": "setup-user",
+        "conductor_after": "setup-user",
+        "resource_boundary": "agent-work-slice",
+        "removal": "none",
+        "protected": [
+            "setup-user"
+        ]
+    },
+    "units": [
+        {
+            "id": "baseline",
+            "stage": "baseline",
+            "privilege": "root",
+            "depends": [],
+            "outcome": null
+        },
+        {
+            "id": "packages-user",
+            "stage": "packages-user",
+            "privilege": "package-owner",
+            "depends": [
+                "baseline"
+            ],
+            "outcome": null
+        },
+        {
+            "id": "packages",
+            "stage": "packages",
+            "privilege": "root",
+            "depends": [
+                "packages-user"
+            ],
+            "outcome": null
+        },
+        {
+            "id": "machine-identity",
+            "stage": "identity",
+            "privilege": "root",
+            "depends": [
+                "packages"
+            ],
+            "outcome": null
+        },
+        {
+            "id": "accounts",
+            "stage": "identity",
+            "privilege": "root",
+            "depends": [
+                "machine-identity"
+            ],
+            "outcome": null
+        },
+        {
+            "id": "shell",
+            "stage": "agent",
+            "privilege": "agent",
+            "depends": [
+                "accounts"
+            ],
+            "outcome": null
+        },
+        {
+            "id": "agentctl",
+            "stage": null,
+            "privilege": null,
+            "depends": [],
+            "outcome": "skipped",
+            "reason": "The agentctl helper is specific to Linux workloads."
+        },
+        {
+            "id": "workloads",
+            "stage": "agent",
+            "privilege": "agent",
+            "depends": [
+                "accounts"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "firewall",
+            "stage": "remote",
+            "privilege": "root",
+            "depends": [
+                "packages"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "ssh",
+            "stage": "remote",
+            "privilege": "root",
+            "depends": [
+                "accounts",
+                "firewall"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "mesh-vpn",
+            "stage": "remote",
+            "privilege": "root",
+            "depends": [
+                "packages"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "remote-desktop",
+            "stage": null,
+            "privilege": null,
+            "depends": [],
+            "outcome": "skipped",
+            "reason": "Screen Sharing is enabled by the operator at the access gate."
+        },
+        {
+            "id": "vpn",
+            "stage": "remote",
+            "privilege": "root",
+            "depends": [
+                "packages"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "git-identity",
+            "stage": "agent",
+            "privilege": "agent",
+            "depends": [
+                "accounts"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "runtimes",
+            "stage": "agent",
+            "privilege": "agent",
+            "depends": [
+                "shell"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "tools",
+            "stage": "agent",
+            "privilege": "agent",
+            "depends": [
+                "runtimes"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "agent-settings",
+            "stage": "agent",
+            "privilege": "agent",
+            "depends": [
+                "tools"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "mcp",
+            "stage": "agent",
+            "privilege": "agent",
+            "depends": [
+                "agent-settings"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "browser-tunnel",
+            "stage": "agent",
+            "privilege": "user",
+            "depends": [],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "workspace",
+            "stage": "agent",
+            "privilege": "agent",
+            "depends": [
+                "tools",
+                "git-identity"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "resource-limits",
+            "stage": "resources",
+            "privilege": "root",
+            "depends": [
+                "baseline"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "indexing",
+            "stage": "resources",
+            "privilege": "root",
+            "depends": [
+                "baseline"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "snapshots",
+            "stage": null,
+            "privilege": null,
+            "depends": [],
+            "outcome": "skipped",
+            "reason": "The kit snapshot unit requires a supported Linux filesystem."
+        },
+        {
+            "id": "doctor",
+            "stage": "audit",
+            "privilege": "root",
+            "depends": [],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        },
+        {
+            "id": "audit-agent",
+            "stage": "audit-agent",
+            "privilege": "agent",
+            "depends": [
+                "shell",
+                "tools",
+                "agent-settings",
+                "mcp"
+            ],
+            "outcome": "skipped",
+            "reason": "Outside the selected preset or scope."
+        }
+    ],
+    "phases": [
+        {
+            "stage": null,
+            "gate": "recovery",
+            "units": [],
+            "outcome": null,
+            "reason": "Confirm that console recovery has been tested."
+        },
+        {
+            "stage": "baseline",
+            "gate": null,
+            "units": [
+                "baseline"
+            ],
+            "outcome": null
+        },
+        {
+            "stage": "packages-user",
+            "gate": null,
+            "units": [
+                "packages-user"
+            ],
+            "outcome": null
+        },
+        {
+            "stage": "packages",
+            "gate": null,
+            "units": [
+                "packages"
+            ],
+            "outcome": null
+        },
+        {
+            "stage": "identity",
+            "gate": null,
+            "units": [
+                "machine-identity",
+                "accounts"
+            ],
+            "outcome": null
+        },
+        {
+            "stage": null,
+            "gate": "access",
+            "units": [],
+            "outcome": "skipped",
+            "reason": "No selected work needs this gate."
+        },
+        {
+            "stage": "services",
+            "gate": null,
+            "units": [],
+            "outcome": "skipped",
+            "reason": "No selected units run in this stage."
+        },
+        {
+            "stage": "remote",
+            "gate": null,
+            "units": [],
+            "outcome": "skipped",
+            "reason": "No selected units run in this stage."
+        },
+        {
+            "stage": null,
+            "gate": "s5-disarm",
+            "units": [],
+            "outcome": "skipped",
+            "reason": "No selected work needs this gate."
+        },
+        {
+            "stage": null,
+            "gate": "session",
+            "units": [],
+            "outcome": "skipped",
+            "reason": "No selected work needs this gate."
+        },
+        {
+            "stage": "agent",
+            "gate": null,
+            "units": [
+                "shell"
+            ],
+            "outcome": null
+        },
+        {
+            "stage": null,
+            "gate": "sign-ins",
+            "units": [],
+            "outcome": "skipped",
+            "reason": "No selected work needs this gate."
+        },
+        {
+            "stage": "resources",
+            "gate": null,
+            "units": [],
+            "outcome": "skipped",
+            "reason": "No selected units run in this stage."
+        },
+        {
+            "stage": "audit",
+            "gate": null,
+            "units": [],
+            "outcome": "skipped",
+            "reason": "No selected units run in this stage."
+        },
+        {
+            "stage": "audit-agent",
+            "gate": null,
+            "units": [],
+            "outcome": "skipped",
+            "reason": "No selected units run in this stage."
+        }
+    ],
+    "capability_gaps": [
+        {
+            "unit": "agentctl",
+            "reason": "The agentctl helper is specific to Linux workloads."
+        },
+        {
+            "unit": "remote-desktop",
+            "reason": "Screen Sharing is enabled by the operator at the access gate."
+        },
+        {
+            "unit": "snapshots",
+            "reason": "The kit snapshot unit requires a supported Linux filesystem."
+        },
+        {
+            "unit": "resource-limits",
+            "reason": "macOS has no per-group memory ceiling. The resource unit uses priority and process limits."
+        }
+    ],
+    "warnings": [],
+    "input_digests": {
+        "registry/capabilities.toml": "3031bd08a61c566358aad8742d85c81e6b990b6d21549e5fcc18c7ae7489d547",
+        "registry/platforms.toml": "69c48e3e7269fe8f54fe8d8179ba98834b4e8bb5abc1b45776a72cf39f4290e3",
+        "registry/presets.toml": "f07a7b0391800bf8c43a1e93db776b032b1134b375bad201306ffe03100d2789",
+        "registry/units.toml": "f7568bb8bb372498b5eb89a8c5d2478e87d6c53359e7e346aa99493f98599853"
+    }
+}

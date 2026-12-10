@@ -27,6 +27,7 @@
       "const": 1
     },
     "run_id": {
+      "description": "Execution run ID or the first 32 characters of the plan digest before execution.",
       "type": "string",
       "minLength": 1
     },

@@ -161,6 +161,28 @@ Planned: issue #5, step 2. These steps become `setup-workstation.sh admin`,
 - Verify: `status` for each scope, as in Ubuntu step 4.3.
 - Stop: at every human step above, and on exit 3, 2 or 1.
 
+### Preview a Go setup plan and read the next action
+
+Run `wskit plan` to see the selected units, dependencies, settings, and
+skipped gates. Use `--purpose`, `--tier`, `--topology`, `--unit`, or
+`--stage` to explore a smaller plan. `--platform` and `--form-factor`
+are preview selectors and are refused on apply paths.
+
+Export a plan with `wskit plan --export-plan PRIVATE/workflow-plan.json`.
+Use `wskit plan --plan-file PRIVATE/workflow-plan.json` to inspect it or
+`wskit next --json --plan-file PRIVATE/workflow-plan.json` to read its
+first pending action. Exit 3 accompanies a hand-over. With neither
+`--plan-file` nor `--config`, `wskit next` uses the last exported plan.
+`--export-plan` records its path privately in
+`$XDG_STATE_HOME/agent-workstation-kit/last-plan.json`, with
+`$HOME/.local/state` as the default state directory. If there is no saved
+path or the export is missing, `wskit next` builds a fresh plan. Live gate
+and receipt tracking comes with stage execution.
+
+For planning inputs, `--config FILE` reads TOML with `purpose`, `tier`,
+`topology`, `add` and `remove` keys. `wskit plan` does not read the
+layered configuration that `wskit config` manages yet; EPC-025 joins them.
+
 ### Run the doctor and act on its report
 
 1. Run the doctor. It changes nothing:
@@ -324,6 +346,10 @@ HAND-OVER
 
 Never collect the secret yourself. Do not continue past the step until the
 verify command passes.
+
+For a JSON hand-over from `wskit next`, an empty `verify.argv` means the
+hand-over supplies no automated verification command. Keep the hand-over
+open until the operator provides evidence that the required step is complete.
 
 ## 7. Contributing changes
 

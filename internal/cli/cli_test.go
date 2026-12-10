@@ -191,7 +191,7 @@ func TestExecuteExitCodes(t *testing.T) {
 		{name: "verbose with quiet", args: []string{"--verbose", "--quiet", contract.VerbPlan.String()}, code: contract.ExitRefused, class: ClassUsage},
 		{name: "version takes no args", args: []string{cmdVersion, "x"}, code: contract.ExitRefused, class: ClassUsage},
 		{name: "version has no JSON form", args: []string{cmdVersion, "--json"}, code: contract.ExitRefused, class: ClassUsage},
-		{name: "stub top-level", args: []string{contract.VerbNext.String()}, code: contract.ExitRefused, class: ClassNotImplemented},
+		{name: "stub top-level", args: []string{contract.VerbStatus.String()}, code: contract.ExitRefused, class: ClassNotImplemented},
 		{name: "stub unit verb", args: []string{contract.UnitShell.String(), contract.VerbApply.String(), "--apply"}, code: contract.ExitRefused, class: ClassNotImplemented},
 		{name: "stub doctor unit verb", args: []string{contract.VerbDoctor.String(), contract.VerbVerify.String()}, code: contract.ExitRefused, class: ClassNotImplemented},
 	}
@@ -518,7 +518,6 @@ func TestDeclaredFlags(t *testing.T) {
 	}{
 		{args: []string{"setup", "--all"}, class: ClassNotImplemented},
 		{args: []string{"setup", "--unit", "shell,vpn"}, class: ClassNotImplemented},
-		{args: []string{"plan", "--unit", "shell", "--unit", "vpn"}, class: ClassNotImplemented},
 		{args: []string{"resume", "--restore-only"}, class: ClassNotImplemented},
 		{args: []string{"revert", "--to", "baseline"}, class: ClassNotImplemented},
 		{args: []string{"disarm", "--run", "run-1"}, class: ClassNotImplemented},

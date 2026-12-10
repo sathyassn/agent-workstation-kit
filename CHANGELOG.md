@@ -13,6 +13,15 @@ step is in [docs/maintenance/releasing.md](docs/maintenance/releasing.md).
 
 ### Added
 
+- Go setup planning and conductor previews (TSK-012). `wskit plan` resolves
+  supported platforms, presets, account roles, dependencies and gates, and
+  exports a digest-bound JSON plan. `wskit next --json` describes the first
+  pending action or human hand-over. The minimal preset keeps the core
+  runtimes and leaves the agent audit and its tooling dependencies to standard.
+- `wskit plan --export-plan` saves the export path in the private state file
+  `agent-workstation-kit/last-plan.json` under `$XDG_STATE_HOME` (default
+  `$HOME/.local/state`). Without `--plan-file` or `--config`, `wskit next`
+  uses that export and builds a fresh plan if the export is missing.
 - Plain and JSON output for `wskit` (TSK-015). JSON results and events use separate streams, tool output stays in the log, and `NO_COLOR` selects plain mode when JSON is absent. With `--json`, help and bare group commands now exit with code 2 and a JSON error.
 - The Go browser-tunnel unit previews, applies, verifies and undoes managed SSH host entries and the Linux workstation's shell hook setting (TSK-026).
   Undo refuses receipt targets from another home directory, and the engine rolls back a preflight failure after a command starts.
@@ -42,6 +51,8 @@ step is in [docs/maintenance/releasing.md](docs/maintenance/releasing.md).
 
 ### Changed
 
+- `handover.schema.json` accepts an empty `verify.argv` when a hand-over
+  supplies no automated verification command. Completion needs operator evidence.
 - Run the repository and Go CI workflows only for pull requests targeting `main`, pushes to `main`, and manual dispatches; a Go test (`tests/workflows/`) checks those triggers and the reported job names.
 - Versions: the Python `0.2.0-rc` line is frozen and never released as a final 0.2.0; the Go `wskit` releases as `1.0.0-alpha.N`, `-beta.N`, `-rc.N`, then `1.0.0` (`docs/maintenance/releasing.md`).
 - `.codeflow/policy.json` sets `git.security_review` and `git.dep_audit` to `warn`, as CodeFlow 3.1.1 writes them for the full tier, so the CI security review stops failing closed on a missing key.

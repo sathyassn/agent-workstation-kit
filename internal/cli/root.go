@@ -38,6 +38,9 @@ const (
 	flagUnit        = "unit"
 	flagRestore     = "restore-only"
 	flagRun         = "run"
+	flagPlatform    = "platform"
+	flagFormFactor  = "form-factor"
+	flagPlanFile    = "plan-file"
 
 	cmdVersion    = "version"
 	cmdCompletion = "completion"
@@ -110,6 +113,8 @@ type sharedFlags struct {
 	approvePlan string
 	config      string
 	stage       stageValue
+	platform    string
+	formFactor  string
 }
 
 // outputFlagsFor reads --json and --plain from args the way cobra parses
@@ -203,7 +208,12 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 		// fang styles help and errors and prints the error itself. Signals
 		// stay with the caller, so they reach the engine's one cancel path.
 		return classify(fang.Execute(ctx, root,
-			fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage()))
+			fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage(),
+			fang.WithErrorHandler(func(w io.Writer, styles fang.Styles, err error) {
+				if !errors.Is(err, errNextReported) {
+					fang.DefaultErrorHandler(w, styles, err)
+				}
+			})))
 	}
 
 	var helpErr error
@@ -219,9 +229,13 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 				return noJSONForm(cmd.CommandPath())
 			},
 		})
-		root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+		prevPreRun := root.PersistentPreRunE
+		root.PersistentPreRunE = func(cmd *cobra.Command, cmdArgs []string) error {
 			if cmd.Name() == cobra.ShellCompRequestCmd {
 				return noJSONForm(cmd.CommandPath())
+			}
+			if prevPreRun != nil {
+				return prevPreRun(cmd, cmdArgs)
 			}
 			return nil
 		}
@@ -230,8 +244,8 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 	if err == nil {
 		err = helpErr
 	}
-	if err == nil {
-		return nil
+	if err == nil || errors.Is(err, errNextReported) {
+		return err
 	}
 
 	out := ui.NewRenderer(mode, opts.Stdout, opts.Stderr)
@@ -260,6 +274,9 @@ func NewRootCommand(opts Options) *cobra.Command {
 	})
 
 	addSharedFlags(root, flags)
+	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+		return checkPreviewSelectors(root, cmd, flags)
+	}
 	root.AddGroup(
 		&cobra.Group{ID: groupWorkflow, Title: "Commands:"},
 		&cobra.Group{ID: groupConfig, Title: "Configuration commands:"},
@@ -289,6 +306,8 @@ func addSharedFlags(root *cobra.Command, f *sharedFlags) {
 	pf.StringVar(&f.approvePlan, flagApprovePlan, "", "approve a root plan with the first 12 characters of its digest")
 	pf.StringVar(&f.config, flagConfig, "", "read configuration from this file")
 	pf.Var(&f.stage, flagStage, "select one setup stage by its ID")
+	pf.StringVar(&f.platform, flagPlatform, "", "preview a platform as OS-VERSION or OS-VERSION/ARCH")
+	pf.StringVar(&f.formFactor, flagFormFactor, "", "preview a portable or fixed workstation")
 	root.MarkFlagsMutuallyExclusive(flagVerbose, flagQuiet)
 	// Registration fails only for a missing flag, which the line above rules out.
 	_ = root.RegisterFlagCompletionFunc(flagStage, completeStages)
@@ -299,12 +318,12 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 	// Per-command flags from SPC-001 and ADR 0005 section 2b. They are
 	// declared now so the tree is complete; each command reads them when it
 	// is built.
-	plan := newStubCommand(contract.VerbPlan.String(), "Show the resolved setup plan")
-	addUnitFlag(plan)
+	plan := newPlanCommand(opts, flags)
 
 	setup := newStubCommand(contract.CmdSetup.String(), "Run setup by stage (previews unless --apply is given)")
 	all := setup.Flags().Bool(flagAll, false, "run every stage in order")
 	units := addUnitFlag(setup)
+	setup.Flags().String(flagPlanFile, "", "use an exported setup plan")
 	wireRootApply(setup, opts, flags, func() RootSelection {
 		return RootSelection{Stage: flags.stage.stage, Units: units.units, All: *all, Config: flags.config}
 	})
@@ -328,7 +347,7 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 		plan,
 		newStubCommand(contract.VerbExplain.String(), "Explain a unit or a configuration field"),
 		newStubCommand(contract.VerbStatus.String(), "Show the recorded status of every unit"),
-		newStubCommand(contract.VerbNext.String(), "Show the next action for the conductor"),
+		newNextCommand(opts, flags),
 		newStubCommand(contract.VerbDoctor.String(), "Check the machine's health"),
 		setup,
 		resume,
