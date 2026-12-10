@@ -213,7 +213,7 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		BlockedBy:   blocked,
 		CannotUndo:  []string{},
 	}
-	d, err := planDigest(p)
+	d, err := planDigest(p, b.observedLAN, b.observedMesh)
 	if err != nil {
 		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
 	}
@@ -735,20 +735,24 @@ func digestBytes(data []byte) contract.Digest {
 	return contract.Digest(hex.EncodeToString(sum[:]))
 }
 
-func planDigest(p contract.Plan) (contract.Digest, error) {
+func planDigest(p contract.Plan, observedLAN, observedMesh []string) (contract.Digest, error) {
 	type canonical struct {
-		Unit        contract.UnitID      `json:"unit"`
-		Changes     []contract.Change    `json:"changes"`
-		NonDefaults []contract.ConfigKey `json:"non_defaults"`
-		BlockedBy   []string             `json:"blocked_by"`
-		CannotUndo  []string             `json:"cannot_undo"`
+		Unit         contract.UnitID      `json:"unit"`
+		Changes      []contract.Change    `json:"changes"`
+		NonDefaults  []contract.ConfigKey `json:"non_defaults"`
+		BlockedBy    []string             `json:"blocked_by"`
+		CannotUndo   []string             `json:"cannot_undo"`
+		ObservedLAN  []string             `json:"observed_lan"`
+		ObservedMesh []string             `json:"observed_mesh"`
 	}
 	b, err := json.Marshal(canonical{
-		Unit:        p.Unit,
-		Changes:     p.Changes,
-		NonDefaults: p.NonDefaults,
-		BlockedBy:   p.BlockedBy,
-		CannotUndo:  p.CannotUndo,
+		Unit:         p.Unit,
+		Changes:      p.Changes,
+		NonDefaults:  p.NonDefaults,
+		BlockedBy:    p.BlockedBy,
+		CannotUndo:   p.CannotUndo,
+		ObservedLAN:  observedLAN,
+		ObservedMesh: observedMesh,
 	})
 	if err != nil {
 		return "", fmt.Errorf("marshal canonical plan: %w", err)

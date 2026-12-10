@@ -682,6 +682,37 @@ func TestStaleNetworkFactsAndTimerFreePolicy(t *testing.T) {
 	if err := unit.Apply(ctx, tx, plan); err != nil {
 		t.Fatalf("Apply with remoteAccess=false and matching LAN: %v", err)
 	}
+
+	// 4. Under on-interfaces=eth0, adding an unlisted LAN interface (wlan0) and
+	// re-planning must produce a distinct Plan.ID so it cannot overwrite the
+	// first plan's topology snapshot in the cache.
+	planA, err := unit.Plan(ctx, contract.Inputs{
+		Platform: contract.PlatformFacts{OS: "linux"},
+		Config: map[contract.ConfigKey]string{
+			firewall.ConfigKeyMDNS:           "on-interfaces",
+			firewall.ConfigKeyMDNSInterfaces: "eth0",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Plan A: %v", err)
+	}
+	h.lan = []string{"eth0", "wlan0"}
+	planB, err := unit.Plan(ctx, contract.Inputs{
+		Platform: contract.PlatformFacts{OS: "linux"},
+		Config: map[contract.ConfigKey]string{
+			firewall.ConfigKeyMDNS:           "on-interfaces",
+			firewall.ConfigKeyMDNSInterfaces: "eth0",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Plan B: %v", err)
+	}
+	if planA.ID == planB.ID {
+		t.Fatalf("expected distinct Plan.ID after topology change, both were %s", planA.ID)
+	}
+	if err := unit.Apply(ctx, tx, planA); !errors.Is(err, firewall.ErrPlanDrifted) {
+		t.Fatalf("Apply stale planA after planB = %v, want ErrPlanDrifted", err)
+	}
 }
 
 func TestMacOSMDNSAllModesAndExactRevert(t *testing.T) {
@@ -966,6 +997,14 @@ func TestJourneyLinuxOnInterfacesPreviewApplyRevert(t *testing.T) {
 	if !sawAvahiReplace || !sawUFWSet {
 		t.Fatalf("Plan.Changes must preview both Avahi replace and UFW set, got %+v", plan.Changes)
 	}
+	// Emit operator-visible AC-6 preview transcript for the -v test log.
+	t.Logf("PREVIEW plan=%s unit=%s mdns=%s allowed_interfaces=%v denied_mesh=%v", plan.ID, plan.Unit, rep.Setting.Value, rep.AllowedInterfaces, rep.DeniedMeshInterfaces)
+	for _, note := range rep.Notes {
+		t.Logf("PREVIEW NOTE: %s", note)
+	}
+	for _, ch := range plan.Changes {
+		t.Logf("PREVIEW CHANGE: target=%s action=%s risk=%s", ch.Target, ch.Action, ch.Risk)
+	}
 
 	// 2. Apply & Verify.
 	tx := newFakeTx(h, desc)
@@ -976,6 +1015,7 @@ func TestJourneyLinuxOnInterfacesPreviewApplyRevert(t *testing.T) {
 	if err != nil || res.Outcome != contract.OutcomeVerified {
 		t.Fatalf("Verify: outcome=%q err=%v checks=%+v", res.Outcome, err, res.Checks)
 	}
+	t.Logf("APPLIED & VERIFIED outcome=%s ufw=%s avahi_allow=%v", res.Outcome, h.ufw.state[firewall.StateKeyUFWMDNS].Value, firewall.InspectAvahiConfig(h.files[firewall.AvahiConfigPath]).AllowInterfaces)
 
 	// 3. Post-apply edit drift refusal test before clean revert.
 	appliedBytes := bytes.Clone(h.files[firewall.AvahiConfigPath])
