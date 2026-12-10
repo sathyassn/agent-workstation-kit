@@ -104,3 +104,11 @@ implicitly.
 
 The shared project checker uses [Podman info's host security data](https://docs.podman.io/en/stable/markdown/podman-info.1.html)
 to require rootless execution, and the CLI's explicit local-engine selection.
+
+Firewall mDNS controls (checked 2026-11-23, TSK-038): Linux uses Ubuntu UFW
+per-interface rules for `5353/udp` plus `avahi-daemon.conf` (`allow-interfaces`,
+`deny-interfaces`, and `publish-workstation=no`); macOS uses
+`/usr/libexec/ApplicationFirewall/socketfilterfw` (stealth mode and incoming
+connection controls) without touching `pf`, because `mDNSResponder` cannot be
+disabled without breaking macOS networking and Application Firewall has no
+per-interface mDNS filter.

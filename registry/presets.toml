@@ -55,3 +55,11 @@ disk_encryption = "warn"
 [defaults.indexing]
 macos_development_volumes = "off"
 keep_spotlight = false
+
+# Firewall mDNS default (TSK-038, EPC-015 AC-11):
+# Multicast DNS (5353/udp) is off by default on work machines so services are
+# not advertised on untrusted networks.
+[defaults.firewall]
+mdns = "off"
+mdns_reason = "Keep multicast DNS (5353/udp) closed by default on work machines so services are not advertised on untrusted networks."
+mdns_stops_working = "Automatic printer, AirPlay and cast discovery stop working; printers added by hand keep working."
