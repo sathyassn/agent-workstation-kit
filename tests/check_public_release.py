@@ -71,6 +71,7 @@ def _load_sibling_module(filename: str, module_name: str):
 
 _identity_mod = _load_sibling_module("public_scan_identity.py", "_public_scan_identity")
 _keyed_mod = _load_sibling_module("public_scan_keyed.py", "_public_scan_keyed")
+_person_mod = _load_sibling_module("public_scan_person_names.py", "_public_scan_person_names")
 SEMVER = re.compile(
     r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
 )
@@ -106,6 +107,7 @@ REQUIRED = (
     "tests/public_scan_binary_exceptions.json",
     "tests/public_scan_identity.py",
     "tests/public_scan_keyed.py",
+    "tests/public_scan_person_names.py",
 )
 CONDUCT_CONTACT_PLACEHOLDER = "owner must add a monitored private conduct-report"
 DEPENDABOT_COMMIT_POLICY = (
@@ -151,12 +153,15 @@ DETECTOR_IDS = (
 )
 IDENTITY_RULE_ID = _identity_mod.IDENTITY_RULE_ID
 KEYED_LIST_RULE_ID = _keyed_mod.KEYED_LIST_RULE_ID
-ALL_RULE_IDS = (*DETECTOR_IDS, IDENTITY_RULE_ID, KEYED_LIST_RULE_ID)
+PERSON_NAME_RULE_ID = _person_mod.PERSON_NAME_RULE_ID
+REQUIRED_MODE_RULE_IDS = (*DETECTOR_IDS, IDENTITY_RULE_ID, KEYED_LIST_RULE_ID)
+ALL_RULE_IDS = (*REQUIRED_MODE_RULE_IDS, PERSON_NAME_RULE_ID)
 VALID_MODES = frozenset({"block", "warn", "off"})
 DEFAULT_MODES: Mapping[str, str] = {
     **{rule_id: "block" for rule_id in DETECTOR_IDS},
     IDENTITY_RULE_ID: "block",
     KEYED_LIST_RULE_ID: "off",
+    PERSON_NAME_RULE_ID: "warn",
 }
 
 # --- decoding and folding tables --------------------------------------------
@@ -1249,12 +1254,19 @@ def load_modes(path: Path) -> dict[str, str]:
     raw_modes = data["modes"]
     if not isinstance(raw_modes, dict):
         raise ScanConfigError("mode configuration modes must be a JSON object")
-    if set(raw_modes.keys()) != set(ALL_RULE_IDS):
+    raw_keys = set(raw_modes.keys())
+    if not set(REQUIRED_MODE_RULE_IDS).issubset(raw_keys) or not raw_keys.issubset(set(ALL_RULE_IDS)):
         raise ScanConfigError("mode configuration must declare every detector and no unknown detectors")
     modes: dict[str, str] = {}
     for rule_id in ALL_RULE_IDS:
+        if rule_id == PERSON_NAME_RULE_ID and rule_id not in raw_modes:
+            modes[rule_id] = "warn"
+            continue
         mode = raw_modes[rule_id]
-        if not isinstance(mode, str) or mode not in VALID_MODES:
+        if rule_id == PERSON_NAME_RULE_ID:
+            if not isinstance(mode, str) or mode not in _person_mod.VALID_PERSON_NAME_MODES:
+                raise ScanConfigError(f"invalid detector mode for rule '{rule_id}' (must be warn or off)")
+        elif not isinstance(mode, str) or mode not in VALID_MODES:
             raise ScanConfigError(f"invalid detector mode for rule '{rule_id}'")
         modes[rule_id] = mode
     return modes
@@ -3142,6 +3154,27 @@ def _run(args: argparse.Namespace) -> int:
             )
             failures.extend(tree_failures)
             warnings.extend(tree_warnings)
+
+        if modes is not None and (args.commits is not None or args.range is not None or args.pr_body_file is not None):
+            pn_mode = (
+                args.person_name_mode
+                if args.person_name_mode != "auto"
+                else os.environ.get("PUBLIC_SCAN_PERSON_NAME_MODE", modes[PERSON_NAME_RULE_ID]).strip()
+                or modes[PERSON_NAME_RULE_ID]
+            )
+            pn_res = _person_mod.run_person_name_check(
+                root,
+                mode=pn_mode,
+                commits=commits_to_scan if (args.commits is not None or args.range is not None) else None,
+                pr_body_file=args.pr_body_file,
+                exemptions=exemptions,
+                normalize_fn=normalize_text,
+                budget_seconds=args.person_name_budget,
+            )
+            warnings.extend(pn_res.warnings)
+            notes.extend(pn_res.notes)
+            applied_exemptions = applied_exemptions | pn_res.applied_exemptions
+
         label = (
             f"Deterministic public-safety scan of {len(commits_to_scan)} commit(s) passed."
             if (args.range is not None or args.commits is not None or args.tag_objects is not None)
@@ -3238,6 +3271,26 @@ def _run(args: argparse.Namespace) -> int:
             failures.extend(result.failures)
             warnings.extend(result.warnings)
             applied_exemptions = result.applied_exemptions
+
+    if modes is not None:
+        pn_mode = (
+            args.person_name_mode
+            if args.person_name_mode != "auto"
+            else os.environ.get("PUBLIC_SCAN_PERSON_NAME_MODE", modes[PERSON_NAME_RULE_ID]).strip()
+            or modes[PERSON_NAME_RULE_ID]
+        )
+        pn_res = _person_mod.run_person_name_check(
+            root,
+            mode=pn_mode,
+            commits=None,
+            pr_body_file=args.pr_body_file,
+            exemptions=exemptions,
+            normalize_fn=normalize_text,
+            budget_seconds=args.person_name_budget,
+        )
+        warnings.extend(pn_res.warnings)
+        notes.extend(pn_res.notes)
+        applied_exemptions = applied_exemptions | pn_res.applied_exemptions
 
     qualifier = "draft " if args.allow_missing_license else ""
     passed_message = (
@@ -3342,6 +3395,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         metavar="RULE_ID",
         help="compute exemption digests (SHA-256, or keyed HMAC for keyed-list) for one value per line from stdin",
+    )
+    parser.add_argument(
+        "--pr-body-file",
+        type=Path,
+        default=None,
+        help="optional PR body prose file to include in the local warn-only person-name check",
+    )
+    parser.add_argument(
+        "--person-name-mode",
+        choices=("auto", "warn", "off"),
+        default="auto",
+        help="override local person-name warning mode (warn or off; auto reads modes file)",
+    )
+    parser.add_argument(
+        "--person-name-budget",
+        type=float,
+        default=_person_mod.DEFAULT_BUDGET_SECONDS,
+        help="time budget in seconds for the local person-name check (default: 2.5)",
     )
     args = parser.parse_args(argv)
     try:

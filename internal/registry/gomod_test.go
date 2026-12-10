@@ -158,6 +158,20 @@ func TestCheckGoModulesRejects(t *testing.T) {
 			},
 			want: "go.sum line 5 is malformed",
 		},
+		{
+			name: "python-tool invalid sha256 sum",
+			mutate: func(t *testing.T, f *fixture) {
+				f.tools += "\n[[tool]]\nid = \"py-bad\"\nkind = \"python-tool\"\nmodule = \"demo-pkg\"\nversion = \"1.2.3\"\nsum = \"sha256:nothex\"\nsource = \"https://pypi.org/project/demo-pkg/1.2.3/\"\nlicence = \"MIT\"\nlast_review = \"2026-12-10\"\nnext_review = \"2027-06-10\"\npurpose = \"Test python tool\"\n"
+			},
+			want: `python-tool "py-bad" has no valid sha256 sum`,
+		},
+		{
+			name: "python-tool non-exact version",
+			mutate: func(t *testing.T, f *fixture) {
+				f.tools += "\n[[tool]]\nid = \"py-ver\"\nkind = \"python-tool\"\nmodule = \"demo-pkg\"\nversion = \"v1.2\"\nsum = \"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nsource = \"https://pypi.org/project/demo-pkg/\"\nlicence = \"MIT\"\nlast_review = \"2026-12-10\"\nnext_review = \"2027-06-10\"\npurpose = \"Test python tool\"\n"
+			},
+			want: `python-tool "py-ver" has non-exact version`,
+		},
 	}
 
 	for _, tc := range cases {

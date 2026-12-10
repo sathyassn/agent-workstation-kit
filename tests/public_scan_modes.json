@@ -10,6 +10,7 @@
     "ipv6": "block",
     "keyed-list": "off",
     "mac-address": "block",
+    "person-name": "warn",
     "phone": "block",
     "private-dns": "block",
     "secret": "block"

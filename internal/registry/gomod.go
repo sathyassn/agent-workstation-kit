@@ -22,6 +22,8 @@ const (
 	KindGoLibrary Kind = "go-library"
 	// KindGoTool is a tool directive in go.mod.
 	KindGoTool Kind = "go-tool"
+	// KindPythonTool is an optional local Python package or model pinned by SHA-256.
+	KindPythonTool Kind = "python-tool"
 )
 
 // Tools is the decoded registry/tools.toml.
@@ -50,6 +52,7 @@ var (
 	exactToolchain  = regexp.MustCompile(`^go\d+\.\d+\.\d+$`)
 	exactModVersion = regexp.MustCompile(`^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+incompatible)?$`)
 	h1Sum           = regexp.MustCompile(`^h1:[A-Za-z0-9+/]{43}=$`)
+	sha256Sum       = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 )
 
 // CheckGoModules checks that go.mod is strictly parseable and exactly pinned,
@@ -201,18 +204,37 @@ func checkEntry(e Entry, ids map[string]bool) []error {
 		if e.ToolPath != "" {
 			add("go-library %q must not set tool_path", e.ID)
 		}
+		if !exactModVersion.MatchString(e.Version) {
+			add("registry entry %q has non-exact version %q", e.ID, e.Version)
+		}
+		if !h1Sum.MatchString(e.Sum) {
+			add("registry entry %q has no valid h1 sum", e.ID)
+		}
 	case KindGoTool:
 		if e.ToolPath == "" {
 			add("go-tool %q has no tool_path", e.ID)
 		}
+		if !exactModVersion.MatchString(e.Version) {
+			add("registry entry %q has non-exact version %q", e.ID, e.Version)
+		}
+		if !h1Sum.MatchString(e.Sum) {
+			add("registry entry %q has no valid h1 sum", e.ID)
+		}
+	case KindPythonTool:
+		if e.Module == "" {
+			add("python-tool %q has no module", e.ID)
+		}
+		if e.ToolPath != "" {
+			add("python-tool %q must not set tool_path", e.ID)
+		}
+		if !exactGoVersion.MatchString(e.Version) {
+			add("python-tool %q has non-exact version %q", e.ID, e.Version)
+		}
+		if !sha256Sum.MatchString(e.Sum) {
+			add("python-tool %q has no valid sha256 sum", e.ID)
+		}
 	default:
 		add("registry entry %q has unsupported kind %q", e.ID, e.Kind)
-	}
-	if !exactModVersion.MatchString(e.Version) {
-		add("registry entry %q has non-exact version %q", e.ID, e.Version)
-	}
-	if !h1Sum.MatchString(e.Sum) {
-		add("registry entry %q has no valid h1 sum", e.ID)
 	}
 	if !strings.HasPrefix(e.Source, "https://") {
 		add("registry entry %q has non-https source %q", e.ID, e.Source)

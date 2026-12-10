@@ -354,6 +354,33 @@ Hash-bound binary exceptions live in `tests/public_scan_binary_exceptions.json`:
   Git configuration. In CI, `--range` scans both the trees and commit messages
   of every commit in `base..head`.
 
+### Local person-name warning on changed prose (TSK-050)
+
+`tests/public_scan_person_names.py` runs locally as an optional, warn-only
+check invoked by `tests/check_public_release.py` (including on local
+`pre-push`). It inspects only changed prose lines (Markdown and text docs,
+code comments, commit messages, and an optional `--pr-body-file`), never code
+or data files, and never blocks or delays a push:
+
+- **Tools and pins:** Uses `presidio-analyzer` with spaCy's `en_core_web_sm`
+  model (never `en_core_web_lg` by default). Exact versions, sources, and
+  SHA-256 checksums for `presidio-analyzer`, `spacy`, and `en_core_web_sm` are
+  pinned in `registry/tools.toml` under `kind = "python-tool"`.
+- **Time budget and graceful degradation:** Bounded to 2.5 seconds by default
+  (`--person-name-budget`). If the check exceeds its budget, if the optional
+  tools are not installed, or if the analyzer crashes, it prints one short note
+  naming the reason without printing any scanned text, and the push continues.
+- **Never runs in CI:** Whenever a CI environment variable (`CI`,
+  `GITHUB_ACTIONS`, `GITLAB_CI`, etc.) is detected, the check exits immediately
+  with a skip note without invoking the analyzer, regardless of local settings
+  or installed tools.
+- **Configuration and exemptions:** Configured under `"person-name"` in
+  `tests/public_scan_modes.json` (`"warn"` or `"off"`, never `"block"`), or
+  overridden via `--person-name-mode` / `PUBLIC_SCAN_PERSON_NAME_MODE`. Every
+  run prints its mode. Warnings report only `file:line: person-name` (never the
+  matched text) and honour tracked SHA-256 exemption records in
+  `tests/public_scan_exemptions.json`.
+
 ## Private fleet repositories
 
 - [ ] Create personal and/or organization fleet repositories as private.
