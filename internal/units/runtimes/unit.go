@@ -702,8 +702,18 @@ func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write(b.lockfileData)
 	_, _ = h.Write([]byte{0})
+	if b.configBefore.Exists {
+		_, _ = h.Write([]byte("cfg=1:"))
+	} else {
+		_, _ = h.Write([]byte("cfg=0:"))
+	}
 	_, _ = h.Write(b.configBefore.Data)
 	_, _ = h.Write([]byte{0})
+	if b.lockBefore.Exists {
+		_, _ = h.Write([]byte("lock=1:"))
+	} else {
+		_, _ = h.Write([]byte("lock=0:"))
+	}
 	_, _ = h.Write(b.lockBefore.Data)
 	_, _ = h.Write([]byte{0})
 	if b.needsInstall {

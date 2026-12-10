@@ -165,10 +165,11 @@ func TestPinValidationAndMiseLockfileFormat(t *testing.T) {
 	for _, want := range []string{
 		"lockfile_version = 1",
 		"[tools.node.platforms.linux-x64]",
-		`url = "https://nodejs.org/dist/v22.16.0/node-v22.16.0-linux-x64.tar.xz"`,
-		`checksum = "sha256:030da05e79e596a7076894d8fefac3821d25f0e164bb01edf0302f49b7dafcd0"`,
+		`url = "https://nodejs.org/dist/v22.16.0/node-v22.16.0-linux-x64.tar.gz"`,
+		`checksum = "sha256:fb870226119d47378fa9c92c4535389c72dae14fcc7b47e6fdcc82c43de5a547"`,
 		"[tools.node.platforms.macos-arm64]",
-		`checksum = "sha256:838d400f7e66c804e5d11e2ecb61d6e9e878611146baff69d6a2def3cc23f4ac"`,
+		`url = "https://nodejs.org/dist/v22.16.0/node-v22.16.0-darwin-arm64.tar.gz"`,
+		`checksum = "sha256:aaf7fc3c936f1b359bc312b63638e41f258689ac2303966ad932cda18c54ea00"`,
 	} {
 		if !strings.Contains(lockText, want) {
 			t.Fatalf("lockfile missing %q:\n%s", want, lockText)
@@ -317,6 +318,22 @@ func TestFreshHomeWithoutMiseDirAndPlanIDReflectsNeedsInstall(t *testing.T) {
 	}
 	if len(plan.BlockedBy) != 0 {
 		t.Fatalf("unexpected blockers after creating ~/.config/mise: %v", plan.BlockedBy)
+	}
+
+	// Missing mise.lock vs existing empty mise.lock MUST produce distinct Plan.ID/Digest.
+	emptyLockPath := filepath.Join(freshHome, runtimes.MiseLockfileRelPath)
+	if err := os.WriteFile(emptyLockPath, nil, 0o600); err != nil {
+		t.Fatalf("write empty mise.lock: %v", err)
+	}
+	planEmptyLock, err := unit.Plan(ctx, in)
+	if err != nil {
+		t.Fatalf("Plan with empty mise.lock: %v", err)
+	}
+	if plan.ID == planEmptyLock.ID || plan.Digest == planEmptyLock.Digest {
+		t.Fatalf("missing vs empty mise.lock produced identical Plan.ID/Digest: %s / %s", plan.ID, plan.Digest)
+	}
+	if err := os.Remove(emptyLockPath); err != nil {
+		t.Fatalf("remove empty mise.lock: %v", err)
 	}
 
 	table := platformtest.NewProcessTable("boot-epc013-fresh")
