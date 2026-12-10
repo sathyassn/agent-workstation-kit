@@ -55,6 +55,7 @@ type AccountManager interface {
 	Lookup(ctx context.Context, name string) (AccountState, error)
 	Create(ctx context.Context, name string, disabledPassword bool, groups []string) error
 	EnsureGroups(ctx context.Context, name string, groups []string) error
+	RemoveGroups(ctx context.Context, name string, groups []string) error
 	Delete(ctx context.Context, name string) error
 }
 
@@ -68,6 +69,7 @@ type Host interface {
 	LookupAccount(ctx context.Context, name string) (AccountState, error)
 	CreateAccount(ctx context.Context, name string, disabledPassword bool, groups []string) error
 	EnsureGroups(ctx context.Context, name string, groups []string) error
+	RemoveGroups(ctx context.Context, name string, groups []string) error
 	DeleteAccount(ctx context.Context, name string) error
 }
 
@@ -84,10 +86,12 @@ type StateManifest struct {
 	AdminUser             string   `json:"admin_user"`
 	SignInAccount         string   `json:"signin_account"`
 	ExtraGroups           []string `json:"extra_groups"`
+	AddedGroups           []string `json:"added_groups"`
 	CreatedWorking        bool     `json:"created_working"`
 	MacOSDisabledPassword bool     `json:"macos_disabled_password"`
 	AdminHandover         string   `json:"admin_handover"`
 	PasswordChangeWarning string   `json:"password_change_warning"`
+	PasswordSetHandover   string   `json:"password_set_handover"`
 }
 
 // OSHost is the default Host backed by the local filesystem and an AccountManager.
@@ -217,6 +221,17 @@ func (h *OSHost) EnsureGroups(ctx context.Context, name string, groups []string)
 	return nil
 }
 
+// RemoveGroups removes groups added during Apply via the configured AccountManager.
+func (h *OSHost) RemoveGroups(ctx context.Context, name string, groups []string) error {
+	if h.mgr == nil {
+		return fmt.Errorf("%w: no account manager configured", ErrInvalidConfig)
+	}
+	if err := h.mgr.RemoveGroups(ctx, name, groups); err != nil {
+		return fmt.Errorf("remove groups on %s: %w", name, err)
+	}
+	return nil
+}
+
 // DeleteAccount deletes a local account via the configured AccountManager.
 func (h *OSHost) DeleteAccount(ctx context.Context, name string) error {
 	if h.mgr == nil {
@@ -324,6 +339,14 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	}
 
 	createdWorking := !workingBefore.Exists
+	addedGroups := []string{}
+	if !createdWorking {
+		for _, g := range cfg.ExtraGroups {
+			if !slices.Contains(workingBefore.Groups, g) {
+				addedGroups = append(addedGroups, g)
+			}
+		}
+	}
 	manifest := StateManifest{
 		OS:                    osName,
 		Topology:              cfg.Topology,
@@ -331,10 +354,12 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		AdminUser:             cfg.AdminUser,
 		SignInAccount:         cfg.SignInAccount,
 		ExtraGroups:           slices.Clone(cfg.ExtraGroups),
+		AddedGroups:           addedGroups,
 		CreatedWorking:        createdWorking,
 		MacOSDisabledPassword: osName == OSMacOS,
 		AdminHandover:         AdminHandover(osName, cfg.AdminUser, "wskit accounts verify"),
 		PasswordChangeWarning: PasswordChangeWarning(osName, cfg.WorkingUser),
+		PasswordSetHandover:   PasswordSetHandover(osName, cfg.AdminUser, cfg.WorkingUser),
 	}
 	if manifest.ExtraGroups == nil {
 		manifest.ExtraGroups = []string{}
@@ -504,29 +529,43 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 	return contract.Result{Unit: u.ID(), Outcome: outcome, Checks: checks}, nil
 }
 
-// RemoveAccountSafely enforces EPC-014 AC-2, AC-5, and AC-6:
-//   - Refuses to remove signInAccount (ErrSignInAccountProtected).
-//   - Refuses to remove any account until its home archive exists and passes
-//     SHA-256 verification (ErrArchiveRequired).
-func (u *Unit) RemoveAccountSafely(ctx context.Context, account, signInAccount string, archive ArchiveRecord) error {
+// RemoveAccountSafely enforces EPC-014 AC-2, AC-5, and AC-6 using trusted
+// manifest state and live account lookup (never an untrusted caller sign-in):
+//   - Forbids account removal in single topology or for admin/sign-in accounts.
+//   - Refuses to remove any account until its home archive exists, binds to
+//     the eligible account and its current home, and passes SHA-256 verification.
+func (u *Unit) RemoveAccountSafely(ctx context.Context, manifest StateManifest, archive ArchiveRecord) error {
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("remove account %s: %w", account, err)
+		return fmt.Errorf("remove account %s: %w", manifest.WorkingUser, err)
 	}
-	if account == "" || account == signInAccount {
-		return fmt.Errorf("%w: %q is the active sign-in account", ErrSignInAccountProtected, account)
+	if manifest.Topology == TopologySingle ||
+		!manifest.CreatedWorking ||
+		manifest.WorkingUser == "" ||
+		manifest.WorkingUser == manifest.SignInAccount ||
+		manifest.WorkingUser == manifest.AdminUser {
+		return fmt.Errorf("%w: %q cannot be removed (topology=%s, created=%t)", ErrSignInAccountProtected, manifest.WorkingUser, manifest.Topology, manifest.CreatedWorking)
 	}
-	if err := VerifyArchive(archive); err != nil {
-		return fmt.Errorf("remove account %s: %w", account, err)
+	curAcct, err := u.host.LookupAccount(ctx, manifest.WorkingUser)
+	if err != nil {
+		return fmt.Errorf("remove account %s: %w", manifest.WorkingUser, err)
 	}
-	if err := u.host.DeleteAccount(ctx, account); err != nil {
-		return fmt.Errorf("remove account %s: %w", account, err)
+	if !curAcct.Exists {
+		return nil
+	}
+	if err := VerifyArchive(archive, manifest.WorkingUser, curAcct.HomeDir); err != nil {
+		return fmt.Errorf("remove account %s: %w", manifest.WorkingUser, err)
+	}
+	if err := u.host.DeleteAccount(ctx, manifest.WorkingUser); err != nil {
+		return fmt.Errorf("remove account %s: %w", manifest.WorkingUser, err)
 	}
 	return nil
 }
 
 // Revert pre-validates post-apply drift and backup Before digests BEFORE
-// mutating any file, then restores or removes accounts-state.json byte-for-byte.
-// It is retry-safe and idempotent if interrupted mid-revert (AC-4).
+// mutating anything, restores added groups or removes a newly created
+// non-sign-in working account (ONLY after verifying its home archive in
+// ArchiveDir), and then restores or removes accounts-state.json byte-for-byte.
+// It is retry-safe and idempotent if interrupted mid-revert (AC-2, AC-4, AC-5).
 func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("revert %s: %w", u.ID(), err)
@@ -538,6 +577,7 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 	reader, _ := tx.(BackupReader)
 	preloaded := make(map[contract.BackupRef][]byte, len(r.Changes))
 	alreadyDone := make([]bool, len(r.Changes))
+	var appliedManifest *StateManifest
 
 	for i, ch := range r.Changes {
 		switch ch.Action {
@@ -552,6 +592,12 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			}
 			if cur.Symlink || !cur.Regular || (ch.After != "" && digestBytes(cur.Data) != ch.After) {
 				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
+			}
+			if ch.Target == u.manifestPath() {
+				var m StateManifest
+				if err := json.Unmarshal(cur.Data, &m); err == nil {
+					appliedManifest = &m
+				}
 			}
 		case contract.ActionReplace:
 			if reader == nil {
@@ -580,7 +626,42 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			if ch.After != "" && digestBytes(cur.Data) != ch.After {
 				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
 			}
+			if ch.Target == u.manifestPath() {
+				var m StateManifest
+				if err := json.Unmarshal(cur.Data, &m); err == nil {
+					appliedManifest = &m
+				}
+			}
 		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
+		}
+	}
+
+	// Restore account/group state recorded in the applied manifest BEFORE
+	// removing or restoring accounts-state.json so an interrupted revert can
+	// always retry cleanly.
+	if appliedManifest != nil {
+		if !appliedManifest.CreatedWorking && len(appliedManifest.AddedGroups) > 0 {
+			if err := u.host.RemoveGroups(ctx, appliedManifest.WorkingUser, appliedManifest.AddedGroups); err != nil {
+				return fmt.Errorf("revert %s: %w", u.ID(), err)
+			}
+		} else if appliedManifest.CreatedWorking &&
+			appliedManifest.Topology == TopologySeparate &&
+			appliedManifest.WorkingUser != appliedManifest.SignInAccount &&
+			appliedManifest.WorkingUser != appliedManifest.AdminUser {
+			curAcct, err := u.host.LookupAccount(ctx, appliedManifest.WorkingUser)
+			if err != nil {
+				return fmt.Errorf("revert %s: %w", u.ID(), err)
+			}
+			if curAcct.Exists {
+				archivePath := filepath.Join(u.host.ArchiveDir(), appliedManifest.WorkingUser+".tar.gz")
+				rec, err := LoadArchiveRecord(archivePath)
+				if err != nil {
+					return fmt.Errorf("revert %s: %w", u.ID(), err)
+				}
+				if err := u.RemoveAccountSafely(ctx, *appliedManifest, rec); err != nil {
+					return fmt.Errorf("revert %s: %w", u.ID(), err)
+				}
+			}
 		}
 	}
 

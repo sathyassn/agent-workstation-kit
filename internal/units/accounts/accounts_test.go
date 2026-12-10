@@ -81,6 +81,21 @@ func (m *fakeAccountManager) EnsureGroups(_ context.Context, name string, groups
 	return nil
 }
 
+func (m *fakeAccountManager) RemoveGroups(_ context.Context, name string, groups []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.accts[name]
+	kept := st.Groups[:0]
+	for _, g := range st.Groups {
+		if !slices.Contains(groups, g) {
+			kept = append(kept, g)
+		}
+	}
+	st.Groups = kept
+	m.accts[name] = st
+	return nil
+}
+
 func (m *fakeAccountManager) Delete(_ context.Context, name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -204,14 +219,35 @@ func TestTopologiesHandoversAndKeyringWarnings(t *testing.T) {
 		t.Fatalf("Linux AdminHandover = %q, want prefix 'su -P lab_admin -c '", linuxHandover)
 	}
 
-	// AC-8: Keyring (Linux) and keychain (macOS) password-change warnings.
-	linuxWarn := accounts.PasswordChangeWarning(accounts.OSLinux, "lab_agent")
-	if !strings.Contains(linuxWarn, "login keyring") || !strings.Contains(linuxWarn, "seahorse") {
-		t.Fatalf("Linux PasswordChangeWarning missing keyring guidance: %q", linuxWarn)
+	// AC-8: Keyring (Linux) and keychain (macOS) password-change warnings appear
+	// BEFORE the password command in PasswordSetHandover.
+	linuxHandoverPwd := accounts.PasswordSetHandover(accounts.OSLinux, "lab_admin", "lab_agent")
+	if idxWarn, idxCmd := strings.Index(linuxHandoverPwd, "login keyring"), strings.Index(linuxHandoverPwd, "passwd lab_agent"); idxWarn < 0 || idxCmd < 0 || idxWarn >= idxCmd {
+		t.Fatalf("Linux PasswordSetHandover must show keyring warning BEFORE passwd command: %q", linuxHandoverPwd)
 	}
-	macWarn := accounts.PasswordChangeWarning(accounts.OSMacOS, "lab_agent")
-	if !strings.Contains(macWarn, "login keychain") || !strings.Contains(macWarn, "Keychain Access") {
-		t.Fatalf("macOS PasswordChangeWarning missing keychain guidance: %q", macWarn)
+	if !strings.Contains(linuxHandoverPwd, "su -P lab_admin -c ") {
+		t.Fatalf("Linux PasswordSetHandover missing su -P: %q", linuxHandoverPwd)
+	}
+	macHandoverPwd := accounts.PasswordSetHandover(accounts.OSMacOS, "lab_admin", "lab_agent")
+	if idxWarn, idxCmd := strings.Index(macHandoverPwd, "login keychain"), strings.Index(macHandoverPwd, "passwd lab_agent"); idxWarn < 0 || idxCmd < 0 || idxWarn >= idxCmd {
+		t.Fatalf("macOS PasswordSetHandover must show keychain warning BEFORE passwd command: %q", macHandoverPwd)
+	}
+
+	// AC-1: Native macOS disabled-password command builder uses dscl without -password or stdin prompt.
+	macCmds, err := accounts.BuildCreateAccountCommands(accounts.OSMacOS, "lab_agent", true, []string{"staff"})
+	if err != nil {
+		t.Fatalf("BuildCreateAccountCommands(macos): %v", err)
+	}
+	joinedMac := ""
+	for _, c := range macCmds {
+		line := strings.Join(c, " ")
+		if strings.Contains(line, "-password") || strings.Contains(line, "sysadminctl") {
+			t.Fatalf("macOS disabled-password command must not pass -password or prompt via sysadminctl: %q", line)
+		}
+		joinedMac += line + "\n"
+	}
+	if !strings.Contains(joinedMac, "AuthenticationAuthority ;DisabledUser;") || !strings.Contains(joinedMac, "Password *") {
+		t.Fatalf("macOS dscl commands missing disabled-password markers:\n%s", joinedMac)
 	}
 }
 
@@ -243,8 +279,16 @@ func TestHomeArchiveRequiredAndSignInAccountProtected(t *testing.T) {
 	)
 	u := accounts.New(host)
 
+	validManifest := accounts.StateManifest{
+		Topology:       accounts.TopologySeparate,
+		WorkingUser:    "lab_agent",
+		AdminUser:      "lab_admin",
+		SignInAccount:  "lab_admin",
+		CreatedWorking: true,
+	}
+
 	// AC-5: Refused BEFORE archive exists.
-	if err := u.RemoveAccountSafely(ctx, "lab_agent", "lab_admin", accounts.ArchiveRecord{
+	if err := u.RemoveAccountSafely(ctx, validManifest, accounts.ArchiveRecord{
 		Account:     "lab_agent",
 		HomeDir:     homeDir,
 		ArchivePath: archivePath,
@@ -256,26 +300,42 @@ func TestHomeArchiveRequiredAndSignInAccountProtected(t *testing.T) {
 		t.Fatalf("account was deleted without archive: %v", mgr.deleted)
 	}
 
-	// Create real .tar.gz archive of homeDir.
+	// Create real .tar.gz archive of homeDir (including a symlink to test no-follow handling).
+	if err := os.Symlink("/etc/hosts", filepath.Join(homeDir, "link-out")); err != nil {
+		t.Fatalf("symlink inside home: %v", err)
+	}
 	rec, err := accounts.ArchiveHome(ctx, "lab_agent", homeDir, archivePath)
 	if err != nil {
 		t.Fatalf("ArchiveHome: %v", err)
 	}
 
-	// AC-6: Refused for the active sign-in account even WITH a valid archive!
-	if err := u.RemoveAccountSafely(ctx, "lab_admin", "lab_admin", rec); !errors.Is(err, accounts.ErrSignInAccountProtected) {
-		t.Fatalf("RemoveAccountSafely on sign-in account = %v, want ErrSignInAccountProtected", err)
+	// AC-6: Single topology ALWAYS forbids account removal even with a valid archive!
+	singleManifest := validManifest
+	singleManifest.Topology = accounts.TopologySingle
+	if err := u.RemoveAccountSafely(ctx, singleManifest, rec); !errors.Is(err, accounts.ErrSignInAccountProtected) {
+		t.Fatalf("RemoveAccountSafely on single topology = %v, want ErrSignInAccountProtected", err)
 	}
 
-	// Tampered archive SHA-256 is refused.
-	badRec := rec
-	badRec.SHA256 = strings.Repeat("0", 64)
-	if err := u.RemoveAccountSafely(ctx, "lab_agent", "lab_admin", badRec); !errors.Is(err, accounts.ErrArchiveRequired) {
-		t.Fatalf("RemoveAccountSafely with bad archive digest = %v, want ErrArchiveRequired", err)
+	// Archive bound to a different homeDir is refused.
+	wrongHomeRec := rec
+	wrongHomeRec.HomeDir = filepath.Join(realTmp, "other-home")
+	if err := u.RemoveAccountSafely(ctx, validManifest, wrongHomeRec); !errors.Is(err, accounts.ErrArchiveRequired) {
+		t.Fatalf("RemoveAccountSafely with wrong home binding = %v, want ErrArchiveRequired", err)
 	}
 
-	// AC-2 + AC-5: Succeeds once verified archive exists for non-sign-in account.
-	if err := u.RemoveAccountSafely(ctx, "lab_agent", "lab_admin", rec); err != nil {
+	// Symlinked archive path is refused via O_NOFOLLOW.
+	symArchive := filepath.Join(realTmp, "archives", "sym.tar.gz")
+	if err := os.Symlink(archivePath, symArchive); err != nil {
+		t.Fatalf("symlink archive: %v", err)
+	}
+	symRec := rec
+	symRec.ArchivePath = symArchive
+	if err := u.RemoveAccountSafely(ctx, validManifest, symRec); !errors.Is(err, accounts.ErrArchiveRequired) {
+		t.Fatalf("RemoveAccountSafely with symlinked archive = %v, want ErrArchiveRequired", err)
+	}
+
+	// AC-2 + AC-5: Succeeds once verified archive exists for eligible non-sign-in account.
+	if err := u.RemoveAccountSafely(ctx, validManifest, rec); err != nil {
 		t.Fatalf("RemoveAccountSafely with verified archive: %v", err)
 	}
 	if !slices.Equal(mgr.deleted, []string{"lab_agent"}) {
@@ -294,15 +354,21 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 	stateDir := filepath.Join(realTmp, "state")
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
-	for _, d := range []string{stateDir, journalDir} {
+	archiveDir := filepath.Join(realTmp, "archives")
+	agentHome := filepath.Join(realTmp, "home-lab-agent")
+	for _, d := range []string{stateDir, journalDir, archiveDir, agentHome} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
+	}
+	if err := os.WriteFile(filepath.Join(agentHome, "work.txt"), []byte("data\n"), 0o600); err != nil {
+		t.Fatalf("write work.txt: %v", err)
 	}
 
 	mgr := newFakeAccountManager()
 	host := accounts.NewOSHost(accounts.OSMacOS,
 		accounts.WithStateDir(stateDir),
+		accounts.WithArchiveDir(archiveDir),
 		accounts.WithAccountManager(mgr),
 	)
 	u := accounts.New(host)
@@ -364,17 +430,39 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 		t.Fatalf("plan After %q != receipt After %q", plan.Changes[0].After, receipt.Changes[0].After)
 	}
 
+	// Attach created homeDir on fake account, then prove Revert:
+	// 1) Refuses with ErrArchiveRequired before ArchiveHome runs (leaving account + manifest intact);
+	// 2) After ArchiveHome, deletes the account, survives mid-revert removal interruption, and finishes cleanly!
+	mgr.mu.Lock()
+	st := mgr.accts["lab_agent"]
+	st.HomeDir = agentHome
+	mgr.accts["lab_agent"] = st
+	mgr.mu.Unlock()
+
 	desc, _ := u.Describe(ctx)
 	rtx := &revertTx{declared: map[string]bool{}, failRemoveOnce: true}
 	for _, p := range desc.OwnedPaths {
 		rtx.declared[p] = true
 	}
 	freshUnit := accounts.New(host)
+	if err := freshUnit.Revert(ctx, rtx, receipt); !errors.Is(err, accounts.ErrArchiveRequired) {
+		t.Fatalf("Revert before archiving home = %v, want ErrArchiveRequired", err)
+	}
+	if len(mgr.deleted) != 0 {
+		t.Fatalf("account deleted before home archive existed: %v", mgr.deleted)
+	}
+
+	if _, err := accounts.ArchiveHome(ctx, "lab_agent", agentHome, filepath.Join(archiveDir, "lab_agent.tar.gz")); err != nil {
+		t.Fatalf("ArchiveHome: %v", err)
+	}
 	if err := freshUnit.Revert(ctx, rtx, receipt); err == nil {
-		t.Fatal("expected injected remove interruption on first Revert")
+		t.Fatal("expected injected remove interruption on first Revert after archive")
+	}
+	if !slices.Equal(mgr.deleted, []string{"lab_agent"}) {
+		t.Fatalf("expected lab_agent deleted on Revert once archive verified, got %v", mgr.deleted)
 	}
 	if err := freshUnit.Revert(ctx, rtx, receipt); err != nil {
-		t.Fatalf("retry Revert: %v", err)
+		t.Fatalf("retry Revert after account deletion: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(stateDir, accounts.ManifestFilename)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected accounts-state.json removed on Revert, got err=%v", err)

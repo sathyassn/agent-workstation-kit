@@ -175,3 +175,12 @@ func PasswordChangeWarning(osName, account string) string {
 		account,
 	)
 }
+
+// PasswordSetHandover formats the operator hand-over for setting an account's
+// password, placing the keyring/keychain warning BEFORE the password command
+// so the operator sees it before acting (EPC-014 AC-3, AC-8).
+func PasswordSetHandover(osName, adminAccount, targetAccount string) string {
+	warn := PasswordChangeWarning(osName, targetAccount)
+	cmd := AdminHandover(osName, adminAccount, "passwd "+targetAccount)
+	return warn + "\nCommand: " + cmd
+}
