@@ -131,6 +131,7 @@ type VettingChecker interface {
 // BumpRequest configures one evaluation of `wskit registry bump TOOL`.
 type BumpRequest struct {
 	Entry             Entry
+	EvaluatedHeadSHA  string
 	RequiredPlatforms []string
 	Boundary          SensitiveBoundary
 	Lookup            LookupProvider
@@ -141,14 +142,15 @@ type BumpRequest struct {
 
 // BumpResult records the outcome of evaluating a bump candidate.
 type BumpResult struct {
-	ToolID         string
-	CurrentVersion string
-	Candidate      Candidate
-	Vetting        VettingReport
-	Permission     PermissionPolicy
-	StageReached   BumpStage
-	KeptCurrentPin bool
-	Reasons        []string
+	ToolID           string
+	CurrentVersion   string
+	EvaluatedHeadSHA string
+	Candidate        Candidate
+	Vetting          VettingReport
+	Permission       PermissionPolicy
+	StageReached     BumpStage
+	KeptCurrentPin   bool
+	Reasons          []string
 }
 
 // ValidateExactPin rejects empty, floating ("latest", "stable", "nightly",
@@ -188,10 +190,11 @@ func ValidatePinSum(sum string) error {
 // fails, KeptCurrentPin is true and exact refusal reasons are returned.
 func EvaluateBump(ctx context.Context, req BumpRequest) (BumpResult, error) {
 	res := BumpResult{
-		ToolID:         req.Entry.ID,
-		CurrentVersion: req.Entry.Version,
-		StageReached:   StageLookup,
-		KeptCurrentPin: true,
+		ToolID:           req.Entry.ID,
+		CurrentVersion:   req.Entry.Version,
+		EvaluatedHeadSHA: req.EvaluatedHeadSHA,
+		StageReached:     StageLookup,
+		KeptCurrentPin:   true,
 	}
 	if req.Lookup == nil || req.Verifier == nil || req.Smoke == nil || req.Vetter == nil {
 		return res, fmt.Errorf("%w: lookup, verifier, smoke, and vetter providers are required", ErrCompatibilityFailed)
@@ -324,8 +327,14 @@ func ValidatePRApproval(res BumpResult, approval PRApproval) error {
 	if approval.PRNumber <= 0 {
 		return fmt.Errorf("%w: positive pull request number required", ErrPermissionRequired)
 	}
+	if !hexCommitSHA.MatchString(res.EvaluatedHeadSHA) {
+		return fmt.Errorf("%w: bump result must record a valid lowercase hex evaluated head SHA", ErrPermissionRequired)
+	}
 	if !hexCommitSHA.MatchString(approval.PRHeadSHA) {
 		return fmt.Errorf("%w: valid lowercase hex PR head SHA required", ErrPermissionRequired)
+	}
+	if approval.PRHeadSHA != res.EvaluatedHeadSHA {
+		return fmt.Errorf("%w: approval PR head SHA %q does not match evaluated head SHA %q", ErrPermissionRequired, approval.PRHeadSHA, res.EvaluatedHeadSHA)
 	}
 	if strings.TrimSpace(approval.HumanReviewer) == "" {
 		return fmt.Errorf("%w: human reviewer required", ErrPermissionRequired)
@@ -411,13 +420,13 @@ func ApplyApprovedBump(toolsTOML []byte, res BumpResult, approval PRApproval, la
 
 func findToolBlockRange(lines []string, toolID string) (start, end int, found bool) {
 	for i := 0; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) != "[[tool]]" {
+		if stripTOMLHeaderComment(lines[i]) != "[[tool]]" {
 			continue
 		}
 		blockEnd := len(lines)
 		for j := i + 1; j < len(lines); j++ {
-			t := strings.TrimSpace(lines[j])
-			if strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]") {
+			hdr := stripTOMLHeaderComment(lines[j])
+			if strings.HasPrefix(hdr, "[") && strings.HasSuffix(hdr, "]") {
 				blockEnd = j
 				break
 			}
@@ -437,6 +446,11 @@ func findToolBlockRange(lines []string, toolID string) (start, end int, found bo
 		i = blockEnd - 1
 	}
 	return 0, 0, false
+}
+
+func stripTOMLHeaderComment(raw string) string {
+	val, _ := splitTOMLValueAndComment(strings.TrimSpace(raw))
+	return strings.TrimSpace(val)
 }
 
 func parseTOMLAssignmentKeyAndComment(raw string) (key, inlineComment string, ok bool) {

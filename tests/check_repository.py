@@ -651,8 +651,13 @@ def codeowners_issues(root: Path) -> list[str]:
     return issues
 
 
+EXACT_PIN_VERSION_RE = re.compile(
+    r"^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+incompatible)?$"
+)
+
+
 def registry_pin_governance_issues(root: Path) -> list[str]:
-    """Verify registry/tools.toml has exact pins only (no latest/range/wildcard)."""
+    """Verify registry/tools.toml uses exact pinned semver strings only."""
     import tomllib
 
     tools_path = root / "registry/tools.toml"
@@ -662,15 +667,11 @@ def registry_pin_governance_issues(root: Path) -> list[str]:
     data = tomllib.loads(tools_path.read_text(encoding="utf-8"))
     for entry in data.get("tool", []):
         tid = entry.get("id", "<unknown>")
-        ver = str(entry.get("version", "")).strip()
-        lower = ver.lower()
-        if (
-            not ver
-            or lower in {"latest", "stable", "nightly", "canary", "next", "main", "master", "head"}
-            or any(ch in ver for ch in "*^~><=|, ")
-            or ".x" in lower
-        ):
-            issues.append(f"registry/tools.toml tool {tid!r} uses non-exact/floating version {ver!r}")
+        raw_ver = entry.get("version")
+        if not isinstance(raw_ver, str) or not EXACT_PIN_VERSION_RE.fullmatch(raw_ver):
+            issues.append(
+                f"registry/tools.toml tool {tid!r} must use an exact semver string pin, got {raw_ver!r}"
+            )
     return issues
 
 

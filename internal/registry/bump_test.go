@@ -170,6 +170,7 @@ func TestApplyApprovedBumpBindsApprovalHandlesFieldOrderAndPreservesComments(t *
 
 	res, err := registry.EvaluateBump(ctx, registry.BumpRequest{
 		Entry:             entry,
+		EvaluatedHeadSHA:  validPRHeadSHA,
 		RequiredPlatforms: []string{"linux/amd64", "darwin/arm64"},
 		Boundary:          registry.SensitiveBoundary{RunsAsRoot: true},
 		Lookup:            fakeLookup{cand: goodCand},
@@ -181,11 +182,11 @@ func TestApplyApprovedBumpBindsApprovalHandlesFieldOrderAndPreservesComments(t *
 		t.Fatalf("EvaluateBump: err=%v stage=%s kept=%t", err, res.StageReached, res.KeptCurrentPin)
 	}
 
-	// Note: version appears BEFORE id AND carries an inline comment!
+	// Note: [[tool]] carries a trailing inline comment AND version appears BEFORE id!
 	sample := []byte(`# Registry header comment
 schema_version = 1
 
-[[tool]]
+[[tool]] # primary TOML parser
 version = "v1.6.0" # pinned for stability
 sum = "` + validH1Sum + `" # go.sum h1
 id = "toml"
@@ -197,7 +198,7 @@ last_review = "2026-11-22"
 next_review = "2027-05-22"
 purpose = "TOML parser"
 
-[[tool]]
+[[tool]] # canonical JSON
 id = "jcs"
 kind = "go-library"
 module = "github.com/gowebpki/jcs"
@@ -210,7 +211,7 @@ next_review = "2027-05-22"
 purpose = "Canonical JSON"
 `)
 
-	// Approval bound to wrong version is refused.
+	// Approval bound to wrong version OR wrong PRHeadSHA is refused.
 	badApproval := registry.PRApproval{
 		ToolID:                   "toml",
 		Version:                  "v1.6.2",
@@ -224,6 +225,12 @@ purpose = "Canonical JSON"
 	}
 	if _, err := registry.ApplyApprovedBump(sample, res, badApproval, "2026-12-10", "2027-06-10"); !errors.Is(err, registry.ErrPermissionRequired) {
 		t.Fatalf("mismatched approval version = %v, want ErrPermissionRequired", err)
+	}
+	badSHA := badApproval
+	badSHA.Version = "v1.6.1"
+	badSHA.PRHeadSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if _, err := registry.ApplyApprovedBump(sample, res, badSHA, "2026-12-10", "2027-06-10"); !errors.Is(err, registry.ErrPermissionRequired) {
+		t.Fatalf("mismatched approval PRHeadSHA = %v, want ErrPermissionRequired", err)
 	}
 
 	// Valid approval updates all 4 fields even with version before id, preserving inline comments.
