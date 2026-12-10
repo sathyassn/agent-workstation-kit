@@ -30,7 +30,10 @@ practice, relayed by the supervisor and approved as a process change.
 
 - Small interfaces at the consumer; no package-level mutable state;
   `context.Context` through every long call.
-- `golangci-lint` with `.golangci.yml`, and `govulncheck`, in CI.
+- `golangci-lint` with `.golangci.yml` (both untagged and
+  `--build-tags faultinject`), `go test -race -tags faultinject ./internal/engine/...`
+  (in CI on Linux and macOS and in `make go-check`), and `govulncheck`, in CI.
+  Release builds never pass `-tags faultinject`.
 - Units never print or call `os.Exit`; they emit events through
   `engine.Tx`. Only `cmd/` writes to the terminal or maps errors to exit
   codes.

@@ -64,10 +64,18 @@ jobs:
       - name: Run golangci-lint
         run: go tool golangci-lint run ./...
 
+      - name: Run golangci-lint (faultinject build tag)
+        run: go tool golangci-lint run --build-tags faultinject ./...
+
       - name: Run tests with race detector
         env:
           TMPDIR: ${{ runner.temp }}
         run: go test -race ./...
+
+      - name: Run engine fault-injection tests with race detector
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: go test -race -tags faultinject ./internal/engine/...
 
       - name: Run TSK-018 backup, metadata and journey tests (AC-1, AC-3, AC-5)
         env:
