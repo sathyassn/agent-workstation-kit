@@ -1,0 +1,181 @@
+package cli
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"github.com/sathyassn/agent-workstation-kit/internal/planner"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform"
+)
+
+const lastPlanFile = "last-plan.json"
+
+func planStateDir(opts Options) string {
+	base := opts.Getenv("XDG_STATE_HOME")
+	if base == "" {
+		home := opts.Getenv("HOME")
+		if !filepath.IsAbs(home) {
+			return ""
+		}
+		base = filepath.Join(home, ".local", "state")
+	}
+	if !filepath.IsAbs(base) {
+		return ""
+	}
+	return filepath.Join(base, "agent-workstation-kit")
+}
+
+func lastExport(opts Options) (string, error) {
+	dir := planStateDir(opts)
+	if dir == "" {
+		return "", nil
+	}
+	dir, err := filepath.EvalSymlinks(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("resolve saved plan folder: %w", err)
+	}
+	if err := checkOutsideKit(dir); err != nil {
+		return "", err
+	}
+	if err := platform.CheckTrustedAncestors(dir); err != nil {
+		return "", fmt.Errorf("check saved plan ancestors: %w", err)
+	}
+	if err := platform.CheckPrivateDir(dir); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("check saved plan folder: %w", err)
+	}
+	path := filepath.Join(dir, lastPlanFile)
+	info, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "", nil
+	case err != nil:
+		return "", fmt.Errorf("inspect saved plan path: %w", err)
+	case !info.Mode().IsRegular() || info.Mode().Perm() != 0o600:
+		return "", errors.New("the saved plan path must be a private regular file")
+	}
+	data, err := os.ReadFile(path) //nolint:gosec // a private regular file in account state
+	if err != nil {
+		return "", fmt.Errorf("read saved plan path: %w", err)
+	}
+	var plan string
+	if err := json.Unmarshal(data, &plan); err != nil {
+		return "", fmt.Errorf("decode saved plan path: %w", err)
+	}
+	if !filepath.IsAbs(plan) {
+		return "", errors.New("invalid saved plan path")
+	}
+	return plan, nil
+}
+
+func exportPlan(opts Options, path string, p planner.Plan) error {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("resolve export path: %w", err)
+	}
+	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("resolve export folder: %w", err)
+	}
+	path = filepath.Join(dir, filepath.Base(path))
+	if err := checkOutsideKit(dir); err != nil {
+		return err
+	}
+	if err := platform.CheckTrustedAncestors(dir); err != nil {
+		return fmt.Errorf("check plan export folder: %w", err)
+	}
+	state := planStateDir(opts)
+	if state != "" {
+		var ancestor string
+		state, ancestor, err = resolveNewDir(state)
+		if err != nil {
+			return err
+		}
+		if err := checkOutsideKit(state); err != nil {
+			return err
+		}
+		if err := platform.CheckTrustedAncestors(ancestor); err != nil {
+			return fmt.Errorf("check plan state ancestors: %w", err)
+		}
+		if err := os.MkdirAll(state, 0o700); err != nil {
+			return fmt.Errorf("create plan state folder: %w", err)
+		}
+		if err := platform.CheckPrivateDir(state); err != nil {
+			return fmt.Errorf("check plan state folder: %w", err)
+		}
+	}
+	if err := writePlanFile(path, p, false); err != nil {
+		return fmt.Errorf("export plan: %w", err)
+	}
+	if state != "" {
+		if err := writePlanFile(filepath.Join(state, lastPlanFile), path, true); err != nil {
+			return fmt.Errorf("plan was exported, but recording its path failed: %w", err)
+		}
+	}
+	return nil
+}
+
+// Resolve the existing prefix before creating folders, so a symlink cannot
+// redirect creation into the kit checkout.
+func resolveNewDir(dir string) (path, ancestor string, err error) {
+	for current := dir; ; current = filepath.Dir(current) {
+		ancestor, err := filepath.EvalSymlinks(current)
+		if err == nil {
+			rel, err := filepath.Rel(current, dir)
+			if err != nil {
+				return "", "", fmt.Errorf("resolve plan state suffix: %w", err)
+			}
+			return filepath.Join(ancestor, rel), ancestor, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) || current == filepath.Dir(current) {
+			return "", "", fmt.Errorf("resolve plan state folder: %w", err)
+		}
+	}
+}
+
+func checkOutsideKit(dir string) error {
+	for ; ; dir = filepath.Dir(dir) {
+		if _, err := os.Stat(filepath.Join(dir, "registry", "units.toml")); err == nil {
+			if _, mainErr := os.Stat(filepath.Join(dir, "cmd", "wskit", "main.go")); mainErr == nil {
+				return NewRefusal("private-plan-location", errors.New("plan files must be outside the kit checkout"))
+			}
+		}
+		if filepath.Dir(dir) == dir {
+			return nil
+		}
+	}
+}
+
+// Publish only after writing a complete private file. A plan export never
+// replaces an existing file; only the last-export pointer is replaced.
+func writePlanFile(path string, data any, replace bool) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".wskit-plan-*")
+	if err != nil {
+		return fmt.Errorf("create temporary plan file: %w", err)
+	}
+	defer func() { _ = os.Remove(file.Name()) }()
+	writeErr := writeJSON(file, data)
+	syncErr := file.Sync()
+	closeErr := file.Close()
+	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
+		return fmt.Errorf("write private plan file: %w", err)
+	}
+	if replace {
+		err = os.Rename(file.Name(), path)
+	} else {
+		err = os.Link(file.Name(), path)
+	}
+	if err != nil {
+		return fmt.Errorf("publish plan file: %w", err)
+	}
+	return nil
+}

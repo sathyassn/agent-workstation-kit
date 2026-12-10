@@ -17,12 +17,14 @@ import (
 
 	wskit "github.com/sathyassn/agent-workstation-kit"
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/planner"
 )
 
 func expectedSchemas() []string {
 	return []string{
 		"describe",
 		"plan",
+		"workflow-plan",
 		"next",
 		"status",
 		"explain",
@@ -713,15 +715,16 @@ func TestValidFixturesRoundTripThroughGoTypes(t *testing.T) {
 	}
 
 	constructors := map[string]func() any{
-		"describe": func() any { return &versionedDescribe{} },
-		"plan":     func() any { return &versionedPlan{} },
-		"next":     func() any { return &contract.Next{} },
-		"status":   func() any { return &versionedStatus{} },
-		"explain":  func() any { return &contract.Explain{} },
-		"handover": func() any { return &contract.Handover{} },
-		"failure":  func() any { return &contract.Failure{} },
-		"event":    func() any { return &versionedEvent{} },
-		"error":    func() any { return &contract.CLIError{} },
+		"describe":      func() any { return &versionedDescribe{} },
+		"plan":          func() any { return &versionedPlan{} },
+		"workflow-plan": func() any { return &planner.Plan{} },
+		"next":          func() any { return &contract.Next{} },
+		"status":        func() any { return &versionedStatus{} },
+		"explain":       func() any { return &contract.Explain{} },
+		"handover":      func() any { return &contract.Handover{} },
+		"failure":       func() any { return &contract.Failure{} },
+		"event":         func() any { return &versionedEvent{} },
+		"error":         func() any { return &contract.CLIError{} },
 	}
 
 	fixturesFS := os.DirFS("../../testdata/json")

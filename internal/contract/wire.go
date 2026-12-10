@@ -46,7 +46,8 @@ type HandoverCommand struct {
 	Display string   `json:"display"`
 }
 
-// HandoverVerify is the read-only command run afterwards to confirm a hand-over.
+// HandoverVerify is the read-only command that confirms a hand-over. An empty
+// argv means verification requires operator evidence.
 type HandoverVerify struct {
 	Argv []string `json:"argv"`
 }
