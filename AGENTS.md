@@ -35,8 +35,8 @@ it before acting. `CLAUDE.md` includes it.
   apply only after a person approves that exact preview. Where a vendor tool has
   its own dry-run mode and the guide calls for it, use that too.
 - **No root unless handed over.** Never run `sudo` or act as root unless the
-  operator hands that step to you. Root runs only the absolute staged path with
-  a system interpreter: `sudo /bin/bash /opt/agent-workstation-kit/scripts/...`.
+  operator hands that step to you. Use a system interpreter and the absolute
+  staged path for scripts: `sudo /bin/bash /opt/agent-workstation-kit/scripts/...`.
   Never `sudo` a file in a user checkout.
 - **Never print or commit secrets:** passwords, tokens, keys, recovery codes,
   licence files or pairing links. Never read credential files you do not need.
@@ -303,6 +303,11 @@ Exit codes of `setup-workstation.sh`:
 | 3 | A person must act (a human gate in the plan, or a hand-over in the guided walkthrough) |
 | 5 | Refused as root: not the staged copy, or not the system bash |
 | 130 | Cancelled |
+
+For Go root steps, run only the staged `wskit` binary at
+`/opt/agent-workstation-kit/bin/wskit`. A root apply takes
+`--approve-plan SHORT-DIGEST` with the first 12 characters of the preview's
+digest. Go exits 5 for an unstaged root invocation.
 
 ## 6. Hand-over format for human-only steps
 

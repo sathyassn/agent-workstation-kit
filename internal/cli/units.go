@@ -40,10 +40,12 @@ func (v *unitListValue) Set(s string) error {
 func (*unitListValue) Type() string { return "units" }
 
 // addUnitFlag declares --unit on c, with completion of the unit IDs.
-func addUnitFlag(c *cobra.Command) {
-	c.Flags().Var(&unitListValue{}, flagUnit, "select units by ID, comma separated or repeated")
+func addUnitFlag(c *cobra.Command) *unitListValue {
+	v := &unitListValue{}
+	c.Flags().Var(v, flagUnit, "select units by ID, comma separated or repeated")
 	// Registration fails only for a missing flag, which the line above rules out.
 	_ = c.RegisterFlagCompletionFunc(flagUnit, completeUnits)
+	return v
 }
 
 func completeUnits(*cobra.Command, []string, string) ([]cobra.Completion, cobra.ShellCompDirective) {
