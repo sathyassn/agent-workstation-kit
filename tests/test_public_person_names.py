@@ -52,7 +52,8 @@ def _git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> subprocess
 
 
 def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in pn.CI_ENV_VARS}
+    drop = set(pn.CI_ENV_VARS) | {"PUBLIC_SCAN_PERSON_NAME_MODE"}
+    env = {k: v for k, v in os.environ.items() if k not in drop}
     if extra:
         env.update(extra)
     return env
@@ -460,9 +461,13 @@ class TestPersonNameCheck(unittest.TestCase):
             (repo / "tests/public_scan_exemptions.json").write_text(
                 json.dumps({"schema_version": 1, "exemptions": []}), encoding="utf-8"
             )
-            # Minimal Makefile ci-check target that verifies pre-push suppresses the duplicate worktree person-name run.
+            # Minimal Makefile ci-check target that verifies pre-push passes PERSON_NAME_MODE=off
+            # as a Make variable without leaking PUBLIC_SCAN_PERSON_NAME_MODE into unit tests.
             (repo / "Makefile").write_text(
-                "ci-check:\n\t@test \"$$PUBLIC_SCAN_PERSON_NAME_MODE\" = \"off\"\n",
+                "PERSON_NAME_MODE ?= auto\n"
+                "ci-check:\n"
+                "\t@test \"$(PERSON_NAME_MODE)\" = \"off\"\n"
+                "\t@test -z \"$$PUBLIC_SCAN_PERSON_NAME_MODE\"\n",
                 encoding="utf-8",
             )
             (repo / "docs").mkdir()
@@ -493,6 +498,70 @@ class TestPersonNameCheck(unittest.TestCase):
             self.assertIn("docs/note.md:4: person-name", combined)
             self.assertNotIn("Evelyn Cross", combined)
             self.assertIn("person-name check (mode=warn", combined)
+
+    def test_r2_regressions_budget_symlink_cquoted_unicode_and_filename_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. C-quoted Git path (filename containing a tab) + U+2028 LF-only line numbering
+            diff_text = (
+                'diff --git "a/docs/a\\tb.md" "b/docs/a\\tb.md"\n'
+                '--- "a/docs/a\\tb.md"\n'
+                '+++ "b/docs/a\\tb.md"\n'
+                "@@ -1,0 +2,1 @@\n"
+                "+Line two with Clara Vance.\n"
+            )
+            changed = pn._collect_changed_lines_from_diff(diff_text)
+            self.assertEqual(changed, {"docs/a\tb.md": {2}})
+            content = "Line one with\u2028unicode sep and Ignore Name.\nLine two with Clara Vance.\n"
+            extracted = pn._extract_prose_lines_from_file("docs/a\tb.md", content, {2})
+            self.assertEqual(len(extracted), 1)
+            self.assertEqual(extracted[0].line, 2)
+            self.assertIn("Clara Vance", extracted[0].text)
+
+            # 2. In-process extraction honours deadline on huge Go files
+            big_go = "// comment line\n" * 500_000
+            start = time.monotonic()
+            with self.assertRaises(pn._BudgetExceededError):
+                pn._extract_prose_lines_from_file("big.go", big_go, {1}, deadline=time.monotonic() + 0.02)
+            self.assertLess(time.monotonic() - start, 1.0)
+
+            # 3. Worktree extraction refuses symlinks pointing outside checkout
+            outside = root / "outside.md"
+            outside.write_text("Secret external prose with Arthur Dent.\n", encoding="utf-8")
+            repo = root / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            (repo / "README.md").write_text("Base\n", encoding="utf-8")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "-m", "chore: base")
+            link = repo / "leak.md"
+            link.symlink_to(outside)
+            _git(repo, "add", "leak.md")
+            analyzer = _write_script(root, "fake_analyzer.py", FAKE_ANALYZER_SCRIPT)
+            res_link = pn.run_person_name_check(
+                repo,
+                mode="warn",
+                analyzer_cmd=[sys.executable, str(analyzer)],
+                env=_clean_env(),
+            )
+            self.assertEqual(res_link.warnings, ())
+
+            # 4. Warning path containing the matched person name is redacted
+            (repo / "docs").mkdir()
+            named_file = repo / "docs/Example Person.md"
+            named_file.write_text("Reviewed with Example Person today.\n", encoding="utf-8")
+            _git(repo, "add", "docs/Example Person.md")
+            res_name = pn.run_person_name_check(
+                repo,
+                mode="warn",
+                format_path_fn=cpr.display_path,
+                analyzer_cmd=[sys.executable, str(analyzer)],
+                env=_clean_env(),
+            )
+            self.assertEqual(len(res_name.warnings), 1)
+            self.assertNotIn("Example Person", res_name.warnings[0])
+            self.assertIn("<redacted-", res_name.warnings[0])
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -146,18 +147,98 @@ def _remaining_budget(deadline: float) -> float:
     return rem
 
 
-def _extract_prose_lines_from_file(path: str, content: str, changed_lines: set[int]) -> list[ProseLine]:
+def _split_lf_lines(content: str) -> list[str]:
+    """Split text on LF only (matching Git hunk line numbering, never U+2028/U+2029)."""
+    if not content:
+        return []
+    lines = content.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
+
+
+def _unquote_git_path(raw: str) -> str:
+    """Decode a Git C-quoted path (e.g. \"b/docs/a\\tb.md\") or strip b/ prefix."""
+    text = raw.rstrip("\t")
+    if text.startswith('"') and text.endswith('"') and len(text) >= 2:
+        inner = text[1:-1]
+        buf = bytearray()
+        i = 0
+        n = len(inner)
+        esc_map = {
+            "a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13,
+            '"': ord('"'), "\\": ord("\\"),
+        }
+        while i < n:
+            ch = inner[i]
+            if ch == "\\" and i + 1 < n:
+                nxt = inner[i + 1]
+                if nxt in esc_map:
+                    buf.append(esc_map[nxt])
+                    i += 2
+                    continue
+                if i + 3 < n and all(c in "01234567" for c in inner[i + 1 : i + 4]):
+                    buf.append(int(inner[i + 1 : i + 4], 8))
+                    i += 4
+                    continue
+            buf.extend(ch.encode("utf-8"))
+            i += 1
+        text = buf.decode("utf-8", errors="replace")
+    if text.startswith("b/"):
+        return text[2:]
+    return text
+
+
+def _read_worktree_file_nofollow(root: Path, rel_path: str) -> str | None:
+    """Read a regular file inside root without following any symlink component."""
+    rel = Path(rel_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        return None
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(cur, flags)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    return data.decode("utf-8", errors="replace")
+
+
+def _extract_prose_lines_from_file(
+    path: str,
+    content: str,
+    changed_lines: set[int],
+    *,
+    deadline: float | None = None,
+) -> list[ProseLine]:
     """Extract prose/comments only on changed_lines using full-file fence/string state."""
     if not changed_lines:
         return []
     ext = Path(path).suffix.lower()
     items: list[ProseLine] = []
+    file_lines = _split_lf_lines(content)
 
     if ext in PROSE_EXTENSIONS:
         in_fence = False
         fence_char = ""
         fence_len = 0
-        for lineno, raw in enumerate(content.splitlines(), start=1):
+        for lineno, raw in enumerate(file_lines, start=1):
+            if deadline is not None and (lineno & 0xFF) == 0:
+                _remaining_budget(deadline)
             stripped = raw.strip()
             if not in_fence:
                 if stripped.startswith("```") or stripped.startswith("~~~"):
@@ -180,7 +261,9 @@ def _extract_prose_lines_from_file(path: str, content: str, changed_lines: set[i
         return items
 
     if ext in HASH_COMMENT_EXTENSIONS:
-        for lineno, raw in enumerate(content.splitlines(), start=1):
+        for lineno, raw in enumerate(file_lines, start=1):
+            if deadline is not None and (lineno & 0xFF) == 0:
+                _remaining_budget(deadline)
             if lineno not in changed_lines:
                 continue
             comment = extract_comment_from_line(path, raw)
@@ -192,7 +275,9 @@ def _extract_prose_lines_from_file(path: str, content: str, changed_lines: set[i
         in_block_comment = False
         in_backtick = False
         allow_backtick = ext in BACKTICK_RAW_EXTENSIONS
-        for lineno, raw in enumerate(content.splitlines(), start=1):
+        for lineno, raw in enumerate(file_lines, start=1):
+            if deadline is not None and (lineno & 0xFF) == 0:
+                _remaining_budget(deadline)
             comment_parts: list[str] = []
             i = 0
             n = len(raw)
@@ -300,18 +385,18 @@ def _collect_changed_lines_from_diff(diff_text: str) -> dict[str, set[int]]:
     cur_line = 0
     in_hunk = False
 
-    for raw in diff_text.splitlines():
+    for raw in _split_lf_lines(diff_text):
         if raw.startswith("diff --git "):
             cur_path = None
             cur_line = 0
             in_hunk = False
             continue
         if not in_hunk:
-            if raw.startswith("+++ b/"):
-                cur_path = raw[6:].rstrip("\t")
-                continue
             if raw.startswith("+++ /dev/null"):
                 cur_path = None
+                continue
+            if raw.startswith("+++ "):
+                cur_path = _unquote_git_path(raw[4:])
                 continue
         m = HUNK_RE.match(raw)
         if m:
@@ -375,7 +460,7 @@ def extract_changed_prose_from_commits(
                 continue
             blob = _run_git(root, ["show", f"{sha}:{path}"], deadline=deadline)
             if blob:
-                items.extend(_extract_prose_lines_from_file(path, blob, lines))
+                items.extend(_extract_prose_lines_from_file(path, blob, lines, deadline=deadline))
     return items
 
 
@@ -391,11 +476,10 @@ def extract_changed_prose_from_worktree(root: Path, *, deadline: float) -> list[
         ext = Path(path).suffix.lower()
         if ext not in PROSE_EXTENSIONS and ext not in HASH_COMMENT_EXTENSIONS and ext not in SLASH_COMMENT_EXTENSIONS:
             continue
-        full_path = root / path
-        if not full_path.is_file():
+        content = _read_worktree_file_nofollow(root, path)
+        if content is None:
             continue
-        content = full_path.read_text(encoding="utf-8", errors="replace")
-        items.extend(_extract_prose_lines_from_file(path, content, lines))
+        items.extend(_extract_prose_lines_from_file(path, content, lines, deadline=deadline))
     return items
 
 
@@ -575,16 +659,20 @@ def run_person_name_check(
             if idx < 0 or idx >= len(items):
                 continue
             item = items[idx]
-            unexempted = False
+            unexempted_matches: list[str] = []
             for matched_text in matches:
                 dg = _default_digest(matched_text, norm)
                 key = (item.path, dg)
                 if key in exempt_lookup:
                     applied.add(exempt_lookup[key])
                 else:
-                    unexempted = True
-            if unexempted:
+                    unexempted_matches.append(matched_text)
+            if unexempted_matches:
                 safe_loc = fmt_path(item.path)
+                norm_loc = norm(safe_loc)
+                if any(norm(m) and norm(m) in norm_loc for m in unexempted_matches):
+                    path_hash = hashlib.sha256(item.path.encode("utf-8")).hexdigest()[:12]
+                    safe_loc = f"<redacted-{path_hash}>"
                 warnings.append(
                     f"{safe_loc}:{item.line}: {PERSON_NAME_RULE_ID} (possible person name in changed prose)"
                 )
