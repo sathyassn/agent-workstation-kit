@@ -260,31 +260,83 @@ func (u *Unit) Describe(context.Context) (contract.Description, error) {
 	}, nil
 }
 
-// Status reports live applied status and drift against the last applied bundle.
+// Status reports live applied status and drift from disk (comparing exact
+// bytes against the last applied bundle when present, or checking live managed
+// files/markers on a fresh Unit instance).
 func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
 	}
-	applied := u.getApplied()
-	if applied == nil {
-		return contract.Status{Unit: u.ID(), Applied: false, Drift: []string{}}, nil
+	if applied := u.getApplied(); applied != nil {
+		if applied.skipped {
+			return contract.Status{Unit: u.ID(), Applied: false, Drift: []string{}}, nil
+		}
+		var drift []string
+		for _, f := range applied.files {
+			cur, err := u.host.ReadFile(ctx, f.path)
+			if err != nil {
+				return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
+			}
+			if !cur.Exists || !cur.Regular || cur.Symlink {
+				drift = append(drift, f.path+" missing or not a regular file")
+				continue
+			}
+			if !bytes.Equal(cur.Data, f.want) {
+				drift = append(drift, f.path+" content drifted from applied config")
+			}
+		}
+		if drift == nil {
+			drift = []string{}
+		}
+		return contract.Status{Unit: u.ID(), Applied: len(drift) == 0, Drift: drift}, nil
 	}
-	if applied.skipped {
-		return contract.Status{Unit: u.ID(), Applied: false, Drift: []string{}}, nil
-	}
+
+	// Fresh Unit instance: derive live status from disk.
 	var drift []string
-	for _, f := range applied.files {
-		cur, err := u.host.ReadFile(ctx, f.path)
+	if u.host.OS() == OSLinux {
+		aliasCur, err := u.host.ReadFile(ctx, u.host.AliasFilePath())
 		if err != nil {
 			return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
 		}
-		if !cur.Exists || !cur.Regular || cur.Symlink {
-			drift = append(drift, f.path+" missing or not a regular file")
-			continue
+		zshenvCur, err := u.host.ReadFile(ctx, u.host.ZshenvPath())
+		if err != nil {
+			return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
 		}
-		if !bytes.Equal(cur.Data, f.want) {
-			drift = append(drift, f.path+" content drifted from applied config")
+		hasAlias := aliasCur.Exists && aliasCur.Regular && !aliasCur.Symlink && strings.TrimSpace(string(aliasCur.Data)) != ""
+		hasBlock := zshenvCur.Exists && zshenvCur.Regular && !zshenvCur.Symlink && hasExactManagedBlock(zshenvCur.Data, BlockIDZshenvHook)
+		if !hasAlias && !hasBlock {
+			return contract.Status{Unit: u.ID(), Applied: false, Drift: []string{}}, nil
 		}
+		if !hasAlias {
+			drift = append(drift, u.host.AliasFilePath()+" missing or empty")
+		}
+		if !hasBlock {
+			drift = append(drift, u.host.ZshenvPath()+" missing browser-tunnel hook block")
+		}
+		if drift == nil {
+			drift = []string{}
+		}
+		return contract.Status{Unit: u.ID(), Applied: len(drift) == 0, Drift: drift}, nil
+	}
+
+	sshCur, err := u.host.ReadFile(ctx, u.host.SSHConfigPath())
+	if err != nil {
+		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
+	}
+	wsCur, err := u.host.ReadFile(ctx, u.host.SSHWorkstationsPath())
+	if err != nil {
+		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
+	}
+	hasInclude := sshCur.Exists && sshCur.Regular && !sshCur.Symlink && hasExactManagedBlock(sshCur.Data, BlockIDSSHInclude)
+	hasWS := wsCur.Exists && wsCur.Regular && !wsCur.Symlink && len(bytes.TrimSpace(wsCur.Data)) > 0
+	if !hasInclude && !hasWS {
+		return contract.Status{Unit: u.ID(), Applied: false, Drift: []string{}}, nil
+	}
+	if !hasInclude {
+		drift = append(drift, u.host.SSHConfigPath()+" missing browser-tunnel Include block")
+	}
+	if !hasWS {
+		drift = append(drift, u.host.SSHWorkstationsPath()+" missing or empty")
 	}
 	if drift == nil {
 		drift = []string{}
@@ -343,13 +395,21 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	if osName == OSLinux {
 		aliasPath := u.host.AliasFilePath()
 		zshenvPath := u.host.ZshenvPath()
-		for _, dir := range []string{filepath.Dir(aliasPath), filepath.Dir(zshenvPath)} {
-			if bMsg, err := checkParentDir(ctx, u.host, dir); err != nil {
-				return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
-			} else if bMsg != "" {
-				blockers = append(blockers, bMsg)
-			}
+		// Check ~/.zshenv parent dir (must exist); runDir is created 0700 on Apply.
+		if bMsg, err := checkParentDir(ctx, u.host, filepath.Dir(zshenvPath)); err != nil {
+			return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+		} else if bMsg != "" {
+			blockers = append(blockers, bMsg)
 		}
+		// Finding 7: Refuse Plan until the hook binary/symlink exists so BROWSER never points to a missing executable.
+		hookSt, err := u.host.ReadFile(ctx, cfg.HookBinary)
+		if err != nil {
+			return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+		}
+		if !hookSt.Exists {
+			blockers = append(blockers, cfg.HookBinary+" does not exist (install wskit-browser-hook symlink first)")
+		}
+
 		aliasBefore, err := u.host.ReadFile(ctx, aliasPath)
 		if err != nil {
 			return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
@@ -398,7 +458,7 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 			return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a regular file", u.ID(), ErrInvalidConfig, wsPath)
 		}
 
-		includeBlock := fmt.Sprintf("Include %s\n", wsPath)
+		includeBlock := fmt.Sprintf("Include %q\n", wsPath)
 		sshWant := upsertManagedBlock(sshBefore.Data, BlockIDSSHInclude, includeBlock, true)
 		wsWant := upsertManagedBlock(wsBefore.Data, contract.BlockID("wskit-host-"+cfg.Alias), fmt.Sprintf("Host %s\n  ForwardAgent no\n", cfg.Alias), false)
 		files = []plannedFile{
@@ -457,6 +517,16 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 		return nil
 	}
 
+	if b.cfg.OS == OSLinux {
+		hookSt, err := u.host.ReadFile(ctx, b.cfg.HookBinary)
+		if err != nil {
+			return fmt.Errorf("apply %s: %w", u.ID(), err)
+		}
+		if !hookSt.Exists {
+			return fmt.Errorf("apply %s: %w: %s does not exist", u.ID(), ErrInvalidConfig, b.cfg.HookBinary)
+		}
+	}
+
 	for _, f := range b.files {
 		if err := verifyPreApplyState(ctx, u.host, f.path, f.before); err != nil {
 			return fmt.Errorf("apply %s: %w", u.ID(), err)
@@ -466,6 +536,12 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	if err != nil {
 		return fmt.Errorf("apply %s: read owner: %w", u.ID(), err)
 	}
+	if b.cfg.OS == OSLinux {
+		if err := ensureSecureRunDir(u.host.RunDir()); err != nil {
+			return fmt.Errorf("apply %s: %w", u.ID(), err)
+		}
+	}
+
 	for _, f := range b.files {
 		if f.before.Exists && bytes.Equal(f.before.Data, f.want) {
 			continue
@@ -666,28 +742,60 @@ func checkParentDir(ctx context.Context, host Host, dir string) (string, error) 
 func upsertManagedBlock(existing []byte, id contract.BlockID, body string, prepend bool) []byte {
 	beginMarker := blockBeginPrefix + string(id)
 	endMarker := blockEndPrefix + string(id)
-	block := beginMarker + "\n" + strings.TrimRight(body, "\n") + "\n" + endMarker + "\n"
+	blockLines := []string{beginMarker}
+	blockLines = append(blockLines, strings.Split(strings.TrimRight(body, "\n"), "\n")...)
+	blockLines = append(blockLines, endMarker)
 
-	src := string(existing)
-	if start := strings.Index(src, beginMarker); start >= 0 {
-		if endRel := strings.Index(src[start:], endMarker); endRel >= 0 {
-			endIdx := start + endRel + len(endMarker)
-			if endIdx < len(src) && src[endIdx] == '\n' {
-				endIdx++
-			}
-			return []byte(src[:start] + block + src[endIdx:])
+	if len(existing) == 0 {
+		return []byte(strings.Join(blockLines, "\n") + "\n")
+	}
+	src := strings.TrimSuffix(string(existing), "\n")
+	lines := strings.Split(src, "\n")
+	startIdx := -1
+	endIdx := -1
+	for i, line := range lines {
+		if startIdx < 0 && line == beginMarker {
+			startIdx = i
+			continue
+		}
+		if startIdx >= 0 && line == endMarker {
+			endIdx = i
+			break
 		}
 	}
-	if len(src) == 0 {
-		return []byte(block)
+	if startIdx >= 0 && endIdx > startIdx {
+		out := make([]string, 0, len(lines)-(endIdx-startIdx+1)+len(blockLines))
+		out = append(out, lines[:startIdx]...)
+		out = append(out, blockLines...)
+		out = append(out, lines[endIdx+1:]...)
+		return []byte(strings.Join(out, "\n") + "\n")
 	}
 	if prepend {
-		return []byte(block + src)
+		out := make([]string, 0, len(blockLines)+len(lines))
+		out = append(out, blockLines...)
+		out = append(out, lines...)
+		return []byte(strings.Join(out, "\n") + "\n")
 	}
-	if !strings.HasSuffix(src, "\n") {
-		src += "\n"
+	out := make([]string, 0, len(lines)+len(blockLines))
+	out = append(out, lines...)
+	out = append(out, blockLines...)
+	return []byte(strings.Join(out, "\n") + "\n")
+}
+
+func hasExactManagedBlock(data []byte, id contract.BlockID) bool {
+	beginMarker := blockBeginPrefix + string(id)
+	endMarker := blockEndPrefix + string(id)
+	foundBegin := false
+	for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+		if !foundBegin && line == beginMarker {
+			foundBegin = true
+			continue
+		}
+		if foundBegin && line == endMarker {
+			return true
+		}
 	}
-	return []byte(src + block)
+	return false
 }
 
 func (u *Unit) cachePlan(id contract.PlanID, b planBundle) {

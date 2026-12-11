@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -65,8 +66,9 @@ var (
 )
 
 var (
-	aliasPattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
-	handlePattern = regexp.MustCompile(`^[A-Z2-7]{26}$`)
+	aliasPattern      = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	handlePattern     = regexp.MustCompile(`^[A-Z2-7]{26}$`)
+	hookBinaryPattern = regexp.MustCompile(`^/[A-Za-z0-9._/@+-]+$`)
 )
 
 var knownConfigKeys = map[contract.ConfigKey]bool{
@@ -118,11 +120,13 @@ func ParseConfig(osName string, raw map[contract.ConfigKey]string, defaultHookBi
 
 	hookBin := defaultHookBin
 	if v := strings.TrimSpace(raw[ConfigKeyHookBinary]); v != "" {
-		if err := validateNoControlChars(v); err != nil {
-			return Config{}, nil, fmt.Errorf("%w: %s: %w", ErrInvalidConfig, ConfigKeyHookBinary, err)
-		}
 		hookBin = v
 		nonDefaults = append(nonDefaults, ConfigKeyHookBinary)
+	}
+	if osName == OSLinux {
+		if err := ValidateHookBinary(hookBin); err != nil {
+			return Config{}, nil, fmt.Errorf("%w: %s: %w", ErrInvalidConfig, ConfigKeyHookBinary, err)
+		}
 	}
 
 	slices.Sort(nonDefaults)
@@ -222,10 +226,19 @@ func FormatHostPort(addr string, port int) string {
 	return net.JoinHostPort(addr, strconv.Itoa(port))
 }
 
+// ValidateHookBinary requires an absolute path free of shell metacharacters,
+// quotes, whitespace, and control characters.
+func ValidateHookBinary(p string) error {
+	if !filepath.IsAbs(p) || !hookBinaryPattern.MatchString(p) {
+		return fmt.Errorf("must be a safe absolute path matching %s", hookBinaryPattern.String())
+	}
+	return nil
+}
+
 // RenderZshenvHookBlock returns the managed ~/.zshenv block that exports
-// BROWSER only when SSH_CONNECTION is set (SPC-002).
+// BROWSER (single-quoted) only when SSH_CONNECTION is set (SPC-002).
 func RenderZshenvHookBlock(hookBinary string) string {
-	return fmt.Sprintf("if [ -n \"${SSH_CONNECTION:-}\" ]; then\n  export BROWSER=%q\nfi\n", hookBinary)
+	return fmt.Sprintf("if [ -n \"${SSH_CONNECTION:-}\" ]; then\n  export BROWSER='%s'\nfi\n", hookBinary)
 }
 
 func validateNoControlChars(s string) error {

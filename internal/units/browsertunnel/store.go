@@ -18,7 +18,14 @@ const (
 	runDirPerm          = 0o700
 	secretFilePerm      = 0o600
 	claimedSuffix       = ".claimed"
+	usedSuffix          = ".used"
+	staleArtifactAge    = 5 * time.Minute
 )
+
+type usedTombstone struct {
+	SchemaVersion int       `json:"schema_version"`
+	ExpiresAt     time.Time `json:"expires_at"`
+}
 
 var base32NoPad = base32.StdEncoding.WithPadding(base32.NoPadding)
 
@@ -74,7 +81,8 @@ func (s *HandleStore) ensureDir() error {
 	return nil
 }
 
-// SweepExpired removes expired handle files in the run directory.
+// SweepExpired removes expired handle files, expired .used tombstones, and
+// orphaned .claimed / .tmp artefacts in the run directory.
 func (s *HandleStore) SweepExpired(now time.Time) error {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
@@ -85,20 +93,30 @@ func (s *HandleStore) SweepExpired(now time.Time) error {
 	}
 	for _, ent := range entries {
 		name := ent.Name()
-		if !strings.HasSuffix(name, ".handle") {
-			continue
-		}
 		p := filepath.Join(s.dir, name)
-		raw, err := os.ReadFile(p) //nolint:gosec // controlled 0700 handle store dir
-		if err != nil {
-			continue
-		}
-		var rec storedHandle
-		if err := json.Unmarshal(raw, &rec); err != nil {
-			continue
-		}
-		if !rec.ExpiresAt.After(now) {
-			_ = os.Remove(p)
+		switch {
+		case strings.HasSuffix(name, ".handle"):
+			raw, rErr := os.ReadFile(p) //nolint:gosec // controlled 0700 handle store dir
+			if rErr != nil {
+				continue
+			}
+			var rec storedHandle
+			if json.Unmarshal(raw, &rec) == nil && !rec.ExpiresAt.After(now) {
+				_ = os.Remove(p)
+			}
+		case strings.HasSuffix(name, usedSuffix):
+			raw, rErr := os.ReadFile(p) //nolint:gosec // controlled 0700 handle store dir
+			if rErr != nil {
+				continue
+			}
+			var tomb usedTombstone
+			if json.Unmarshal(raw, &tomb) == nil && !tomb.ExpiresAt.After(now) {
+				_ = os.Remove(p)
+			}
+		case strings.HasSuffix(name, claimedSuffix) || strings.HasSuffix(name, ".tmp"):
+			if fi, sErr := os.Lstat(p); sErr == nil && now.Sub(fi.ModTime()) >= staleArtifactAge {
+				_ = os.Remove(p)
+			}
 		}
 	}
 	return nil
@@ -190,9 +208,13 @@ func (s *HandleStore) Fetch(handle string, now time.Time) (string, error) {
 
 	src := s.handlePath(handle)
 	claimed := src + claimedSuffix
+	used := s.usedPath(handle)
 	if err := os.Rename(src, claimed); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if _, statErr := os.Stat(claimed); statErr == nil {
+				return "", ErrHandleAlreadyUsed
+			}
+			if _, statErr := os.Stat(used); statErr == nil {
 				return "", ErrHandleAlreadyUsed
 			}
 			return "", ErrHandleNotFound
@@ -212,11 +234,19 @@ func (s *HandleStore) Fetch(handle string, now time.Time) (string, error) {
 	if !rec.ExpiresAt.After(now) {
 		return "", ErrHandleExpired
 	}
+	// Write a secret-free .used tombstone so a second Fetch returns ErrHandleAlreadyUsed.
+	if tombBytes, mErr := json.Marshal(usedTombstone{SchemaVersion: handleSchemaVersion, ExpiresAt: rec.ExpiresAt}); mErr == nil {
+		_ = os.WriteFile(used, tombBytes, secretFilePerm)
+	}
 	return rec.URL, nil
 }
 
 func (s *HandleStore) handlePath(handle string) string {
 	return filepath.Join(s.dir, handle+".handle")
+}
+
+func (s *HandleStore) usedPath(handle string) string {
+	return filepath.Join(s.dir, handle+usedSuffix)
 }
 
 func generateHandle() (string, error) {

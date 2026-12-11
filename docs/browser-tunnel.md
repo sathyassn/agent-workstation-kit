@@ -2,19 +2,26 @@
 
 [Documentation home](README.md) · [Network, remote access, and files](08-network-remote-access-and-files.md)
 
-The `browser-tunnel` unit (`EPC-006`, `SPC-002`, user scope) finishes remote
-CLI localhost sign-ins in the operator's local browser over a loopback-only,
-deadline-bounded SSH forward without ever printing the sign-in URL or trusting
-workstation output.
+The `browser-tunnel` unit package (`internal/units/browsertunnel/`, `EPC-006`,
+`SPC-002`, user scope) ships the Go protocol primitives, interfaces, handle
+store, client supervisor coordinator, and unit `Plan`/`Apply`/`Verify`/`Revert`
+for finishing remote CLI localhost sign-ins in the operator's local browser.
+
+> **Scope note:** Real `systemd --user` and `launchd` supervisor adapters,
+> live `/proc` / `lsof` socket-ownership probes, and the `wskit tunnel ...`
+> CLI subcommands land in the CLI/supervisor wiring epic (`EPC-003`).
 
 ## Supported topologies
 
 - **Single-account workstation (or person running agents in their own
   account):** Supported. On Linux, the unit installs the `tunnel/alias` file
-  and the marked `BROWSER` block in `~/.zshenv` (active only when
-  `SSH_CONNECTION` is set). On macOS, the unit applies the client side only
-  (`~/.ssh/config` top `Include` + `~/.ssh/config.d/agent-workstations`); the
-  workstation hook is Linux-only and skipped with a notice.
+  (creating the `0700` tunnel run directory on `Apply` when absent; real-engine
+  missing-parent backup handling lands with `EPC-005`) and the marked `BROWSER`
+  block in `~/.zshenv` (active only when `SSH_CONNECTION` is set, requiring the
+  `wskit-browser-hook` symlink to exist first). On macOS, the unit applies the
+  client side only (`~/.ssh/config` top quoted `Include` +
+  `~/.ssh/config.d/agent-workstations`); the workstation hook is Linux-only and
+  skipped with a notice.
 - **Separate agent account:** `Plan` returns `skipped` with a recorded
   capability gap (the hook store is private to the agent account while `fetch`
   runs as the human over SSH).
@@ -28,16 +35,18 @@ workstation output.
 - **URL never printed:** `HandleStore.Hook` writes the URL to a `0600` file in
   the `0700` tunnel run folder under a 128-bit random base32 handle and prints
   only the client command and `WSKIT-TUNNEL v1` signal line. `Fetch` claims
-  each handle atomically via `os.Rename` (`HANDLE.claimed`) and deletes it
-  immediately.
-- **Spoof-proof readiness:** `Client.Auth` opens the browser only after BOTH
-  the local `ssh -E` log reports a loopback forward AND `ListenerProbe` proves
-  that the local `ssh` PID owns the listening socket.
-- **Supervisor watchdog & per-port lock:** Each tunnel runs under a user
-  supervisor job (`systemd --user` / `launchd`) that writes its JSON
-  acknowledgement before `ssh` starts and terminates `ssh` at the deadline
-  (default `600s`, range `30..3600s`) even if the client dies. A per-port lock
-  and bind check refuse ports already in use.
+  each handle atomically via `os.Rename` (`HANDLE.claimed`), deletes the secret
+  bytes immediately, and writes a secret-free `.used` tombstone so a second
+  fetch returns `ErrHandleAlreadyUsed`.
+- **Pre-`ssh` acknowledgement & spoof-proof readiness:** The supervisor job
+  writes `AckRecord` (exact job name and deadline) before starting `ssh`, then
+  writes `PIDRecord` after `ssh` starts. `Client.Auth` opens the browser only
+  after `AckRecord` matches the exact requested deadline, the local `ssh -E`
+  log matches `^debug1: Local connections to (127.0.0.1|localhost|[::1]):PORT`,
+  AND `ListenerProbe` proves that the local `ssh` PID owns the listening socket.
+- **Dual-family port check & `flock` lock:** `DefaultPortChecker` probes both
+  `127.0.0.1` and `[::1]` and fails closed if either is in use. Per-port locks
+  use `flock`, and `RecoverStaleJob` fails closed on `Supervisor.Alive` errors.
 
 ## How to verify and undo
 
