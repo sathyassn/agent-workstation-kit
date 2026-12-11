@@ -24,6 +24,7 @@ const (
 
 const (
 	manifestSchemaVersion = 1
+	schemeSSH             = "ssh"
 )
 
 var (
@@ -234,11 +235,15 @@ func ValidateRepoURL(raw string) error {
 		if err != nil {
 			return fmt.Errorf("%w: invalid URL syntax", ErrUnsafeURL)
 		}
+		scheme := strings.ToLower(u.Scheme)
 		if u.User != nil {
-			return fmt.Errorf("%w: embedded credentials in URL are forbidden", ErrUnsafeURL)
+			_, hasPassword := u.User.Password()
+			if scheme != schemeSSH || hasPassword || u.User.Username() == "" {
+				return fmt.Errorf("%w: embedded credentials in URL are forbidden", ErrUnsafeURL)
+			}
 		}
-		switch strings.ToLower(u.Scheme) {
-		case "https", "ssh":
+		switch scheme {
+		case "https", schemeSSH:
 			if u.Hostname() == "" {
 				return fmt.Errorf("%w: %s URL must include a hostname", ErrUnsafeURL, u.Scheme)
 			}

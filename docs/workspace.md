@@ -14,11 +14,14 @@ repositories from profile inputs on Linux and macOS.
   symlinks along managed paths are refused.
 - **Configured Git repositories (`workspace.repos`):** Clones missing
   repositories using a trusted absolute `git` binary with isolated environment
-  (`GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_NOSYSTEM=1`) and `--` argument
-  separation. Disallowed protocols (`ext::`, plain `http://`), embedded
-  credentials, flag-injection prefixes, and overlapping repository paths are
-  refused. Existing repositories are verified for matching `origin` URL and
-  branch without clobbering user data.
+  (`GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_NOSYSTEM=1`,
+  `GIT_SSH_COMMAND="ssh -o BatchMode=yes"`, forwarding `HOME` and
+  `SSH_AUTH_SOCK` when set for non-interactive SSH agent or user credential
+  helper auth) and `--` argument separation. Disallowed protocols (`ext::`,
+  plain `http://`), embedded credentials/passwords (plain `ssh://user@host/...`
+  usernames are permitted), flag-injection prefixes, and overlapping repository
+  paths are refused. Existing repositories are verified for matching `origin`
+  URL and branch without clobbering user data.
 - **Ownership manifest (`~/.config/wskit/workspace.toml`):** Records which
   directories and repositories were created by `wskit` so pre-existing user
   directories and repositories are never deleted on revert.

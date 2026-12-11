@@ -213,11 +213,12 @@ func TestConfigValidationAndSecurityGuards(t *testing.T) {
 		}
 	}
 
-	// Reject unsafe repo URLs (ext::, http://, credentials, leading '-', traversal).
+	// Reject unsafe repo URLs (ext::, http://, credentials/passwords, leading '-', traversal).
 	for _, badURL := range []string{
 		"ext::sh -c id",
 		"http://example.invalid/org/repo.git",
 		"https://token@example.invalid/org/repo.git",
+		"ssh://git:secret@example.invalid/org/repo.git",
 		"-u/tmp/upload-pack",
 		"file:///tmp/../etc/repo.git",
 	} {
@@ -226,14 +227,48 @@ func TestConfigValidationAndSecurityGuards(t *testing.T) {
 		}
 	}
 
-	// Accept safe HTTPS and clean file:// URLs.
+	// Accept safe HTTPS, SSH (including plain username without password), and clean file:// URLs.
 	for _, okURL := range []string{
 		"https://example.invalid/org/repo.git",
 		"ssh://example.invalid/org/repo.git",
+		"ssh://git@example.invalid/org/repo.git",
 		"file:///tmp/clean-bare.git",
 	} {
 		if err := workspace.ValidateRepoURL(okURL); err != nil {
 			t.Fatalf("ValidateRepoURL(%q) unexpected error: %v", okURL, err)
+		}
+	}
+
+	// Verify BuildGitEnv forwards HOME and SSH_AUTH_SOCK when set and enforces BatchMode SSH.
+	envMap := map[string]string{
+		"HOME":          "/tmp/fake-home",
+		"SSH_AUTH_SOCK": "/tmp/fake-agent.sock",
+		"UNRELATED":     "drop-me",
+	}
+	gotEnv := workspace.BuildGitEnv(func(k string) (string, bool) {
+		v, ok := envMap[k]
+		return v, ok
+	})
+	wantEntries := []string{
+		"GIT_SSH_COMMAND=ssh -o BatchMode=yes",
+		"HOME=/tmp/fake-home",
+		"SSH_AUTH_SOCK=/tmp/fake-agent.sock",
+	}
+	for _, want := range wantEntries {
+		found := false
+		for _, entry := range gotEnv {
+			if entry == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("BuildGitEnv missing %q; got=%v", want, gotEnv)
+		}
+	}
+	for _, entry := range gotEnv {
+		if entry == "UNRELATED=drop-me" {
+			t.Fatalf("BuildGitEnv leaked unrelated env var: %v", gotEnv)
 		}
 	}
 

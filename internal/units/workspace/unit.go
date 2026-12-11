@@ -314,18 +314,34 @@ func (h *OSHost) resolveGit() (string, error) {
 	return "", fmt.Errorf("%w: trusted git executable not found", ErrInvalidConfig)
 }
 
+// BuildGitEnv constructs the isolated environment for git invocations,
+// forwarding HOME and SSH_AUTH_SOCK when set and enforcing non-interactive SSH
+// via GIT_SSH_COMMAND="ssh -o BatchMode=yes".
+func BuildGitEnv(lookup func(string) (string, bool)) []string {
+	env := []string{
+		"PATH=/usr/bin:/bin",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_SSH_COMMAND=ssh -o BatchMode=yes",
+		"LC_ALL=C",
+	}
+	if lookup != nil {
+		for _, key := range []string{"HOME", "SSH_AUTH_SOCK"} {
+			if val, ok := lookup(key); ok && val != "" {
+				env = append(env, key+"="+val)
+			}
+		}
+	}
+	return env
+}
+
 func (h *OSHost) runGit(ctx context.Context, args ...string) (string, error) {
 	gitBin, err := h.resolveGit()
 	if err != nil {
 		return "", err
 	}
 	cmd := exec.CommandContext(ctx, gitBin, args...) //nolint:gosec // trusted absolute git binary
-	cmd.Env = []string{
-		"PATH=/usr/bin:/bin",
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_CONFIG_NOSYSTEM=1",
-		"LC_ALL=C",
-	}
+	cmd.Env = BuildGitEnv(os.LookupEnv)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return string(out), fmt.Errorf("git %v: %w (%s)", args, err, strings.TrimSpace(string(out)))
