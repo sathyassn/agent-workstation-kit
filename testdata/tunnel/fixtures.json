@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "redirect_cases": [
+    {
+      "name": "loopback_ipv4_valid",
+      "url": "https://auth.example.test/authorize?client_id=demo&redirect_uri=http%3A%2F%2F127.0.0.1%3A8400%2Fcallback",
+      "needs_forward": true,
+      "bind_addr": "127.0.0.1",
+      "port": 8400
+    },
+    {
+      "name": "loopback_localhost_valid",
+      "url": "https://auth.example.test/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth",
+      "needs_forward": true,
+      "bind_addr": "127.0.0.1",
+      "port": 1455
+    },
+    {
+      "name": "loopback_ipv6_valid",
+      "url": "https://auth.example.test/authorize?redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%3A9443%2Fcb",
+      "needs_forward": true,
+      "bind_addr": "::1",
+      "port": 9443
+    },
+    {
+      "name": "non_loopback_domain_refused",
+      "url": "https://auth.example.test/authorize?redirect_uri=https%3A%2F%2Fapp.example.test%3A8443%2Fcb",
+      "needs_forward": false
+    },
+    {
+      "name": "non_loopback_lookalike_refused",
+      "url": "https://auth.example.test/authorize?redirect_uri=http%3A%2F%2Flocalhost.example.test%3A8400%2Fcb",
+      "needs_forward": false
+    },
+    {
+      "name": "wildcard_zero_refused",
+      "url": "https://auth.example.test/authorize?redirect_uri=http%3A%2F%2F0.0.0.0%3A8400%2Fcb",
+      "needs_forward": false
+    },
+    {
+      "name": "privileged_port_refused",
+      "url": "https://auth.example.test/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A80%2Fcb",
+      "needs_forward": false
+    },
+    {
+      "name": "no_redirect_uri_no_forward",
+      "url": "https://auth.example.test/device",
+      "needs_forward": false
+    }
+  ]
+}
