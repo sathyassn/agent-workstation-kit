@@ -7,9 +7,11 @@ The `browser-tunnel` unit package (`internal/units/browsertunnel/`, `EPC-006`,
 store, client supervisor coordinator, and unit `Plan`/`Apply`/`Verify`/`Revert`
 for finishing remote CLI localhost sign-ins in the operator's local browser.
 
-> **Scope note:** Real `systemd --user` and `launchd` supervisor adapters,
-> live `/proc` / `lsof` socket-ownership probes, and the `wskit tunnel ...`
-> CLI subcommands land in the CLI/supervisor wiring epic (`EPC-003`).
+> **Scope note:** Real `systemd --user` and `launchd` `Supervisor` adapters,
+> live `/proc` / `lsof` `ListenerProbe` implementations (AC-3 and AC-8), and
+> the `wskit tunnel ...` CLI subcommands come from the CLI/wiring epic
+> (`EPC-003`). In this unit package, supervisor lifecycle and listener-ownership
+> checks are verified against fakes.
 
 ## Supported topologies
 
@@ -42,7 +44,7 @@ for finishing remote CLI localhost sign-ins in the operator's local browser.
   writes `AckRecord` (exact job name and deadline) before starting `ssh`, then
   writes `PIDRecord` after `ssh` starts. `Client.Auth` opens the browser only
   after `AckRecord` matches the exact requested deadline, the local `ssh -E`
-  log matches `^debug1: Local connections to (127.0.0.1|localhost|[::1]):PORT`,
+  log matches `^debug1: Local connections to (127.0.0.1|localhost|[::1]|::1):PORT`,
   AND `ListenerProbe` proves that the local `ssh` PID owns the listening socket.
 - **Dual-family port check & `flock` lock:** `DefaultPortChecker` probes both
   `127.0.0.1` and `[::1]` and fails closed if either is in use. Per-port locks

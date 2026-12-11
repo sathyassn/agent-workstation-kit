@@ -560,6 +560,40 @@ func TestClientSpoofProofReadinessAckWatchdogAndPortLock(t *testing.T) {
 	if !slices.Contains(supStaleLive.stopped, "wskit-tunnel-8405") {
 		t.Fatalf("stale live job was not stopped: %v", supStaleLive.stopped)
 	}
+	// Corrupt / job-less stale record falls back to Supervisor.JobName(port).
+	if err := os.WriteFile(staleRecPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("write corrupt stale record: %v", err)
+	}
+	supStaleFallback := &fakeSupervisor{alive: map[string]bool{"wskit-tunnel-8405": true}}
+	cliRecFallback := &browsertunnel.Client{RunDir: runDir, Supervisor: supStaleFallback}
+	if err := cliRecFallback.RecoverStaleJob(ctx, 8405); err != nil {
+		t.Fatalf("RecoverStaleJob(corrupt fallback): %v", err)
+	}
+	if !slices.Contains(supStaleFallback.stopped, "wskit-tunnel-8405") {
+		t.Fatalf("corrupt stale record did not stop fallback job: %v", supStaleFallback.stopped)
+	}
+
+	// 3d. ParseForwardReadyLog accepts both bracketed [::1]:PORT and unbracketed ::1:PORT
+	// and rejects wildcard or unanchored lines.
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		host   string
+		want   bool
+	}{
+		{"bracketed_ipv6", "", "[::1]", true},
+		{"unbracketed_ipv6", "", "::1", true},
+		{"ipv4_loopback", "", "127.0.0.1", true},
+		{"localhost", "", "localhost", true},
+		{"wildcard_ipv4", "", "0.0.0.0", false},
+		{"wildcard_ipv6", "", "::", false},
+		{"unanchored", "noise ", "::1", false},
+	} {
+		line := fmt.Sprintf("%sdebug1: Local connections to %s:%d forwarded to remote address %s:%d\n", tc.prefix, tc.host, 9443, tc.host, 9443)
+		if got := browsertunnel.ParseForwardReadyLog([]byte(line), 9443); got != tc.want {
+			t.Fatalf("ParseForwardReadyLog(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
 
 	// 4. AC-4: Port already bound is refused!
 	cliInUse := &browsertunnel.Client{

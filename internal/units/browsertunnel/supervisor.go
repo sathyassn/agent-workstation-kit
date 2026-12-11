@@ -154,9 +154,9 @@ func BuildSSHArgs(bindAddr string, port int, alias, logFile string) ([]string, e
 
 // ParseForwardReadyLog checks the local ssh -E debug log for the exact SPC-002
 // readiness line anchored to `^debug1: Local connections to ` with a strictly
-// loopback HOST (127.0.0.1, localhost, or [::1]).
+// loopback HOST (127.0.0.1, localhost, [::1], or ::1).
 func ParseForwardReadyLog(logData []byte, port int) bool {
-	pat := regexp.MustCompile(`(?m)^debug1: Local connections to (127\.0\.0\.1|localhost|\[::1\]):` + strconv.Itoa(port) + ` forwarded to remote address\b`)
+	pat := regexp.MustCompile(`(?m)^debug1: Local connections to (127\.0\.0\.1|localhost|\[::1\]|::1):` + strconv.Itoa(port) + ` forwarded to remote address\b`)
 	return pat.Match(logData)
 }
 
@@ -321,14 +321,21 @@ func (c *Client) RecoverStaleJob(ctx context.Context, port int) error {
 		return fmt.Errorf("read stale tunnel record: %w", err)
 	}
 	var rec TunnelRecord
-	if err := json.Unmarshal(raw, &rec); err == nil && rec.JobName != "" && c.Supervisor != nil {
-		alive, aliveErr := c.Supervisor.Alive(ctx, rec.JobName)
+	var jobName string
+	if err := json.Unmarshal(raw, &rec); err == nil {
+		jobName = rec.JobName
+	}
+	if jobName == "" && c.Supervisor != nil {
+		jobName = c.Supervisor.JobName(port)
+	}
+	if jobName != "" && c.Supervisor != nil {
+		alive, aliveErr := c.Supervisor.Alive(ctx, jobName)
 		if aliveErr != nil {
-			return fmt.Errorf("check stale tunnel job %s: %w", rec.JobName, aliveErr)
+			return fmt.Errorf("check stale tunnel job %s: %w", jobName, aliveErr)
 		}
 		if alive {
-			if err := c.Supervisor.Stop(ctx, rec.JobName); err != nil {
-				return fmt.Errorf("stop stale tunnel job %s: %w", rec.JobName, err)
+			if err := c.Supervisor.Stop(ctx, jobName); err != nil {
+				return fmt.Errorf("stop stale tunnel job %s: %w", jobName, err)
 			}
 		}
 	}
