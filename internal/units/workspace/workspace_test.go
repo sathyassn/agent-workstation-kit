@@ -1,0 +1,511 @@
+package workspace_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/workspace"
+)
+
+type fakeInspector struct{ id platform.ProcessIdentity }
+
+func (f fakeInspector) Self(context.Context) (platform.ProcessIdentity, error) { return f.id, nil }
+func (f fakeInspector) Alive(context.Context, platform.ProcessIdentity) (bool, error) {
+	return true, nil
+}
+
+type revertTx struct {
+	declared    map[string]bool
+	backups     map[contract.BackupRef][]byte
+	backupMeta  map[contract.BackupRef]workspace.FileMetadata
+	failOnPath  string
+	failedPaths map[string]bool
+	events      []contract.Event
+}
+
+var (
+	_ contract.Tx                = (*revertTx)(nil)
+	_ workspace.BackupReader     = (*revertTx)(nil)
+	_ workspace.BackupMetaReader = (*revertTx)(nil)
+)
+
+func (r *revertTx) Backup(ref contract.BackupRef) ([]byte, bool) {
+	b, ok := r.backups[ref]
+	if !ok {
+		return nil, false
+	}
+	return bytes.Clone(b), true
+}
+
+func (r *revertTx) BackupMeta(ref contract.BackupRef) (workspace.FileMetadata, bool) {
+	m, ok := r.backupMeta[ref]
+	return m, ok
+}
+
+func (r *revertTx) shouldFail(path string) bool {
+	if r.failOnPath == "" || r.failOnPath != path {
+		return false
+	}
+	if r.failedPaths == nil {
+		r.failedPaths = map[string]bool{}
+	}
+	if r.failedPaths[path] {
+		return false
+	}
+	r.failedPaths[path] = true
+	return true
+}
+
+func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm fs.FileMode, _ contract.Owner) error {
+	if !r.declared[path] {
+		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
+	}
+	if r.shouldFail(path) {
+		return errors.New("injected mid-revert write interruption")
+	}
+	if err := os.WriteFile(path, data, perm); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	return os.Chmod(path, perm)
+}
+
+func (r *revertTx) Remove(_ context.Context, path string) error {
+	if !r.declared[path] {
+		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
+	}
+	if r.shouldFail(path) {
+		return errors.New("injected mid-revert remove interruption")
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove %s: %w", path, err)
+	}
+	return nil
+}
+
+func (r *revertTx) Emit(e contract.Event) { r.events = append(r.events, e) }
+func (r *revertTx) RenderTemplate(context.Context, string, contract.TemplateID, contract.TemplateVars, fs.FileMode, contract.Owner) error {
+	return errors.New("not implemented")
+}
+func (r *revertTx) EnsureBlock(context.Context, string, contract.ManagedBlock) error {
+	return errors.New("not implemented")
+}
+func (r *revertTx) RemoveBlock(context.Context, string, contract.BlockID) error {
+	return errors.New("not implemented")
+}
+func (r *revertTx) Package(context.Context, contract.PackageState) error {
+	return errors.New("not implemented")
+}
+func (r *revertTx) Service(context.Context, contract.ServiceState) error {
+	return errors.New("not implemented")
+}
+func (r *revertTx) UserGroup(context.Context, contract.UserGroupState) error {
+	return errors.New("not implemented")
+}
+func (r *revertTx) Check(context.Context, contract.CheckSpec) (contract.CheckResult, error) {
+	return contract.CheckResult{}, errors.New("not implemented")
+}
+func (r *revertTx) SetState(context.Context, contract.StateProvider, contract.StateKey, contract.State) error {
+	return errors.New("not implemented")
+}
+func (r *revertTx) Run(context.Context, contract.Command) (contract.CommandResult, error) {
+	return contract.CommandResult{}, errors.New("not implemented")
+}
+
+// faultHost wraps OSHost to inject a one-time interruption on RemoveRepo or
+// RemoveEmptyDir, or to fail a specific CloneRepo call.
+type faultHost struct {
+	*workspace.OSHost
+	failCloneName  string
+	failRemovePath string
+	failedOnce     map[string]bool
+}
+
+func (f *faultHost) CloneRepo(ctx context.Context, spec workspace.RepoSpec, destPath string) error {
+	if f.failCloneName != "" && spec.Name == f.failCloneName {
+		return errors.New("injected clone failure")
+	}
+	return f.OSHost.CloneRepo(ctx, spec, destPath)
+}
+
+func (f *faultHost) RemoveRepo(ctx context.Context, path string) error {
+	if f.shouldFailOnce(path) {
+		return errors.New("injected mid-revert repo remove interruption")
+	}
+	return f.OSHost.RemoveRepo(ctx, path)
+}
+
+func (f *faultHost) RemoveEmptyDir(ctx context.Context, path string) error {
+	if f.shouldFailOnce(path) {
+		return errors.New("injected mid-revert dir remove interruption")
+	}
+	return f.OSHost.RemoveEmptyDir(ctx, path)
+}
+
+func (f *faultHost) shouldFailOnce(path string) bool {
+	if f.failRemovePath == "" || f.failRemovePath != path {
+		return false
+	}
+	if f.failedOnce == nil {
+		f.failedOnce = map[string]bool{}
+	}
+	if f.failedOnce[path] {
+		return false
+	}
+	f.failedOnce[path] = true
+	return true
+}
+
+func mustInitBareRepo(t *testing.T, dir, branch string) string {
+	t.Helper()
+	bare := filepath.Join(dir, "bare-"+branch+".git")
+	seed := filepath.Join(dir, "seed-"+branch)
+	runGitCmd(t, "", "init", "--bare", "--initial-branch="+branch, bare)
+	runGitCmd(t, "", "init", "--initial-branch="+branch, seed)
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("# seed\n"), 0o600); err != nil {
+		t.Fatalf("write seed README: %v", err)
+	}
+	runGitCmd(t, seed, "add", "README.md")
+	runGitCmd(t, seed, "-c", "user.name=Lab", "-c", "user.email=lab", "commit", "-m", "init")
+	runGitCmd(t, seed, "remote", "add", "origin", bare)
+	runGitCmd(t, seed, "push", "origin", branch)
+	return "file://" + bare
+}
+
+func runGitCmd(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...) //nolint:gosec // test helper invoking git
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = []string{
+		"PATH=/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"LC_ALL=C",
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+}
+
+func TestConfigValidationAndSecurityGuards(t *testing.T) {
+	t.Parallel()
+	const defaultRoot = "/tmp/wskit-default-workspace"
+
+	// Reject relative root, traversal, and filesystem root.
+	for _, badRoot := range []string{"relative/path", "/tmp/../etc", "/", ""} {
+		if _, _, err := workspace.ParseConfig(defaultRoot, map[contract.ConfigKey]string{
+			workspace.ConfigKeyRoot: badRoot,
+		}); !errors.Is(err, workspace.ErrInvalidConfig) {
+			t.Fatalf("ParseConfig(root=%q) = %v, want ErrInvalidConfig", badRoot, err)
+		}
+	}
+
+	// Reject unsafe repo URLs (ext::, http://, credentials, leading '-', traversal).
+	for _, badURL := range []string{
+		"ext::sh -c id",
+		"http://example.invalid/org/repo.git",
+		"https://token@example.invalid/org/repo.git",
+		"-u/tmp/upload-pack",
+		"file:///tmp/../etc/repo.git",
+	} {
+		if err := workspace.ValidateRepoURL(badURL); !errors.Is(err, workspace.ErrUnsafeURL) {
+			t.Fatalf("ValidateRepoURL(%q) = %v, want ErrUnsafeURL", badURL, err)
+		}
+	}
+
+	// Accept safe HTTPS and clean file:// URLs.
+	for _, okURL := range []string{
+		"https://example.invalid/org/repo.git",
+		"ssh://example.invalid/org/repo.git",
+		"file:///tmp/clean-bare.git",
+	} {
+		if err := workspace.ValidateRepoURL(okURL); err != nil {
+			t.Fatalf("ValidateRepoURL(%q) unexpected error: %v", okURL, err)
+		}
+	}
+
+	// Reject unsafe branch names and overlapping repo paths.
+	for _, badBranch := range []string{"-flag", "main..other", "refs/heads/a.lock", "bad name"} {
+		if err := workspace.ValidateBranchName(badBranch); !errors.Is(err, workspace.ErrInvalidConfig) {
+			t.Fatalf("ValidateBranchName(%q) = %v, want ErrInvalidConfig", badBranch, err)
+		}
+	}
+	overlapJSON := `[{"name":"a","url":"https://example.invalid/org/a.git","path":"projects/a"},{"name":"b","url":"https://example.invalid/org/b.git","path":"projects/a/nested"}]`
+	if _, _, err := workspace.ParseConfig(defaultRoot, map[contract.ConfigKey]string{
+		workspace.ConfigKeyRepos: overlapJSON,
+	}); !errors.Is(err, workspace.ErrInvalidConfig) {
+		t.Fatalf("ParseConfig(overlapping repos) = %v, want ErrInvalidConfig", err)
+	}
+
+	// Reject symlinked workspace root.
+	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	wskitDir := filepath.Join(realTmp, "wskit")
+	realTarget := filepath.Join(realTmp, "real-ws")
+	linkRoot := filepath.Join(realTmp, "link-ws")
+	for _, d := range []string{wskitDir, realTarget} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.Symlink(realTarget, linkRoot); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	host := workspace.NewOSHost(
+		workspace.WithManifestPath(filepath.Join(wskitDir, "workspace.toml")),
+		workspace.WithDefaultRoot(linkRoot),
+	)
+	if _, err := workspace.New(host).Plan(context.Background(), contract.Inputs{}); !errors.Is(err, workspace.ErrSymlinkRefused) {
+		t.Fatalf("Plan(symlink root) = %v, want ErrSymlinkRefused", err)
+	}
+}
+
+func TestRealGitCloneVerifyDirtyGuardAndInterruptedRevertThroughRealEngine(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	wskitDir := filepath.Join(realTmp, "wskit")
+	remotesDir := filepath.Join(realTmp, "remotes")
+	journalDir := filepath.Join(realTmp, "journal")
+	lockPath := filepath.Join(realTmp, "host.lock")
+	wsRoot := filepath.Join(realTmp, "workspace")
+	existingUserDir := filepath.Join(wsRoot, "projects")
+	for _, d := range []string{wskitDir, remotesDir, journalDir, existingUserDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	// Pre-existing user file inside projects/ MUST be preserved across Apply and Revert.
+	userNote := filepath.Join(existingUserDir, "keep.txt")
+	if err := os.WriteFile(userNote, []byte("user data\n"), 0o600); err != nil {
+		t.Fatalf("write userNote: %v", err)
+	}
+
+	urlA := mustInitBareRepo(t, remotesDir, "main")
+	urlB := mustInitBareRepo(t, remotesDir, "release")
+
+	manifestPath := filepath.Join(wskitDir, "workspace.toml")
+	osHost := workspace.NewOSHost(
+		workspace.WithManifestPath(manifestPath),
+		workspace.WithDefaultRoot(wsRoot),
+	)
+	fh := &faultHost{OSHost: osHost}
+	u := workspace.New(fh)
+	eng, err := engine.New(engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Scope:       contract.ScopeUser,
+		Providers:   map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u.Provider()},
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-ws")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc021-ws"}},
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+
+	reposJSON, err := json.Marshal([]workspace.RepoSpec{
+		{Name: "repo-a", URL: urlA, Branch: "main", Path: "projects/repo-a"},
+		{Name: "repo-b", URL: urlB, Branch: "release", Path: "projects/repo-b"},
+	})
+	if err != nil {
+		t.Fatalf("marshal repos: %v", err)
+	}
+
+	plan, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
+		workspace.ConfigKeyRoot:    wsRoot,
+		workspace.ConfigKeySubdirs: "projects,scratch",
+		workspace.ConfigKeyRepos:   string(reposJSON),
+	}})
+	if err != nil {
+		t.Fatalf("engine.Plan: %v", err)
+	}
+	if err := eng.Apply(ctx, u, plan); err != nil {
+		t.Fatalf("engine.Apply: %v", err)
+	}
+
+	res, err := u.Verify(ctx, plan)
+	if err != nil || res.Outcome != contract.OutcomeVerified {
+		t.Fatalf("Verify: outcome=%q err=%v checks=%+v", res.Outcome, err, res.Checks)
+	}
+	st, err := u.Status(ctx)
+	if err != nil || !st.Applied {
+		t.Fatalf("Status: %+v err=%v", st, err)
+	}
+
+	// Load real receipt from journal.
+	entries, err := os.ReadDir(filepath.Join(journalDir, "receipts"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 receipt, got %v err=%v", entries, err)
+	}
+	rawReceipt, err := os.ReadFile(filepath.Join(journalDir, "receipts", entries[0].Name())) //nolint:gosec // temp receipt
+	if err != nil {
+		t.Fatalf("read receipt: %v", err)
+	}
+	var receipt contract.Receipt
+	if err := json.Unmarshal(rawReceipt, &receipt); err != nil {
+		t.Fatalf("unmarshal receipt: %v", err)
+	}
+	desc, _ := u.Describe(ctx)
+	rtx := &revertTx{declared: map[string]bool{}}
+	for _, p := range desc.OwnedPaths {
+		rtx.declared[p] = true
+	}
+
+	repoAPath := filepath.Join(wsRoot, "projects", "repo-a")
+	repoBPath := filepath.Join(wsRoot, "projects", "repo-b")
+	scratchDir := filepath.Join(wsRoot, "scratch")
+
+	// Dirty-repo safety guard: dirty file in repo-b MUST block Revert BEFORE mutating anything!
+	dirtyFile := filepath.Join(repoBPath, "uncommitted.txt")
+	if err := os.WriteFile(dirtyFile, []byte("wip\n"), 0o600); err != nil {
+		t.Fatalf("write dirtyFile: %v", err)
+	}
+	if err := workspace.New(fh).Revert(ctx, rtx, receipt); !errors.Is(err, workspace.ErrRepoDirty) {
+		t.Fatalf("Revert(dirty repo-b) = %v, want ErrRepoDirty", err)
+	}
+	if _, err := os.Stat(repoAPath); err != nil {
+		t.Fatalf("repo-a must stay intact when dirty check aborts Revert: %v", err)
+	}
+	if _, err := os.Stat(manifestPath); err != nil {
+		t.Fatalf("manifest must stay intact when dirty check aborts Revert: %v", err)
+	}
+	if err := os.Remove(dirtyFile); err != nil {
+		t.Fatalf("remove dirtyFile: %v", err)
+	}
+
+	// Interrupt Revert at EVERY boundary (repo-b, repo-a, scratch dir, manifest)
+	// and resume with a fresh workspace.New(fh) each time!
+	for _, failHostPath := range []string{repoBPath, repoAPath, scratchDir} {
+		fh.failRemovePath = failHostPath
+		if err := workspace.New(fh).Revert(ctx, rtx, receipt); err == nil {
+			t.Fatalf("expected injected interruption on %s", failHostPath)
+		}
+	}
+	fh.failRemovePath = ""
+	rtx.failOnPath = manifestPath
+	if err := workspace.New(fh).Revert(ctx, rtx, receipt); err == nil {
+		t.Fatalf("expected injected interruption on %s", manifestPath)
+	}
+	rtx.failOnPath = ""
+	if err := workspace.New(fh).Revert(ctx, rtx, receipt); err != nil {
+		t.Fatalf("final resumed Revert: %v", err)
+	}
+
+	// Confirm kit-created repos, scratch dir, and manifest are gone, while
+	// pre-existing projects/ and userNote are preserved!
+	for _, gone := range []string{repoAPath, repoBPath, scratchDir, manifestPath} {
+		if _, err := os.Stat(gone); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s removed on Revert, got err=%v", gone, err)
+		}
+	}
+	if got, err := os.ReadFile(userNote); err != nil || string(got) != "user data\n" { //nolint:gosec // temp file
+		t.Fatalf("pre-existing userNote lost: got=%q err=%v", got, err)
+	}
+
+	// Repeat Revert MUST be idempotent.
+	if err := workspace.New(fh).Revert(ctx, rtx, receipt); err != nil {
+		t.Fatalf("idempotent repeat Revert: %v", err)
+	}
+}
+
+func TestApplyRollbackOnSecondRepoFailureAndOriginMismatchGuard(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	wskitDir := filepath.Join(realTmp, "wskit")
+	remotesDir := filepath.Join(realTmp, "remotes")
+	journalDir := filepath.Join(realTmp, "journal")
+	lockPath := filepath.Join(realTmp, "host.lock")
+	wsRoot := filepath.Join(realTmp, "workspace")
+	for _, d := range []string{wskitDir, remotesDir, journalDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	urlA := mustInitBareRepo(t, remotesDir, "main")
+	urlB := mustInitBareRepo(t, remotesDir, "dev")
+
+	manifestPath := filepath.Join(wskitDir, "workspace.toml")
+	fh := &faultHost{
+		OSHost: workspace.NewOSHost(
+			workspace.WithManifestPath(manifestPath),
+			workspace.WithDefaultRoot(wsRoot),
+		),
+		failCloneName: "repo-b",
+	}
+	u := workspace.New(fh)
+	eng, err := engine.New(engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Scope:       contract.ScopeUser,
+		Providers:   map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u.Provider()},
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-rb")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc021-rb"}},
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+
+	reposJSON, _ := json.Marshal([]workspace.RepoSpec{
+		{Name: "repo-a", URL: urlA, Path: "repo-a"},
+		{Name: "repo-b", URL: urlB, Path: "repo-b"},
+	})
+	plan, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
+		workspace.ConfigKeyRoot:    wsRoot,
+		workspace.ConfigKeySubdirs: "scratch",
+		workspace.ConfigKeyRepos:   string(reposJSON),
+	}})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if err := eng.Apply(ctx, u, plan); err == nil {
+		t.Fatalf("expected Apply failure on repo-b clone")
+	}
+
+	// Real engine rollback via WorkspaceStateProvider MUST have removed repo-a,
+	// scratch, and wsRoot!
+	for _, gone := range []string{filepath.Join(wsRoot, "repo-a"), filepath.Join(wsRoot, "scratch"), wsRoot, manifestPath} {
+		if _, err := os.Stat(gone); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s rolled back on failed Apply, got err=%v", gone, err)
+		}
+	}
+
+	// Existing repo with a mismatched origin URL MUST be refused in Plan.
+	fh.failCloneName = ""
+	if err := os.MkdirAll(wsRoot, 0o700); err != nil {
+		t.Fatalf("mkdir wsRoot: %v", err)
+	}
+	existingRepo := filepath.Join(wsRoot, "repo-a")
+	runGitCmd(t, "", "clone", "--", urlA, existingRepo)
+	mismatchJSON, _ := json.Marshal([]workspace.RepoSpec{
+		{Name: "repo-a", URL: urlB, Path: "repo-a"},
+	})
+	if _, err := u.Plan(ctx, contract.Inputs{Config: map[contract.ConfigKey]string{
+		workspace.ConfigKeyRoot:  wsRoot,
+		workspace.ConfigKeyRepos: string(mismatchJSON),
+	}}); !errors.Is(err, workspace.ErrRepoMismatch) {
+		t.Fatalf("Plan(mismatched origin) = %v, want ErrRepoMismatch", err)
+	}
+}
