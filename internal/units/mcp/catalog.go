@@ -151,20 +151,23 @@ func LoadDefaultCatalog() (*Catalog, error) {
 	return ParseCatalog(raw)
 }
 
-// Manifest is the persisted machine MCP selection file (~/.config/wskit/mcp.toml).
+// Manifest is the persisted machine MCP selection file (~/.config/wskit/mcp.toml),
+// recording both enabled servers and per-home kit-owned server IDs so a newly
+// added home with a user-defined server of the same ID still collides and refuses.
 type Manifest struct {
-	SchemaVersion int      `toml:"schema_version"`
-	Enabled       []string `toml:"enabled"`
+	SchemaVersion int                 `toml:"schema_version"`
+	Enabled       []string            `toml:"enabled"`
+	OwnedByHome   map[string][]string `toml:"owned_by_home,omitempty"`
 }
 
-// ParseManifest decodes an existing ~/.config/wskit/mcp.toml file.
-func ParseManifest(raw []byte) ([]string, error) {
+// ParseManifestState decodes an existing ~/.config/wskit/mcp.toml file.
+func ParseManifestState(raw []byte) (Manifest, error) {
 	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil, nil
+		return Manifest{SchemaVersion: 1, OwnedByHome: map[string][]string{}}, nil
 	}
 	var m Manifest
 	if _, err := toml.Decode(string(raw), &m); err != nil {
-		return nil, fmt.Errorf("%w: decode mcp manifest: %w", ErrInvalidConfig, err)
+		return Manifest{}, fmt.Errorf("%w: decode mcp manifest: %w", ErrInvalidConfig, err)
 	}
 	seen := map[string]bool{}
 	out := make([]string, 0, len(m.Enabled))
@@ -177,7 +180,20 @@ func ParseManifest(raw []byte) ([]string, error) {
 		out = append(out, id)
 	}
 	slices.Sort(out)
-	return out, nil
+	m.Enabled = out
+	if m.OwnedByHome == nil {
+		m.OwnedByHome = map[string][]string{}
+	}
+	return m, nil
+}
+
+// ParseManifest decodes the enabled server list from ~/.config/wskit/mcp.toml.
+func ParseManifest(raw []byte) ([]string, error) {
+	m, err := ParseManifestState(raw)
+	if err != nil {
+		return nil, err
+	}
+	return m.Enabled, nil
 }
 
 // Config holds the resolved MCP server selection and policy flags.
@@ -270,8 +286,9 @@ func ParseConfig(cat *Catalog, existingManifest []string, cfg map[contract.Confi
 	return Config{Enabled: enabled, AllowChatConnectors: allowChat}, nonDefaults, nil
 }
 
-// RenderManifest renders the deterministic ~/.config/wskit/mcp.toml file.
-func RenderManifest(enabled []string) []byte {
+// RenderManifestState renders the deterministic ~/.config/wskit/mcp.toml file
+// including per-home kit-owned server IDs.
+func RenderManifestState(enabled []string, ownedByHome map[string][]string) []byte {
 	sorted := slices.Clone(enabled)
 	slices.Sort(sorted)
 	var b strings.Builder
@@ -279,22 +296,43 @@ func RenderManifest(enabled []string) []byte {
 	b.WriteString("schema_version = 1\n")
 	if len(sorted) == 0 {
 		b.WriteString("enabled = []\n")
-		return []byte(b.String())
+	} else {
+		b.WriteString("enabled = [\n")
+		for _, id := range sorted {
+			b.WriteString("  " + fmt.Sprintf("%q", id) + ",\n")
+		}
+		b.WriteString("]\n")
 	}
-	b.WriteString("enabled = [\n")
-	for _, id := range sorted {
-		b.WriteString("  \"" + id + "\",\n")
+	if len(ownedByHome) > 0 {
+		homes := make([]string, 0, len(ownedByHome))
+		for h := range ownedByHome {
+			homes = append(homes, h)
+		}
+		slices.Sort(homes)
+		b.WriteString("\n[owned_by_home]\n")
+		for _, h := range homes {
+			ids := slices.Clone(ownedByHome[h])
+			slices.Sort(ids)
+			quoted := make([]string, len(ids))
+			for i, id := range ids {
+				quoted[i] = fmt.Sprintf("%q", id)
+			}
+			b.WriteString(fmt.Sprintf("%q", h) + " = [" + strings.Join(quoted, ", ") + "]\n")
+		}
 	}
-	b.WriteString("]\n")
 	return []byte(b.String())
 }
 
+// RenderManifest renders ~/.config/wskit/mcp.toml without per-home ownership entries.
+func RenderManifest(enabled []string) []byte {
+	return RenderManifestState(enabled, nil)
+}
+
 // MergeClaudeJSON merges the managed MCP servers into Claude's ~/.claude.json,
-// sets disableClaudeAiConnectors (!allowChatConnectors, AC-2), refuses ID
-// collisions with user-defined servers, handles top-level null and
-// {"mcpServers": null} safely, and preserves unrelated JSON keys and exact
-// numbers via json.RawMessage.
-func MergeClaudeJSON(existing []byte, servers []Server, previouslyManaged, removedIDs []string, allowChatConnectors bool) ([]byte, error) {
+// refuses ID collisions with user-defined servers not previously owned in this
+// specific home, handles top-level null and {"mcpServers": null} safely, and
+// preserves unrelated JSON keys and exact numbers via json.RawMessage.
+func MergeClaudeJSON(existing []byte, servers []Server, previouslyOwnedInHome, removedIDs []string) ([]byte, error) {
 	root := map[string]json.RawMessage{}
 	if len(bytes.TrimSpace(existing)) > 0 {
 		if err := json.Unmarshal(existing, &root); err != nil {
@@ -315,12 +353,14 @@ func MergeClaudeJSON(existing []byte, servers []Server, previouslyManaged, remov
 		}
 	}
 
-	prevSet := make(map[string]bool, len(previouslyManaged))
-	for _, id := range previouslyManaged {
+	prevSet := make(map[string]bool, len(previouslyOwnedInHome))
+	for _, id := range previouslyOwnedInHome {
 		prevSet[id] = true
 	}
 	for _, id := range removedIDs {
-		delete(mcpMap, id)
+		if prevSet[id] {
+			delete(mcpMap, id)
+		}
 	}
 	for _, s := range servers {
 		if _, exists := mcpMap[s.ID]; exists && !prevSet[s.ID] {
@@ -351,33 +391,65 @@ func MergeClaudeJSON(existing []byte, servers []Server, previouslyManaged, remov
 	}
 	root["mcpServers"] = mcpRaw
 
-	disableConnectors, err := json.Marshal(!allowChatConnectors)
-	if err != nil {
-		return nil, fmt.Errorf("marshal disableClaudeAiConnectors: %w", err)
-	}
-	root["disableClaudeAiConnectors"] = disableConnectors
-
 	out, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshal claude json: %w", err)
 	}
 	out = append(out, '\n')
-	if err := ValidateClaudeJSON(out, !allowChatConnectors); err != nil {
+	if err := ValidateClaudeJSON(out); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-// ValidateClaudeJSON parses complete Claude JSON and verifies
-// disableClaudeAiConnectors equals wantDisabled.
-func ValidateClaudeJSON(data []byte, wantDisabled bool) error {
+// ValidateClaudeJSON verifies that complete rendered Claude JSON parses cleanly.
+func ValidateClaudeJSON(data []byte) error {
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(data, &root); err != nil || root == nil {
 		return fmt.Errorf("%w: invalid rendered claude json: %w", ErrInvalidConfig, err)
 	}
+	return nil
+}
+
+// MergeClaudeSettingsJSON merges disableClaudeAiConnectors (!allowChatConnectors,
+// AC-2) into Claude Code's settings.json while preserving all unrelated keys
+// and exact JSON numbers via json.RawMessage.
+func MergeClaudeSettingsJSON(existing []byte, allowChatConnectors bool) ([]byte, error) {
+	root := map[string]json.RawMessage{}
+	if len(bytes.TrimSpace(existing)) > 0 {
+		if err := json.Unmarshal(existing, &root); err != nil {
+			return nil, fmt.Errorf("%w: parse claude settings.json: %w", ErrInvalidConfig, err)
+		}
+		if root == nil {
+			return nil, fmt.Errorf("%w: claude settings.json root must be an object, not null", ErrInvalidConfig)
+		}
+	}
+	flagBytes, err := json.Marshal(!allowChatConnectors)
+	if err != nil {
+		return nil, fmt.Errorf("marshal disableClaudeAiConnectors: %w", err)
+	}
+	root["disableClaudeAiConnectors"] = flagBytes
+	out, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal claude settings.json: %w", err)
+	}
+	out = append(out, '\n')
+	if err := ValidateClaudeSettingsJSON(out, !allowChatConnectors); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ValidateClaudeSettingsJSON parses complete Claude settings.json and verifies
+// disableClaudeAiConnectors equals wantDisabled (AC-2).
+func ValidateClaudeSettingsJSON(data []byte, wantDisabled bool) error {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(data, &root); err != nil || root == nil {
+		return fmt.Errorf("%w: invalid rendered claude settings.json: %w", ErrInvalidConfig, err)
+	}
 	rawFlag, ok := root["disableClaudeAiConnectors"]
 	if !ok {
-		return fmt.Errorf("%w: claude json missing disableClaudeAiConnectors", ErrInvalidConfig)
+		return fmt.Errorf("%w: claude settings.json missing disableClaudeAiConnectors", ErrInvalidConfig)
 	}
 	var got bool
 	if err := json.Unmarshal(rawFlag, &got); err != nil {
@@ -448,42 +520,67 @@ func validateStdioPinArgs(s Server) error {
 			}
 		}
 	}
-	// For npx/uvx/bunx runners, validate the actual package specifier argument
-	// (skipping leading flags such as -y/--yes/-q), never a trailing argument.
+	// For npx runners, restrict to safe known flags and validate EVERY -p/--package
+	// specifier (plus the positional package specifier when -p is not used).
 	cmdBase := strings.ToLower(s.Command)
 	if cmdBase == "npx" || strings.HasSuffix(cmdBase, "/npx") {
-		pkgSpec := ""
+		var pkgSpecs []string
+		hasExplicitPkgFlag := false
 		for i := 0; i < len(s.Args); i++ {
 			arg := s.Args[i]
-			if arg == "--" {
-				if i+1 < len(s.Args) {
-					pkgSpec = s.Args[i+1]
-				}
-				break
-			}
-			if arg == "-p" || arg == "--package" {
-				if i+1 < len(s.Args) {
-					pkgSpec = s.Args[i+1]
-				}
-				break
-			}
-			if strings.HasPrefix(arg, "-") {
+			switch {
+			case arg == "-y" || arg == "--yes" || arg == "-q" || arg == "--quiet" || arg == "--no-install":
 				continue
+			case arg == "-p" || arg == "--package":
+				hasExplicitPkgFlag = true
+				if i+1 >= len(s.Args) {
+					return fmt.Errorf("%w: npx %s missing package specifier for %q", ErrUnpinnedVersion, arg, s.ID)
+				}
+				i++
+				pkgSpecs = append(pkgSpecs, s.Args[i])
+			case strings.HasPrefix(arg, "-p="):
+				hasExplicitPkgFlag = true
+				pkgSpecs = append(pkgSpecs, strings.TrimPrefix(arg, "-p="))
+			case strings.HasPrefix(arg, "--package="):
+				hasExplicitPkgFlag = true
+				pkgSpecs = append(pkgSpecs, strings.TrimPrefix(arg, "--package="))
+			case arg == "--":
+				if !hasExplicitPkgFlag && i+1 < len(s.Args) {
+					pkgSpecs = append(pkgSpecs, s.Args[i+1])
+				}
+				i = len(s.Args)
+			case strings.HasPrefix(arg, "-"):
+				return fmt.Errorf("%w: unsupported npx flag %q for %q", ErrUnpinnedVersion, arg, s.ID)
+			default:
+				if !hasExplicitPkgFlag {
+					pkgSpecs = append(pkgSpecs, arg)
+				}
+				i = len(s.Args)
 			}
-			pkgSpec = arg
-			break
 		}
-		if pkgSpec == "" || !strings.HasSuffix(pkgSpec, wantSuffix) {
-			return fmt.Errorf("%w: npx package specifier %q for %q must end with %s", ErrUnpinnedVersion, pkgSpec, s.ID, wantSuffix)
+		if len(pkgSpecs) == 0 {
+			return fmt.Errorf("%w: npx invocation for %q missing package specifier", ErrUnpinnedVersion, s.ID)
+		}
+		matchedPrimary := false
+		for _, spec := range pkgSpecs {
+			lastAt := strings.LastIndex(spec, "@")
+			if lastAt <= 0 || lastAt == len(spec)-1 {
+				return fmt.Errorf("%w: npx package specifier %q for %q must carry an exact @version pin", ErrUnpinnedVersion, spec, s.ID)
+			}
+			ver := spec[lastAt+1:]
+			if !exactSemverRegex.MatchString(ver) {
+				return fmt.Errorf("%w: npx package specifier %q for %q has non-exact version %q", ErrUnpinnedVersion, spec, s.ID, ver)
+			}
+			if ver == s.Version {
+				matchedPrimary = true
+			}
+		}
+		if !matchedPrimary {
+			return fmt.Errorf("%w: npx package specifiers %v for %q do not include catalog version %s", ErrUnpinnedVersion, pkgSpecs, s.ID, wantSuffix)
 		}
 		return nil
 	}
-	for _, arg := range s.Args {
-		if strings.HasSuffix(arg, wantSuffix) {
-			return nil
-		}
-	}
-	return fmt.Errorf("%w: stdio server %q args %v do not carry exact version pin %s", ErrUnpinnedVersion, s.ID, s.Args, wantSuffix)
+	return fmt.Errorf("%w: stdio server %q uses unsupported runner command %q (expected npx)", ErrUnpinnedVersion, s.ID, s.Command)
 }
 
 // RenderCodexManagedBlock builds the managed TOML block for ~/.codex/config.toml.

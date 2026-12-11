@@ -26,6 +26,12 @@ func (f fakeInspector) Alive(context.Context, platform.ProcessIdentity) (bool, e
 	return true, nil
 }
 
+type recordingSink struct {
+	events []contract.Event
+}
+
+func (s *recordingSink) Deliver(e contract.Event) { s.events = append(s.events, e) }
+
 type revertTx struct {
 	declared     map[string]bool
 	backups      map[contract.BackupRef][]byte
@@ -187,10 +193,55 @@ command = "npx"
 args = ["-y", "@example/mcp", "1.0.0"]
 version = "1.0.0"`,
 		},
+		{
+			"multiple_p_flags_one_unpinned",
+			`schema_version = 1
+[[mcp_server]]
+id = "bad"
+kind = "coding"
+transport = "stdio"
+command = "npx"
+args = ["-y", "-p", "@example/a@1.0.0", "-p", "@example/b", "mcp-bin"]
+version = "1.0.0"`,
+		},
+		{
+			"package_equals_unpinned",
+			`schema_version = 1
+[[mcp_server]]
+id = "bad"
+kind = "coding"
+transport = "stdio"
+command = "npx"
+args = ["-y", "--package=@example/mcp", "mcp-bin"]
+version = "1.0.0"`,
+		},
+		{
+			"unsupported_npx_flag",
+			`schema_version = 1
+[[mcp_server]]
+id = "bad"
+kind = "coding"
+transport = "stdio"
+command = "npx"
+args = ["-y", "--shell-auto-fallback", "@example/mcp@1.0.0"]
+version = "1.0.0"`,
+		},
 	} {
 		if _, err := mcp.ParseCatalog([]byte(bad.toml)); !errors.Is(err, mcp.ErrUnpinnedVersion) {
 			t.Fatalf("ParseCatalog(%s) = %v, want ErrUnpinnedVersion", bad.name, err)
 		}
+	}
+
+	// Valid multi-package pinned npx invocation MUST pass.
+	if _, err := mcp.ParseCatalog([]byte(`schema_version = 1
+[[mcp_server]]
+id = "good-multi"
+kind = "coding"
+transport = "stdio"
+command = "npx"
+args = ["-y", "-p", "@example/a@1.0.0", "--package=@example/b@2.3.4", "mcp-bin"]
+version = "1.0.0"`)); err != nil {
+		t.Fatalf("ParseCatalog(valid multi -p): %v", err)
 	}
 
 	// AC-2: Chat-account connector refused by default; allowed when opted in.
@@ -210,23 +261,121 @@ version = "1.0.0"`,
 	ctx7, _ := cat.Lookup("context7")
 
 	// JSON null safety: top-level null rejected without panic; {"mcpServers": null} merged cleanly.
-	if _, err := mcp.MergeClaudeJSON([]byte("null\n"), []mcp.Server{ctx7}, nil, nil, false); !errors.Is(err, mcp.ErrInvalidConfig) {
+	if _, err := mcp.MergeClaudeJSON([]byte("null\n"), []mcp.Server{ctx7}, nil, nil); !errors.Is(err, mcp.ErrInvalidConfig) {
 		t.Fatalf("MergeClaudeJSON(top-level null) = %v, want ErrInvalidConfig", err)
 	}
-	mergedNull, err := mcp.MergeClaudeJSON([]byte(`{"mcpServers": null}`), []mcp.Server{ctx7}, nil, nil, false)
+	mergedNull, err := mcp.MergeClaudeJSON([]byte(`{"mcpServers": null}`), []mcp.Server{ctx7}, nil, nil)
 	if err != nil {
 		t.Fatalf("MergeClaudeJSON(mcpServers null): %v", err)
 	}
-	if err := mcp.ValidateClaudeJSON(mergedNull, true); err != nil {
-		t.Fatalf("ValidateClaudeJSON(default disableClaudeAiConnectors=true): %v", err)
+	if err := mcp.ValidateClaudeJSON(mergedNull); err != nil {
+		t.Fatalf("ValidateClaudeJSON: %v", err)
+	}
+	if strings.Contains(string(mergedNull), "disableClaudeAiConnectors") {
+		t.Fatalf("disableClaudeAiConnectors belongs in settings.json, not .claude.json:\n%s", mergedNull)
+	}
+
+	// AC-2: Claude settings.json holds disableClaudeAiConnectors (true by default, false on opt-in).
+	if _, err := mcp.MergeClaudeSettingsJSON([]byte("null\n"), false); !errors.Is(err, mcp.ErrInvalidConfig) {
+		t.Fatalf("MergeClaudeSettingsJSON(top-level null) = %v, want ErrInvalidConfig", err)
+	}
+	settingsDefault, err := mcp.MergeClaudeSettingsJSON([]byte(`{"theme":"dark"}`), false)
+	if err != nil {
+		t.Fatalf("MergeClaudeSettingsJSON(default): %v", err)
+	}
+	if err := mcp.ValidateClaudeSettingsJSON(settingsDefault, true); err != nil {
+		t.Fatalf("ValidateClaudeSettingsJSON(default): %v", err)
+	}
+	settingsOptIn, err := mcp.MergeClaudeSettingsJSON(settingsDefault, true)
+	if err != nil {
+		t.Fatalf("MergeClaudeSettingsJSON(opt-in): %v", err)
+	}
+	if err := mcp.ValidateClaudeSettingsJSON(settingsOptIn, false); err != nil {
+		t.Fatalf("ValidateClaudeSettingsJSON(opt-in): %v", err)
 	}
 
 	// User server ID collision refused in BOTH Claude JSON and Codex TOML!
-	if _, err := mcp.MergeClaudeJSON([]byte(`{"mcpServers":{"context7":{"command":"custom"}}}`), []mcp.Server{ctx7}, nil, nil, false); !errors.Is(err, mcp.ErrServerCollision) {
+	if _, err := mcp.MergeClaudeJSON([]byte(`{"mcpServers":{"context7":{"command":"custom"}}}`), []mcp.Server{ctx7}, nil, nil); !errors.Is(err, mcp.ErrServerCollision) {
 		t.Fatalf("MergeClaudeJSON(user collision) = %v, want ErrServerCollision", err)
 	}
 	if err := mcp.CheckCodexCollisions("[mcp_servers.context7]\ncommand = \"custom\"\n", []mcp.Server{ctx7}); !errors.Is(err, mcp.ErrServerCollision) {
 		t.Fatalf("CheckCodexCollisions(user collision) = %v, want ErrServerCollision", err)
+	}
+}
+
+func TestPerHomeOwnershipRefusesCollisionInNewlyAddedHome(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	wskitDir := filepath.Join(realTmp, "wskit")
+	claudeDir1 := filepath.Join(realTmp, "claude-1")
+	claudeDir2 := filepath.Join(realTmp, "claude-2")
+	codexDir1 := filepath.Join(realTmp, "codex-1")
+	journalDir := filepath.Join(realTmp, "journal")
+	lockPath := filepath.Join(realTmp, "host.lock")
+	for _, d := range []string{wskitDir, claudeDir1, claudeDir2, codexDir1, journalDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	manifestPath := filepath.Join(wskitDir, "mcp.toml")
+	claudePath1 := filepath.Join(realTmp, "claude-1.json")
+	claudePath2 := filepath.Join(realTmp, "claude-2.json")
+	claudeSettings1 := filepath.Join(claudeDir1, "settings.json")
+	claudeSettings2 := filepath.Join(claudeDir2, "settings.json")
+	codexPath1 := filepath.Join(codexDir1, "config.toml")
+
+	// Apply context7 to home 1 only first.
+	host1, err := mcp.NewOSHost(
+		mcp.WithManifestPath(manifestPath),
+		mcp.WithClaudeConfigPaths(claudePath1),
+		mcp.WithClaudeSettingsPaths(claudeSettings1),
+		mcp.WithCodexConfigPaths(codexPath1),
+	)
+	if err != nil {
+		t.Fatalf("NewOSHost(1): %v", err)
+	}
+	u1 := mcp.New(host1)
+	eng, err := engine.New(engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Scope:       contract.ScopeUser,
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc012-owner")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc012-owner"}},
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	plan1, err := eng.Plan(ctx, u1, contract.Inputs{Config: map[contract.ConfigKey]string{
+		mcp.ConfigKeyEnabled: "context7",
+	}})
+	if err != nil {
+		t.Fatalf("Plan(1): %v", err)
+	}
+	if err := eng.Apply(ctx, u1, plan1); err != nil {
+		t.Fatalf("Apply(1): %v", err)
+	}
+
+	// Now add a second home that already has a user-defined "context7" entry.
+	// Even though home 1 owns "context7", home 2 does NOT -> MUST fail with ErrServerCollision!
+	if err := os.WriteFile(claudePath2, []byte(`{"mcpServers":{"context7":{"command":"my-user-ctx7"}}}`), 0o600); err != nil {
+		t.Fatalf("write claudePath2: %v", err)
+	}
+	host2, err := mcp.NewOSHost(
+		mcp.WithManifestPath(manifestPath),
+		mcp.WithClaudeConfigPaths(claudePath1, claudePath2),
+		mcp.WithClaudeSettingsPaths(claudeSettings1, claudeSettings2),
+		mcp.WithCodexConfigPaths(codexPath1),
+	)
+	if err != nil {
+		t.Fatalf("NewOSHost(2): %v", err)
+	}
+	if _, err := mcp.New(host2).Plan(ctx, contract.Inputs{}); !errors.Is(err, mcp.ErrServerCollision) {
+		t.Fatalf("Plan(added home with user context7) = %v, want ErrServerCollision", err)
 	}
 }
 
@@ -239,11 +388,13 @@ func TestMultiHomeApplyHandoversVerifyAndEveryBoundaryRevertThroughRealEngine(t 
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
 	wskitDir := filepath.Join(realTmp, "wskit")
+	claudeDir1 := filepath.Join(realTmp, "claude-1")
+	claudeDir2 := filepath.Join(realTmp, "claude-2")
 	codexDir1 := filepath.Join(realTmp, "codex-1")
 	codexDir2 := filepath.Join(realTmp, "codex-2")
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
-	for _, d := range []string{wskitDir, codexDir1, codexDir2, journalDir} {
+	for _, d := range []string{wskitDir, claudeDir1, claudeDir2, codexDir1, codexDir2, journalDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
@@ -252,20 +403,26 @@ func TestMultiHomeApplyHandoversVerifyAndEveryBoundaryRevertThroughRealEngine(t 
 	manifestPath := filepath.Join(wskitDir, "mcp.toml")
 	claudePath1 := filepath.Join(realTmp, "claude-1.json")
 	claudePath2 := filepath.Join(realTmp, "claude-2.json")
+	claudeSettings1 := filepath.Join(claudeDir1, "settings.json")
+	claudeSettings2 := filepath.Join(claudeDir2, "settings.json")
 	codexPath1 := filepath.Join(codexDir1, "config.toml")
 	codexPath2 := filepath.Join(codexDir2, "config.toml")
 
 	origClaude1 := []byte("{\n  \"largeId\": 9007199254740993,\n  \"mcpServers\": {\n    \"user-custom\": {\"command\": \"my-server\"}\n  }\n}\n")
 	origClaude2 := []byte("{\"mcpServers\": null}\n")
+	origSettings1 := []byte("{\"theme\": \"dark\"}\n")
+	origSettings2 := []byte("{}\n")
 	origCodex1 := []byte("model = \"o3\"\n")
 	origCodex2 := []byte("model = \"o4-mini\"\n")
 	const origMode fs.FileMode = 0o640
 
 	for path, data := range map[string][]byte{
-		claudePath1: origClaude1,
-		claudePath2: origClaude2,
-		codexPath1:  origCodex1,
-		codexPath2:  origCodex2,
+		claudePath1:     origClaude1,
+		claudePath2:     origClaude2,
+		claudeSettings1: origSettings1,
+		claudeSettings2: origSettings2,
+		codexPath1:      origCodex1,
+		codexPath2:      origCodex2,
 	} {
 		if err := os.WriteFile(path, data, 0o600); err != nil {
 			t.Fatalf("write %s: %v", path, err)
@@ -278,16 +435,19 @@ func TestMultiHomeApplyHandoversVerifyAndEveryBoundaryRevertThroughRealEngine(t 
 	host, err := mcp.NewOSHost(
 		mcp.WithManifestPath(manifestPath),
 		mcp.WithClaudeConfigPaths(claudePath1, claudePath2),
+		mcp.WithClaudeSettingsPaths(claudeSettings1, claudeSettings2),
 		mcp.WithCodexConfigPaths(codexPath1, codexPath2),
 	)
 	if err != nil {
 		t.Fatalf("NewOSHost: %v", err)
 	}
 	u := mcp.New(host)
+	sink := &recordingSink{}
 	eng, err := engine.New(engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
 		Scope:       contract.ScopeUser,
+		Sink:        sink,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc012-mcp")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc012-mcp"}},
 	})
@@ -305,15 +465,44 @@ func TestMultiHomeApplyHandoversVerifyAndEveryBoundaryRevertThroughRealEngine(t 
 		t.Fatalf("engine.Apply: %v", err)
 	}
 
-	// Verify AC-2 disableClaudeAiConnectors=true, preserved large JSON integer + user-custom server,
-	// and complete TOML/JSON validity across ALL 4 profile homes!
+	// Assert per-home sign-in hand-over events emitted for every Claude + Codex home!
+	handoverHomes := map[string]bool{}
+	for _, ev := range sink.events {
+		if ev.Kind == contract.EventHandover && ev.Unit == contract.UnitMCP {
+			for _, hp := range []string{claudePath1, claudePath2, codexPath1, codexPath2} {
+				if strings.Contains(ev.Text, "["+hp+"]") {
+					handoverHomes[hp] = true
+				}
+			}
+		}
+	}
+	for _, hp := range []string{claudePath1, claudePath2, codexPath1, codexPath2} {
+		if !handoverHomes[hp] {
+			t.Fatalf("missing per-home EventHandover for %s; events=%+v", hp, sink.events)
+		}
+	}
+
+	// Verify AC-2 disableClaudeAiConnectors=true in settings.json (NOT .claude.json),
+	// preserved large JSON integer + user-custom server, and complete TOML/JSON validity!
 	for _, cp := range []string{claudePath1, claudePath2} {
 		got, err := os.ReadFile(cp) //nolint:gosec // temp file
 		if err != nil {
 			t.Fatalf("read %s: %v", cp, err)
 		}
-		if err := mcp.ValidateClaudeJSON(got, true); err != nil {
+		if err := mcp.ValidateClaudeJSON(got); err != nil {
 			t.Fatalf("ValidateClaudeJSON(%s): %v", cp, err)
+		}
+		if strings.Contains(string(got), "disableClaudeAiConnectors") {
+			t.Fatalf("%s must not contain disableClaudeAiConnectors:\n%s", cp, got)
+		}
+	}
+	for _, sp := range []string{claudeSettings1, claudeSettings2} {
+		got, err := os.ReadFile(sp) //nolint:gosec // temp file
+		if err != nil {
+			t.Fatalf("read %s: %v", sp, err)
+		}
+		if err := mcp.ValidateClaudeSettingsJSON(got, true); err != nil {
+			t.Fatalf("ValidateClaudeSettingsJSON(%s): %v", sp, err)
 		}
 	}
 	if got1, _ := os.ReadFile(claudePath1); !strings.Contains(string(got1), "9007199254740993") || !strings.Contains(string(got1), `"user-custom"`) { //nolint:gosec // temp file
@@ -386,8 +575,8 @@ func TestMultiHomeApplyHandoversVerifyAndEveryBoundaryRevertThroughRealEngine(t 
 		}
 	}
 
-	// Interrupt at EACH undo boundary (codex1, claude2, claude1, manifest), resuming with a fresh Unit!
-	for _, failTarget := range []string{codexPath1, claudePath2, claudePath1, manifestPath} {
+	// Interrupt at EACH undo boundary (codex2, codex1, settings2, settings1, claude2, claude1, manifest)!
+	for _, failTarget := range []string{codexPath2, codexPath1, claudeSettings2, claudeSettings1, claudePath2, claudePath1, manifestPath} {
 		rtx.failOnPath = failTarget
 		if err := mcp.New(host).Revert(ctx, rtx, receipt); err == nil {
 			t.Fatalf("expected injected interruption on %s", failTarget)
@@ -400,10 +589,12 @@ func TestMultiHomeApplyHandoversVerifyAndEveryBoundaryRevertThroughRealEngine(t 
 
 	// Confirm every home restored byte-for-byte with recorded 0640 mode and owner!
 	for path, want := range map[string][]byte{
-		claudePath1: origClaude1,
-		claudePath2: origClaude2,
-		codexPath1:  origCodex1,
-		codexPath2:  origCodex2,
+		claudePath1:     origClaude1,
+		claudePath2:     origClaude2,
+		claudeSettings1: origSettings1,
+		claudeSettings2: origSettings2,
+		codexPath1:      origCodex1,
+		codexPath2:      origCodex2,
 	} {
 		if got, _ := os.ReadFile(path); !bytes.Equal(got, want) { //nolint:gosec // temp file
 			t.Fatalf("restored %s mismatch: got=%q want=%q", path, got, want)

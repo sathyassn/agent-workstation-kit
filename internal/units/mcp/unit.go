@@ -23,9 +23,10 @@ import (
 
 // Check names reported by Verify.
 const (
-	CheckManifest   = "mcp.manifest"
-	CheckClaudeJSON = "mcp.claude_config"
-	CheckCodexTOML  = "mcp.codex_config"
+	CheckManifest       = "mcp.manifest"
+	CheckClaudeJSON     = "mcp.claude_config"
+	CheckClaudeSettings = "mcp.claude_settings"
+	CheckCodexTOML      = "mcp.codex_config"
 )
 
 const (
@@ -57,6 +58,7 @@ type Host interface {
 	Catalog() *Catalog
 	ManifestPath() string
 	ClaudeConfigPaths() []string
+	ClaudeSettingsPaths() []string
 	CodexConfigPaths() []string
 	Owner(ctx context.Context) (contract.Owner, error)
 	ReadFile(ctx context.Context, path string) (FileState, error)
@@ -75,10 +77,11 @@ type BackupMetaReader interface {
 
 // OSHost is the default Host backed by the local filesystem and embedded catalog.
 type OSHost struct {
-	catalog           *Catalog
-	manifestPath      string
-	claudeConfigPaths []string
-	codexConfigPaths  []string
+	catalog             *Catalog
+	manifestPath        string
+	claudeConfigPaths   []string
+	claudeSettingsPaths []string
+	codexConfigPaths    []string
 }
 
 // OSHostOption customises an OSHost.
@@ -100,6 +103,16 @@ func WithClaudeConfigPaths(paths ...string) OSHostOption {
 	return func(h *OSHost) { h.claudeConfigPaths = slices.Clone(paths) }
 }
 
+// WithClaudeSettingsPath sets a single Claude settings.json path.
+func WithClaudeSettingsPath(p string) OSHostOption {
+	return func(h *OSHost) { h.claudeSettingsPaths = []string{p} }
+}
+
+// WithClaudeSettingsPaths configures multiple Claude profile settings.json paths.
+func WithClaudeSettingsPaths(paths ...string) OSHostOption {
+	return func(h *OSHost) { h.claudeSettingsPaths = slices.Clone(paths) }
+}
+
 // WithCodexConfigPath sets a single Codex TOML config path.
 func WithCodexConfigPath(p string) OSHostOption {
 	return func(h *OSHost) { h.codexConfigPaths = []string{p} }
@@ -118,10 +131,11 @@ func NewOSHost(opts ...OSHostOption) (*OSHost, error) {
 	}
 	home, _ := os.UserHomeDir()
 	h := &OSHost{
-		catalog:           cat,
-		manifestPath:      filepath.Join(home, ".config", "wskit", "mcp.toml"),
-		claudeConfigPaths: []string{filepath.Join(home, ".claude.json")},
-		codexConfigPaths:  []string{filepath.Join(home, ".codex", "config.toml")},
+		catalog:             cat,
+		manifestPath:        filepath.Join(home, ".config", "wskit", "mcp.toml"),
+		claudeConfigPaths:   []string{filepath.Join(home, ".claude.json")},
+		claudeSettingsPaths: []string{filepath.Join(home, ".claude", "settings.json")},
+		codexConfigPaths:    []string{filepath.Join(home, ".codex", "config.toml")},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -139,6 +153,9 @@ func (h *OSHost) ManifestPath() string { return h.manifestPath }
 
 // ClaudeConfigPaths returns all managed Claude JSON config paths.
 func (h *OSHost) ClaudeConfigPaths() []string { return slices.Clone(h.claudeConfigPaths) }
+
+// ClaudeSettingsPaths returns all managed Claude settings.json paths.
+func (h *OSHost) ClaudeSettingsPaths() []string { return slices.Clone(h.claudeSettingsPaths) }
 
 // CodexConfigPaths returns all managed Codex TOML config paths.
 func (h *OSHost) CodexConfigPaths() []string { return slices.Clone(h.codexConfigPaths) }
@@ -209,6 +226,7 @@ type planBundle struct {
 	manifestBefore FileState
 	manifestAfter  []byte
 	claudeHomes    []homePlan
+	claudeSettings []homePlan
 	codexHomes     []homePlan
 	codexBlock     contract.ManagedBlock
 	blockers       []string
@@ -243,6 +261,7 @@ func (u *Unit) Describe(ctx context.Context) (contract.Description, error) {
 	}
 	paths := []string{u.host.ManifestPath()}
 	paths = append(paths, u.host.ClaudeConfigPaths()...)
+	paths = append(paths, u.host.ClaudeSettingsPaths()...)
 	paths = append(paths, u.host.CodexConfigPaths()...)
 	return contract.Description{
 		Unit:           u.ID(),
@@ -279,12 +298,14 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	cat := u.host.Catalog()
 	manifestPath := u.host.ManifestPath()
 	claudePaths := u.host.ClaudeConfigPaths()
+	claudeSettingsPaths := u.host.ClaudeSettingsPaths()
 	codexPaths := u.host.CodexConfigPaths()
 
 	blockers := []string{}
-	allTargets := make([]string, 0, 1+len(claudePaths)+len(codexPaths))
+	allTargets := make([]string, 0, 1+len(claudePaths)+len(claudeSettingsPaths)+len(codexPaths))
 	allTargets = append(allTargets, manifestPath)
 	allTargets = append(allTargets, claudePaths...)
+	allTargets = append(allTargets, claudeSettingsPaths...)
 	allTargets = append(allTargets, codexPaths...)
 	for _, target := range allTargets {
 		dir := filepath.Dir(target)
@@ -306,10 +327,11 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	if manifestBefore.Exists && (manifestBefore.Symlink || !manifestBefore.Regular) {
 		return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a regular file", u.ID(), ErrInvalidConfig, manifestPath)
 	}
-	existingEnabled, err := ParseManifest(manifestBefore.Data)
+	existingManifest, err := ParseManifestState(manifestBefore.Data)
 	if err != nil {
 		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
 	}
+	existingEnabled := existingManifest.Enabled
 
 	cfg, nonDefaults, err := ParseConfig(cat, existingEnabled, in.Config)
 	if err != nil {
@@ -333,7 +355,14 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		}
 	}
 
-	manifestAfter := RenderManifest(cfg.Enabled)
+	nextOwnedByHome := make(map[string][]string, len(claudePaths)+len(codexPaths))
+	for _, cp := range claudePaths {
+		nextOwnedByHome[cp] = slices.Clone(cfg.Enabled)
+	}
+	for _, xp := range codexPaths {
+		nextOwnedByHome[xp] = slices.Clone(cfg.Enabled)
+	}
+	manifestAfter := RenderManifestState(cfg.Enabled, nextOwnedByHome)
 	changes := make([]contract.Change, 0, len(allTargets))
 	changes = append(changes, fileChange(manifestPath, manifestBefore, manifestAfter))
 
@@ -346,12 +375,29 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		if before.Exists && (before.Symlink || !before.Regular) {
 			return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a regular file", u.ID(), ErrInvalidConfig, cp)
 		}
-		after, err := MergeClaudeJSON(before.Data, servers, existingEnabled, removedIDs, cfg.AllowChatConnectors)
+		after, err := MergeClaudeJSON(before.Data, servers, existingManifest.OwnedByHome[cp], removedIDs)
 		if err != nil {
 			return contract.Plan{}, fmt.Errorf("plan %s: %s: %w", u.ID(), cp, err)
 		}
 		claudeHomes = append(claudeHomes, homePlan{path: cp, before: before, after: after})
 		changes = append(changes, fileChange(cp, before, after))
+	}
+
+	claudeSettings := make([]homePlan, 0, len(claudeSettingsPaths))
+	for _, sp := range claudeSettingsPaths {
+		before, err := u.host.ReadFile(ctx, sp)
+		if err != nil {
+			return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+		}
+		if before.Exists && (before.Symlink || !before.Regular) {
+			return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a regular file", u.ID(), ErrInvalidConfig, sp)
+		}
+		after, err := MergeClaudeSettingsJSON(before.Data, cfg.AllowChatConnectors)
+		if err != nil {
+			return contract.Plan{}, fmt.Errorf("plan %s: %s: %w", u.ID(), sp, err)
+		}
+		claudeSettings = append(claudeSettings, homePlan{path: sp, before: before, after: after})
+		changes = append(changes, fileChange(sp, before, after))
 	}
 
 	codexBlock := RenderCodexManagedBlock(servers)
@@ -388,6 +434,7 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		manifestBefore: manifestBefore,
 		manifestAfter:  manifestAfter,
 		claudeHomes:    claudeHomes,
+		claudeSettings: claudeSettings,
 		codexHomes:     codexHomes,
 		codexBlock:     codexBlock,
 		blockers:       slices.Clone(blockers),
@@ -432,6 +479,11 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 			return fmt.Errorf("apply %s: %w", u.ID(), err)
 		}
 	}
+	for _, cs := range b.claudeSettings {
+		if err := verifyPreApplyState(ctx, u.host, cs.path, cs.before); err != nil {
+			return fmt.Errorf("apply %s: %w", u.ID(), err)
+		}
+	}
 	for _, xh := range b.codexHomes {
 		if err := verifyPreApplyState(ctx, u.host, xh.path, xh.before); err != nil {
 			return fmt.Errorf("apply %s: %w", u.ID(), err)
@@ -455,6 +507,17 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 			}
 			if err := tx.WriteFile(ctx, ch.path, ch.after, perm, owner); err != nil {
 				return fmt.Errorf("apply %s: write %s: %w", u.ID(), ch.path, err)
+			}
+		}
+	}
+	for _, cs := range b.claudeSettings {
+		if !cs.before.Exists || !bytes.Equal(cs.before.Data, cs.after) {
+			perm := filePerm
+			if cs.before.Exists {
+				perm = cs.before.Mode & fullModeMask
+			}
+			if err := tx.WriteFile(ctx, cs.path, cs.after, perm, owner); err != nil {
+				return fmt.Errorf("apply %s: write %s: %w", u.ID(), cs.path, err)
 			}
 		}
 	}
@@ -509,7 +572,7 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
 	}
 
-	var manifestIssues, claudeIssues, codexIssues []string
+	var manifestIssues, claudeIssues, claudeSettingsIssues, codexIssues []string
 	if st, err := u.host.ReadFile(ctx, b.manifestPath); err != nil {
 		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
 	} else if !st.Exists || st.Symlink || !st.Regular || !bytes.Equal(st.Data, b.manifestAfter) {
@@ -525,8 +588,22 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 			claudeIssues = append(claudeIssues, ch.path+" missing or differs from plan")
 			continue
 		}
-		if err := ValidateClaudeJSON(st.Data, !b.cfg.AllowChatConnectors); err != nil {
+		if err := ValidateClaudeJSON(st.Data); err != nil {
 			claudeIssues = append(claudeIssues, ch.path+": "+err.Error())
+		}
+	}
+
+	for _, cs := range b.claudeSettings {
+		st, err := u.host.ReadFile(ctx, cs.path)
+		if err != nil {
+			return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
+		}
+		if !st.Exists || st.Symlink || !st.Regular || !bytes.Equal(st.Data, cs.after) {
+			claudeSettingsIssues = append(claudeSettingsIssues, cs.path+" missing or differs from plan")
+			continue
+		}
+		if err := ValidateClaudeSettingsJSON(st.Data, !b.cfg.AllowChatConnectors); err != nil {
+			claudeSettingsIssues = append(claudeSettingsIssues, cs.path+": "+err.Error())
 		}
 	}
 
@@ -556,10 +633,11 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 	checks := []contract.CheckResult{
 		{Name: CheckManifest, OK: len(manifestIssues) == 0, Detail: detailOrOK(manifestIssues)},
 		{Name: CheckClaudeJSON, OK: len(claudeIssues) == 0, Detail: detailOrOK(claudeIssues)},
+		{Name: CheckClaudeSettings, OK: len(claudeSettingsIssues) == 0, Detail: detailOrOK(claudeSettingsIssues)},
 		{Name: CheckCodexTOML, OK: len(codexIssues) == 0, Detail: detailOrOK(codexIssues)},
 	}
 	outcome := contract.OutcomeVerified
-	if len(manifestIssues) > 0 || len(claudeIssues) > 0 || len(codexIssues) > 0 {
+	if len(manifestIssues) > 0 || len(claudeIssues) > 0 || len(claudeSettingsIssues) > 0 || len(codexIssues) > 0 {
 		outcome = contract.OutcomeFailed
 	}
 	return contract.Result{Unit: u.ID(), Outcome: outcome, Checks: checks}, nil
@@ -730,6 +808,7 @@ type planDigestPayload struct {
 	ManifestBefore []byte            `json:"manifest_before"`
 	ManifestAfter  []byte            `json:"manifest_after"`
 	ClaudeHomes    []homeDigestItem  `json:"claude_homes"`
+	ClaudeSettings []homeDigestItem  `json:"claude_settings"`
 	CodexHomes     []homeDigestItem  `json:"codex_homes"`
 	Blockers       []string          `json:"blockers"`
 	Changes        []contract.Change `json:"changes"`
@@ -739,6 +818,10 @@ func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
 	claudeItems := make([]homeDigestItem, len(b.claudeHomes))
 	for i, ch := range b.claudeHomes {
 		claudeItems[i] = homeDigestItem{Path: ch.path, Exists: ch.before.Exists, Before: ch.before.Data, After: ch.after}
+	}
+	claudeSettingsItems := make([]homeDigestItem, len(b.claudeSettings))
+	for i, cs := range b.claudeSettings {
+		claudeSettingsItems[i] = homeDigestItem{Path: cs.path, Exists: cs.before.Exists, Before: cs.before.Data, After: cs.after}
 	}
 	codexItems := make([]homeDigestItem, len(b.codexHomes))
 	for i, xh := range b.codexHomes {
@@ -750,6 +833,7 @@ func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
 		ManifestBefore: b.manifestBefore.Data,
 		ManifestAfter:  b.manifestAfter,
 		ClaudeHomes:    claudeItems,
+		ClaudeSettings: claudeSettingsItems,
 		CodexHomes:     codexItems,
 		Blockers:       b.blockers,
 		Changes:        b.changes,

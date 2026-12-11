@@ -14,7 +14,9 @@ home on the workstation.
   `http` servers require HTTPS URLs and never store credentials in config files.
 - **Chat-account connectors off by default:** Servers with
   `kind = "chat-connector"` are off by default in coding-agent sessions and are
-  refused unless `mcp.allow_chat_connectors=on` is explicitly set.
+  refused unless `mcp.allow_chat_connectors=on` is explicitly set. For Claude
+  Code homes, `disableClaudeAiConnectors` is set to `true` in
+  `~/.claude/settings.json` by default (`false` only when opted in).
 - **Multi-home application:** Updates `~/.config/wskit/mcp.toml`, merges
   kit-managed `mcpServers` entries into `~/.claude.json` while preserving
   unrelated JSON keys/numbers and user-defined servers, and ensures a managed
