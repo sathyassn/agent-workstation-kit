@@ -31,9 +31,9 @@ func InterviewQuestions(mode InterviewMode) ([]InterviewQuestion, error) {
 		return nil, fmt.Errorf("%w: %q", ErrUnsupportedMode, mode)
 	}
 	qs := []InterviewQuestion{
-		{ID: "purpose", Key: KeyPurpose, Prompt: "Choose workstation purpose", Options: []string{valPurposeDeveloper, valPurposeLab}},
-		{ID: "tier", Key: KeyTier, Prompt: "Choose security tier", Options: []string{valTierStandard, valTierHardened}},
-		{ID: "topology", Key: KeyTopology, Prompt: "Choose account topology", Options: []string{valTopologySeparate, valTopologySingle}},
+		{ID: "purpose", Key: KeyPurpose, Prompt: "Choose workstation purpose", Options: []string{valPurposeDeveloper, valPurposeAgentHost}},
+		{ID: "tier", Key: KeyTier, Prompt: "Choose preset tier", Options: []string{valTierMinimal, valTierStandard, valTierFull}},
+		{ID: "topology", Key: KeyTopology, Prompt: "Choose account topology (blank for purpose default)", Options: []string{valTopologySingle, valTopologySeparate}},
 	}
 	if mode == ModeCustom {
 		qs = append(qs,
@@ -97,13 +97,7 @@ func ApplyInterviewAnswers(osDef OSDefaults, fileValues map[string]string, ans I
 func ApplyCLIMutations(osDef OSDefaults, fileValues map[string]string, muts []Mutation) (EffectiveConfig, error) {
 	specs := catalogByKey()
 	cliVals := make(map[string]string)
-
-	// Seed list keys from fileValues so --add/--remove operate on current list state.
-	for k, v := range fileValues {
-		if spec, ok := specs[k]; ok && spec.Type == typeList {
-			cliVals[k] = v
-		}
-	}
+	mutatedLists := make(map[string]bool)
 
 	for _, m := range muts {
 		if err := ValidateNoSecrets(m.Key, m.Value); err != nil {
@@ -116,9 +110,19 @@ func ApplyCLIMutations(osDef OSDefaults, fileValues map[string]string, muts []Mu
 		switch m.Op {
 		case OpSet:
 			cliVals[m.Key] = m.Value
+			if spec.Type == typeList {
+				mutatedLists[m.Key] = true
+			}
 		case OpAdd:
 			if spec.Type != typeList {
 				return EffectiveConfig{}, fmt.Errorf("%w: --add only supported on list keys, got %q", ErrInvalidConfig, m.Key)
+			}
+			if containsControlChar(m.Value) {
+				return EffectiveConfig{}, fmt.Errorf("%w: %s contains disallowed control characters", ErrInvalidConfig, m.Key)
+			}
+			if !mutatedLists[m.Key] {
+				cliVals[m.Key] = fileValues[m.Key]
+				mutatedLists[m.Key] = true
 			}
 			items := parseList(cliVals[m.Key])
 			item := strings.TrimSpace(m.Value)
@@ -130,6 +134,13 @@ func ApplyCLIMutations(osDef OSDefaults, fileValues map[string]string, muts []Mu
 		case OpRemove:
 			if spec.Type != typeList {
 				return EffectiveConfig{}, fmt.Errorf("%w: --remove only supported on list keys, got %q", ErrInvalidConfig, m.Key)
+			}
+			if containsControlChar(m.Value) {
+				return EffectiveConfig{}, fmt.Errorf("%w: %s contains disallowed control characters", ErrInvalidConfig, m.Key)
+			}
+			if !mutatedLists[m.Key] {
+				cliVals[m.Key] = fileValues[m.Key]
+				mutatedLists[m.Key] = true
 			}
 			items := parseList(cliVals[m.Key])
 			target := strings.TrimSpace(m.Value)
@@ -161,7 +172,7 @@ func RenderReferenceMarkdown() string {
 	var b strings.Builder
 	b.WriteString("# Configuration schema reference (Schema 4)\n\n")
 	b.WriteString("[Documentation home](../README.md)\n\n")
-	b.WriteString("Generated from `internal/schema` (`EPC-025`). Do not edit by hand; update `internal/schema/schema.go` and regenerate.\n\n")
+	b.WriteString("Generated from `internal/schema` (`EPC-025`, schema library scope; CLI wiring for `wskit config explain` and `interview` follows under `EPC-003`). Do not edit by hand; update `internal/schema/schema.go` and regenerate.\n\n")
 	b.WriteString("## Precedence layers\n\n")
 	b.WriteString("1. `default` (built-in schema default)\n")
 	b.WriteString("2. `derived` (computed from purpose, tier, topology, or host OS)\n")

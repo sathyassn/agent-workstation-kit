@@ -2,7 +2,7 @@
 
 [Documentation home](../README.md)
 
-Generated from `internal/schema` (`EPC-025`). Do not edit by hand; update `internal/schema/schema.go` and regenerate.
+Generated from `internal/schema` (`EPC-025`, schema library scope; CLI wiring for `wskit config explain` and `interview` follows under `EPC-003`). Do not edit by hand; update `internal/schema/schema.go` and regenerate.
 
 ## Precedence layers
 
@@ -19,8 +19,8 @@ Secrets are never stored in configuration files (`ErrSecretForbidden`).
 | Key | Type | Default / Source | Risk | Why |
 |---|---|---|---|---|
 | `purpose` | `string` | `developer` | low | Selects workstation role defaults and preset unit set. |
-| `tier` | `string` | `standard` | medium | Selects security hardening tier. |
-| `topology` | `string` | `separate` | high | Separates human admin and agent accounts by default. |
+| `tier` | `string` | `standard` | medium | Selects preset unit tier (minimal, standard, or full). |
+| `topology` | `string` | derived | high | Derived from purpose (developer=single, agent-host=separate). |
 | `machine.name` | `string` | derived | low | Technical hostname derived from purpose and tier. |
 | `accounts.admin` | `string` | derived | high | Human administrator account name. |
 | `accounts.agent` | `string` | derived | high | Dedicated non-root agent execution account. |

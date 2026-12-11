@@ -50,9 +50,10 @@ const (
 
 const (
 	valPurposeDeveloper = "developer"
-	valPurposeLab       = "lab"
+	valPurposeAgentHost = "agent-host"
+	valTierMinimal      = "minimal"
 	valTierStandard     = "standard"
-	valTierHardened     = "hardened"
+	valTierFull         = "full"
 	valTopologySeparate = "separate"
 	valTopologySingle   = "single"
 	valAuthInteractive  = "interactive"
@@ -75,9 +76,21 @@ const (
 var (
 	machineNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,62}$`)
 	accountNamePattern = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	timezonePattern    = regexp.MustCompile(`^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*$`)
+	localePattern      = regexp.MustCompile(`^(?:C|POSIX|[a-z]{2,3}_[A-Z]{2}(?:\.[A-Za-z0-9-]+)?(?:@[A-Za-z0-9-]+)?)$`)
+	meshTagPattern     = regexp.MustCompile(`^tag:[a-z0-9][a-z0-9-]{0,62}$`)
+	listItemPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 	secretKeyPattern   = regexp.MustCompile(`(?i)(password|passwd|secret|token|api_key|apikey|private_key)`)
 	secretValPattern   = regexp.MustCompile(`(?i)(bearer\s+\S+|github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+|tskey-[A-Za-z0-9_-]+|\bsk-[A-Za-z0-9_-]+|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)`)
 )
+
+func reservedSystemAccounts() [23]string {
+	return [23]string{
+		"root", "daemon", "bin", "sys", "sync", "games", "man", "lp", "mail",
+		"news", "uucp", "proxy", "www-data", "backup", "list", "irc", "nobody",
+		"nogroup", "systemd-network", "systemd-resolve", "messagebus", "sshd", "ask",
+	}
+}
 
 // FieldSpec defines one Schema 4 configuration field with its default, why,
 // and risk metadata (AC-2, AC-6).
@@ -92,12 +105,13 @@ type FieldSpec struct {
 	Risk           string
 }
 
-// Catalog returns the immutable, ordered Schema 4 field catalog.
+// Catalog returns the immutable, ordered Schema 4 field catalog aligned with
+// registry/presets.toml.
 func Catalog() []FieldSpec {
 	return []FieldSpec{
-		{Key: KeyPurpose, Type: typeString, Default: valPurposeDeveloper, AllowedValues: []string{valPurposeDeveloper, valPurposeLab}, Why: "Selects workstation role defaults and preset unit set.", Risk: riskLow},
-		{Key: KeyTier, Type: typeString, Default: valTierStandard, AllowedValues: []string{valTierStandard, valTierHardened}, Why: "Selects security hardening tier.", Risk: riskMedium},
-		{Key: KeyTopology, Type: typeString, Default: valTopologySeparate, AllowedValues: []string{valTopologySeparate, valTopologySingle}, Why: "Separates human admin and agent accounts by default.", Risk: riskHigh},
+		{Key: KeyPurpose, Type: typeString, Default: valPurposeDeveloper, AllowedValues: []string{valPurposeDeveloper, valPurposeAgentHost}, Why: "Selects workstation role defaults and preset unit set.", Risk: riskLow},
+		{Key: KeyTier, Type: typeString, Default: valTierStandard, AllowedValues: []string{valTierMinimal, valTierStandard, valTierFull}, Why: "Selects preset unit tier (minimal, standard, or full).", Risk: riskMedium},
+		{Key: KeyTopology, Type: typeString, Derived: true, AllowedValues: []string{valTopologySingle, valTopologySeparate}, Why: "Derived from purpose (developer=single, agent-host=separate).", Risk: riskHigh},
 		{Key: KeyMachineName, Type: typeString, Derived: true, Why: "Technical hostname derived from purpose and tier.", Risk: riskLow},
 		{Key: KeyAdminAccount, Type: typeString, Derived: true, Why: "Human administrator account name.", Risk: riskHigh},
 		{Key: KeyAgentAccount, Type: typeString, Derived: true, Why: "Dedicated non-root agent execution account.", Risk: riskHigh},
@@ -189,7 +203,8 @@ func Resolve(osDef OSDefaults, layers ...LayerInput) (EffectiveConfig, error) {
 		}
 	}
 
-	// Apply explicit layers in order.
+	// Apply explicit layers in order. Blank/whitespace answers for derived or
+	// non-list fields are treated as unset so defaults/derived defaults apply.
 	explicit := make(map[string]bool)
 	for _, li := range layers {
 		if err := validateLayer(li.Layer); err != nil {
@@ -202,6 +217,9 @@ func Resolve(osDef OSDefaults, layers ...LayerInput) (EffectiveConfig, error) {
 			spec, ok := specs[k]
 			if !ok {
 				return EffectiveConfig{}, fmt.Errorf("%w: %q", ErrUnknownKey, k)
+			}
+			if strings.TrimSpace(v) == "" && (spec.Derived || spec.Type != typeList) {
+				continue
 			}
 			norm, err := validateValue(spec, v)
 			if err != nil {
@@ -216,11 +234,19 @@ func Resolve(osDef OSDefaults, layers ...LayerInput) (EffectiveConfig, error) {
 	// Compute derived defaults for any derived field not explicitly set (AC-6).
 	applyDerivedDefaults(vals, src, explicit, osDef)
 
-	// Final validation pass over all effective values.
+	// Cross-field topology invariant: separate topology requires distinct admin and agent accounts.
+	if vals[KeyTopology] == valTopologySeparate && strings.EqualFold(vals[KeyAdminAccount], vals[KeyAgentAccount]) {
+		return EffectiveConfig{}, fmt.Errorf("%w: %s and %s must differ when %s=%s", ErrInvalidConfig, KeyAdminAccount, KeyAgentAccount, KeyTopology, valTopologySeparate)
+	}
+
+	// Final validation pass over all effective values; refuse empty required fields.
 	lists := make(map[string][]string)
 	explain := make([]ExplainRow, 0, len(specs))
 	for _, f := range Catalog() {
 		v := vals[f.Key]
+		if v == "" && !f.RequiresPrompt && f.Type != typeList {
+			return EffectiveConfig{}, fmt.Errorf("%w: required key %s is empty after resolution", ErrInvalidConfig, f.Key)
+		}
 		if v != "" {
 			norm, err := validateValue(f, v)
 			if err != nil {
@@ -252,7 +278,6 @@ func Resolve(osDef OSDefaults, layers ...LayerInput) (EffectiveConfig, error) {
 func applyDerivedDefaults(vals map[string]string, src map[string]Layer, explicit map[string]bool, osDef OSDefaults) {
 	purpose := vals[KeyPurpose]
 	tier := vals[KeyTier]
-	topo := vals[KeyTopology]
 
 	setDerived := func(k, v string) {
 		if !explicit[k] {
@@ -260,6 +285,14 @@ func applyDerivedDefaults(vals map[string]string, src map[string]Layer, explicit
 			src[k] = LayerDerived
 		}
 	}
+
+	// Derive topology from purpose matching registry/presets.toml.
+	if purpose == valPurposeAgentHost {
+		setDerived(KeyTopology, valTopologySeparate)
+	} else {
+		setDerived(KeyTopology, valTopologySingle)
+	}
+	topo := vals[KeyTopology]
 
 	setDerived(KeyMachineName, purpose+"-"+tier+"-01")
 	setDerived(KeyAdminAccount, "admin")
@@ -307,32 +340,86 @@ func validateLayer(l Layer) error {
 }
 
 func validateValue(spec FieldSpec, raw string) (string, error) {
+	if containsControlChar(raw) {
+		return "", fmt.Errorf("%w: %s contains disallowed control characters", ErrInvalidConfig, spec.Key)
+	}
 	trimmed := strings.TrimSpace(raw)
 	if spec.Type == typeList {
 		items := parseList(trimmed)
+		for _, item := range items {
+			if spec.Key == KeyMeshTags {
+				if !meshTagPattern.MatchString(item) {
+					return "", fmt.Errorf("%w: invalid tag in %s", ErrInvalidConfig, spec.Key)
+				}
+			} else if !listItemPattern.MatchString(item) {
+				return "", fmt.Errorf("%w: invalid list item in %s", ErrInvalidConfig, spec.Key)
+			}
+		}
 		return strings.Join(items, ","), nil
 	}
 	if spec.Type == typeBool {
 		b, err := strconv.ParseBool(strings.ToLower(trimmed))
 		if err != nil {
-			return "", fmt.Errorf("%w: %s=%q must be true or false", ErrInvalidConfig, spec.Key, raw)
+			return "", fmt.Errorf("%w: %s must be true or false", ErrInvalidConfig, spec.Key)
 		}
 		return strconv.FormatBool(b), nil
 	}
 	if len(spec.AllowedValues) > 0 && !slices.Contains(spec.AllowedValues, trimmed) {
-		return "", fmt.Errorf("%w: %s=%q must be one of %v", ErrInvalidConfig, spec.Key, raw, spec.AllowedValues)
+		return "", fmt.Errorf("%w: %s must be one of %v", ErrInvalidConfig, spec.Key, spec.AllowedValues)
 	}
 	switch spec.Key {
 	case KeyMachineName, KeyMeshHostname:
 		if trimmed != "" && !machineNamePattern.MatchString(trimmed) {
-			return "", fmt.Errorf("%w: %s=%q does not match naming pattern", ErrInvalidConfig, spec.Key, raw)
+			return "", fmt.Errorf("%w: %s does not match naming pattern", ErrInvalidConfig, spec.Key)
 		}
 	case KeyAdminAccount, KeyAgentAccount:
-		if trimmed != "" && (strings.EqualFold(trimmed, "root") || !accountNamePattern.MatchString(trimmed)) {
-			return "", fmt.Errorf("%w: invalid account name %s=%q", ErrInvalidConfig, spec.Key, raw)
+		if trimmed != "" && !isValidAccountName(trimmed) {
+			return "", fmt.Errorf("%w: invalid or reserved account name for %s", ErrInvalidConfig, spec.Key)
+		}
+	case KeyTimezone:
+		if trimmed != "" && (!timezonePattern.MatchString(trimmed) || strings.Contains(trimmed, "..")) {
+			return "", fmt.Errorf("%w: invalid timezone format for %s", ErrInvalidConfig, spec.Key)
+		}
+	case KeyLocale:
+		if trimmed != "" && !localePattern.MatchString(trimmed) {
+			return "", fmt.Errorf("%w: invalid locale format for %s", ErrInvalidConfig, spec.Key)
+		}
+	case KeyGitEmail:
+		if trimmed != "" && !isValidGitEmail(trimmed) {
+			return "", fmt.Errorf("%w: invalid email format for %s", ErrInvalidConfig, spec.Key)
 		}
 	}
 	return trimmed, nil
+}
+
+func containsControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidAccountName(name string) bool {
+	if !accountNamePattern.MatchString(name) {
+		return false
+	}
+	reserved := reservedSystemAccounts()
+	for _, r := range reserved {
+		if strings.EqualFold(name, r) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidGitEmail(s string) bool {
+	if strings.ContainsAny(s, " \t") {
+		return false
+	}
+	parts := strings.Split(s, "@")
+	return len(parts) == 2 && len(parts[0]) > 0 && len(parts[1]) > 0 && strings.Contains(parts[1], ".")
 }
 
 func parseList(raw string) []string {
