@@ -36,8 +36,9 @@ agent manager's own Codex runtime home untouched.
   matches only 0-byte read-only regular files with the 11 exact protected names
   in `.claude`. `RemoveClaudePlaceholders` is an exported on-demand helper
   (never invoked automatically inside `Unit.Apply`) that refuses cleanup while
-  any sandboxed process is active (`ErrSandboxActive`); on-demand CLI command
-  wiring is tracked under `EPC-003`.
+  any sandboxed process is active (`ErrSandboxActive`); callers must pass the
+  live active-sandbox process count (on-demand CLI command wiring is tracked
+  under `EPC-003`).
 - **Missing home directory prerequisite:** Because `engine.Engine.Apply` runs
   `backupOne` before `Unit.Apply` (tracked under `EPC-005`), `Plan` reports an
   explicit blocker for any configured home directory that does not exist yet.

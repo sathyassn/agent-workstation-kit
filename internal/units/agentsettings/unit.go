@@ -620,12 +620,21 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			}
 			if ch.After != "" && digestBytes(cur.Data) != ch.After {
 				if isAgy {
-					stripped, sErr := StripKitKeysFromAgySettings(cur.Data)
+					restored, sErr := RestoreKitKeysFromAgyBackup(cur.Data, orig)
 					if sErr == nil {
-						if bytes.Equal(stripped, cur.Data) {
+						metaMatches := true
+						if meta, hasMeta := preloadedMeta[ch.Backup]; hasMeta {
+							if (cur.Mode & fullModeMask) != (meta.mode & fullModeMask) {
+								metaMatches = false
+							}
+							if cur.HasOwner && cur.Owner != meta.owner {
+								metaMatches = false
+							}
+						}
+						if bytes.Equal(restored, cur.Data) && metaMatches {
 							alreadyDone[i] = true
 						} else {
-							agyStripped[i] = stripped
+							agyStripped[i] = restored
 						}
 						continue
 					}
@@ -645,10 +654,16 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			tx.Emit(contract.Event{
 				Unit: u.ID(),
 				Kind: contract.EventWarning,
-				Text: fmt.Sprintf("%s was rewritten by agy; removed kit-owned keys only", ch.Target),
+				Text: fmt.Sprintf("%s was rewritten by agy; restored kit-owned keys only", ch.Target),
 			})
-			if err := tx.WriteFile(ctx, ch.Target, stripped, filePerm, defaultOwner); err != nil {
-				return fmt.Errorf("revert %s: strip kit keys in %s: %w", u.ID(), ch.Target, err)
+			perm := filePerm
+			targetOwner := defaultOwner
+			if meta, hasMeta := preloadedMeta[ch.Backup]; hasMeta {
+				perm = meta.mode & fullModeMask
+				targetOwner = meta.owner
+			}
+			if err := tx.WriteFile(ctx, ch.Target, stripped, perm, targetOwner); err != nil {
+				return fmt.Errorf("revert %s: restore kit keys in %s: %w", u.ID(), ch.Target, err)
 			}
 			continue
 		}

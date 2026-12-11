@@ -178,26 +178,28 @@ func TestConfigTrustTrustSyncPlaceholdersAndProjectOverrideDetection(t *testing.
 		t.Fatalf("ValidateSandboxException(valid): %v", err)
 	}
 
-	// High 1: Codex config with pre-existing [table] MUST insert top-level keys BEFORE the first [table],
-	// and Grok config with pre-existing [ui] MUST update permission_mode in place without duplicate [ui]!
+	// High 1: Codex config with pre-existing top-level approval_policy + [table] MUST replace/deduplicate
+	// top-level keys BEFORE the first [table], and Grok config with [ui] # comment MUST update in place!
 	defCfg, _, err := agentsettings.ParseConfig(nil)
 	if err != nil {
 		t.Fatalf("ParseConfig(nil): %v", err)
 	}
-	codexRendered := string(agentsettings.RenderCodexConfig([]byte("[projects.\"/work/acme\"]\ntrust_level = \"trusted\"\n"), defCfg))
+	codexRendered := string(agentsettings.RenderCodexConfig([]byte("approval_policy = \"on-request\"\nmodel = \"o3\"\n\n[projects.\"/work/acme\"]\ntrust_level = \"trusted\"\n"), defCfg))
 	idxApproval := strings.Index(codexRendered, "approval_policy = \"never\"")
 	idxTable := strings.Index(codexRendered, "[projects.\"/work/acme\"]")
-	if idxApproval < 0 || idxTable < 0 || idxApproval > idxTable {
-		t.Fatalf("RenderCodexConfig placed top-level key inside [table]:\n%s", codexRendered)
+	if idxApproval < 0 || idxTable < 0 || idxApproval > idxTable || strings.Count(codexRendered, "approval_policy") != 1 || !strings.Contains(codexRendered, "model = \"o3\"") {
+		t.Fatalf("RenderCodexConfig duplicated or misplaced top-level key:\n%s", codexRendered)
 	}
-	grokRendered := string(agentsettings.RenderGrokConfig([]byte("[ui]\ntheme = \"dark\"\npermission_mode = \"manual\"\n"), defCfg))
+	grokRendered := string(agentsettings.RenderGrokConfig([]byte("[ui] # user ui settings\ntheme = \"dark\"\npermission_mode = \"manual\"\n"), defCfg))
 	if strings.Count(grokRendered, "[ui]") != 1 || !strings.Contains(grokRendered, "permission_mode = \"auto\"") || !strings.Contains(grokRendered, "theme = \"dark\"") {
-		t.Fatalf("RenderGrokConfig failed in-place [ui] update:\n%s", grokRendered)
+		t.Fatalf("RenderGrokConfig failed in-place [ui] # comment update:\n%s", grokRendered)
 	}
 
-	// AC-6: Codex folder trust sync only trusts owner-allowlisted repos (excludes third-party clones).
-	updated, trusted := agentsettings.SyncCodexTrust([]byte("approval_policy = \"never\"\n"), []agentsettings.RepoCandidate{
+	// AC-6: Codex folder trust sync only trusts owner-allowlisted repos (excludes third-party clones
+	// and never reports an explicitly untrusted repo as trusted).
+	updated, trusted := agentsettings.SyncCodexTrust([]byte("approval_policy = \"never\"\n\n[projects.\"/work/acme-untrusted\"]\ntrust_level = \"untrusted\"\n"), []agentsettings.RepoCandidate{
 		{Path: "/work/acme-repo", Owner: "acme"},
+		{Path: "/work/acme-untrusted", Owner: "acme"},
 		{Path: "/work/third-party", Owner: "other-org"},
 	}, []string{"acme"})
 	if len(trusted) != 1 || trusted[0] != "/work/acme-repo" {
@@ -476,5 +478,88 @@ func TestMultiHomeApplyAgyEffectiveModeVerifyMissingDirBlockerAndInterruptedReve
 	}
 	if err := agentsettings.New(fh).Revert(ctx, rtx, receipt); err != nil {
 		t.Fatalf("idempotent repeat Revert: %v", err)
+	}
+
+	// 3. Replace-revert for rewritten agy settings.json: pre-existing agentMode="plan",
+	// custom allow rule, and mode 0640 MUST be restored even after agy rewrites settings.json!
+	agyReplaceDir := filepath.Join(realTmp, "agy-replace")
+	if err := os.MkdirAll(agyReplaceDir, 0o700); err != nil {
+		t.Fatalf("mkdir agyReplaceDir: %v", err)
+	}
+	agyReplaceFile := filepath.Join(agyReplaceDir, "settings.json")
+	origAgy := []byte("{\n  \"agentMode\": \"plan\",\n  \"permissions\": {\n    \"allow\": [\n      \"custom-rule\"\n    ]\n  }\n}\n")
+	if err := os.WriteFile(agyReplaceFile, origAgy, 0o600); err != nil {
+		t.Fatalf("write origAgy: %v", err)
+	}
+	if err := os.Chmod(agyReplaceFile, 0o640); err != nil { //nolint:gosec // test metadata restore
+		t.Fatalf("chmod origAgy: %v", err)
+	}
+	agyHostOS, err := agentsettings.NewOSHost(agentsettings.WithOS("linux"), agentsettings.WithHomes(agentsettings.Homes{Agy: []string{agyReplaceDir}}))
+	if err != nil {
+		t.Fatalf("NewOSHost(agyReplace): %v", err)
+	}
+	agyFH := &fakeHost{OSHost: agyHostOS, username: "agent-01", uid: os.Getuid(), gid: os.Getgid()}
+	agyUnit := agentsettings.New(agyFH)
+	agyEng, err := engine.New(engine.Options{
+		JournalDir:  filepath.Join(realTmp, "journal-agy-replace"),
+		HostLock:    filepath.Join(realTmp, "host-agy-replace.lock"),
+		Scope:       contract.ScopeUser,
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc009-agy")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc009-agy"}},
+	})
+	if err != nil {
+		t.Fatalf("engine.New(agyReplace): %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(realTmp, "journal-agy-replace"), 0o700); err != nil {
+		t.Fatalf("mkdir journal-agy-replace: %v", err)
+	}
+	agyPlan, err := agyEng.Plan(ctx, agyUnit, contract.Inputs{})
+	if err != nil {
+		t.Fatalf("agyEng.Plan: %v", err)
+	}
+	if err := agyEng.Apply(ctx, agyUnit, agyPlan); err != nil {
+		t.Fatalf("agyEng.Apply: %v", err)
+	}
+	// Simulate agy rewriting settings.json (dropping agentMode and adding lastOpened: 99).
+	agyRewritten := fmt.Sprintf("{\n  \"lastOpened\": 99,\n  \"permissions\": {\n    \"allow\": [\n      \"custom-rule\",\n      %q\n    ]\n  }\n}\n", agentsettings.AgyOrcaAllowRule)
+	if err := os.WriteFile(agyReplaceFile, []byte(agyRewritten), 0o600); err != nil {
+		t.Fatalf("rewrite agyReplaceFile: %v", err)
+	}
+	agyEntries, _ := os.ReadDir(filepath.Join(realTmp, "journal-agy-replace", "receipts"))
+	var agyReceipt contract.Receipt
+	for _, en := range agyEntries {
+		raw, _ := os.ReadFile(filepath.Join(realTmp, "journal-agy-replace", "receipts", en.Name())) //nolint:gosec // temp receipt
+		var cand contract.Receipt
+		if err := json.Unmarshal(raw, &cand); err == nil && cand.Outcome == contract.OutcomeVerified {
+			agyReceipt = cand
+		}
+	}
+	if agyReceipt.RunID == "" || len(agyReceipt.Changes) != 1 || agyReceipt.Changes[0].Backup == "" {
+		t.Fatalf("unexpected agyReceipt: %+v", agyReceipt)
+	}
+	agyRef := agyReceipt.Changes[0].Backup
+	agyRTx := &revertTx{
+		declared: map[string]bool{agyReplaceFile: true},
+		backups:  map[contract.BackupRef][]byte{agyRef: origAgy},
+		backupMeta: map[contract.BackupRef]backupMetaEntry{
+			agyRef: {mode: 0o640, owner: contract.Owner{UID: os.Getuid(), GID: os.Getgid()}},
+		},
+	}
+	if err := agentsettings.New(agyFH).Revert(ctx, agyRTx, agyReceipt); err != nil {
+		t.Fatalf("Revert(rewritten agy replace): %v", err)
+	}
+	gotAgy, err := os.ReadFile(agyReplaceFile) //nolint:gosec // temp settings
+	if err != nil {
+		t.Fatalf("read agyReplaceFile: %v", err)
+	}
+	if !strings.Contains(string(gotAgy), `"agentMode": "plan"`) ||
+		!strings.Contains(string(gotAgy), `"custom-rule"`) ||
+		!strings.Contains(string(gotAgy), `"lastOpened": 99`) ||
+		strings.Contains(string(gotAgy), agentsettings.AgyOrcaAllowRule) {
+		t.Fatalf("agyReplaceFile after Revert unexpected:\n%s", gotAgy)
+	}
+	agyInfo, err := os.Stat(agyReplaceFile)
+	if err != nil || agyInfo.Mode().Perm() != 0o640 {
+		t.Fatalf("agyReplaceFile mode after Revert = (%v, %v), want 0640", agyInfo, err)
 	}
 }

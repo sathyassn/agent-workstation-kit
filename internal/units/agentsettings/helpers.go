@@ -98,18 +98,19 @@ func RenderAgySettings(existing []byte, cfg Config) ([]byte, error) {
 }
 
 // RenderCodexConfig updates the kit-managed block in Codex config.toml with
-// top-level approval_policy and default_permissions while preserving unrelated
-// user TOML and any existing [table] sections (inserting before the first table
-// header so top-level keys never fall inside a table).
+// top-level approval_policy and default_permissions while removing any
+// pre-existing duplicate top-level copies of those keys outside the managed
+// block and preserving unrelated user TOML and any existing [table] sections.
 func RenderCodexConfig(existing []byte, cfg Config) []byte {
+	cleaned := stripTopLevelTOMLKeys(existing, "approval_policy", "default_permissions")
 	body := fmt.Sprintf("approval_policy = %q\ndefault_permissions = %q", cfg.CodexApproval, codexDefaultPerms)
-	return upsertTopLevelManagedBlock(existing, body)
+	return upsertTopLevelManagedBlock(cleaned, body)
 }
 
 // RenderGrokConfig updates [ui] permission_mode in Grok config.toml while
-// preserving unrelated user TOML. If a [ui] table already exists outside a
-// managed block, permission_mode is updated inside that [ui] table without
-// emitting a duplicate [ui] header.
+// preserving unrelated user TOML. If a [ui] table (with or without a trailing
+// # comment) already exists outside a managed block, permission_mode is
+// updated inside that [ui] table without emitting a duplicate [ui] header.
 func RenderGrokConfig(existing []byte, cfg Config) []byte {
 	body := fmt.Sprintf("[ui]\npermission_mode = %q", cfg.GrokMode)
 	content := string(existing)
@@ -126,12 +127,56 @@ func RenderGrokConfig(existing []byte, cfg Config) []byte {
 // from permissions.allow and agentMode) from a rewritten agy settings.json,
 // preserving agy's own runtime keys.
 func StripKitKeysFromAgySettings(existing []byte) ([]byte, error) {
-	root, err := parseJSONObject(existing)
+	return RestoreKitKeysFromAgyBackup(existing, nil)
+}
+
+// RestoreKitKeysFromAgyBackup restores only kit-owned keys (agentMode and
+// AgyOrcaAllowRule presence in permissions.allow) in a rewritten agy
+// settings.json to match backup (or removes them when backup is empty),
+// preserving agy's own runtime keys.
+func RestoreKitKeysFromAgyBackup(live, backup []byte) ([]byte, error) {
+	root, err := parseJSONObject(live)
 	if err != nil {
-		return nil, fmt.Errorf("parse agy settings: %w", err)
+		return nil, fmt.Errorf("parse live agy settings: %w", err)
 	}
-	delete(root, "agentMode")
-	if perms, ok := root["permissions"].(map[string]any); ok && perms != nil {
+	orig, err := parseJSONObject(backup)
+	if err != nil {
+		return nil, fmt.Errorf("parse backup agy settings: %w", err)
+	}
+
+	if origMode, ok := orig["agentMode"]; ok {
+		root["agentMode"] = origMode
+	} else {
+		delete(root, "agentMode")
+	}
+
+	origHadOrca := false
+	if origPerms, ok := orig["permissions"].(map[string]any); ok && origPerms != nil {
+		if rawAllow, ok := origPerms["allow"].([]any); ok {
+			for _, item := range rawAllow {
+				if s, ok := item.(string); ok && s == AgyOrcaAllowRule {
+					origHadOrca = true
+					break
+				}
+			}
+		}
+	}
+
+	if origHadOrca {
+		perms := ensureMap(root, "permissions")
+		var allow []string
+		if rawAllow, ok := perms["allow"].([]any); ok {
+			for _, item := range rawAllow {
+				if s, ok := item.(string); ok {
+					allow = append(allow, s)
+				}
+			}
+		}
+		if !slices.Contains(allow, AgyOrcaAllowRule) {
+			allow = append(allow, AgyOrcaAllowRule)
+		}
+		perms["allow"] = allow
+	} else if perms, ok := root["permissions"].(map[string]any); ok && perms != nil {
 		if rawAllow, ok := perms["allow"].([]any); ok {
 			kept := make([]string, 0, len(rawAllow))
 			for _, item := range rawAllow {
@@ -149,6 +194,7 @@ func StripKitKeysFromAgySettings(existing []byte) ([]byte, error) {
 			delete(root, "permissions")
 		}
 	}
+
 	out, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshal agy settings: %w", err)
@@ -182,10 +228,12 @@ func SyncCodexTrust(existing []byte, repos []RepoCandidate, allowOwners []string
 			continue
 		}
 		clean := filepath.Clean(r.Path)
-		trusted = append(trusted, clean)
 		header := fmt.Sprintf("[projects.%q]", clean)
-		if !strings.Contains(content, header) {
+		if !hasTOMLTable(content, header) {
 			additions = append(additions, fmt.Sprintf("%s\ntrust_level = \"trusted\"", header))
+			trusted = append(trusted, clean)
+		} else if tomlTableHasKeyValue(content, header, "trust_level", `"trusted"`) {
+			trusted = append(trusted, clean)
 		}
 	}
 	slices.Sort(trusted)
@@ -331,10 +379,96 @@ func upsertTopLevelManagedBlock(existing []byte, body string) []byte {
 	return []byte(content + block)
 }
 
+func stripTopLevelTOMLKeys(existing []byte, keys ...string) []byte {
+	if len(existing) == 0 {
+		return existing
+	}
+	lines := strings.SplitAfter(string(existing), "\n")
+	var out strings.Builder
+	inManaged := false
+	inTable := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == managedBegin {
+			inManaged = true
+		}
+		if !inManaged && !inTable {
+			noComment := stripTOMLComment(trimmed)
+			if strings.HasPrefix(noComment, "[") {
+				inTable = true
+			} else if matchesTOMLKey(noComment, keys...) {
+				continue
+			}
+		}
+		out.WriteString(line)
+		if trimmed == managedEnd {
+			inManaged = false
+		}
+	}
+	return []byte(out.String())
+}
+
+func matchesTOMLKey(trimmed string, keys ...string) bool {
+	for _, k := range keys {
+		if strings.HasPrefix(trimmed, k) {
+			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, k))
+			if strings.HasPrefix(rest, "=") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func stripTOMLComment(s string) string {
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && inQuote {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			inQuote = !inQuote
+			continue
+		}
+		if c == '#' && !inQuote {
+			return strings.TrimSpace(s[:i])
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
 func hasTOMLTable(content, header string) bool {
 	for _, line := range strings.Split(content, "\n") {
-		if strings.TrimSpace(line) == header {
+		if stripTOMLComment(strings.TrimSpace(line)) == header {
 			return true
+		}
+	}
+	return false
+}
+
+func tomlTableHasKeyValue(content, header, key, wantVal string) bool {
+	inTable := false
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := stripTOMLComment(strings.TrimSpace(line))
+		if strings.HasPrefix(trimmed, "[") {
+			if inTable {
+				return false
+			}
+			if trimmed == header {
+				inTable = true
+			}
+			continue
+		}
+		if inTable && matchesTOMLKey(trimmed, key) {
+			val := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(strings.TrimPrefix(trimmed, key)), "="))
+			return val == wantVal
 		}
 	}
 	return false
@@ -349,7 +483,7 @@ func upsertKeyInTOMLTable(existing []byte, header, key, renderedVal string) []by
 	keyUpdated := false
 	tableEnd := len(lines)
 	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
+		trimmed := stripTOMLComment(strings.TrimSpace(line))
 		if strings.HasPrefix(trimmed, "[") {
 			if inTable {
 				tableEnd = i
