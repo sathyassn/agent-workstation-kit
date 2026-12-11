@@ -19,10 +19,12 @@ points where supported (`btrfs` or `zfs`).
   filesystem snapshots are declared in `Describe.Irreversible` and
   `Plan.CannotUndo` because revert does not delete them.
 - **Contained execution and ZFS dataset resolution:** `snapshots.target` must
-  be an absolute mount path (default `/`). During `Apply`, `btrfs`, `zfs`, and
-  `findmnt -no SOURCE` (when `snapshots.zfs_dataset` is unset) run inside
-  `tx.Run` containment. Repeat `Apply` for a label already recorded as `taken`
-  is an idempotent no-op.
+  be an absolute mount path (default `/`). During `Plan`, read-only `findmnt`
+  probes detect the filesystem type and (for ZFS when `snapshots.zfs_dataset`
+  is unset) derive the backing dataset name so the planned record digest
+  matches the written file. During `Apply`, only `btrfs` or `zfs` snapshot
+  creation runs, inside `tx.Run` containment. Repeat `Apply` for a label
+  already recorded as `taken` is an idempotent no-op.
 
 ## How to verify and undo
 

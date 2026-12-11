@@ -34,15 +34,23 @@ func (f fakeInspector) Alive(context.Context, platform.ProcessIdentity) (bool, e
 
 type fakeHost struct {
 	*snapshots.OSHost
-	detected    snapshots.Backend
-	createErr   error
-	createCalls int
-	detectCalls int
+	detected        snapshots.Backend
+	resolvedDataset string
+	createErr       error
+	createCalls     int
+	detectCalls     int
 }
 
 func (f *fakeHost) DetectBackend(context.Context, string) (snapshots.Backend, error) {
 	f.detectCalls++
 	return f.detected, nil
+}
+
+func (f *fakeHost) ResolveZFSDataset(context.Context, string) (string, error) {
+	if f.resolvedDataset != "" {
+		return f.resolvedDataset, nil
+	}
+	return "rpool/ROOT/ubuntu", nil
 }
 
 func (f *fakeHost) CreateSnapshot(_ context.Context, tx contract.Tx, backend snapshots.Backend, cfg snapshots.Config) (string, error) {
@@ -54,11 +62,10 @@ func (f *fakeHost) CreateSnapshot(_ context.Context, tx contract.Tx, backend sna
 		return "", f.createErr
 	}
 	if backend == snapshots.BackendZFS {
-		ds := cfg.ZFSDataset
-		if ds == "" {
-			ds = "rpool/ROOT/ubuntu"
+		if cfg.ZFSDataset == "" {
+			return "", errors.New("expected resolved zfs dataset from Plan")
 		}
-		return ds + "@wskit-" + cfg.Label, nil
+		return cfg.ZFSDataset + "@wskit-" + cfg.Label, nil
 	}
 	return filepath.Join(cfg.DestDir, "wskit-"+cfg.Label), nil
 }
@@ -70,6 +77,7 @@ type revertTx struct {
 	failPath   string
 	failedOnce map[string]bool
 	events     []contract.Event
+	ranCmds    []contract.Command
 }
 
 var (
@@ -156,8 +164,9 @@ func (r *revertTx) Check(context.Context, contract.CheckSpec) (contract.CheckRes
 func (r *revertTx) SetState(context.Context, contract.StateProvider, contract.StateKey, contract.State) error {
 	return errors.New("not implemented")
 }
-func (r *revertTx) Run(context.Context, contract.Command) (contract.CommandResult, error) {
-	return contract.CommandResult{}, errors.New("not implemented")
+func (r *revertTx) Run(_ context.Context, c contract.Command) (contract.CommandResult, error) {
+	r.ranCmds = append(r.ranCmds, c)
+	return contract.CommandResult{ExitCode: 0}, nil
 }
 
 func TestConfigValidation(t *testing.T) {
@@ -179,14 +188,44 @@ func TestConfigValidation(t *testing.T) {
 			t.Fatalf("ParseConfig(%s) = %v, want ErrInvalidConfig", tc.name, err)
 		}
 	}
+	// Prove real OSHost.CreateSnapshot executes btrfs and zfs snapshot commands through tx.Run!
+	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	fakeBtrfs := filepath.Join(realTmp, "btrfs")
+	fakeZFS := filepath.Join(realTmp, "zfs")
+	osHost := snapshots.NewOSHost(
+		snapshots.WithOS("linux"),
+		snapshots.WithBtrfsPath(fakeBtrfs),
+		snapshots.WithZFSPath(fakeZFS),
+	)
+	recTx := &revertTx{}
+	btrfsCfg := snapshots.Config{Target: "/", DestDir: filepath.Join(realTmp, "snaps"), Label: "baseline"}
+	if ref, err := osHost.CreateSnapshot(context.Background(), recTx, snapshots.BackendBtrfs, btrfsCfg); err != nil || ref != filepath.Join(btrfsCfg.DestDir, "wskit-baseline") {
+		t.Fatalf("OSHost.CreateSnapshot(btrfs) = (%q, %v)", ref, err)
+	}
+	zfsCfg := snapshots.Config{Target: "/", ZFSDataset: "rpool/ROOT/ubuntu", Label: "baseline"}
+	if ref, err := osHost.CreateSnapshot(context.Background(), recTx, snapshots.BackendZFS, zfsCfg); err != nil || ref != "rpool/ROOT/ubuntu@wskit-baseline" {
+		t.Fatalf("OSHost.CreateSnapshot(zfs) = (%q, %v)", ref, err)
+	}
+	if len(recTx.ranCmds) != 2 {
+		t.Fatalf("expected 2 commands via tx.Run, got %d: %+v", len(recTx.ranCmds), recTx.ranCmds)
+	}
+	if len(recTx.ranCmds[0].Argv) != 7 || recTx.ranCmds[0].Argv[0] != fakeBtrfs || recTx.ranCmds[0].Timeout <= 0 {
+		t.Fatalf("unexpected btrfs tx.Run command: %+v", recTx.ranCmds[0])
+	}
+	if len(recTx.ranCmds[1].Argv) != 4 || recTx.ranCmds[1].Argv[0] != fakeZFS || recTx.ranCmds[1].Argv[3] != "rpool/ROOT/ubuntu@wskit-baseline" || recTx.ranCmds[1].Timeout <= 0 {
+		t.Fatalf("unexpected zfs tx.Run command: %+v", recTx.ranCmds[1])
+	}
 }
 
 func TestAC1SnapshotOutcomesNeverChangeExitCodeAndRevertNeverDependsOnSnapshots(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	// Exercise all 4 non-fatal backend scenarios: taken (btrfs), taken (zfs with dataset),
-	// unsupported (ext4/none), and backend error (simulated ENOSPC) — EVERY one MUST succeed!
+	// Exercise all 5 non-fatal backend scenarios: taken (btrfs), taken (zfs with explicit dataset),
+	// taken (zfs with Plan-derived dataset), unsupported (ext4/none), and backend error (simulated ENOSPC).
 	for _, tc := range []struct {
 		name           string
 		detected       snapshots.Backend
@@ -196,7 +235,8 @@ func TestAC1SnapshotOutcomesNeverChangeExitCodeAndRevertNeverDependsOnSnapshots(
 		wantCannotUndo bool
 	}{
 		{"btrfs_taken", snapshots.BackendBtrfs, "", nil, snapshots.StatusTaken, true},
-		{"zfs_taken", snapshots.BackendZFS, "rpool/ROOT/ubuntu", nil, snapshots.StatusTaken, true},
+		{"zfs_taken_explicit", snapshots.BackendZFS, "rpool/ROOT/ubuntu", nil, snapshots.StatusTaken, true},
+		{"zfs_taken_derived", snapshots.BackendZFS, "", nil, snapshots.StatusTaken, true},
 		{"unsupported_ext4", snapshots.BackendNone, "", nil, snapshots.StatusUnsupported, false},
 		{"btrfs_tool_failed", snapshots.BackendBtrfs, "", errors.New("no space left on device"), snapshots.StatusFailed, true},
 	} {
