@@ -24,8 +24,10 @@ in `workloads.toml`, and verifies runtime readiness.
   root-owned (`uid == 0`). On macOS (`ScopeUser`), binaries and parent
   directories owned by either `root` or the executing user are accepted. When
   using Homebrew under `/opt/homebrew/bin`, the Homebrew owner must match the
-  executing `agent_account` (or the binary and its parent directories must be
-  root-owned); binaries owned by another unprivileged account are refused.
+  executing user (or the binary and its parent directories must be root-owned),
+  and the Homebrew prefix and every parent directory must not be group- or
+  world-writable (`0755`, not `0775`); binaries owned by another unprivileged
+  account or under a group-writable directory are refused.
 
 ## Scope and current limits
 
@@ -37,9 +39,10 @@ in `workloads.toml`, and verifies runtime readiness.
 - **macOS user-scope readiness probe:** On macOS (`ScopeUser`), `Apply` and
   `Verify` probe `<binary> status` (for `colima`) or `<binary> info` (for
   `podman`) with the executing user's `HOME` and a minimal `PATH` containing
-  the trusted directory of the resolved binary plus `/usr/bin:/bin`. If the
-  runtime is not ready, `Apply` emits an operator hand-over and `Verify` fails
-  `workloads.runtime`.
+  the trusted directory of the resolved binary, any verified pre-symlink
+  candidate directory (such as `/opt/homebrew/bin` for Cellar keg symlinks),
+  and `/usr/bin:/bin`. If the runtime is not ready, `Apply` emits an operator
+  hand-over and `Verify` fails `workloads.runtime`.
 - **Verify-only runtime control:** `Plan` is side-effect-free on every OS.
   Until `agentctl` runtime execution lands, `workloads` does not start or stop
   container runtimes.

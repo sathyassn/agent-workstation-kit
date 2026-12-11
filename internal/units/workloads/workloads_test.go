@@ -248,6 +248,34 @@ func TestConfigSecurityGuardsOSHostResolutionAndBinaryTrust(t *testing.T) {
 	if err != nil || !ready {
 		t.Fatalf("macOS RuntimeReady(stub script) = (%v, %v), want (true, nil)", ready, err)
 	}
+	// Homebrew Cellar symlink layout: bin/colima -> Cellar/colima/1.0/bin/colima while
+	// limactl sits only in bin/. RuntimeReady MUST include the verified pre-symlink bin/ in PATH!
+	brewBinDir := filepath.Join(realTmp, "homebrew-bin")
+	kegBinDir := filepath.Join(realTmp, "Cellar", "colima", "1.0", "bin")
+	for _, d := range []string{brewBinDir, kegBinDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil { //nolint:gosec // test dir
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(brewBinDir, "limactl"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil { //nolint:gosec // test helper
+		t.Fatalf("write brew limactl: %v", err)
+	}
+	kegColima := filepath.Join(kegBinDir, "colima")
+	if err := os.WriteFile(kegColima, []byte(stubScript), 0o755); err != nil { //nolint:gosec // test binary
+		t.Fatalf("write kegColima: %v", err)
+	}
+	brewColimaLink := filepath.Join(brewBinDir, "colima")
+	if err := os.Symlink(kegColima, brewColimaLink); err != nil {
+		t.Fatalf("symlink brewColimaLink: %v", err)
+	}
+	resolvedKeg, err := macHost.VerifyRuntimeBinary(ctx, workloads.RuntimeColima, brewColimaLink)
+	if err != nil || resolvedKeg != kegColima {
+		t.Fatalf("macOS VerifyRuntimeBinary(Cellar symlink) = (%q, %v), want %q", resolvedKeg, err, kegColima)
+	}
+	ready, err = macHost.RuntimeReady(ctx, workloads.RuntimeColima, resolvedKeg)
+	if err != nil || !ready {
+		t.Fatalf("macOS RuntimeReady(Cellar symlink with limactl in bin/) = (%v, %v), want (true, nil)", ready, err)
+	}
 	ready, err = macHost.RuntimeReady(ctx, workloads.RuntimeColima, unreadyBin)
 	if err != nil || ready {
 		t.Fatalf("macOS RuntimeReady(exit 1 stub) = (%v, %v), want (false, nil)", ready, err)

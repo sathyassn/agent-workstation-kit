@@ -98,8 +98,10 @@ type BackupMetaReader interface {
 
 // OSHost is the default Host backed by the local OS.
 type OSHost struct {
-	goos       string
-	configPath string
+	goos          string
+	configPath    string
+	mu            sync.Mutex
+	candidateDirs map[string]string
 }
 
 // OSHostOption customises an OSHost.
@@ -113,7 +115,10 @@ func WithConfigPath(p string) OSHostOption { return func(h *OSHost) { h.configPa
 
 // NewOSHost constructs an OSHost with OS-appropriate defaults.
 func NewOSHost(opts ...OSHostOption) (*OSHost, error) {
-	h := &OSHost{goos: runtime.GOOS}
+	h := &OSHost{
+		goos:          runtime.GOOS,
+		candidateDirs: make(map[string]string),
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(h)
@@ -330,6 +335,9 @@ func (h *OSHost) HasSubordinateIDs(ctx context.Context, account string) (bool, e
 
 // VerifyRuntimeBinary resolves and verifies the configured or default runtime
 // binary using Linux ScopeRoot (strict root) or macOS ScopeUser (root or current user).
+// When the candidate path is a symlink (for example Homebrew /opt/homebrew/bin/colima
+// pointing into Cellar), the already-verified pre-symlink directory is recorded
+// so RuntimeReady can include it in PATH for sibling helpers like limactl.
 func (h *OSHost) VerifyRuntimeBinary(ctx context.Context, rt Runtime, explicitPath string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", fmt.Errorf("verify runtime binary: %w", err)
@@ -339,11 +347,17 @@ func (h *OSHost) VerifyRuntimeBinary(ctx context.Context, rt Runtime, explicitPa
 	}
 	allowCurrentUser := h.goos == osDarwin
 	if explicitPath != "" {
-		return VerifyTrustedExecutable(explicitPath, allowCurrentUser)
+		resolved, err := VerifyTrustedExecutable(explicitPath, allowCurrentUser)
+		if err != nil {
+			return "", err
+		}
+		h.recordCandidateDir(resolved, filepath.Dir(filepath.Clean(explicitPath)))
+		return resolved, nil
 	}
 	if h.goos == osDarwin {
 		for _, cand := range trustedDarwinRuntimePaths(rt) {
 			if resolved, err := VerifyTrustedExecutable(cand, true); err == nil {
+				h.recordCandidateDir(resolved, filepath.Dir(filepath.Clean(cand)))
 				return resolved, nil
 			}
 		}
@@ -352,6 +366,7 @@ func (h *OSHost) VerifyRuntimeBinary(ctx context.Context, rt Runtime, explicitPa
 	if rt == RuntimePodman {
 		for _, cand := range trustedPodmanPaths() {
 			if resolved, err := VerifyTrustedExecutable(cand, false); err == nil {
+				h.recordCandidateDir(resolved, filepath.Dir(filepath.Clean(cand)))
 				return resolved, nil
 			}
 		}
@@ -359,12 +374,31 @@ func (h *OSHost) VerifyRuntimeBinary(ctx context.Context, rt Runtime, explicitPa
 	return "", fmt.Errorf("%w: trusted root-owned %s binary not found", ErrUntrustedBinary, rt)
 }
 
+func (h *OSHost) recordCandidateDir(resolved, candDir string) {
+	if candDir == "" || candDir == filepath.Dir(resolved) {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.candidateDirs == nil {
+		h.candidateDirs = make(map[string]string)
+	}
+	h.candidateDirs[resolved] = candDir
+}
+
+func (h *OSHost) candidateDir(resolved string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.candidateDirs[resolved]
+}
+
 // RuntimeReady probes whether the resolved rootless container runtime responds
 // cleanly. On macOS ScopeUser it passes the executing user's HOME and a PATH
-// containing the trusted directory of resolvedBinary plus /usr/bin:/bin so
-// helper binaries (such as limactl for colima) resolve without inheriting
-// untrusted caller PATH entries. Context cancellations and non-ExitError exec
-// failures are propagated.
+// containing the trusted directory of resolvedBinary, any verified pre-symlink
+// candidate directory (such as /opt/homebrew/bin for Cellar keg symlinks), and
+// /usr/bin:/bin so helper binaries (such as limactl for colima) resolve without
+// inheriting untrusted caller PATH entries. Context cancellations and
+// non-ExitError exec failures are propagated.
 func (h *OSHost) RuntimeReady(ctx context.Context, rt Runtime, resolvedBinary string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, fmt.Errorf("probe runtime %s: %w", rt, err)
@@ -385,10 +419,17 @@ func (h *OSHost) RuntimeReady(ctx context.Context, rt Runtime, resolvedBinary st
 		if err != nil || home == "" {
 			return false, fmt.Errorf("probe runtime %s: resolve user home dir: %w", rt, err)
 		}
-		binDir := filepath.Dir(resolvedBinary)
+		pathDirs := []string{filepath.Dir(resolvedBinary)}
+		if candDir := h.candidateDir(resolvedBinary); candDir != "" && candDir != pathDirs[0] {
+			if err := checkTrustedAncestors(candDir, true, os.Getuid()); err != nil {
+				return false, fmt.Errorf("probe runtime %s: %w", rt, err)
+			}
+			pathDirs = append(pathDirs, candDir)
+		}
+		pathDirs = append(pathDirs, "/usr/bin", "/bin")
 		env = []string{
 			"HOME=" + home,
-			"PATH=" + binDir + ":/usr/bin:/bin",
+			"PATH=" + strings.Join(pathDirs, ":"),
 			envLocaleC,
 		}
 	}
