@@ -29,9 +29,18 @@ func (f fakeInspector) Alive(context.Context, platform.ProcessIdentity) (bool, e
 type fakeHost struct {
 	*agentctl.OSHost
 	verifyErr      error
+	dirErr         error
 	visudoErr      error
 	visudoCalls    int
 	lastVisudoData []byte
+}
+
+func (f *fakeHost) Owner(context.Context) (contract.Owner, error) {
+	return contract.Owner{UID: os.Getuid(), GID: os.Getgid()}, nil
+}
+
+func (f *fakeHost) VerifyTargetDir(context.Context, string) error {
+	return f.dirErr
 }
 
 func (f *fakeHost) VerifyBinary(_ context.Context, path string) (string, error) {
@@ -50,10 +59,15 @@ func (f *fakeHost) ValidateSudoers(_ context.Context, data []byte) error {
 	return nil
 }
 
+type backupMetaEntry struct {
+	mode  fs.FileMode
+	owner contract.Owner
+}
+
 type revertTx struct {
 	declared   map[string]bool
 	backups    map[contract.BackupRef][]byte
-	backupMeta map[contract.BackupRef]agentctl.FileMetadata
+	backupMeta map[contract.BackupRef]backupMetaEntry
 	failPath   string
 	failedOnce map[string]bool
 	events     []contract.Event
@@ -73,9 +87,9 @@ func (r *revertTx) Backup(ref contract.BackupRef) ([]byte, bool) {
 	return bytes.Clone(b), true
 }
 
-func (r *revertTx) BackupMeta(ref contract.BackupRef) (agentctl.FileMetadata, bool) {
+func (r *revertTx) BackupMeta(ref contract.BackupRef) (fs.FileMode, contract.Owner, bool) {
 	m, ok := r.backupMeta[ref]
-	return m, ok
+	return m.mode, m.owner, ok
 }
 
 func (r *revertTx) shouldFail(path string) bool {
@@ -99,10 +113,15 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 	if r.shouldFail(path) {
 		return errors.New("injected mid-revert write interruption")
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	tmp := path + ".revert-tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
-	return os.Chmod(path, perm)
+	if err := os.Chmod(tmp, perm); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("chmod %s: %w", path, err)
+	}
+	return os.Rename(tmp, path)
 }
 
 func (r *revertTx) Remove(_ context.Context, path string) error {
@@ -160,6 +179,11 @@ func TestAC1SudoersNeverNamesWskitExactSubcommandsAndTrustedBinaryGuards(t *test
 		{"root_account", map[contract.ConfigKey]string{agentctl.ConfigKeyAgentAccount: "root"}, agentctl.ErrInvalidConfig},
 		{"ask_account", map[contract.ConfigKey]string{agentctl.ConfigKeyAgentAccount: "ask"}, agentctl.ErrInvalidConfig},
 		{"wskit_binary", map[contract.ConfigKey]string{agentctl.ConfigKeyAgentAccount: "agent-01", agentctl.ConfigKeyBinaryPath: "/opt/bin/wskit"}, agentctl.ErrUntrustedBinary},
+		{"comma_in_binary", map[contract.ConfigKey]string{agentctl.ConfigKeyAgentAccount: "agent-01", agentctl.ConfigKeyBinaryPath: "/opt/a,b/agentctl"}, agentctl.ErrInvalidConfig},
+		{"colon_in_binary", map[contract.ConfigKey]string{agentctl.ConfigKeyAgentAccount: "agent-01", agentctl.ConfigKeyBinaryPath: "/opt/a:b/agentctl"}, agentctl.ErrInvalidConfig},
+		{"equals_in_binary", map[contract.ConfigKey]string{agentctl.ConfigKeyAgentAccount: "agent-01", agentctl.ConfigKeyBinaryPath: "/opt/a=b/agentctl"}, agentctl.ErrInvalidConfig},
+		{"bang_in_binary", map[contract.ConfigKey]string{agentctl.ConfigKeyAgentAccount: "agent-01", agentctl.ConfigKeyBinaryPath: "/opt/!a/agentctl"}, agentctl.ErrInvalidConfig},
+		{"parens_in_binary", map[contract.ConfigKey]string{agentctl.ConfigKeyAgentAccount: "agent-01", agentctl.ConfigKeyBinaryPath: "/opt/(a)/agentctl"}, agentctl.ErrInvalidConfig},
 		{"wildcard_subcommand", map[contract.ConfigKey]string{agentctl.ConfigKeyAgentAccount: "agent-01", agentctl.ConfigKeySubcommands: "*"}, agentctl.ErrInvalidConfig},
 		{"shell_subcommand", map[contract.ConfigKey]string{agentctl.ConfigKeyAgentAccount: "agent-01", agentctl.ConfigKeySubcommands: "sh"}, agentctl.ErrInvalidConfig},
 	} {
@@ -198,7 +222,13 @@ func TestAC1SudoersNeverNamesWskitExactSubcommandsAndTrustedBinaryGuards(t *test
 		}
 	}
 
-	// VerifyTrustedExecutable MUST reject non-root binary AND symlink in non-root dir.
+	// OSHost.Owner MUST always return fixed root UID 0 / GID 0.
+	if owner, err := agentctl.NewOSHost().Owner(context.Background()); err != nil || owner != (contract.Owner{UID: 0, GID: 0}) {
+		t.Fatalf("OSHost.Owner = (%+v, %v), want {UID:0 GID:0}", owner, err)
+	}
+
+	// VerifyTrustedExecutable MUST reject non-root binary, 1-hop symlink, AND
+	// 2-hop symlink through a writable intermediate directory!
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "agentctl")
 	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\n"), 0o755); err != nil { //nolint:gosec // temp test binary
@@ -207,12 +237,20 @@ func TestAC1SudoersNeverNamesWskitExactSubcommandsAndTrustedBinaryGuards(t *test
 	if _, err := agentctl.VerifyTrustedExecutable(fakeBin, "agentctl"); !errors.Is(err, agentctl.ErrUntrustedBinary) {
 		t.Fatalf("VerifyTrustedExecutable(non-root) = %v, want ErrUntrustedBinary", err)
 	}
-	linkBin := filepath.Join(tmpDir, "agentctl-link")
-	if err := os.Symlink("/bin/sh", linkBin); err != nil {
-		t.Fatalf("symlink: %v", err)
+	writableMid := filepath.Join(tmpDir, "writable-mid")
+	if err := os.MkdirAll(writableMid, 0o777); err != nil { //nolint:gosec // intentionally writable test dir
+		t.Fatalf("mkdir writableMid: %v", err)
 	}
-	if _, err := agentctl.VerifyTrustedExecutable(linkBin, "agentctl"); !errors.Is(err, agentctl.ErrUntrustedBinary) {
-		t.Fatalf("VerifyTrustedExecutable(symlink in non-root dir) = %v, want ErrUntrustedBinary", err)
+	hop2 := filepath.Join(writableMid, "agentctl")
+	if err := os.Symlink("/bin/sh", hop2); err != nil {
+		t.Fatalf("symlink hop2: %v", err)
+	}
+	hop1 := filepath.Join(tmpDir, "agentctl-hop1")
+	if err := os.Symlink(hop2, hop1); err != nil {
+		t.Fatalf("symlink hop1: %v", err)
+	}
+	if _, err := agentctl.VerifyTrustedExecutable(hop1, "agentctl"); !errors.Is(err, agentctl.ErrUntrustedBinary) {
+		t.Fatalf("VerifyTrustedExecutable(2-hop writable dir) = %v, want ErrUntrustedBinary", err)
 	}
 
 	// Non-Linux OS MUST be refused cleanly in Plan.
@@ -340,5 +378,119 @@ func TestApplyVisudoRollbackVerifyAndEveryBoundaryInterruptedRevertThroughRealEn
 	// Repeat Revert MUST be idempotent.
 	if err := agentctl.New(fh).Revert(ctx, rtx, receipt); err != nil {
 		t.Fatalf("idempotent repeat Revert: %v", err)
+	}
+}
+
+func TestReplaceRevertValidatesBackupSudoersAndRestoresMode(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	cfgDir := filepath.Join(realTmp, "etc-agentctl")
+	sudDir := filepath.Join(realTmp, "etc-sudoers-d")
+	journalDir := filepath.Join(realTmp, "journal")
+	lockPath := filepath.Join(realTmp, "host.lock")
+	for _, d := range []string{cfgDir, sudDir, journalDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	configPath := filepath.Join(cfgDir, "config.toml")
+	sudoersPath := filepath.Join(sudDir, "agentctl")
+
+	origCfg := []byte("# prior config\nschema_version = 1\n")
+	origSud := []byte("# prior sudoers\nagent-01 ALL=(root) NOPASSWD: /opt/agent-workstation-kit/bin/agentctl version\n")
+	if err := os.WriteFile(configPath, origCfg, 0o600); err != nil {
+		t.Fatalf("write origCfg: %v", err)
+	}
+	if err := os.WriteFile(sudoersPath, origSud, 0o600); err != nil {
+		t.Fatalf("write origSud: %v", err)
+	}
+	if err := os.Chmod(sudoersPath, 0o440); err != nil { //nolint:gosec // standard 0440 sudoers file mode
+		t.Fatalf("chmod origSud: %v", err)
+	}
+
+	fh := &fakeHost{
+		OSHost: agentctl.NewOSHost(
+			agentctl.WithOS("linux"),
+			agentctl.WithConfigPath(configPath),
+			agentctl.WithSudoersPath(sudoersPath),
+		),
+	}
+	u := agentctl.New(fh)
+	eng, err := engine.New(engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Scope:       contract.ScopeRoot,
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc019-rep")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc019-rep"}},
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+
+	plan, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
+		agentctl.ConfigKeyAgentAccount: "agent-01",
+		agentctl.ConfigKeySubcommands:  "version,status",
+	}})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if err := eng.Apply(ctx, u, plan); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	entries, _ := os.ReadDir(filepath.Join(journalDir, "receipts"))
+	rawReceipt, _ := os.ReadFile(filepath.Join(journalDir, "receipts", entries[0].Name())) //nolint:gosec // temp receipt
+	var receipt contract.Receipt
+	if err := json.Unmarshal(rawReceipt, &receipt); err != nil {
+		t.Fatalf("unmarshal receipt: %v", err)
+	}
+	backupDir := filepath.Join(journalDir, "backups", string(receipt.RunID))
+	rawMan, _ := os.ReadFile(filepath.Join(backupDir, "manifest.json")) //nolint:gosec // temp manifest
+	var engMan engine.Manifest
+	_ = json.Unmarshal(rawMan, &engMan)
+
+	rtx := &revertTx{
+		declared:   map[string]bool{configPath: true, sudoersPath: true},
+		backups:    map[contract.BackupRef][]byte{},
+		backupMeta: map[contract.BackupRef]backupMetaEntry{},
+	}
+	for _, ch := range receipt.Changes {
+		if ch.Action == contract.ActionReplace {
+			for _, en := range engMan.Entries {
+				if en.Kind == engine.KindFile && en.Path == ch.Target {
+					b, _ := os.ReadFile(filepath.Join(backupDir, en.Data)) //nolint:gosec // temp backup
+					rtx.backups[ch.Backup] = b
+					rtx.backupMeta[ch.Backup] = backupMetaEntry{
+						mode:  en.Mode,
+						owner: contract.Owner{UID: en.UID, GID: en.GID},
+					}
+				}
+			}
+		}
+	}
+
+	// Backup sudoers failing visudo MUST abort Revert BEFORE mutating either file!
+	fh.visudoErr = fmt.Errorf("%w: bad backup", agentctl.ErrInvalidSudoers)
+	if err := agentctl.New(fh).Revert(ctx, rtx, receipt); !errors.Is(err, agentctl.ErrInvalidSudoers) {
+		t.Fatalf("Revert(invalid backup sudoers) = %v, want ErrInvalidSudoers", err)
+	}
+
+	// Valid backup restores both files byte-for-byte with recorded 0440/0600 modes!
+	fh.visudoErr = nil
+	if err := agentctl.New(fh).Revert(ctx, rtx, receipt); err != nil {
+		t.Fatalf("Revert(replace): %v", err)
+	}
+	if got, _ := os.ReadFile(configPath); !bytes.Equal(got, origCfg) { //nolint:gosec // temp file
+		t.Fatalf("configPath not restored byte-for-byte")
+	}
+	if got, _ := os.ReadFile(sudoersPath); !bytes.Equal(got, origSud) { //nolint:gosec // temp file
+		t.Fatalf("sudoersPath not restored byte-for-byte")
+	}
+	if info, err := os.Stat(sudoersPath); err != nil || info.Mode().Perm() != 0o440 {
+		t.Fatalf("restored sudoers mode = %o (err=%v), want 0440", info.Mode().Perm(), err)
 	}
 }

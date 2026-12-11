@@ -8,8 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/BurntSushi/toml"
-
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 )
 
@@ -27,7 +25,10 @@ const (
 	subcommandVersion   = "version"
 )
 
-var accountPattern = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+var (
+	accountPattern    = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	binaryPathPattern = regexp.MustCompile(`^/[A-Za-z0-9._/-]+$`)
+)
 
 func allowedSubcommands() [5]string {
 	return [5]string{"observe", "restart", "session", "status", subcommandVersion}
@@ -38,14 +39,6 @@ type Config struct {
 	AgentAccount string
 	BinaryPath   string
 	Subcommands  []string
-}
-
-// ConfigRecord is persisted at /etc/agentctl/config.toml.
-type ConfigRecord struct {
-	SchemaVersion int      `toml:"schema_version"`
-	AgentAccount  string   `toml:"agent_account"`
-	BinaryPath    string   `toml:"binary_path"`
-	Subcommands   []string `toml:"subcommands"`
 }
 
 // ParseConfig validates inputs and fails closed on unknown keys, root/ask
@@ -101,11 +94,8 @@ func ParseConfig(raw map[contract.ConfigKey]string) (Config, []contract.ConfigKe
 }
 
 func validateBinaryPathSyntax(p string) error {
-	if p == "" || containsControlOrSpace(p) {
-		return fmt.Errorf("%w: %s must be a clean absolute path without whitespace", ErrInvalidConfig, ConfigKeyBinaryPath)
-	}
-	if !filepath.IsAbs(p) || hasTraversalSegment(p) {
-		return fmt.Errorf("%w: %s %q must be a clean absolute path", ErrInvalidConfig, ConfigKeyBinaryPath, p)
+	if !binaryPathPattern.MatchString(p) || hasTraversalSegment(p) {
+		return fmt.Errorf("%w: %s %q must match %s without '..'", ErrInvalidConfig, ConfigKeyBinaryPath, p, binaryPathPattern.String())
 	}
 	clean := filepath.Clean(p)
 	if filepath.Base(clean) != binaryBaseName {
@@ -155,9 +145,13 @@ func RenderSudoers(cfg Config) ([]byte, error) {
 }
 
 // ValidateSudoersRule enforces EPC-019 AC-1 invariants on a sudoers file:
-// every non-comment rule line names ONLY cfg.BinaryPath (basename agentctl,
-// never wskit) with an exact allowlisted subcommand and zero wildcards.
+// every non-comment rule line names ONLY cfg.BinaryPath (strict allowlist
+// ^/[A-Za-z0-9._/-]+$, basename agentctl, never wskit) with an exact
+// allowlisted subcommand.
 func ValidateSudoersRule(data []byte, cfg Config) error {
+	if err := validateBinaryPathSyntax(cfg.BinaryPath); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidSudoers, err)
+	}
 	allow := allowedSubcommands()
 	ruleCount := 0
 	for _, rawLine := range strings.Split(string(data), "\n") {
@@ -167,9 +161,6 @@ func ValidateSudoersRule(data []byte, cfg Config) error {
 		}
 		if strings.Contains(strings.ToLower(line), "wskit") {
 			return fmt.Errorf("%w: sudoers rule must never name wskit", ErrInvalidSudoers)
-		}
-		if strings.ContainsAny(line, "*?[];|&`$") {
-			return fmt.Errorf("%w: sudoers rule must not contain wildcards or shell metacharacters", ErrInvalidSudoers)
 		}
 		prefix := cfg.AgentAccount + " ALL=(root) NOPASSWD: " + cfg.BinaryPath + " "
 		if !strings.HasPrefix(line, prefix) {
@@ -185,21 +176,6 @@ func ValidateSudoersRule(data []byte, cfg Config) error {
 		return fmt.Errorf("%w: sudoers rule count=%d, want %d", ErrInvalidSudoers, ruleCount, len(cfg.Subcommands))
 	}
 	return nil
-}
-
-// ParseConfigRecord parses /etc/agentctl/config.toml.
-func ParseConfigRecord(data []byte) (ConfigRecord, error) {
-	if len(strings.TrimSpace(string(data))) == 0 {
-		return ConfigRecord{SchemaVersion: configSchemaVersion}, nil
-	}
-	var rec ConfigRecord
-	if _, err := toml.Decode(string(data), &rec); err != nil {
-		return ConfigRecord{}, fmt.Errorf("%w: parse agentctl config: %w", ErrInvalidConfig, err)
-	}
-	if rec.SchemaVersion != 0 && rec.SchemaVersion != configSchemaVersion {
-		return ConfigRecord{}, fmt.Errorf("%w: unsupported agentctl schema_version %d", ErrInvalidConfig, rec.SchemaVersion)
-	}
-	return rec, nil
 }
 
 // RenderConfigRecord renders a deterministic /etc/agentctl/config.toml.
@@ -225,15 +201,6 @@ func RenderConfigRecord(cfg Config) []byte {
 func hasTraversalSegment(p string) bool {
 	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
 		if seg == ".." {
-			return true
-		}
-	}
-	return false
-}
-
-func containsControlOrSpace(s string) bool {
-	for _, r := range s {
-		if r <= 0x20 || r == 0x7f {
 			return true
 		}
 	}

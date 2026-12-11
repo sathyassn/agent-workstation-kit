@@ -11,11 +11,9 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -54,20 +52,14 @@ type FileState struct {
 	Data     []byte
 }
 
-// FileMetadata holds recorded permissions and ownership from an engine backup
-// manifest entry.
-type FileMetadata struct {
-	Mode  fs.FileMode
-	Owner contract.Owner
-}
-
-// Host abstracts filesystem, binary trust verification, and visudo validation.
+// Host abstracts filesystem, binary/directory trust verification, and visudo validation.
 type Host interface {
 	OS() string
 	ConfigPath() string
 	SudoersPath() string
 	Owner(ctx context.Context) (contract.Owner, error)
 	ReadFile(ctx context.Context, path string) (FileState, error)
+	VerifyTargetDir(ctx context.Context, dir string) error
 	VerifyBinary(ctx context.Context, path string) (string, error)
 	ValidateSudoers(ctx context.Context, data []byte) error
 }
@@ -80,10 +72,10 @@ type BackupReader interface {
 }
 
 // BackupMetaReader is the unit-local optional metadata-lookup interface
-// matching the manifest-backed revert Tx shape without introducing an
-// internal/engine import cycle.
+// returning standard fs.FileMode and contract.Owner values without introducing
+// an internal/engine import cycle.
 type BackupMetaReader interface {
-	BackupMeta(ref contract.BackupRef) (FileMetadata, bool)
+	BackupMeta(ref contract.BackupRef) (fs.FileMode, contract.Owner, bool)
 }
 
 // OSHost is the default Host backed by the Linux filesystem and trusted visudo.
@@ -129,24 +121,13 @@ func (h *OSHost) ConfigPath() string { return h.configPath }
 // SudoersPath returns /etc/sudoers.d/agentctl (or overridden path).
 func (h *OSHost) SudoersPath() string { return h.sudoersPath }
 
-// Owner returns the current process UID/GID as a contract.Owner.
+// Owner returns the fixed root owner (UID 0, GID 0) for root-owned
+// /etc/agentctl/config.toml and /etc/sudoers.d/agentctl files.
 func (h *OSHost) Owner(ctx context.Context) (contract.Owner, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Owner{}, fmt.Errorf("owner: %w", err)
 	}
-	u, err := user.Current()
-	if err != nil {
-		return contract.Owner{}, fmt.Errorf("current user: %w", err)
-	}
-	uid, err := strconv.Atoi(u.Uid)
-	if err != nil {
-		return contract.Owner{}, fmt.Errorf("parse uid %q: %w", u.Uid, err)
-	}
-	gid, err := strconv.Atoi(u.Gid)
-	if err != nil {
-		return contract.Owner{}, fmt.Errorf("parse gid %q: %w", u.Gid, err)
-	}
-	return contract.Owner{UID: uid, GID: gid}, nil
+	return contract.Owner{UID: 0, GID: 0}, nil
 }
 
 // ReadFile inspects path with Lstat and reads its bytes if it is a regular file.
@@ -183,45 +164,47 @@ func (h *OSHost) ReadFile(ctx context.Context, path string) (FileState, error) {
 	return st, nil
 }
 
-// VerifyTrustedExecutable checks that path's candidate parent directories,
-// symlink-resolved executable, and every parent directory of the resolved path
-// are all root-owned and not group/world-writable. If wantBase is non-empty,
-// the resolved basename must match wantBase.
+// VerifyTrustedExecutable checks that path has no symlink components anywhere
+// from '/' down (refusing any path whose EvalSymlinks differs from clean path),
+// that every ancestor directory is root-owned and not group/world-writable,
+// and that the executable itself is a regular root-owned non-writable file.
+// If wantBase is non-empty, the basename must match wantBase.
 func VerifyTrustedExecutable(path, wantBase string) (string, error) {
 	if !filepath.IsAbs(path) {
 		return "", fmt.Errorf("%w: %s is not absolute", ErrUntrustedBinary, path)
 	}
-	if err := checkRootAncestors(filepath.Dir(path)); err != nil {
+	clean := filepath.Clean(path)
+	if err := checkRootAncestors(filepath.Dir(clean)); err != nil {
 		return "", err
 	}
-	resolved, err := filepath.EvalSymlinks(path)
+	info, err := os.Lstat(clean)
 	if err != nil {
-		return "", fmt.Errorf("%w: resolve %s: %w", ErrUntrustedBinary, path, err)
+		return "", fmt.Errorf("%w: lstat %s: %w", ErrUntrustedBinary, clean, err)
 	}
-	if !filepath.IsAbs(resolved) {
-		return "", fmt.Errorf("%w: %s is not absolute", ErrUntrustedBinary, resolved)
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%w: %s must not be a symlink", ErrUntrustedBinary, clean)
 	}
-	if wantBase != "" && filepath.Base(resolved) != wantBase {
-		return "", fmt.Errorf("%w: resolved binary %s does not have basename %q", ErrUntrustedBinary, resolved, wantBase)
-	}
-	info, err := os.Lstat(resolved)
+	resolved, err := filepath.EvalSymlinks(clean)
 	if err != nil {
-		return "", fmt.Errorf("%w: lstat %s: %w", ErrUntrustedBinary, resolved, err)
+		return "", fmt.Errorf("%w: resolve %s: %w", ErrUntrustedBinary, clean, err)
+	}
+	if resolved != clean {
+		return "", fmt.Errorf("%w: %s resolves through a symlink to %s", ErrUntrustedBinary, clean, resolved)
+	}
+	if wantBase != "" && filepath.Base(clean) != wantBase {
+		return "", fmt.Errorf("%w: binary %s does not have basename %q", ErrUntrustedBinary, clean, wantBase)
 	}
 	if !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
-		return "", fmt.Errorf("%w: %s is not an executable regular file", ErrUntrustedBinary, resolved)
+		return "", fmt.Errorf("%w: %s is not an executable regular file", ErrUntrustedBinary, clean)
 	}
 	if info.Mode().Perm()&0o022 != 0 {
-		return "", fmt.Errorf("%w: %s is group or world writable", ErrUntrustedBinary, resolved)
+		return "", fmt.Errorf("%w: %s is group or world writable", ErrUntrustedBinary, clean)
 	}
 	sys, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || sys.Uid != 0 {
-		return "", fmt.Errorf("%w: %s is not owned by root", ErrUntrustedBinary, resolved)
+		return "", fmt.Errorf("%w: %s is not owned by root", ErrUntrustedBinary, clean)
 	}
-	if err := checkRootAncestors(filepath.Dir(resolved)); err != nil {
-		return "", err
-	}
-	return resolved, nil
+	return clean, nil
 }
 
 func checkRootAncestors(dir string) error {
@@ -244,6 +227,9 @@ func checkRootDir(dir string) error {
 	if err != nil {
 		return fmt.Errorf("%w: lstat dir %s: %w", ErrUntrustedBinary, dir, err)
 	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: directory %s must not be a symlink", ErrUntrustedBinary, dir)
+	}
 	if !info.IsDir() {
 		return fmt.Errorf("%w: %s is not a directory", ErrUntrustedBinary, dir)
 	}
@@ -257,8 +243,17 @@ func checkRootDir(dir string) error {
 	return nil
 }
 
-// VerifyBinary verifies that path resolves to a root-owned, non-writable
-// agentctl executable with root-owned, non-writable ancestors.
+// VerifyTargetDir verifies that dir and all its ancestors are root-owned,
+// non-symlink, and not group/world-writable.
+func (h *OSHost) VerifyTargetDir(ctx context.Context, dir string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("verify target dir %s: %w", dir, err)
+	}
+	return checkRootAncestors(dir)
+}
+
+// VerifyBinary verifies that path is a direct (non-symlink) root-owned,
+// non-writable agentctl executable with root-owned, non-writable ancestors.
 func (h *OSHost) VerifyBinary(ctx context.Context, path string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", fmt.Errorf("verify binary: %w", err)
@@ -267,7 +262,7 @@ func (h *OSHost) VerifyBinary(ctx context.Context, path string) (string, error) 
 }
 
 // ValidateSudoers validates data using trusted root-owned visudo -c -f against
-// a private temporary file.
+// a 0440 temporary file inside a private 0700 temporary directory.
 func (h *OSHost) ValidateSudoers(ctx context.Context, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("validate sudoers: %w", err)
@@ -282,22 +277,20 @@ func (h *OSHost) ValidateSudoers(ctx context.Context, data []byte) error {
 	if visudoBin == "" {
 		return fmt.Errorf("%w: trusted root-owned visudo executable not found", ErrInvalidSudoers)
 	}
-	tmp, err := os.CreateTemp("", "wskit-agentctl-sudoers-*")
+	tmpDir, err := os.MkdirTemp("", "wskit-agentctl-sudoers-*")
 	if err != nil {
-		return fmt.Errorf("%w: create temp sudoers file: %w", ErrInvalidSudoers, err)
+		return fmt.Errorf("%w: create temp dir: %w", ErrInvalidSudoers, err)
 	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	if err := os.Chmod(tmpDir, 0o700); err != nil { //nolint:gosec // private 0700 directory for visudo temp file
+		return fmt.Errorf("%w: chmod temp dir: %w", ErrInvalidSudoers, err)
+	}
+	tmpName := filepath.Join(tmpDir, "agentctl")
+	if err := os.WriteFile(tmpName, data, 0o600); err != nil {
 		return fmt.Errorf("%w: write temp sudoers file: %w", ErrInvalidSudoers, err)
 	}
-	if err := tmp.Chmod(sudoersPerm); err != nil {
-		_ = tmp.Close()
+	if err := os.Chmod(tmpName, sudoersPerm); err != nil {
 		return fmt.Errorf("%w: chmod temp sudoers file: %w", ErrInvalidSudoers, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("%w: close temp sudoers file: %w", ErrInvalidSudoers, err)
 	}
 	cmd := exec.CommandContext(ctx, visudoBin, "-c", "-f", tmpName) //nolint:gosec // trusted root-owned visudo
 	cmd.Env = []string{
@@ -312,6 +305,7 @@ func (h *OSHost) ValidateSudoers(ctx context.Context, data []byte) error {
 
 type planBundle struct {
 	cfg           Config
+	wantOwner     contract.Owner
 	configPath    string
 	configBefore  FileState
 	configAfter   []byte
@@ -410,11 +404,17 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 			blockers = append(blockers, dir+" directory does not exist")
 		} else if dirSt.Symlink || !dirSt.IsDir {
 			return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a directory", u.ID(), ErrInvalidConfig, dir)
+		} else if err := u.host.VerifyTargetDir(ctx, dir); err != nil {
+			return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
 		}
 	}
 
 	if _, err := u.host.VerifyBinary(ctx, cfg.BinaryPath); err != nil {
 		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+	}
+	wantOwner, err := u.host.Owner(ctx)
+	if err != nil {
+		return contract.Plan{}, fmt.Errorf("plan %s: read owner: %w", u.ID(), err)
 	}
 
 	configBefore, err := u.host.ReadFile(ctx, configPath)
@@ -440,11 +440,12 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	}
 
 	changes := []contract.Change{
-		fileChange(configPath, configBefore, configAfter, contract.RiskLow),
-		fileChange(sudoersPath, sudoersBefore, sudoersAfter, contract.RiskHigh),
+		fileChange(configPath, configBefore, configAfter, configPerm, wantOwner, contract.RiskLow),
+		fileChange(sudoersPath, sudoersBefore, sudoersAfter, sudoersPerm, wantOwner, contract.RiskHigh),
 	}
 	b := planBundle{
 		cfg:           cfg,
+		wantOwner:     wantOwner,
 		configPath:    configPath,
 		configBefore:  configBefore,
 		configAfter:   configAfter,
@@ -492,6 +493,12 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	if err := verifyPreApplyFile(ctx, u.host, b.sudoersPath, b.sudoersBefore); err != nil {
 		return fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
+	if err := u.host.VerifyTargetDir(ctx, filepath.Dir(b.configPath)); err != nil {
+		return fmt.Errorf("apply %s: %w", u.ID(), err)
+	}
+	if err := u.host.VerifyTargetDir(ctx, filepath.Dir(b.sudoersPath)); err != nil {
+		return fmt.Errorf("apply %s: %w", u.ID(), err)
+	}
 	if _, err := u.host.VerifyBinary(ctx, b.cfg.BinaryPath); err != nil {
 		return fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
@@ -502,25 +509,21 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 		return fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
 
-	owner, err := u.host.Owner(ctx)
-	if err != nil {
-		return fmt.Errorf("apply %s: read owner: %w", u.ID(), err)
-	}
-	if !b.configBefore.Exists || !bytes.Equal(b.configBefore.Data, b.configAfter) {
-		if err := tx.WriteFile(ctx, b.configPath, b.configAfter, configPerm, owner); err != nil {
+	if needsFileWrite(b.configBefore, b.configAfter, configPerm, b.wantOwner) {
+		if err := tx.WriteFile(ctx, b.configPath, b.configAfter, configPerm, b.wantOwner); err != nil {
 			return fmt.Errorf("apply %s: write %s: %w", u.ID(), b.configPath, err)
 		}
 	}
-	if !b.sudoersBefore.Exists || !bytes.Equal(b.sudoersBefore.Data, b.sudoersAfter) || b.sudoersBefore.Mode.Perm() != sudoersPerm {
-		if err := tx.WriteFile(ctx, b.sudoersPath, b.sudoersAfter, sudoersPerm, owner); err != nil {
+	if needsFileWrite(b.sudoersBefore, b.sudoersAfter, sudoersPerm, b.wantOwner) {
+		if err := tx.WriteFile(ctx, b.sudoersPath, b.sudoersAfter, sudoersPerm, b.wantOwner); err != nil {
 			return fmt.Errorf("apply %s: write %s: %w", u.ID(), b.sudoersPath, err)
 		}
 	}
 	return nil
 }
 
-// Verify checks binary trust, /etc/agentctl/config.toml, and
-// /etc/sudoers.d/agentctl (mode 0440, AC-1 invariants, and visudo validation).
+// Verify checks binary trust, /etc/agentctl/config.toml (mode 0600, owner), and
+// /etc/sudoers.d/agentctl (mode 0440, owner, AC-1 invariants, and visudo validation).
 func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
@@ -537,8 +540,17 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 
 	if st, err := u.host.ReadFile(ctx, b.configPath); err != nil {
 		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
-	} else if !st.Exists || st.Symlink || !st.Regular || !bytes.Equal(st.Data, b.configAfter) {
-		cfgIssues = append(cfgIssues, b.configPath+" missing or differs from plan")
+	} else {
+		switch {
+		case !st.Exists || st.Symlink || !st.Regular:
+			cfgIssues = append(cfgIssues, b.configPath+" missing or not a regular file")
+		case (st.Mode & fullModeMask) != configPerm:
+			cfgIssues = append(cfgIssues, fmt.Sprintf("%s mode=%#o, want %#o", b.configPath, st.Mode&fullModeMask, configPerm))
+		case st.HasOwner && st.Owner != b.wantOwner:
+			cfgIssues = append(cfgIssues, fmt.Sprintf("%s owner=%d:%d, want %d:%d", b.configPath, st.Owner.UID, st.Owner.GID, b.wantOwner.UID, b.wantOwner.GID))
+		case !bytes.Equal(st.Data, b.configAfter):
+			cfgIssues = append(cfgIssues, b.configPath+" differs from plan")
+		}
 	}
 
 	if st, err := u.host.ReadFile(ctx, b.sudoersPath); err != nil {
@@ -547,8 +559,10 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 		switch {
 		case !st.Exists || st.Symlink || !st.Regular:
 			sudIssues = append(sudIssues, b.sudoersPath+" missing or not a regular file")
-		case st.Mode.Perm() != sudoersPerm:
-			sudIssues = append(sudIssues, fmt.Sprintf("%s mode=%#o, want %#o", b.sudoersPath, st.Mode.Perm(), sudoersPerm))
+		case (st.Mode & fullModeMask) != sudoersPerm:
+			sudIssues = append(sudIssues, fmt.Sprintf("%s mode=%#o, want %#o", b.sudoersPath, st.Mode&fullModeMask, sudoersPerm))
+		case st.HasOwner && st.Owner != b.wantOwner:
+			sudIssues = append(sudIssues, fmt.Sprintf("%s owner=%d:%d, want %d:%d", b.sudoersPath, st.Owner.UID, st.Owner.GID, b.wantOwner.UID, b.wantOwner.GID))
 		case !bytes.Equal(st.Data, b.sudoersAfter):
 			sudIssues = append(sudIssues, b.sudoersPath+" differs from plan")
 		default:
@@ -584,10 +598,14 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 	if err != nil {
 		return fmt.Errorf("revert %s: read owner: %w", u.ID(), err)
 	}
+	type backupMeta struct {
+		mode  fs.FileMode
+		owner contract.Owner
+	}
 	reader, _ := tx.(BackupReader)
 	metaReader, _ := tx.(BackupMetaReader)
 	preloaded := make(map[contract.BackupRef][]byte, len(r.Changes))
-	preloadedMeta := make(map[contract.BackupRef]FileMetadata, len(r.Changes))
+	preloadedMeta := make(map[contract.BackupRef]backupMeta, len(r.Changes))
 	alreadyDone := make([]bool, len(r.Changes))
 
 	for i, ch := range r.Changes {
@@ -622,8 +640,8 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			}
 			preloaded[ch.Backup] = orig
 			if metaReader != nil {
-				if meta, ok := metaReader.BackupMeta(ch.Backup); ok {
-					preloadedMeta[ch.Backup] = meta
+				if mode, owner, ok := metaReader.BackupMeta(ch.Backup); ok {
+					preloadedMeta[ch.Backup] = backupMeta{mode: mode, owner: owner}
 				}
 			}
 
@@ -637,10 +655,10 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			if bytes.Equal(cur.Data, orig) {
 				metaMatches := true
 				if meta, hasMeta := preloadedMeta[ch.Backup]; hasMeta {
-					if (cur.Mode & fullModeMask) != (meta.Mode & fullModeMask) {
+					if (cur.Mode & fullModeMask) != (meta.mode & fullModeMask) {
 						metaMatches = false
 					}
-					if cur.HasOwner && cur.Owner != meta.Owner {
+					if cur.HasOwner && cur.Owner != meta.owner {
 						metaMatches = false
 					}
 				}
@@ -674,8 +692,8 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			}
 			targetOwner := defaultOwner
 			if meta, hasMeta := preloadedMeta[ch.Backup]; hasMeta {
-				perm = meta.Mode & fullModeMask
-				targetOwner = meta.Owner
+				perm = meta.mode & fullModeMask
+				targetOwner = meta.owner
 			} else if cur, err := u.host.ReadFile(ctx, ch.Target); err == nil && cur.Exists && cur.Regular {
 				perm = cur.Mode & fullModeMask
 			}
@@ -711,13 +729,23 @@ func (u *Unit) lookup(id contract.PlanID) (planBundle, error) {
 	return b, nil
 }
 
-func fileChange(target string, before FileState, want []byte, risk contract.Risk) contract.Change {
+func needsFileWrite(before FileState, want []byte, wantMode fs.FileMode, wantOwner contract.Owner) bool {
+	if !before.Exists || !bytes.Equal(before.Data, want) {
+		return true
+	}
+	if (before.Mode & fullModeMask) != (wantMode & fullModeMask) {
+		return true
+	}
+	return before.HasOwner && before.Owner != wantOwner
+}
+
+func fileChange(target string, before FileState, want []byte, wantMode fs.FileMode, wantOwner contract.Owner, risk contract.Risk) contract.Change {
 	after := digestBytes(want)
 	if !before.Exists {
 		return contract.Change{Target: target, Action: contract.ActionCreate, After: after, Risk: risk}
 	}
 	beforeDigest := digestBytes(before.Data)
-	if beforeDigest == after {
+	if !needsFileWrite(before, want, wantMode, wantOwner) {
 		return contract.Change{Target: target, Action: contract.ActionNone, Before: beforeDigest, After: after, Risk: risk}
 	}
 	return contract.Change{Target: target, Action: contract.ActionReplace, Before: beforeDigest, After: after, Risk: risk}
@@ -728,37 +756,50 @@ func verifyPreApplyFile(ctx context.Context, host Host, path string, planned Fil
 	if err != nil {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
-	if cur.Exists != planned.Exists || cur.Regular != planned.Regular || cur.Symlink != planned.Symlink || !bytes.Equal(cur.Data, planned.Data) {
+	if cur.Exists != planned.Exists || cur.Regular != planned.Regular || cur.Symlink != planned.Symlink ||
+		(cur.Mode&fullModeMask) != (planned.Mode&fullModeMask) ||
+		cur.HasOwner != planned.HasOwner || cur.Owner != planned.Owner ||
+		!bytes.Equal(cur.Data, planned.Data) {
 		return fmt.Errorf("%w: %s changed since plan", ErrPlanDrifted, path)
 	}
 	return nil
 }
 
 type planDigestPayload struct {
-	ConfigPath    string            `json:"config_path"`
-	ConfigExists  bool              `json:"config_exists"`
-	ConfigBefore  []byte            `json:"config_before"`
-	ConfigAfter   []byte            `json:"config_after"`
-	SudoersPath   string            `json:"sudoers_path"`
-	SudoersExists bool              `json:"sudoers_exists"`
-	SudoersBefore []byte            `json:"sudoers_before"`
-	SudoersAfter  []byte            `json:"sudoers_after"`
-	Blockers      []string          `json:"blockers"`
-	Changes       []contract.Change `json:"changes"`
+	WantOwner          contract.Owner    `json:"want_owner"`
+	ConfigPath         string            `json:"config_path"`
+	ConfigExists       bool              `json:"config_exists"`
+	ConfigBeforeMode   fs.FileMode       `json:"config_before_mode"`
+	ConfigBeforeOwner  contract.Owner    `json:"config_before_owner"`
+	ConfigBefore       []byte            `json:"config_before"`
+	ConfigAfter        []byte            `json:"config_after"`
+	SudoersPath        string            `json:"sudoers_path"`
+	SudoersExists      bool              `json:"sudoers_exists"`
+	SudoersBeforeMode  fs.FileMode       `json:"sudoers_before_mode"`
+	SudoersBeforeOwner contract.Owner    `json:"sudoers_before_owner"`
+	SudoersBefore      []byte            `json:"sudoers_before"`
+	SudoersAfter       []byte            `json:"sudoers_after"`
+	Blockers           []string          `json:"blockers"`
+	Changes            []contract.Change `json:"changes"`
 }
 
 func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
 	payload := planDigestPayload{
-		ConfigPath:    b.configPath,
-		ConfigExists:  b.configBefore.Exists,
-		ConfigBefore:  b.configBefore.Data,
-		ConfigAfter:   b.configAfter,
-		SudoersPath:   b.sudoersPath,
-		SudoersExists: b.sudoersBefore.Exists,
-		SudoersBefore: b.sudoersBefore.Data,
-		SudoersAfter:  b.sudoersAfter,
-		Blockers:      b.blockers,
-		Changes:       b.changes,
+		WantOwner:          b.wantOwner,
+		ConfigPath:         b.configPath,
+		ConfigExists:       b.configBefore.Exists,
+		ConfigBeforeMode:   b.configBefore.Mode & fullModeMask,
+		ConfigBeforeOwner:  b.configBefore.Owner,
+		ConfigBefore:       b.configBefore.Data,
+		ConfigAfter:        b.configAfter,
+		SudoersPath:        b.sudoersPath,
+		SudoersExists:      b.sudoersBefore.Exists,
+		SudoersBeforeMode:  b.sudoersBefore.Mode & fullModeMask,
+		SudoersBeforeOwner: b.sudoersBefore.Owner,
+		SudoersBefore:      b.sudoersBefore.Data,
+		SudoersAfter:       b.sudoersAfter,
+		Blockers:           b.blockers,
+		Changes:            b.changes,
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)
