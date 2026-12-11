@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
@@ -25,18 +26,33 @@ func (f fakeInspector) Alive(context.Context, platform.ProcessIdentity) (bool, e
 	return true, nil
 }
 
+type recordingSink struct {
+	events []contract.Event
+}
+
+func (s *recordingSink) Deliver(e contract.Event) { s.events = append(s.events, e) }
+
 type fakeHost struct {
 	*workloads.OSHost
-	groups          []string
-	hasSubIDs       bool
-	runtimeReady    bool
-	failEnable      bool
-	failDisableOnce bool
-	disabledOnce    bool
+	groups        []string
+	hasSubIDs     bool
+	subIDErr      error
+	runtimeReady  bool
+	readyCalls    int
+	lastReadyPath string
+}
+
+func (f *fakeHost) Owner(context.Context) (contract.Owner, error) {
+	return contract.Owner{UID: os.Getuid(), GID: os.Getgid()}, nil
 }
 
 func (f *fakeHost) AccountGroups(context.Context, string) ([]string, error) { return f.groups, nil }
-func (f *fakeHost) HasSubordinateIDs(context.Context, string) (bool, error) { return f.hasSubIDs, nil }
+func (f *fakeHost) HasSubordinateIDs(context.Context, string) (bool, error) {
+	if f.subIDErr != nil {
+		return false, f.subIDErr
+	}
+	return f.hasSubIDs, nil
+}
 func (f *fakeHost) VerifyRuntimeBinary(_ context.Context, rt workloads.Runtime, explicit string) (string, error) {
 	if rt == workloads.RuntimeNone {
 		return "", nil
@@ -46,34 +62,26 @@ func (f *fakeHost) VerifyRuntimeBinary(_ context.Context, rt workloads.Runtime, 
 	}
 	return "/usr/bin/" + string(rt), nil
 }
-func (f *fakeHost) RuntimeReady(context.Context, workloads.Runtime) (bool, error) {
+func (f *fakeHost) RuntimeReady(_ context.Context, _ workloads.Runtime, resolvedBin string) (bool, error) {
+	f.readyCalls++
+	f.lastReadyPath = resolvedBin
 	return f.runtimeReady, nil
 }
-func (f *fakeHost) EnableRuntime(context.Context, workloads.Config) error {
-	if f.failEnable {
-		return errors.New("injected runtime enable failure")
-	}
-	f.runtimeReady = true
-	return nil
-}
-func (f *fakeHost) DisableRuntime(context.Context, workloads.Runtime) error {
-	if f.failDisableOnce && !f.disabledOnce {
-		f.disabledOnce = true
-		return errors.New("injected mid-revert runtime disable interruption")
-	}
-	f.runtimeReady = false
-	return nil
+
+type backupMetaEntry struct {
+	mode  fs.FileMode
+	owner contract.Owner
 }
 
+// revertTx is a unit-local revert harness exercising Unit.Revert directly until
+// EPC-005 wires full engine-driven revert transactions.
 type revertTx struct {
-	declared      map[string]bool
-	declaredKeys  map[contract.StateKey]bool
-	backups       map[contract.BackupRef][]byte
-	backupMeta    map[contract.BackupRef]workloads.FileMetadata
-	failPath      string
-	failedOnce    map[string]bool
-	setStateCalls int
-	events        []contract.Event
+	declared   map[string]bool
+	backups    map[contract.BackupRef][]byte
+	backupMeta map[contract.BackupRef]backupMetaEntry
+	failPath   string
+	failedOnce map[string]bool
+	events     []contract.Event
 }
 
 var (
@@ -90,9 +98,9 @@ func (r *revertTx) Backup(ref contract.BackupRef) ([]byte, bool) {
 	return bytes.Clone(b), true
 }
 
-func (r *revertTx) BackupMeta(ref contract.BackupRef) (workloads.FileMetadata, bool) {
+func (r *revertTx) BackupMeta(ref contract.BackupRef) (fs.FileMode, contract.Owner, bool) {
 	m, ok := r.backupMeta[ref]
-	return m, ok
+	return m.mode, m.owner, ok
 }
 
 func (r *revertTx) shouldFail(path string) bool {
@@ -116,10 +124,15 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 	if r.shouldFail(path) {
 		return errors.New("injected mid-revert write interruption")
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	tmp := path + ".revert-tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
-	return os.Chmod(path, perm)
+	if err := os.Chmod(tmp, perm); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("chmod %s: %w", path, err)
+	}
+	return os.Rename(tmp, path)
 }
 
 func (r *revertTx) Remove(_ context.Context, path string) error {
@@ -133,14 +146,6 @@ func (r *revertTx) Remove(_ context.Context, path string) error {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
 	return nil
-}
-
-func (r *revertTx) SetState(ctx context.Context, p contract.StateProvider, key contract.StateKey, want contract.State) error {
-	if !r.declaredKeys[key] {
-		return &contract.UndeclaredTargetError{Kind: contract.TargetStateKey, Target: string(key)}
-	}
-	r.setStateCalls++
-	return p.Write(ctx, key, want)
 }
 
 func (r *revertTx) Emit(e contract.Event) { r.events = append(r.events, e) }
@@ -165,11 +170,14 @@ func (r *revertTx) UserGroup(context.Context, contract.UserGroupState) error {
 func (r *revertTx) Check(context.Context, contract.CheckSpec) (contract.CheckResult, error) {
 	return contract.CheckResult{}, errors.New("not implemented")
 }
+func (r *revertTx) SetState(context.Context, contract.StateProvider, contract.StateKey, contract.State) error {
+	return errors.New("not implemented")
+}
 func (r *revertTx) Run(context.Context, contract.Command) (contract.CommandResult, error) {
 	return contract.CommandResult{}, errors.New("not implemented")
 }
 
-func TestConfigSecurityGuardsDockerGroupSubIDsAndTrustedBinary(t *testing.T) {
+func TestConfigSecurityGuardsOSHostResolutionAndBinaryTrust(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
@@ -190,49 +198,79 @@ func TestConfigSecurityGuardsDockerGroupSubIDsAndTrustedBinary(t *testing.T) {
 		}
 	}
 
-	// Reject non-root binary and symlink inside non-root dir.
-	tmpDir := t.TempDir()
-	fakeBin := filepath.Join(tmpDir, "podman")
-	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\n"), 0o755); err != nil { //nolint:gosec // temp test binary
-		t.Fatalf("write fakeBin: %v", err)
+	// Real OSHost binary resolution tests:
+	// - Linux ScopeRoot rejects non-root binary.
+	// - macOS ScopeUser accepts current-user non-writable binary (e.g. Homebrew) and rejects group/world-writable binary.
+	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	if _, err := workloads.VerifyTrustedExecutable(fakeBin); !errors.Is(err, workloads.ErrUntrustedBinary) {
-		t.Fatalf("VerifyTrustedExecutable(non-root) = %v, want ErrUntrustedBinary", err)
+	userBinDir := filepath.Join(realTmp, "bin")
+	if err := os.MkdirAll(userBinDir, 0o755); err != nil { //nolint:gosec // test bin dir
+		t.Fatalf("mkdir userBinDir: %v", err)
 	}
-	linkBin := filepath.Join(tmpDir, "link-sh")
-	if err := os.Symlink("/bin/sh", linkBin); err != nil {
-		t.Fatalf("symlink: %v", err)
-	}
-	if _, err := workloads.VerifyTrustedExecutable(linkBin); !errors.Is(err, workloads.ErrUntrustedBinary) {
-		t.Fatalf("VerifyTrustedExecutable(symlink in non-root dir) = %v, want ErrUntrustedBinary", err)
+	userBin := filepath.Join(userBinDir, "colima")
+	if err := os.WriteFile(userBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil { //nolint:gosec // test binary
+		t.Fatalf("write userBin: %v", err)
 	}
 
-	// Linux Plan MUST refuse docker group membership and missing /etc/subuid+/etc/subgid!
-	cfgPath := filepath.Join(tmpDir, "workloads.toml")
-	dockerHost := &fakeHost{
-		OSHost:    workloads.NewOSHost(workloads.WithOS("linux"), workloads.WithConfigPath(cfgPath)),
-		groups:    []string{"agent-01", "docker"},
-		hasSubIDs: true,
+	linuxHost, err := workloads.NewOSHost(workloads.WithOS("linux"), workloads.WithConfigPath(filepath.Join(realTmp, "w.toml")))
+	if err != nil {
+		t.Fatalf("NewOSHost(linux): %v", err)
 	}
+	if _, err := linuxHost.VerifyRuntimeBinary(ctx, workloads.RuntimePodman, userBin); !errors.Is(err, workloads.ErrUntrustedBinary) {
+		t.Fatalf("Linux VerifyRuntimeBinary(non-root) = %v, want ErrUntrustedBinary", err)
+	}
+
+	macHost, err := workloads.NewOSHost(workloads.WithOS("darwin"), workloads.WithConfigPath(filepath.Join(realTmp, "w.toml")))
+	if err != nil {
+		t.Fatalf("NewOSHost(darwin): %v", err)
+	}
+	resolved, err := macHost.VerifyRuntimeBinary(ctx, workloads.RuntimeColima, userBin)
+	if err != nil || resolved != userBin {
+		t.Fatalf("macOS VerifyRuntimeBinary(current-user) = (%q, %v), want %q", resolved, err, userBin)
+	}
+	// Context cancellation MUST propagate from OSHost.RuntimeReady.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := macHost.RuntimeReady(cancelCtx, workloads.RuntimeColima, resolved); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RuntimeReady(cancelled) = %v, want context.Canceled", err)
+	}
+	// Group/world-writable binary MUST be refused even on macOS ScopeUser.
+	writableBin := filepath.Join(userBinDir, "bad-colima")
+	if err := os.WriteFile(writableBin, []byte("#!/bin/sh\n"), 0o777); err != nil { //nolint:gosec // intentionally writable test binary
+		t.Fatalf("write writableBin: %v", err)
+	}
+	_ = os.Chmod(writableBin, 0o777) //nolint:gosec // intentionally writable test binary
+	if _, err := macHost.VerifyRuntimeBinary(ctx, workloads.RuntimeColima, writableBin); !errors.Is(err, workloads.ErrUntrustedBinary) {
+		t.Fatalf("macOS VerifyRuntimeBinary(0777) = %v, want ErrUntrustedBinary", err)
+	}
+
+	// Linux Plan MUST refuse docker group membership, missing subids, and subid read errors!
+	cfgPath := filepath.Join(realTmp, "workloads.toml")
+	osLinuxHost, _ := workloads.NewOSHost(workloads.WithOS("linux"), workloads.WithConfigPath(cfgPath))
+	dockerHost := &fakeHost{OSHost: osLinuxHost, groups: []string{"agent-01", "docker"}, hasSubIDs: true}
 	if _, err := workloads.New(dockerHost).Plan(ctx, contract.Inputs{
 		Config: map[contract.ConfigKey]string{workloads.ConfigKeyAgentAccount: "agent-01"},
 	}); !errors.Is(err, workloads.ErrDockerGroupForbidden) {
 		t.Fatalf("Plan(docker group) = %v, want ErrDockerGroupForbidden", err)
 	}
-
-	noSubIDHost := &fakeHost{
-		OSHost:    workloads.NewOSHost(workloads.WithOS("linux"), workloads.WithConfigPath(cfgPath)),
-		groups:    []string{"agent-01"},
-		hasSubIDs: false,
-	}
+	noSubIDHost := &fakeHost{OSHost: osLinuxHost, groups: []string{"agent-01"}, hasSubIDs: false}
 	if _, err := workloads.New(noSubIDHost).Plan(ctx, contract.Inputs{
 		Config: map[contract.ConfigKey]string{workloads.ConfigKeyAgentAccount: "agent-01"},
 	}); !errors.Is(err, workloads.ErrSubordinateIDsMissing) {
 		t.Fatalf("Plan(missing subids) = %v, want ErrSubordinateIDsMissing", err)
 	}
+	subReadErr := errors.New("subuid permission denied")
+	errSubIDHost := &fakeHost{OSHost: osLinuxHost, groups: []string{"agent-01"}, subIDErr: subReadErr}
+	if _, err := workloads.New(errSubIDHost).Plan(ctx, contract.Inputs{
+		Config: map[contract.ConfigKey]string{workloads.ConfigKeyAgentAccount: "agent-01"},
+	}); !errors.Is(err, subReadErr) {
+		t.Fatalf("Plan(subid read err) = %v, want %v", err, subReadErr)
+	}
 }
 
-func TestLinuxRootAndMacOSUserApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) {
+func TestLinuxRootAndMacOSUserPlanSideEffectFreeHandoverVerifyAndInterruptedRevert(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
@@ -242,9 +280,10 @@ func TestLinuxRootAndMacOSUserApplyRollbackVerifyAndInterruptedRevertThroughReal
 		wantScope contract.Scope
 		wantDep   contract.UnitID
 		runtime   string
+		binPath   string
 	}{
-		{"linux_root_podman", "linux", contract.ScopeRoot, contract.UnitAgentctl, "podman"},
-		{"macos_user_colima", "darwin", contract.ScopeUser, contract.UnitAccounts, "colima"},
+		{"linux_root_podman", "linux", contract.ScopeRoot, contract.UnitAgentctl, "podman", "/usr/bin/podman"},
+		{"macos_user_colima", "darwin", contract.ScopeUser, contract.UnitAccounts, "colima", "/opt/homebrew/bin/colima"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -261,23 +300,28 @@ func TestLinuxRootAndMacOSUserApplyRollbackVerifyAndInterruptedRevertThroughReal
 				}
 			}
 			configPath := filepath.Join(cfgDir, "workloads.toml")
+			osHost, err := workloads.NewOSHost(workloads.WithOS(tc.goos), workloads.WithConfigPath(configPath))
+			if err != nil {
+				t.Fatalf("NewOSHost: %v", err)
+			}
 			fh := &fakeHost{
-				OSHost:       workloads.NewOSHost(workloads.WithOS(tc.goos), workloads.WithConfigPath(configPath)),
+				OSHost:       osHost,
 				groups:       []string{"agent-01"},
 				hasSubIDs:    true,
-				runtimeReady: false,
+				runtimeReady: true,
 			}
 			u := workloads.New(fh)
 			desc, err := u.Describe(ctx)
-			if err != nil || desc.Scope != tc.wantScope || len(desc.DependsOn) != 1 || desc.DependsOn[0] != tc.wantDep {
-				t.Fatalf("Describe = (%+v, %v), want scope=%s dep=%s", desc, err, tc.wantScope, tc.wantDep)
+			if err != nil || desc.Scope != tc.wantScope || len(desc.DependsOn) != 1 || desc.DependsOn[0] != tc.wantDep || len(desc.OwnedStateKeys) != 0 {
+				t.Fatalf("Describe = (%+v, %v), want scope=%s dep=%s empty state keys", desc, err, tc.wantScope, tc.wantDep)
 			}
 
+			sink := &recordingSink{}
 			eng, err := engine.New(engine.Options{
 				JournalDir:  journalDir,
 				HostLock:    lockPath,
 				Scope:       tc.wantScope,
-				Providers:   map[contract.StateProviderName]contract.StateProvider{workloads.ProviderName: u.Provider()},
+				Sink:        sink,
 				Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc019-" + tc.name)),
 				Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc019-" + tc.name}},
 			})
@@ -288,31 +332,41 @@ func TestLinuxRootAndMacOSUserApplyRollbackVerifyAndInterruptedRevertThroughReal
 			plan, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
 				workloads.ConfigKeyAgentAccount: "agent-01",
 				workloads.ConfigKeyRuntime:      tc.runtime,
+				workloads.ConfigKeyBinaryPath:   tc.binPath,
 			}})
 			if err != nil {
 				t.Fatalf("engine.Plan: %v", err)
 			}
+			// Plan MUST be side-effect-free (never calls RuntimeReady).
+			if fh.readyCalls != 0 {
+				t.Fatalf("Plan called RuntimeReady %d times, want 0", fh.readyCalls)
+			}
 
-			// 1. Runtime enable failure MUST abort Apply cleanly leaving configPath absent.
-			fh.failEnable = true
+			// When runtime is not ready, Apply emits EventHandover and Verify fails CheckRuntime.
+			fh.runtimeReady = false
 			if err := eng.Apply(ctx, u, plan); err == nil {
-				t.Fatalf("expected Apply error on failEnable")
+				t.Fatalf("expected Verify failure when runtime is not ready")
 			}
-			if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("configPath must not exist after failed Apply: %v", err)
+			sawHandover := false
+			for _, ev := range sink.events {
+				if ev.Kind == contract.EventHandover && strings.Contains(ev.Text, tc.runtime) {
+					sawHandover = true
+				}
+			}
+			if !sawHandover {
+				t.Fatalf("expected EventHandover when runtime is not ready, got events=%+v", sink.events)
 			}
 
-			// 2. Clean Apply enables runtime, writes workloads.toml, and passes Verify.
-			fh.failEnable = false
+			// When runtime is ready, Apply writes workloads.toml and passes Verify using resolved binPath!
+			fh.runtimeReady = true
 			if err := eng.Apply(ctx, u, plan); err != nil {
 				t.Fatalf("engine.Apply: %v", err)
 			}
-			res, err := u.Verify(ctx, plan)
-			if err != nil || res.Outcome != contract.OutcomeVerified {
-				t.Fatalf("Verify: outcome=%q err=%v checks=%+v", res.Outcome, err, res.Checks)
+			if fh.lastReadyPath != tc.binPath {
+				t.Fatalf("RuntimeReady used %q, want resolved %q", fh.lastReadyPath, tc.binPath)
 			}
 
-			// 3. Interrupted Revert at BOTH runtime-disable and config-remove boundaries!
+			// Interrupted Revert on configPath + idempotent repeat Revert.
 			entries, _ := os.ReadDir(filepath.Join(journalDir, "receipts"))
 			var receipt contract.Receipt
 			for _, en := range entries {
@@ -325,36 +379,13 @@ func TestLinuxRootAndMacOSUserApplyRollbackVerifyAndInterruptedRevertThroughReal
 			if receipt.RunID == "" {
 				t.Fatalf("did not find verified receipt")
 			}
-			rtx := &revertTx{
-				declared:     map[string]bool{configPath: true},
-				declaredKeys: map[contract.StateKey]bool{workloads.StateKeyRuntime: true},
-			}
-
-			// Boundary 1: interrupt while disabling runtime -> configPath stays intact.
-			fh.failDisableOnce = true
+			rtx := &revertTx{declared: map[string]bool{configPath: true}, failPath: configPath}
 			if err := workloads.New(fh).Revert(ctx, rtx, receipt); err == nil {
-				t.Fatalf("expected injected runtime disable interruption")
+				t.Fatalf("expected injected revert interruption")
 			}
-			if _, err := os.Stat(configPath); err != nil {
-				t.Fatalf("configPath must stay intact after runtime-disable interruption: %v", err)
-			}
-
-			// Boundary 2: runtime disables via tx.SetState, interrupt on removing configPath.
-			rtx.failPath = configPath
-			if err := workloads.New(fh).Revert(ctx, rtx, receipt); err == nil {
-				t.Fatalf("expected injected config remove interruption")
-			}
-			if fh.runtimeReady {
-				t.Fatalf("runtime should be disabled after boundary 2 retry")
-			}
-
-			// Final resume completes Revert cleanly.
 			rtx.failPath = ""
 			if err := workloads.New(fh).Revert(ctx, rtx, receipt); err != nil {
-				t.Fatalf("final resumed Revert: %v", err)
-			}
-			if rtx.setStateCalls == 0 {
-				t.Fatalf("expected Revert to disable runtime via tx.SetState")
+				t.Fatalf("resumed Revert: %v", err)
 			}
 			if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("expected configPath removed on Revert, got err=%v", err)

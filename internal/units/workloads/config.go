@@ -41,6 +41,8 @@ const (
 var accountPattern = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
 
 // Config is the validated workloads unit configuration.
+// HeadlessDisplay is recorded in workloads.toml for downstream tooling and does
+// not start Xvfb directly.
 type Config struct {
 	AgentAccount    string
 	Runtime         Runtime
@@ -56,7 +58,6 @@ type ConfigRecord struct {
 	Runtime         Runtime `toml:"runtime"`
 	HeadlessDisplay bool    `toml:"headless_display"`
 	BinaryPath      string  `toml:"binary_path,omitempty"`
-	WasRuntimeReady bool    `toml:"was_runtime_ready"`
 }
 
 // ParseConfig validates inputs against OS-appropriate defaults and fails closed
@@ -168,7 +169,6 @@ func RenderConfigRecord(rec ConfigRecord) []byte {
 	if rec.BinaryPath != "" {
 		b.WriteString("binary_path = " + strconv.Quote(rec.BinaryPath) + "\n")
 	}
-	b.WriteString("was_runtime_ready = " + strconv.FormatBool(rec.WasRuntimeReady) + "\n")
 	return []byte(b.String())
 }
 

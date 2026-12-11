@@ -23,12 +23,6 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 )
 
-// Provider and state-key identifiers for workloads runtime state.
-const (
-	ProviderName    contract.StateProviderName = "workloads"
-	StateKeyRuntime contract.StateKey          = "workloads:runtime"
-)
-
 // Check names reported by Verify.
 const (
 	CheckSecurity = "workloads.security"
@@ -45,8 +39,23 @@ const (
 	envLocaleC                 = "LC_ALL=C"
 )
 
+const usrLocalPodman = "/usr/local/bin/podman"
+
 func trustedIDPaths() [2]string     { return [2]string{"/usr/bin/id", "/bin/id"} }
-func trustedPodmanPaths() [2]string { return [2]string{"/usr/bin/podman", "/usr/local/bin/podman"} }
+func trustedPodmanPaths() [2]string { return [2]string{"/usr/bin/podman", usrLocalPodman} }
+
+func trustedDarwinRuntimePaths(rt Runtime) []string {
+	switch rt {
+	case RuntimePodman:
+		return []string{"/opt/homebrew/bin/podman", usrLocalPodman}
+	case RuntimeColima:
+		return []string{"/opt/homebrew/bin/colima", "/usr/local/bin/colima"}
+	case RuntimeNone:
+		return nil
+	default:
+		return nil
+	}
+}
 
 // FileState summarises a filesystem entry inspected without following symlinks.
 type FileState struct {
@@ -60,15 +69,8 @@ type FileState struct {
 	Data     []byte
 }
 
-// FileMetadata holds recorded permissions and ownership from an engine backup
-// manifest entry.
-type FileMetadata struct {
-	Mode  fs.FileMode
-	Owner contract.Owner
-}
-
 // Host abstracts OS filesystem, account group/subid checks, binary trust, and
-// rootless runtime lifecycle operations.
+// read-only runtime readiness probes.
 type Host interface {
 	OS() string
 	ConfigPath() string
@@ -77,9 +79,7 @@ type Host interface {
 	AccountGroups(ctx context.Context, account string) ([]string, error)
 	HasSubordinateIDs(ctx context.Context, account string) (bool, error)
 	VerifyRuntimeBinary(ctx context.Context, rt Runtime, explicitPath string) (string, error)
-	RuntimeReady(ctx context.Context, rt Runtime) (bool, error)
-	EnableRuntime(ctx context.Context, cfg Config) error
-	DisableRuntime(ctx context.Context, rt Runtime) error
+	RuntimeReady(ctx context.Context, rt Runtime, resolvedBinary string) (bool, error)
 }
 
 // BackupReader is the unit-local optional backup-lookup interface matching the
@@ -90,10 +90,10 @@ type BackupReader interface {
 }
 
 // BackupMetaReader is the unit-local optional metadata-lookup interface
-// matching the manifest-backed revert Tx shape without introducing an
-// internal/engine import cycle.
+// returning standard fs.FileMode and contract.Owner values without introducing
+// an internal/engine import cycle.
 type BackupMetaReader interface {
-	BackupMeta(ref contract.BackupRef) (FileMetadata, bool)
+	BackupMeta(ref contract.BackupRef) (fs.FileMode, contract.Owner, bool)
 }
 
 // OSHost is the default Host backed by the local OS.
@@ -112,7 +112,7 @@ func WithOS(goos string) OSHostOption { return func(h *OSHost) { h.goos = goos }
 func WithConfigPath(p string) OSHostOption { return func(h *OSHost) { h.configPath = p } }
 
 // NewOSHost constructs an OSHost with OS-appropriate defaults.
-func NewOSHost(opts ...OSHostOption) *OSHost {
+func NewOSHost(opts ...OSHostOption) (*OSHost, error) {
 	h := &OSHost{goos: runtime.GOOS}
 	for _, opt := range opts {
 		if opt != nil {
@@ -121,13 +121,16 @@ func NewOSHost(opts ...OSHostOption) *OSHost {
 	}
 	if h.configPath == "" {
 		if h.goos == osDarwin {
-			home, _ := os.UserHomeDir()
+			home, err := os.UserHomeDir()
+			if err != nil || home == "" {
+				return nil, fmt.Errorf("resolve user home dir: %w", err)
+			}
 			h.configPath = filepath.Join(home, ".config", "wskit", "workloads.toml")
 		} else {
 			h.configPath = "/etc/wskit/workloads.toml"
 		}
 	}
-	return h
+	return h, nil
 }
 
 // OS returns the target operating system.
@@ -136,10 +139,14 @@ func (h *OSHost) OS() string { return h.goos }
 // ConfigPath returns the kit-owned workloads.toml path.
 func (h *OSHost) ConfigPath() string { return h.configPath }
 
-// Owner returns the current process UID/GID as a contract.Owner.
+// Owner returns the target owner (UID 0 / GID 0 on Linux ScopeRoot; current
+// user on macOS ScopeUser).
 func (h *OSHost) Owner(ctx context.Context) (contract.Owner, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Owner{}, fmt.Errorf("owner: %w", err)
+	}
+	if h.goos == osLinux {
+		return contract.Owner{UID: 0, GID: 0}, nil
 	}
 	u, err := user.Current()
 	if err != nil {
@@ -192,12 +199,15 @@ func (h *OSHost) ReadFile(ctx context.Context, path string) (FileState, error) {
 
 // VerifyTrustedExecutable checks that path's candidate parent directories,
 // symlink-resolved executable, and every parent directory of the resolved path
-// are all root-owned and not group/world-writable.
-func VerifyTrustedExecutable(path string) (string, error) {
+// are not group/world-writable and satisfy the ownership policy:
+//   - allowCurrentUser == false (Linux ScopeRoot): strictly root-owned (uid == 0)
+//   - allowCurrentUser == true (macOS ScopeUser): owned by root OR current user
+func VerifyTrustedExecutable(path string, allowCurrentUser bool) (string, error) {
 	if !filepath.IsAbs(path) {
 		return "", fmt.Errorf("%w: %s is not absolute", ErrUntrustedBinary, path)
 	}
-	if err := checkRootAncestors(filepath.Dir(path)); err != nil {
+	curUID := os.Getuid()
+	if err := checkTrustedAncestors(filepath.Dir(path), allowCurrentUser, curUID); err != nil {
 		return "", err
 	}
 	resolved, err := filepath.EvalSymlinks(path)
@@ -218,20 +228,27 @@ func VerifyTrustedExecutable(path string) (string, error) {
 		return "", fmt.Errorf("%w: %s is group or world writable", ErrUntrustedBinary, resolved)
 	}
 	sys, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || sys.Uid != 0 {
-		return "", fmt.Errorf("%w: %s is not owned by root", ErrUntrustedBinary, resolved)
+	if !ok || !ownerAllowed(int(sys.Uid), allowCurrentUser, curUID) {
+		return "", fmt.Errorf("%w: %s owner uid=%d not permitted", ErrUntrustedBinary, resolved, sys.Uid)
 	}
-	if err := checkRootAncestors(filepath.Dir(resolved)); err != nil {
+	if err := checkTrustedAncestors(filepath.Dir(resolved), allowCurrentUser, curUID); err != nil {
 		return "", err
 	}
 	return resolved, nil
 }
 
-func checkRootAncestors(dir string) error {
+func ownerAllowed(uid int, allowCurrentUser bool, curUID int) bool {
+	if uid == 0 {
+		return true
+	}
+	return allowCurrentUser && uid == curUID
+}
+
+func checkTrustedAncestors(dir string, allowCurrentUser bool, curUID int) error {
 	parts := strings.Split(strings.TrimPrefix(filepath.Clean(dir), "/"), string(filepath.Separator))
 	cur := "/"
 	for _, part := range parts {
-		if err := checkRootDir(cur); err != nil {
+		if err := checkTrustedDir(cur, allowCurrentUser, curUID); err != nil {
 			return err
 		}
 		if part == "" {
@@ -239,10 +256,10 @@ func checkRootAncestors(dir string) error {
 		}
 		cur = filepath.Join(cur, part)
 	}
-	return checkRootDir(cur)
+	return checkTrustedDir(cur, allowCurrentUser, curUID)
 }
 
-func checkRootDir(dir string) error {
+func checkTrustedDir(dir string, allowCurrentUser bool, curUID int) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return fmt.Errorf("%w: lstat dir %s: %w", ErrUntrustedBinary, dir, err)
@@ -254,17 +271,17 @@ func checkRootDir(dir string) error {
 		return fmt.Errorf("%w: directory %s is group or world writable", ErrUntrustedBinary, dir)
 	}
 	sys, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || sys.Uid != 0 {
-		return fmt.Errorf("%w: directory %s is not owned by root", ErrUntrustedBinary, dir)
+	if !ok || !ownerAllowed(int(sys.Uid), allowCurrentUser, curUID) {
+		return fmt.Errorf("%w: directory %s owner uid=%d not permitted", ErrUntrustedBinary, dir, sys.Uid)
 	}
 	return nil
 }
 
-// AccountGroups returns the group names for account via trusted id -nG.
+// AccountGroups returns the group names for account via trusted root-owned id -nG.
 func (h *OSHost) AccountGroups(ctx context.Context, account string) ([]string, error) {
 	var idBin string
 	for _, cand := range trustedIDPaths() {
-		if resolved, err := VerifyTrustedExecutable(cand); err == nil {
+		if resolved, err := VerifyTrustedExecutable(cand, false); err == nil {
 			idBin = resolved
 			break
 		}
@@ -281,7 +298,9 @@ func (h *OSHost) AccountGroups(ctx context.Context, account string) ([]string, e
 	return strings.Fields(string(out)), nil
 }
 
-// HasSubordinateIDs checks that account has entries in both /etc/subuid and /etc/subgid.
+// HasSubordinateIDs checks that account has entries in both /etc/subuid and
+// /etc/subgid. File read errors (other than ErrNotExist) are returned as errors
+// distinct from missing ranges.
 func (h *OSHost) HasSubordinateIDs(ctx context.Context, account string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, fmt.Errorf("check subids: %w", err)
@@ -309,7 +328,8 @@ func (h *OSHost) HasSubordinateIDs(ctx context.Context, account string) (bool, e
 	return true, nil
 }
 
-// VerifyRuntimeBinary checks the configured or default runtime binary.
+// VerifyRuntimeBinary resolves and verifies the configured or default runtime
+// binary using Linux ScopeRoot (strict root) or macOS ScopeUser (root or current user).
 func (h *OSHost) VerifyRuntimeBinary(ctx context.Context, rt Runtime, explicitPath string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", fmt.Errorf("verify runtime binary: %w", err)
@@ -317,12 +337,21 @@ func (h *OSHost) VerifyRuntimeBinary(ctx context.Context, rt Runtime, explicitPa
 	if rt == RuntimeNone {
 		return "", nil
 	}
+	allowCurrentUser := h.goos == osDarwin
 	if explicitPath != "" {
-		return VerifyTrustedExecutable(explicitPath)
+		return VerifyTrustedExecutable(explicitPath, allowCurrentUser)
+	}
+	if h.goos == osDarwin {
+		for _, cand := range trustedDarwinRuntimePaths(rt) {
+			if resolved, err := VerifyTrustedExecutable(cand, true); err == nil {
+				return resolved, nil
+			}
+		}
+		return "", fmt.Errorf("%w: trusted %s binary not found on macOS", ErrUntrustedBinary, rt)
 	}
 	if rt == RuntimePodman {
 		for _, cand := range trustedPodmanPaths() {
-			if resolved, err := VerifyTrustedExecutable(cand); err == nil {
+			if resolved, err := VerifyTrustedExecutable(cand, false); err == nil {
 				return resolved, nil
 			}
 		}
@@ -330,190 +359,65 @@ func (h *OSHost) VerifyRuntimeBinary(ctx context.Context, rt Runtime, explicitPa
 	return "", fmt.Errorf("%w: trusted root-owned %s binary not found", ErrUntrustedBinary, rt)
 }
 
-// RuntimeReady probes whether the rootless container runtime responds cleanly.
-func (h *OSHost) RuntimeReady(ctx context.Context, rt Runtime) (bool, error) {
+// RuntimeReady probes whether the resolved rootless container runtime responds
+// cleanly. Context cancellations and non-ExitError exec failures are propagated.
+func (h *OSHost) RuntimeReady(ctx context.Context, rt Runtime, resolvedBinary string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, fmt.Errorf("probe runtime %s: %w", rt, err)
+	}
 	if rt == RuntimeNone {
 		return true, nil
 	}
-	bin, err := h.VerifyRuntimeBinary(ctx, rt, "")
-	if err != nil {
-		return false, err
+	if resolvedBinary == "" {
+		return false, fmt.Errorf("%w: missing resolved binary for %s", ErrUntrustedBinary, rt)
 	}
-	cmd := exec.CommandContext(ctx, bin, "info") //nolint:gosec // trusted resolved binary
+	args := []string{"info"}
+	if rt == RuntimeColima {
+		args = []string{"status"}
+	}
+	cmd := exec.CommandContext(ctx, resolvedBinary, args...) //nolint:gosec // verified resolved binary
 	cmd.Env = []string{envTrustedPath, envLocaleC}
-	if err := cmd.Run(); err != nil {
+	err := cmd.Run()
+	if err == nil {
+		return true, nil
+	}
+	if ctx.Err() != nil {
+		return false, fmt.Errorf("probe runtime %s: %w", rt, ctx.Err())
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
 		return false, nil
 	}
-	return true, nil
-}
-
-// EnableRuntime ensures the configured rootless runtime is initialised.
-func (h *OSHost) EnableRuntime(ctx context.Context, cfg Config) error {
-	if cfg.Runtime == RuntimeNone {
-		return nil
-	}
-	_, err := h.VerifyRuntimeBinary(ctx, cfg.Runtime, cfg.BinaryPath)
-	return err
-}
-
-// DisableRuntime disables kit-managed runtime state when reverting.
-func (h *OSHost) DisableRuntime(ctx context.Context, _ Runtime) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("disable runtime: %w", err)
-	}
-	return nil
-}
-
-type runtimeSnapshot struct {
-	Runtime Runtime `json:"runtime"`
-	Ready   bool    `json:"ready"`
-}
-
-type runtimeWritePayload struct {
-	Enable bool    `json:"enable"`
-	Config Config  `json:"config"`
-	StopRT Runtime `json:"stop_rt,omitempty"`
-}
-
-// StateProvider implements contract.StateProvider for rootless runtime state.
-type StateProvider struct {
-	host    Host
-	mu      sync.Mutex
-	runtime Runtime
-}
-
-var _ contract.StateProvider = (*StateProvider)(nil)
-
-// NewStateProvider constructs a workloads StateProvider backed by host.
-func NewStateProvider(host Host) *StateProvider {
-	return &StateProvider{host: host, runtime: RuntimePodman}
-}
-
-// Name returns ProviderName.
-func (p *StateProvider) Name() contract.StateProviderName { return ProviderName }
-
-// TrackRuntime records the active runtime for Snapshot.
-func (p *StateProvider) TrackRuntime(rt Runtime) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.runtime = rt
-}
-
-// Read returns the current JSON-encoded runtime state.
-func (p *StateProvider) Read(ctx context.Context, key contract.StateKey) (contract.State, error) {
-	if key != StateKeyRuntime {
-		return contract.State{}, fmt.Errorf("%w: unknown workloads state key %q", ErrInvalidConfig, key)
-	}
-	snap, err := p.Snapshot(ctx)
-	if err != nil {
-		return contract.State{}, err
-	}
-	return contract.State{Value: string(snap.Data)}, nil
-}
-
-// Snapshot records whether the configured runtime is currently ready.
-func (p *StateProvider) Snapshot(ctx context.Context) (contract.Snapshot, error) {
-	p.mu.Lock()
-	rt := p.runtime
-	p.mu.Unlock()
-	ready, err := p.host.RuntimeReady(ctx, rt)
-	if err != nil {
-		return contract.Snapshot{}, fmt.Errorf("snapshot workloads runtime: %w", err)
-	}
-	raw, err := json.Marshal(runtimeSnapshot{Runtime: rt, Ready: ready})
-	if err != nil {
-		return contract.Snapshot{}, fmt.Errorf("marshal runtime snapshot: %w", err)
-	}
-	return contract.Snapshot{Provider: ProviderName, Data: raw}, nil
-}
-
-// Write enables or disables the rootless runtime.
-func (p *StateProvider) Write(ctx context.Context, key contract.StateKey, desired contract.State) error {
-	if key != StateKeyRuntime {
-		return fmt.Errorf("%w: unknown workloads state key %q", ErrInvalidConfig, key)
-	}
-	var payload runtimeWritePayload
-	if err := json.Unmarshal([]byte(desired.Value), &payload); err != nil {
-		return fmt.Errorf("%w: decode runtime payload: %w", ErrInvalidConfig, err)
-	}
-	if payload.Enable {
-		p.TrackRuntime(payload.Config.Runtime)
-		if err := p.host.EnableRuntime(ctx, payload.Config); err != nil {
-			return fmt.Errorf("enable workloads runtime: %w", err)
-		}
-		return nil
-	}
-	if payload.StopRT != "" {
-		p.TrackRuntime(payload.StopRT)
-		if err := p.host.DisableRuntime(ctx, payload.StopRT); err != nil {
-			return fmt.Errorf("disable workloads runtime: %w", err)
-		}
-	}
-	return nil
-}
-
-// Restore disables the runtime ONLY if it was not ready in snap.
-func (p *StateProvider) Restore(ctx context.Context, s contract.Snapshot) error {
-	var snap runtimeSnapshot
-	if err := json.Unmarshal(s.Data, &snap); err != nil {
-		return fmt.Errorf("decode runtime snapshot: %w", err)
-	}
-	p.TrackRuntime(snap.Runtime)
-	if snap.Ready || snap.Runtime == RuntimeNone {
-		return nil
-	}
-	ready, err := p.host.RuntimeReady(ctx, snap.Runtime)
-	if err != nil {
-		return fmt.Errorf("check runtime ready for restore: %w", err)
-	}
-	if !ready {
-		return nil
-	}
-	if err := p.host.DisableRuntime(ctx, snap.Runtime); err != nil {
-		return fmt.Errorf("disable runtime: %w", err)
-	}
-	return nil
+	return false, fmt.Errorf("exec %s %v: %w", resolvedBinary, args, err)
 }
 
 type planBundle struct {
-	cfg           Config
-	configPath    string
-	configBefore  FileState
-	configAfter   []byte
-	runtimeBefore bool
-	enableRuntime bool
-	blockers      []string
-	changes       []contract.Change
+	cfg            Config
+	resolvedBinary string
+	configPath     string
+	configBefore   FileState
+	configAfter    []byte
+	blockers       []string
+	changes        []contract.Change
 }
 
 // Unit implements contract.Unit for contract.UnitWorkloads (EPC-019).
 type Unit struct {
-	host     Host
-	provider *StateProvider
-	mu       sync.Mutex
-	plans    map[contract.PlanID]planBundle
-	order    []contract.PlanID
+	host  Host
+	mu    sync.Mutex
+	plans map[contract.PlanID]planBundle
+	order []contract.PlanID
 }
 
 var _ contract.Unit = (*Unit)(nil)
 
-// New constructs a workloads Unit backed by host and an optional StateProvider.
-func New(host Host, provider ...*StateProvider) *Unit {
-	var prov *StateProvider
-	if len(provider) > 0 && provider[0] != nil {
-		prov = provider[0]
-	} else {
-		prov = NewStateProvider(host)
-	}
+// New constructs a workloads Unit backed by host.
+func New(host Host) *Unit {
 	return &Unit{
-		host:     host,
-		provider: prov,
-		plans:    make(map[contract.PlanID]planBundle),
+		host:  host,
+		plans: make(map[contract.PlanID]planBundle),
 	}
 }
-
-// Provider returns the unit's StateProvider for registration in engine.Options.
-func (u *Unit) Provider() *StateProvider { return u.provider }
 
 // ID returns contract.UnitWorkloads.
 func (u *Unit) ID() contract.UnitID { return contract.UnitWorkloads }
@@ -536,7 +440,7 @@ func (u *Unit) Describe(ctx context.Context) (contract.Description, error) {
 		DependsOn:      deps,
 		Capabilities:   []contract.Capability{},
 		OwnedPaths:     []string{u.host.ConfigPath()},
-		OwnedStateKeys: []contract.StateKey{StateKeyRuntime},
+		OwnedStateKeys: []contract.StateKey{},
 		Irreversible:   []string{},
 		DeclaredEnv:    []string{},
 	}, nil
@@ -555,7 +459,8 @@ func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
 }
 
 // Plan validates workload inputs, Linux docker-group prohibition, subordinate
-// UID/GID ranges, runtime binary trust, and previews state and config changes.
+// UID/GID ranges, and resolves the runtime binary once without running
+// side-effecting runtime probes.
 func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
@@ -568,27 +473,14 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		nonDefaults = []contract.ConfigKey{}
 	}
 
-	if u.host.OS() == osLinux {
-		groups, err := u.host.AccountGroups(ctx, cfg.AgentAccount)
-		if err != nil {
-			return contract.Plan{}, fmt.Errorf("plan %s: check groups: %w", u.ID(), err)
-		}
-		if slices.Contains(groups, dockerGroup) {
-			return contract.Plan{}, fmt.Errorf("plan %s: %w: %s", u.ID(), ErrDockerGroupForbidden, cfg.AgentAccount)
-		}
-		if cfg.Runtime == RuntimePodman {
-			ok, err := u.host.HasSubordinateIDs(ctx, cfg.AgentAccount)
-			if err != nil {
-				return contract.Plan{}, fmt.Errorf("plan %s: check subids: %w", u.ID(), err)
-			}
-			if !ok {
-				return contract.Plan{}, fmt.Errorf("plan %s: %w: %s", u.ID(), ErrSubordinateIDsMissing, cfg.AgentAccount)
-			}
-		}
+	if err := checkLinuxSecurityInvariants(ctx, u.host, cfg); err != nil {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
 	}
 
+	var resolvedBin string
 	if cfg.Runtime != RuntimeNone {
-		if _, err := u.host.VerifyRuntimeBinary(ctx, cfg.Runtime, cfg.BinaryPath); err != nil {
+		resolvedBin, err = u.host.VerifyRuntimeBinary(ctx, cfg.Runtime, cfg.BinaryPath)
+		if err != nil {
 			return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
 		}
 	}
@@ -613,54 +505,26 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	if configBefore.Exists && (configBefore.Symlink || !configBefore.Regular) {
 		return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a regular file", u.ID(), ErrInvalidConfig, configPath)
 	}
-	prevRec, err := ParseConfigRecord(configBefore.Data)
-	if err != nil {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
-	}
-
-	runtimeBefore, err := u.host.RuntimeReady(ctx, cfg.Runtime)
-	if err != nil {
-		return contract.Plan{}, fmt.Errorf("plan %s: check runtime: %w", u.ID(), err)
-	}
-	wasRuntimeReady := runtimeBefore
-	if configBefore.Exists {
-		wasRuntimeReady = prevRec.WasRuntimeReady
-	}
-	enableRuntime := cfg.Runtime != RuntimeNone && !runtimeBefore
 
 	configAfter := RenderConfigRecord(ConfigRecord{
 		SchemaVersion:   configSchemaVersion,
 		AgentAccount:    cfg.AgentAccount,
 		Runtime:         cfg.Runtime,
 		HeadlessDisplay: cfg.HeadlessDisplay,
-		BinaryPath:      cfg.BinaryPath,
-		WasRuntimeReady: wasRuntimeReady,
+		BinaryPath:      resolvedBin,
 	})
 
-	changes := make([]contract.Change, 0, 2)
-	if enableRuntime {
-		rawRT, _ := json.Marshal(runtimeWritePayload{Enable: true, Config: cfg})
-		changes = append(changes, contract.Change{
-			Target: string(StateKeyRuntime),
-			Action: contract.ActionSet,
-			After:  digestBytes(rawRT),
-			Risk:   contract.RiskMedium,
-		})
-	}
-	changes = append(changes, fileChange(configPath, configBefore, configAfter))
-
+	changes := []contract.Change{fileChange(configPath, configBefore, configAfter)}
 	b := planBundle{
-		cfg:           cfg,
-		configPath:    configPath,
-		configBefore:  configBefore,
-		configAfter:   configAfter,
-		runtimeBefore: runtimeBefore,
-		enableRuntime: enableRuntime,
-		blockers:      slices.Clone(blockers),
-		changes:       slices.Clone(changes),
+		cfg:            cfg,
+		resolvedBinary: resolvedBin,
+		configPath:     configPath,
+		configBefore:   configBefore,
+		configAfter:    configAfter,
+		blockers:       slices.Clone(blockers),
+		changes:        slices.Clone(changes),
 	}
 	planID, planDigest := computePlanID(b)
-	u.provider.TrackRuntime(cfg.Runtime)
 	u.cachePlan(planID, b)
 
 	return contract.Plan{
@@ -674,8 +538,9 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	}, nil
 }
 
-// Apply enables the rootless container runtime via tx.SetState and writes
-// workloads.toml atomically via tx.WriteFile.
+// Apply re-verifies Linux security invariants and binary trust, writes
+// workloads.toml atomically via tx.WriteFile, and emits an operator hand-over
+// if the rootless runtime is not yet ready.
 func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("apply %s: %w", u.ID(), err)
@@ -690,26 +555,15 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	if len(b.blockers) > 0 {
 		return fmt.Errorf("apply %s: %w: %s", u.ID(), ErrPlanBlocked, strings.Join(b.blockers, "; "))
 	}
-
 	if err := verifyPreApplyFile(ctx, u.host, b.configPath, b.configBefore); err != nil {
 		return fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
-	liveReady, err := u.host.RuntimeReady(ctx, b.cfg.Runtime)
-	if err != nil {
-		return fmt.Errorf("apply %s: check runtime: %w", u.ID(), err)
+	if err := checkLinuxSecurityInvariants(ctx, u.host, b.cfg); err != nil {
+		return fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
-	if liveReady != b.runtimeBefore {
-		return fmt.Errorf("apply %s: %w: runtime state changed since plan", u.ID(), ErrPlanDrifted)
-	}
-
-	u.provider.TrackRuntime(b.cfg.Runtime)
-	if b.enableRuntime {
-		rawRT, err := json.Marshal(runtimeWritePayload{Enable: true, Config: b.cfg})
-		if err != nil {
-			return fmt.Errorf("apply %s: encode runtime payload: %w", u.ID(), err)
-		}
-		if err := tx.SetState(ctx, u.provider, StateKeyRuntime, contract.State{Value: string(rawRT)}); err != nil {
-			return fmt.Errorf("apply %s: enable runtime: %w", u.ID(), err)
+	if b.cfg.Runtime != RuntimeNone {
+		if _, err := u.host.VerifyRuntimeBinary(ctx, b.cfg.Runtime, b.resolvedBinary); err != nil {
+			return fmt.Errorf("apply %s: %w", u.ID(), err)
 		}
 	}
 
@@ -726,11 +580,25 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 			return fmt.Errorf("apply %s: write %s: %w", u.ID(), b.configPath, err)
 		}
 	}
+
+	if b.cfg.Runtime != RuntimeNone {
+		ready, rErr := u.host.RuntimeReady(ctx, b.cfg.Runtime, b.resolvedBinary)
+		if rErr != nil {
+			return fmt.Errorf("apply %s: probe runtime: %w", u.ID(), rErr)
+		}
+		if !ready {
+			tx.Emit(contract.Event{
+				Unit: u.ID(),
+				Kind: contract.EventHandover,
+				Text: fmt.Sprintf("Account: %s | Step: Initialise rootless %s runtime | Verify: wskit workloads verify", b.cfg.AgentAccount, b.cfg.Runtime),
+			})
+		}
+	}
 	return nil
 }
 
-// Verify checks security invariants (no docker group, subuid/subgid on Linux),
-// trusted runtime binary + readiness, and workloads.toml.
+// Verify checks Linux security invariants, trusted runtime binary and
+// readiness (using the exact resolved binary from Plan), and workloads.toml.
 func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
@@ -741,25 +609,17 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 	}
 
 	var secIssues, rtIssues, cfgIssues []string
-	if u.host.OS() == osLinux {
-		groups, err := u.host.AccountGroups(ctx, b.cfg.AgentAccount)
-		if err != nil {
-			secIssues = append(secIssues, "group lookup failed: "+err.Error())
-		} else if slices.Contains(groups, dockerGroup) {
-			secIssues = append(secIssues, b.cfg.AgentAccount+" belongs to forbidden docker group")
-		}
-		if b.cfg.Runtime == RuntimePodman {
-			if ok, err := u.host.HasSubordinateIDs(ctx, b.cfg.AgentAccount); err != nil || !ok {
-				secIssues = append(secIssues, b.cfg.AgentAccount+" missing /etc/subuid or /etc/subgid ranges")
-			}
-		}
+	if err := checkLinuxSecurityInvariants(ctx, u.host, b.cfg); err != nil {
+		secIssues = append(secIssues, err.Error())
 	}
 
 	if b.cfg.Runtime != RuntimeNone {
-		if _, err := u.host.VerifyRuntimeBinary(ctx, b.cfg.Runtime, b.cfg.BinaryPath); err != nil {
+		if _, err := u.host.VerifyRuntimeBinary(ctx, b.cfg.Runtime, b.resolvedBinary); err != nil {
 			rtIssues = append(rtIssues, err.Error())
-		} else if ready, err := u.host.RuntimeReady(ctx, b.cfg.Runtime); err != nil || !ready {
-			rtIssues = append(rtIssues, fmt.Sprintf("runtime %s not ready", b.cfg.Runtime))
+		} else if ready, err := u.host.RuntimeReady(ctx, b.cfg.Runtime, b.resolvedBinary); err != nil {
+			rtIssues = append(rtIssues, err.Error())
+		} else if !ready {
+			rtIssues = append(rtIssues, fmt.Sprintf("runtime %s not ready (initialise as %s and rerun verify)", b.cfg.Runtime, b.cfg.AgentAccount))
 		}
 	}
 
@@ -781,9 +641,8 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 	return contract.Result{Unit: u.ID(), Outcome: outcome, Checks: checks}, nil
 }
 
-// Revert pre-validates backups and drift BEFORE mutating anything, disables the
-// runtime via tx.SetState FIRST (only if it was not ready before Apply), and
-// restores or removes workloads.toml LAST so an interrupted revert resumes cleanly.
+// Revert pre-validates backups and drift BEFORE mutating anything and restores
+// or removes workloads.toml with recorded mode and owner (retry-safe).
 func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("revert %s: %w", u.ID(), err)
@@ -792,14 +651,15 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 	if err != nil {
 		return fmt.Errorf("revert %s: read owner: %w", u.ID(), err)
 	}
+	type backupMeta struct {
+		mode  fs.FileMode
+		owner contract.Owner
+	}
 	reader, _ := tx.(BackupReader)
 	metaReader, _ := tx.(BackupMetaReader)
 	preloaded := make(map[contract.BackupRef][]byte, len(r.Changes))
-	preloadedMeta := make(map[contract.BackupRef]FileMetadata, len(r.Changes))
+	preloadedMeta := make(map[contract.BackupRef]backupMeta, len(r.Changes))
 	alreadyDone := make([]bool, len(r.Changes))
-
-	var appliedRec ConfigRecord
-	hasAppliedRec := false
 
 	for i, ch := range r.Changes {
 		switch ch.Action {
@@ -815,14 +675,6 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			if cur.Symlink || !cur.Regular || (ch.After != "" && digestBytes(cur.Data) != ch.After) {
 				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
 			}
-			if ch.Target == u.host.ConfigPath() {
-				rec, err := ParseConfigRecord(cur.Data)
-				if err != nil {
-					return fmt.Errorf("revert %s: %w", u.ID(), err)
-				}
-				appliedRec = rec
-				hasAppliedRec = true
-			}
 		case contract.ActionReplace:
 			if reader == nil {
 				return fmt.Errorf("revert %s: %w: no backup reader for %s", u.ID(), ErrBackupMissing, ch.Target)
@@ -836,8 +688,8 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			}
 			preloaded[ch.Backup] = orig
 			if metaReader != nil {
-				if meta, ok := metaReader.BackupMeta(ch.Backup); ok {
-					preloadedMeta[ch.Backup] = meta
+				if mode, owner, ok := metaReader.BackupMeta(ch.Backup); ok {
+					preloadedMeta[ch.Backup] = backupMeta{mode: mode, owner: owner}
 				}
 			}
 
@@ -851,10 +703,10 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			if bytes.Equal(cur.Data, orig) {
 				metaMatches := true
 				if meta, hasMeta := preloadedMeta[ch.Backup]; hasMeta {
-					if (cur.Mode & fullModeMask) != (meta.Mode & fullModeMask) {
+					if (cur.Mode & fullModeMask) != (meta.mode & fullModeMask) {
 						metaMatches = false
 					}
-					if cur.HasOwner && cur.Owner != meta.Owner {
+					if cur.HasOwner && cur.Owner != meta.owner {
 						metaMatches = false
 					}
 				}
@@ -866,36 +718,10 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			if ch.After != "" && digestBytes(cur.Data) != ch.After {
 				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
 			}
-			if ch.Target == u.host.ConfigPath() {
-				rec, err := ParseConfigRecord(cur.Data)
-				if err != nil {
-					return fmt.Errorf("revert %s: %w", u.ID(), err)
-				}
-				appliedRec = rec
-				hasAppliedRec = true
-			}
 		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
 		}
 	}
 
-	// 1. Disable runtime FIRST via tx.SetState (only if it was not ready before Apply).
-	if hasAppliedRec && appliedRec.Runtime != RuntimeNone && !appliedRec.WasRuntimeReady {
-		ready, err := u.host.RuntimeReady(ctx, appliedRec.Runtime)
-		if err != nil {
-			return fmt.Errorf("revert %s: check runtime: %w", u.ID(), err)
-		}
-		if ready {
-			rawStop, err := json.Marshal(runtimeWritePayload{StopRT: appliedRec.Runtime})
-			if err != nil {
-				return fmt.Errorf("revert %s: encode stop payload: %w", u.ID(), err)
-			}
-			if err := tx.SetState(ctx, u.provider, StateKeyRuntime, contract.State{Value: string(rawStop)}); err != nil {
-				return fmt.Errorf("revert %s: disable runtime: %w", u.ID(), err)
-			}
-		}
-	}
-
-	// 2. Restore or remove workloads.toml LAST so an interrupted revert keeps the record.
 	for i := len(r.Changes) - 1; i >= 0; i-- {
 		if alreadyDone[i] {
 			continue
@@ -910,8 +736,8 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			perm := filePerm
 			targetOwner := defaultOwner
 			if meta, hasMeta := preloadedMeta[ch.Backup]; hasMeta {
-				perm = meta.Mode & fullModeMask
-				targetOwner = meta.Owner
+				perm = meta.mode & fullModeMask
+				targetOwner = meta.owner
 			} else if cur, err := u.host.ReadFile(ctx, ch.Target); err == nil && cur.Exists && cur.Regular {
 				perm = cur.Mode & fullModeMask
 			}
@@ -919,6 +745,29 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 				return fmt.Errorf("revert %s: restore %s: %w", u.ID(), ch.Target, err)
 			}
 		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
+		}
+	}
+	return nil
+}
+
+func checkLinuxSecurityInvariants(ctx context.Context, host Host, cfg Config) error {
+	if host.OS() != osLinux {
+		return nil
+	}
+	groups, err := host.AccountGroups(ctx, cfg.AgentAccount)
+	if err != nil {
+		return fmt.Errorf("check groups: %w", err)
+	}
+	if slices.Contains(groups, dockerGroup) {
+		return fmt.Errorf("%w: %s", ErrDockerGroupForbidden, cfg.AgentAccount)
+	}
+	if cfg.Runtime == RuntimePodman {
+		ok, err := host.HasSubordinateIDs(ctx, cfg.AgentAccount)
+		if err != nil {
+			return fmt.Errorf("check subids: %w", err)
+		}
+		if !ok {
+			return fmt.Errorf("%w: %s", ErrSubordinateIDsMissing, cfg.AgentAccount)
 		}
 	}
 	return nil
@@ -971,26 +820,24 @@ func verifyPreApplyFile(ctx context.Context, host Host, path string, planned Fil
 }
 
 type planDigestPayload struct {
-	ConfigPath    string            `json:"config_path"`
-	ConfigExists  bool              `json:"config_exists"`
-	ConfigBefore  []byte            `json:"config_before"`
-	ConfigAfter   []byte            `json:"config_after"`
-	RuntimeBefore bool              `json:"runtime_before"`
-	EnableRuntime bool              `json:"enable_runtime"`
-	Blockers      []string          `json:"blockers"`
-	Changes       []contract.Change `json:"changes"`
+	ResolvedBinary string            `json:"resolved_binary"`
+	ConfigPath     string            `json:"config_path"`
+	ConfigExists   bool              `json:"config_exists"`
+	ConfigBefore   []byte            `json:"config_before"`
+	ConfigAfter    []byte            `json:"config_after"`
+	Blockers       []string          `json:"blockers"`
+	Changes        []contract.Change `json:"changes"`
 }
 
 func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
 	payload := planDigestPayload{
-		ConfigPath:    b.configPath,
-		ConfigExists:  b.configBefore.Exists,
-		ConfigBefore:  b.configBefore.Data,
-		ConfigAfter:   b.configAfter,
-		RuntimeBefore: b.runtimeBefore,
-		EnableRuntime: b.enableRuntime,
-		Blockers:      b.blockers,
-		Changes:       b.changes,
+		ResolvedBinary: b.resolvedBinary,
+		ConfigPath:     b.configPath,
+		ConfigExists:   b.configBefore.Exists,
+		ConfigBefore:   b.configBefore.Data,
+		ConfigAfter:    b.configAfter,
+		Blockers:       b.blockers,
+		Changes:        b.changes,
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)
