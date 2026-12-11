@@ -121,6 +121,7 @@ type revertTx struct {
 	failWriteOnce  bool
 	failRemoveOnce bool
 	events         []contract.Event
+	ranCmds        [][]string
 }
 
 var (
@@ -189,8 +190,9 @@ func (r *revertTx) Check(context.Context, contract.CheckSpec) (contract.CheckRes
 func (r *revertTx) SetState(context.Context, contract.StateProvider, contract.StateKey, contract.State) error {
 	return errors.New("not implemented")
 }
-func (r *revertTx) Run(context.Context, contract.Command) (contract.CommandResult, error) {
-	return contract.CommandResult{}, errors.New("not implemented")
+func (r *revertTx) Run(_ context.Context, cmd contract.Command) (contract.CommandResult, error) {
+	r.ranCmds = append(r.ranCmds, slices.Clone(cmd.Argv))
+	return contract.CommandResult{ExitCode: 0}, nil
 }
 
 func TestTopologiesHandoversAndKeyringWarnings(t *testing.T) {
@@ -201,7 +203,7 @@ func TestTopologiesHandoversAndKeyringWarnings(t *testing.T) {
 		accounts.ConfigKeyTopology: string(accounts.TopologySeparate),
 		accounts.ConfigKeyWorking:  "lab_agent",
 		accounts.ConfigKeyAdmin:    "lab_admin",
-		accounts.ConfigKeyGroups:   "docker,staff",
+		accounts.ConfigKeyGroups:   "staff,developers",
 	})
 	if err != nil || sepCfg.WorkingUser != "lab_agent" || sepCfg.AdminUser != "lab_admin" {
 		t.Fatalf("separate ParseConfig = (%+v, %v)", sepCfg, err)
@@ -212,6 +214,18 @@ func TestTopologiesHandoversAndKeyringWarnings(t *testing.T) {
 	})
 	if err != nil || singleCfg.AdminUser != "lab_user" || singleCfg.SignInAccount != "lab_user" {
 		t.Fatalf("single ParseConfig = (%+v, %v)", singleCfg, err)
+	}
+
+	// Security: privileged/root-equivalent groups MUST be refused for working account in separate topology.
+	for _, privGrp := range []string{"root", "sudo", "wheel", "admin", "docker", "lxd"} {
+		if _, _, err := accounts.ParseConfig(map[contract.ConfigKey]string{
+			accounts.ConfigKeyTopology: string(accounts.TopologySeparate),
+			accounts.ConfigKeyWorking:  "lab_agent",
+			accounts.ConfigKeyAdmin:    "lab_admin",
+			accounts.ConfigKeyGroups:   "staff," + privGrp,
+		}); !errors.Is(err, accounts.ErrInvalidConfig) {
+			t.Fatalf("ParseConfig(separate, group=%s) = %v, want ErrInvalidConfig", privGrp, err)
+		}
 	}
 
 	// Invalid topologies & reserved accounts rejected.
@@ -234,20 +248,22 @@ func TestTopologiesHandoversAndKeyringWarnings(t *testing.T) {
 	// AC-8: Keyring (Linux) and keychain (macOS) password-change warnings appear
 	// BEFORE the password command in PasswordSetHandover.
 	linuxHandoverPwd := accounts.PasswordSetHandover(accounts.OSLinux, "lab_admin", "lab_agent")
-	if idxWarn, idxCmd := strings.Index(linuxHandoverPwd, "login keyring"), strings.Index(linuxHandoverPwd, "passwd lab_agent"); idxWarn < 0 || idxCmd < 0 || idxWarn >= idxCmd {
-		t.Fatalf("Linux PasswordSetHandover must show keyring warning BEFORE passwd command: %q", linuxHandoverPwd)
+	if idxWarn, idxCmd := strings.Index(linuxHandoverPwd, "login keyring"), strings.Index(linuxHandoverPwd, "sudo passwd lab_agent"); idxWarn < 0 || idxCmd < 0 || idxWarn >= idxCmd {
+		t.Fatalf("Linux PasswordSetHandover must show keyring warning BEFORE sudo passwd command: %q", linuxHandoverPwd)
 	}
 	if !strings.Contains(linuxHandoverPwd, "su -P lab_admin -c ") {
 		t.Fatalf("Linux PasswordSetHandover missing su -P: %q", linuxHandoverPwd)
 	}
 	macHandoverPwd := accounts.PasswordSetHandover(accounts.OSMacOS, "lab_admin", "lab_agent")
-	if idxWarn, idxCmd := strings.Index(macHandoverPwd, "login keychain"), strings.Index(macHandoverPwd, "passwd lab_agent"); idxWarn < 0 || idxCmd < 0 || idxWarn >= idxCmd {
-		t.Fatalf("macOS PasswordSetHandover must show keychain warning BEFORE passwd command: %q", macHandoverPwd)
+	wantMacPwdCmd := "sudo dscl . -passwd /Users/" + "lab_agent"
+	if idxWarn, idxCmd := strings.Index(macHandoverPwd, "login keychain"), strings.Index(macHandoverPwd, wantMacPwdCmd); idxWarn < 0 || idxCmd < 0 || idxWarn >= idxCmd {
+		t.Fatalf("macOS PasswordSetHandover must show keychain warning BEFORE dscl -passwd command: %q", macHandoverPwd)
 	}
 
-	// AC-1: Native macOS disabled-password creation wired through default OSHost.CreateAccount.
+	// AC-1: Native macOS disabled-password creation wired through default OSHost.CreateAccount,
+	// setting disabled password BEFORE UniqueID/PrimaryGroupID/home, and cleaning up on failure.
 	var nativeRan [][]string
-	nativeMacHost := accounts.NewOSHost(accounts.OSMacOS, accounts.WithCommandRunner(func(_ context.Context, argv []string) error {
+	nativeMacHost := accounts.NewOSHost(accounts.OSMacOS, accounts.WithMacOSUID(560), accounts.WithCommandRunner(func(_ context.Context, argv []string) error {
 		nativeRan = append(nativeRan, slices.Clone(argv))
 		return nil
 	}))
@@ -262,8 +278,51 @@ func TestTopologiesHandoversAndKeyringWarnings(t *testing.T) {
 		}
 		joinedMac += line + "\n"
 	}
-	if !strings.Contains(joinedMac, "AuthenticationAuthority ;DisabledUser;") || !strings.Contains(joinedMac, "Password *") {
-		t.Fatalf("macOS dscl commands missing disabled-password markers:\n%s", joinedMac)
+	idxDisable := strings.Index(joinedMac, "AuthenticationAuthority ;DisabledUser;")
+	idxUID := strings.Index(joinedMac, "UniqueID 560")
+	if idxDisable < 0 || idxUID < 0 || idxDisable >= idxUID {
+		t.Fatalf("macOS dscl must disable password BEFORE setting UniqueID:\n%s", joinedMac)
+	}
+	if !strings.Contains(joinedMac, "PrimaryGroupID 20") || !strings.Contains(joinedMac, "/usr/sbin/createhomedir -c -u lab_agent") {
+		t.Fatalf("macOS account creation missing PrimaryGroupID or createhomedir:\n%s", joinedMac)
+	}
+
+	// Partial macOS creation failure MUST run dscl . -delete cleanup!
+	var cleanupRan [][]string
+	failStep := 0
+	failMacHost := accounts.NewOSHost(accounts.OSMacOS, accounts.WithCommandRunner(func(_ context.Context, argv []string) error {
+		cleanupRan = append(cleanupRan, slices.Clone(argv))
+		failStep++
+		if failStep == 4 { // fail on UniqueID after create + disable
+			return errors.New("injected dscl failure")
+		}
+		return nil
+	}))
+	if err := failMacHost.CreateAccount(context.Background(), "lab_agent", true, nil); err == nil {
+		t.Fatal("expected injected macOS CreateAccount failure")
+	}
+	lastCmd := strings.Join(cleanupRan[len(cleanupRan)-1], " ")
+	wantCleanup := "/usr/bin/dscl . -delete /Users/" + "lab_agent"
+	if lastCmd != wantCleanup {
+		t.Fatalf("expected cleanup dscl -delete after partial macOS failure, last cmd = %q", lastCmd)
+	}
+
+	// Native OSHost group & delete commands work without custom AccountManager.
+	nativeRan = nil
+	if err := nativeMacHost.EnsureGroups(context.Background(), "lab_agent", []string{"staff"}); err != nil {
+		t.Fatalf("OSHost.EnsureGroups: %v", err)
+	}
+	if err := nativeMacHost.RemoveGroups(context.Background(), "lab_agent", []string{"staff"}); err != nil {
+		t.Fatalf("OSHost.RemoveGroups: %v", err)
+	}
+	if err := nativeMacHost.DeleteAccount(context.Background(), "lab_agent"); err != nil {
+		t.Fatalf("OSHost.DeleteAccount: %v", err)
+	}
+	if len(nativeRan) != 3 {
+		t.Fatalf("expected 3 native group/delete commands, got %d: %v", len(nativeRan), nativeRan)
+	}
+	if st, err := nativeMacHost.LookupAccount(context.Background(), "wskit_nonexistent_user_9999"); err != nil || st.Exists {
+		t.Fatalf("native LookupAccount(nonexistent) = (%+v, %v), want Exists=false", st, err)
 	}
 }
 
@@ -292,6 +351,7 @@ func TestHomeArchiveRequiredAndSignInAccountProtected(t *testing.T) {
 		accounts.WithStateDir(realTmp),
 		accounts.WithArchiveDir(filepath.Join(realTmp, "archives")),
 		accounts.WithAccountManager(mgr),
+		accounts.WithActiveSignInUsers([]string{"lab_admin"}),
 	)
 	u := accounts.New(host)
 
@@ -369,6 +429,36 @@ func TestHomeArchiveRequiredAndSignInAccountProtected(t *testing.T) {
 		t.Fatalf("RemoveAccountSafely with archive outside ArchiveDir = %v, want ErrArchiveRequired", err)
 	}
 
+	// Hard-link file inside homeDir MUST be refused by ArchiveHome (Nlink > 1).
+	hlTarget := filepath.Join(realTmp, "outside-secret.txt")
+	if err := os.WriteFile(hlTarget, []byte("secret\n"), 0o600); err != nil {
+		t.Fatalf("write hl target: %v", err)
+	}
+	hlPath := filepath.Join(homeDir, "hardlink-out")
+	if err := os.Link(hlTarget, hlPath); err != nil {
+		t.Fatalf("hardlink inside home: %v", err)
+	}
+	if _, err := accounts.ArchiveHome(ctx, "lab_agent", homeDir, archivePath); !errors.Is(err, accounts.ErrInvalidConfig) {
+		t.Fatalf("ArchiveHome with hardlink = %v, want ErrInvalidConfig", err)
+	}
+	_ = os.Remove(hlPath)
+
+	// Empty live HomeDir MUST fail closed in VerifyArchive!
+	if err := accounts.VerifyArchive(rec, filepath.Join(realTmp, "archives"), "lab_agent", ""); !errors.Is(err, accounts.ErrArchiveRequired) {
+		t.Fatalf("VerifyArchive with empty expectedHomeDir = %v, want ErrArchiveRequired", err)
+	}
+
+	// Active sign-in / SUDO_USER session MUST protect working account even when manifest.SignInAccount differs.
+	activeHost := accounts.NewOSHost(accounts.OSLinux,
+		accounts.WithStateDir(realTmp),
+		accounts.WithArchiveDir(filepath.Join(realTmp, "archives")),
+		accounts.WithAccountManager(mgr),
+		accounts.WithActiveSignInUsers([]string{"lab_agent"}),
+	)
+	if err := accounts.New(activeHost).RemoveAccountSafely(ctx, validManifest, rec); !errors.Is(err, accounts.ErrSignInAccountProtected) {
+		t.Fatalf("RemoveAccountSafely when WorkingUser is active SUDO_USER = %v, want ErrSignInAccountProtected", err)
+	}
+
 	// AC-2 + AC-5: Succeeds once verified archive exists for eligible non-sign-in account.
 	if err := u.RemoveAccountSafely(ctx, validManifest, rec); err != nil {
 		t.Fatalf("RemoveAccountSafely with verified archive: %v", err)
@@ -406,6 +496,7 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 		accounts.WithStateDir(stateDir),
 		accounts.WithArchiveDir(archiveDir),
 		accounts.WithAccountManager(mgr),
+		accounts.WithActiveSignInUsers([]string{"lab_admin"}),
 	)
 	u := accounts.New(host)
 	in := contract.Inputs{
@@ -429,23 +520,123 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 		t.Fatal("expected CannotUndo note for created account")
 	}
 
-	// AC-8: Prove EventWarning (keychain warning) is emitted BEFORE EventHandover (passwd).
+	// AC-1 & AC-8: On macOS created working account (disabled password), Apply emits
+	// EventNote (never a passwd handover telling operator to set a password right after AC-1 disabled it).
 	evTx := &revertTx{declared: map[string]bool{filepath.Join(stateDir, accounts.ManifestFilename): true}}
 	mgr.failCreate = errors.New("stop after emit")
 	if err := u.Apply(ctx, evTx, plan); err == nil {
 		t.Fatal("expected injected CreateAccount error")
 	}
+	sawNote := false
+	for _, ev := range evTx.events {
+		if ev.Kind == contract.EventOutput && strings.Contains(ev.Text, "disabled password") && strings.Contains(ev.Text, "login keychain") {
+			sawNote = true
+		}
+		if ev.Kind == contract.EventHandover && strings.Contains(ev.Text, "passwd") {
+			t.Fatalf("macOS disabled-password creation must NOT emit a passwd handover: %+v", ev)
+		}
+	}
+	if !sawNote {
+		t.Fatalf("expected EventOutput explaining disabled password + keychain warning, got %+v", evTx.events)
+	}
+	_ = os.Remove(filepath.Join(stateDir, accounts.ManifestFilename))
+
+	// AC-8 on Linux: Apply emits EventWarning (login keyring) BEFORE EventHandover (sudo passwd).
+	linuxMgr := newFakeAccountManager()
+	linuxMgr.failCreate = errors.New("stop after emit")
+	linuxHost := accounts.NewOSHost(accounts.OSLinux,
+		accounts.WithStateDir(stateDir),
+		accounts.WithArchiveDir(archiveDir),
+		accounts.WithAccountManager(linuxMgr),
+		accounts.WithActiveSignInUsers([]string{"lab_admin"}),
+	)
+	linuxUnit := accounts.New(linuxHost)
+	linuxPlan, err := linuxUnit.Plan(ctx, contract.Inputs{
+		Platform: contract.PlatformFacts{OS: accounts.OSLinux},
+		Config: map[contract.ConfigKey]string{
+			accounts.ConfigKeyTopology: string(accounts.TopologySeparate),
+			accounts.ConfigKeyWorking:  "lab_agent",
+			accounts.ConfigKeyAdmin:    "lab_admin",
+			accounts.ConfigKeyGroups:   "staff",
+		},
+	})
+	if err != nil {
+		t.Fatalf("linux Plan: %v", err)
+	}
+	linuxEvTx := &revertTx{declared: map[string]bool{filepath.Join(stateDir, accounts.ManifestFilename): true}}
+	_ = linuxUnit.Apply(ctx, linuxEvTx, linuxPlan)
 	warnIdx, handoverIdx := -1, -1
-	for i, ev := range evTx.events {
-		if ev.Kind == contract.EventWarning && strings.Contains(ev.Text, "login keychain") {
+	for i, ev := range linuxEvTx.events {
+		if ev.Kind == contract.EventWarning && strings.Contains(ev.Text, "login keyring") {
 			warnIdx = i
 		}
-		if ev.Kind == contract.EventHandover && strings.Contains(ev.Text, "passwd lab_agent") {
+		if ev.Kind == contract.EventHandover && strings.Contains(ev.Text, "sudo passwd lab_agent") {
 			handoverIdx = i
 		}
 	}
 	if warnIdx < 0 || handoverIdx < 0 || warnIdx >= handoverIdx {
-		t.Fatalf("expected EventWarning before EventHandover in Apply events, got %+v", evTx.events)
+		t.Fatalf("expected Linux EventWarning before EventHandover, got %+v", linuxEvTx.events)
+	}
+	_ = os.Remove(filepath.Join(stateDir, accounts.ManifestFilename))
+
+	// Finding #8: External group change between Plan and Apply MUST return ErrPlanDrifted.
+	driftMgr := newFakeAccountManager()
+	driftMgr.accts["lab_agent"] = accounts.AccountState{Exists: true, Groups: []string{"users"}}
+	driftHost := accounts.NewOSHost(accounts.OSLinux,
+		accounts.WithStateDir(stateDir),
+		accounts.WithArchiveDir(archiveDir),
+		accounts.WithAccountManager(driftMgr),
+		accounts.WithActiveSignInUsers([]string{"lab_admin"}),
+	)
+	driftUnit := accounts.New(driftHost)
+	driftPlan, err := driftUnit.Plan(ctx, contract.Inputs{
+		Platform: contract.PlatformFacts{OS: accounts.OSLinux},
+		Config: map[contract.ConfigKey]string{
+			accounts.ConfigKeyTopology: string(accounts.TopologySeparate),
+			accounts.ConfigKeyWorking:  "lab_agent",
+			accounts.ConfigKeyAdmin:    "lab_admin",
+			accounts.ConfigKeyGroups:   "staff",
+		},
+	})
+	if err != nil {
+		t.Fatalf("drift Plan: %v", err)
+	}
+	driftMgr.accts["lab_agent"] = accounts.AccountState{Exists: true, Groups: []string{"users", "staff"}}
+	driftTx := &revertTx{declared: map[string]bool{filepath.Join(stateDir, accounts.ManifestFilename): true}}
+	if err := driftUnit.Apply(ctx, driftTx, driftPlan); !errors.Is(err, accounts.ErrPlanDrifted) {
+		t.Fatalf("Apply after external group grant = %v, want ErrPlanDrifted", err)
+	}
+
+	// Finding #7: Native OSHost (no custom AccountManager/CommandRunner) executes via tx.Run
+	// and Describe declares OwnedStateKeys.
+	descCheck, err := u.Describe(ctx)
+	if err != nil || len(descCheck.OwnedStateKeys) == 0 {
+		t.Fatalf("Describe OwnedStateKeys = (%v, %v), want non-empty", descCheck.OwnedStateKeys, err)
+	}
+	txRunHost := accounts.NewOSHost(accounts.OSLinux,
+		accounts.WithStateDir(stateDir),
+		accounts.WithArchiveDir(archiveDir),
+		accounts.WithActiveSignInUsers([]string{"lab_admin"}),
+	)
+	txRunUnit := accounts.New(txRunHost)
+	txRunPlan, err := txRunUnit.Plan(ctx, contract.Inputs{
+		Platform: contract.PlatformFacts{OS: accounts.OSLinux},
+		Config: map[contract.ConfigKey]string{
+			accounts.ConfigKeyTopology: string(accounts.TopologySeparate),
+			accounts.ConfigKeyWorking:  "wskit_txrun_nonexistent_9999",
+			accounts.ConfigKeyAdmin:    "lab_admin",
+			accounts.ConfigKeyGroups:   "staff",
+		},
+	})
+	if err != nil {
+		t.Fatalf("txRun Plan: %v", err)
+	}
+	recTx := &revertTx{declared: map[string]bool{filepath.Join(stateDir, accounts.ManifestFilename): true}}
+	if err := txRunUnit.Apply(ctx, recTx, txRunPlan); err != nil {
+		t.Fatalf("txRun Apply: %v", err)
+	}
+	if len(recTx.ranCmds) == 0 || recTx.ranCmds[0][0] != "/usr/sbin/useradd" {
+		t.Fatalf("expected native Apply to execute /usr/sbin/useradd via tx.Run, got %v", recTx.ranCmds)
 	}
 	_ = os.Remove(filepath.Join(stateDir, accounts.ManifestFilename))
 
@@ -538,8 +729,25 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 		t.Fatalf("account deleted before home archive existed: %v", mgr.deleted)
 	}
 
-	if _, err := accounts.ArchiveHome(ctx, "lab_agent", agentHome, filepath.Join(archiveDir, "lab_agent.tar.gz")); err != nil {
-		t.Fatalf("ArchiveHome: %v", err)
+	// Receipt with empty After MUST fail closed with ErrPlanDrifted (never skip digest check).
+	emptyAfterReceipt := receipt
+	emptyAfterReceipt.Changes = slices.Clone(receipt.Changes)
+	emptyAfterReceipt.Changes[0].After = ""
+	if err := freshUnit.Revert(ctx, rtx, emptyAfterReceipt); !errors.Is(err, accounts.ErrPlanDrifted) {
+		t.Fatalf("Revert with empty After digest = %v, want ErrPlanDrifted", err)
+	}
+
+	// Archive bound to the applied manifest digest via ArchiveWorkingHome unlocks Revert!
+	var appliedM accounts.StateManifest
+	rawManifest, err := os.ReadFile(filepath.Join(stateDir, accounts.ManifestFilename)) //nolint:gosec // temp manifest
+	if err != nil {
+		t.Fatalf("read applied manifest: %v", err)
+	}
+	if err := json.Unmarshal(rawManifest, &appliedM); err != nil {
+		t.Fatalf("unmarshal applied manifest: %v", err)
+	}
+	if _, err := freshUnit.ArchiveWorkingHome(ctx, appliedM, receipt.Changes[0].After); err != nil {
+		t.Fatalf("ArchiveWorkingHome: %v", err)
 	}
 	if err := freshUnit.Revert(ctx, rtx, receipt); err == nil {
 		t.Fatal("expected injected remove interruption on first Revert after archive")

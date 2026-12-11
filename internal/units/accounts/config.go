@@ -45,13 +45,27 @@ func (t Topology) Valid() bool {
 var (
 	usernamePattern  = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
 	groupNamePattern = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
-	reservedUsers    = map[string]bool{
-		"root":   true,
-		"daemon": true,
-		"nobody": true,
-		"admin":  false,
-	}
 )
+
+const rootAccountName = "root"
+
+func isReservedUser(name string) bool {
+	switch name {
+	case rootAccountName, "daemon", "nobody", "bin", "sys":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPrivilegedGroup(name string) bool {
+	switch name {
+	case rootAccountName, "sudo", "wheel", "admin", "docker", "lxd", "libvirt", "kvm", "disk", "shadow", "adm", "podman", "incus":
+		return true
+	default:
+		return false
+	}
+}
 
 // Config holds the validated accounts unit configuration.
 type Config struct {
@@ -123,6 +137,12 @@ func ParseConfig(cfg map[contract.ConfigKey]string) (Config, []contract.ConfigKe
 			if !groupNamePattern.MatchString(g) {
 				return Config{}, nil, &ValidationError{Field: ConfigKeyGroups, Message: fmt.Sprintf("invalid group name %q", g)}
 			}
+			if topo == TopologySeparate && isPrivilegedGroup(g) {
+				return Config{}, nil, &ValidationError{
+					Field:   ConfigKeyGroups,
+					Message: fmt.Sprintf("privileged group %q is not allowed for the working account in separate topology", g),
+				}
+			}
 			if !seen[g] {
 				seen[g] = true
 				groups = append(groups, g)
@@ -144,7 +164,7 @@ func validateUsername(field contract.ConfigKey, name string) error {
 	if !usernamePattern.MatchString(name) {
 		return &ValidationError{Field: field, Message: fmt.Sprintf("invalid POSIX username %q", name)}
 	}
-	if reservedUsers[name] {
+	if isReservedUser(name) {
 		return &ValidationError{Field: field, Message: fmt.Sprintf("reserved system account %q is not allowed", name)}
 	}
 	return nil
@@ -181,6 +201,9 @@ func PasswordChangeWarning(osName, account string) string {
 // so the operator sees it before acting (EPC-014 AC-3, AC-8).
 func PasswordSetHandover(osName, adminAccount, targetAccount string) string {
 	warn := PasswordChangeWarning(osName, targetAccount)
-	cmd := AdminHandover(osName, adminAccount, "passwd "+targetAccount)
+	if osName == OSMacOS {
+		return warn + "\nCommand: sudo dscl . -passwd /Users/" + targetAccount
+	}
+	cmd := AdminHandover(osName, adminAccount, "sudo passwd "+targetAccount)
 	return warn + "\nCommand: " + cmd
 }

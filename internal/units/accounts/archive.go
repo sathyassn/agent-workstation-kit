@@ -14,17 +14,23 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
+	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"golang.org/x/sys/unix"
 )
+
+const maxSymlinkTargetLen = 64 * 1024
 
 // ArchiveRecord describes a verified .tar.gz archive of an account's home
 // directory required before account removal on revert (EPC-014 AC-2, AC-5).
 type ArchiveRecord struct {
-	Account     string `json:"account"`
-	HomeDir     string `json:"home_dir"`
-	ArchivePath string `json:"archive_path"`
-	SHA256      string `json:"sha256"`
+	Account        string          `json:"account"`
+	HomeDir        string          `json:"home_dir"`
+	ArchivePath    string          `json:"archive_path"`
+	SHA256         string          `json:"sha256"`
+	CreatedAt      time.Time       `json:"created_at"`
+	ManifestDigest contract.Digest `json:"manifest_digest,omitempty"`
 }
 
 // ArchiveMetaPath returns the metadata sidecar path for archivePath.
@@ -37,6 +43,12 @@ func ArchiveMetaPath(archivePath string) string {
 // readlinkat) to prevent symlink-swap TOCTOU (EPC-014 AC-2, AC-5), writes
 // archivePath atomically, and writes its .meta.json sidecar.
 func ArchiveHome(ctx context.Context, account, homeDir, archivePath string) (ArchiveRecord, error) {
+	return ArchiveHomeForManifest(ctx, account, homeDir, archivePath, "")
+}
+
+// ArchiveHomeForManifest creates a verified home archive bound to account,
+// homeDir, creation timestamp, and optional manifestDigest.
+func ArchiveHomeForManifest(ctx context.Context, account, homeDir, archivePath string, manifestDigest contract.Digest) (ArchiveRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return ArchiveRecord{}, fmt.Errorf("archive %s: %w", account, err)
 	}
@@ -101,10 +113,12 @@ func ArchiveHome(ctx context.Context, account, homeDir, archivePath string) (Arc
 	cleanup = false
 
 	rec := ArchiveRecord{
-		Account:     account,
-		HomeDir:     cleanHome,
-		ArchivePath: filepath.Clean(archivePath),
-		SHA256:      hex.EncodeToString(hasher.Sum(nil)),
+		Account:        account,
+		HomeDir:        cleanHome,
+		ArchivePath:    filepath.Clean(archivePath),
+		SHA256:         hex.EncodeToString(hasher.Sum(nil)),
+		CreatedAt:      time.Now().UTC(),
+		ManifestDigest: manifestDigest,
 	}
 	metaBytes, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
@@ -209,6 +223,9 @@ func archiveRegularAt(dirFD int, name, rel string, lstatSt unix.Stat_t, tw *tar.
 	if fst.Mode&unix.S_IFMT != unix.S_IFREG || fst.Dev != lstatSt.Dev || fst.Ino != lstatSt.Ino {
 		return fmt.Errorf("%w: %s changed during archive", ErrInvalidConfig, rel)
 	}
+	if fst.Nlink > 1 {
+		return fmt.Errorf("%w: refusing hard-link file %s (nlink=%d)", ErrInvalidConfig, rel, fst.Nlink)
+	}
 	hdr := &tar.Header{
 		Name:     rel,
 		Typeflag: tar.TypeReg,
@@ -225,12 +242,17 @@ func archiveRegularAt(dirFD int, name, rel string, lstatSt unix.Stat_t, tw *tar.
 }
 
 func readlinkAt(dirFD int, name string) (string, error) {
-	buf := make([]byte, 1024)
-	n, err := unix.Readlinkat(dirFD, name, buf)
-	if err != nil {
-		return "", fmt.Errorf("readlinkat: %w", err)
+	for size := 1024; size <= maxSymlinkTargetLen; size *= 2 {
+		buf := make([]byte, size)
+		n, err := unix.Readlinkat(dirFD, name, buf)
+		if err != nil {
+			return "", fmt.Errorf("readlinkat: %w", err)
+		}
+		if n < size {
+			return string(buf[:n]), nil
+		}
 	}
-	return string(buf[:n]), nil
+	return "", fmt.Errorf("%w: symlink target exceeds %d bytes", ErrInvalidConfig, maxSymlinkTargetLen)
 }
 
 // LoadArchiveRecord reads the archive metadata sidecar for archivePath inside
@@ -264,15 +286,31 @@ func LoadArchiveRecord(trustedArchiveDir, account string) (ArchiveRecord, error)
 	return rec, nil
 }
 
-// VerifyArchive confirms that rec binds to expectedAccount, expectedHomeDir,
-// and the exact expected filename inside trustedArchiveDir, opens the archive
-// via O_DIRECTORY|O_NOFOLLOW + openat O_NOFOLLOW + fstat, and checks SHA-256.
+// VerifyArchive confirms that rec binds to expectedAccount, non-empty
+// expectedHomeDir, a non-zero CreatedAt timestamp, and the exact expected
+// filename inside trustedArchiveDir, opens the archive via
+// O_DIRECTORY|O_NOFOLLOW + openat O_NOFOLLOW + fstat, and checks SHA-256.
 func VerifyArchive(rec ArchiveRecord, trustedArchiveDir, expectedAccount, expectedHomeDir string) error {
+	return VerifyArchiveForManifest(rec, trustedArchiveDir, expectedAccount, expectedHomeDir, "")
+}
+
+// VerifyArchiveForManifest performs all VerifyArchive checks and, when
+// expectedManifestDigest is non-empty, requires rec.ManifestDigest to match.
+func VerifyArchiveForManifest(rec ArchiveRecord, trustedArchiveDir, expectedAccount, expectedHomeDir string, expectedManifestDigest contract.Digest) error {
 	if expectedAccount == "" || rec.Account != expectedAccount {
 		return fmt.Errorf("%w: archive bound to account %q, want %q", ErrArchiveRequired, rec.Account, expectedAccount)
 	}
-	if expectedHomeDir != "" && filepath.Clean(rec.HomeDir) != filepath.Clean(expectedHomeDir) {
+	if expectedHomeDir == "" {
+		return fmt.Errorf("%w: live home directory for %s is empty; refusing unverified removal", ErrArchiveRequired, expectedAccount)
+	}
+	if rec.HomeDir == "" || filepath.Clean(rec.HomeDir) != filepath.Clean(expectedHomeDir) {
 		return fmt.Errorf("%w: archive bound to home %q, want %q", ErrArchiveRequired, rec.HomeDir, expectedHomeDir)
+	}
+	if rec.CreatedAt.IsZero() {
+		return fmt.Errorf("%w: archive metadata for %s is missing created_at timestamp", ErrArchiveRequired, expectedAccount)
+	}
+	if expectedManifestDigest != "" && rec.ManifestDigest != expectedManifestDigest {
+		return fmt.Errorf("%w: archive manifest digest %q does not match receipt manifest %q", ErrArchiveRequired, rec.ManifestDigest, expectedManifestDigest)
 	}
 	cleanDir := filepath.Clean(trustedArchiveDir)
 	archiveName := expectedAccount + ".tar.gz"

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 )
@@ -66,12 +67,21 @@ type Host interface {
 	StateDir() string
 	ArchiveDir() string
 	Owner(ctx context.Context) (contract.Owner, error)
+	ActiveSignInUsers(ctx context.Context) ([]string, error)
 	ReadFile(ctx context.Context, path string) (FileState, error)
 	LookupAccount(ctx context.Context, name string) (AccountState, error)
 	CreateAccount(ctx context.Context, name string, disabledPassword bool, groups []string) error
 	EnsureGroups(ctx context.Context, name string, groups []string) error
 	RemoveGroups(ctx context.Context, name string, groups []string) error
 	DeleteAccount(ctx context.Context, name string) error
+}
+
+// NativeTxHost is an optional Host capability indicating whether account/group
+// mutations should run natively through contract.Tx.Run instead of a custom
+// injected AccountManager or CommandRunner.
+type NativeTxHost interface {
+	UseTxRun() bool
+	MacOSUID() int
 }
 
 // BackupReader is the optional backup-lookup capability supplied by a revert Tx.
@@ -99,13 +109,17 @@ type StateManifest struct {
 // account-creation path; injectable for unit tests).
 type CommandRunner func(ctx context.Context, argv []string) error
 
-// OSHost is the default Host backed by the local filesystem and an AccountManager.
+// OSHost is the default Host backed by the local filesystem and native OS
+// account commands (or an injected AccountManager / CommandRunner in tests).
 type OSHost struct {
-	osName     string
-	stateDir   string
-	archiveDir string
-	mgr        AccountManager
-	cmdRunner  CommandRunner
+	osName        string
+	stateDir      string
+	archiveDir    string
+	mgr           AccountManager
+	cmdRunner     CommandRunner
+	activeSignIns []string
+	hasSignIns    bool
+	macOSUID      int
 }
 
 // OSHostOption customises an OSHost.
@@ -121,8 +135,20 @@ func WithArchiveDir(dir string) OSHostOption { return func(h *OSHost) { h.archiv
 func WithAccountManager(m AccountManager) OSHostOption { return func(h *OSHost) { h.mgr = m } }
 
 // WithCommandRunner injects the command runner used by OSHost's native
-// BuildCreateAccountCommands execution path.
+// account/group command execution path.
 func WithCommandRunner(fn CommandRunner) OSHostOption { return func(h *OSHost) { h.cmdRunner = fn } }
+
+// WithActiveSignInUsers overrides live sign-in / SUDO_USER / active session
+// detection for tests.
+func WithActiveSignInUsers(users []string) OSHostOption {
+	return func(h *OSHost) {
+		h.activeSignIns = slices.Clone(users)
+		h.hasSignIns = true
+	}
+}
+
+// WithMacOSUID overrides the UniqueID allocated for new macOS accounts (>= 501).
+func WithMacOSUID(uid int) OSHostOption { return func(h *OSHost) { h.macOSUID = uid } }
 
 // NewOSHost constructs an OSHost for osName ("linux" or "macos").
 func NewOSHost(osName string, opts ...OSHostOption) *OSHost {
@@ -130,6 +156,7 @@ func NewOSHost(osName string, opts ...OSHostOption) *OSHost {
 		osName:     osName,
 		stateDir:   DefaultStateDir,
 		archiveDir: DefaultArchiveDir,
+		macOSUID:   defaultMacOSUID,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -137,6 +164,47 @@ func NewOSHost(osName string, opts ...OSHostOption) *OSHost {
 		}
 	}
 	return h
+}
+
+// UseTxRun reports whether Unit should execute native OS account commands
+// through contract.Tx.Run (true when no custom AccountManager or CommandRunner
+// is injected).
+func (h *OSHost) UseTxRun() bool { return h.mgr == nil && h.cmdRunner == nil }
+
+// MacOSUID returns the UniqueID used when creating a new macOS account.
+func (h *OSHost) MacOSUID() int {
+	if h.macOSUID >= 501 {
+		return h.macOSUID
+	}
+	return defaultMacOSUID
+}
+
+// ActiveSignInUsers returns the deduplicated list of live sign-in, SUDO_USER,
+// and current-session accounts on the host so Revert never removes an active
+// sign-in account even if accounts.signin was configured differently.
+func (h *OSHost) ActiveSignInUsers(ctx context.Context) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("active sign-in users: %w", err)
+	}
+	if h.hasSignIns {
+		return slices.Clone(h.activeSignIns), nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name != "" && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	for _, envKey := range []string{"SUDO_USER", "LOGNAME", "USER"} {
+		add(os.Getenv(envKey))
+	}
+	if u, err := user.Current(); err == nil {
+		add(u.Username)
+	}
+	return out, nil
 }
 
 // OS returns the host operating system name.
@@ -197,36 +265,11 @@ func (h *OSHost) ReadFile(ctx context.Context, path string) (FileState, error) {
 	return st, nil
 }
 
-// LookupAccount queries the local account state via the configured AccountManager.
-func (h *OSHost) LookupAccount(ctx context.Context, name string) (AccountState, error) {
-	if h.mgr == nil {
-		return AccountState{}, fmt.Errorf("%w: no account manager configured", ErrInvalidConfig)
-	}
-	st, err := h.mgr.Lookup(ctx, name)
-	if err != nil {
-		return AccountState{}, fmt.Errorf("lookup account %s: %w", name, err)
-	}
-	return st, nil
-}
-
-// CreateAccount creates a local account via the configured AccountManager, or
-// via BuildCreateAccountCommands + the host command runner when no custom
-// AccountManager is injected (EPC-014 AC-1).
-func (h *OSHost) CreateAccount(ctx context.Context, name string, disabledPassword bool, groups []string) error {
-	if h.mgr != nil {
-		if err := h.mgr.Create(ctx, name, disabledPassword, groups); err != nil {
-			return fmt.Errorf("create account %s: %w", name, err)
-		}
-		return nil
-	}
-	cmds, err := BuildCreateAccountCommands(h.osName, name, disabledPassword, groups)
-	if err != nil {
-		return fmt.Errorf("build create commands for %s: %w", name, err)
-	}
+func (h *OSHost) runCommands(ctx context.Context, cmds [][]string) error {
 	runner := h.cmdRunner
 	if runner == nil {
 		runner = func(runCtx context.Context, argv []string) error {
-			cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...) //nolint:gosec // trusted static system binary from BuildCreateAccountCommands
+			cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...) //nolint:gosec // trusted static system binary from Build*Commands
 			if out, runErr := cmd.CombinedOutput(); runErr != nil {
 				return fmt.Errorf("%s failed: %w (%s)", argv[0], runErr, strings.TrimSpace(string(out)))
 			}
@@ -235,40 +278,140 @@ func (h *OSHost) CreateAccount(ctx context.Context, name string, disabledPasswor
 	}
 	for _, argv := range cmds {
 		if err := runner(ctx, argv); err != nil {
+			return fmt.Errorf("%s: %w", argv[0], err)
+		}
+	}
+	return nil
+}
+
+// LookupAccount queries local account state via the configured AccountManager,
+// or natively via os/user (plus group ID resolution) when no custom manager is
+// injected.
+func (h *OSHost) LookupAccount(ctx context.Context, name string) (AccountState, error) {
+	if err := ctx.Err(); err != nil {
+		return AccountState{}, fmt.Errorf("lookup account %s: %w", name, err)
+	}
+	if h.mgr != nil {
+		st, err := h.mgr.Lookup(ctx, name)
+		if err != nil {
+			return AccountState{}, fmt.Errorf("lookup account %s: %w", name, err)
+		}
+		return st, nil
+	}
+	u, err := user.Lookup(name)
+	if err != nil {
+		var unknown user.UnknownUserError
+		if errors.As(err, &unknown) {
+			return AccountState{Exists: false}, nil
+		}
+		return AccountState{}, fmt.Errorf("lookup account %s: %w", name, err)
+	}
+	gids, err := u.GroupIds()
+	if err != nil {
+		return AccountState{}, fmt.Errorf("lookup groups for %s: %w", name, err)
+	}
+	groups := make([]string, 0, len(gids))
+	for _, gid := range gids {
+		if grp, gErr := user.LookupGroupId(gid); gErr == nil && grp.Name != "" {
+			groups = append(groups, grp.Name)
+		}
+	}
+	slices.Sort(groups)
+	pwdDisabled := false
+	if h.osName == OSMacOS {
+		if out, err := exec.CommandContext(ctx, dsclBin, ".", "-read", "/Users/"+name, "AuthenticationAuthority").CombinedOutput(); err == nil { //nolint:gosec // static dscl read
+			pwdDisabled = strings.Contains(string(out), ";DisabledUser;")
+		}
+	}
+	return AccountState{
+		Exists:           true,
+		HomeDir:          u.HomeDir,
+		PasswordDisabled: pwdDisabled,
+		Groups:           groups,
+	}, nil
+}
+
+// CreateAccount creates a local account via the configured AccountManager, or
+// via BuildCreateAccountCommandsWithUID + the host command runner when no
+// custom AccountManager is injected (EPC-014 AC-1). On macOS, if any step
+// fails after creating the directory record, a cleanup delete runs so no
+// partial account is left behind.
+func (h *OSHost) CreateAccount(ctx context.Context, name string, disabledPassword bool, groups []string) error {
+	if h.mgr != nil {
+		if err := h.mgr.Create(ctx, name, disabledPassword, groups); err != nil {
+			return fmt.Errorf("create account %s: %w", name, err)
+		}
+		return nil
+	}
+	cmds, err := BuildCreateAccountCommandsWithUID(h.osName, name, disabledPassword, groups, h.MacOSUID())
+	if err != nil {
+		return fmt.Errorf("build create commands for %s: %w", name, err)
+	}
+	for i, argv := range cmds {
+		if err := h.runCommands(ctx, [][]string{argv}); err != nil {
+			if h.osName == OSMacOS && i > 0 {
+				if cleanupCmds, cErr := BuildDeleteAccountCommands(OSMacOS, name); cErr == nil {
+					_ = h.runCommands(ctx, cleanupCmds)
+				}
+			}
 			return fmt.Errorf("create account %s (%s): %w", name, argv[0], err)
 		}
 	}
 	return nil
 }
 
-// EnsureGroups ensures groups on name via the configured AccountManager.
+// EnsureGroups ensures groups on name via the configured AccountManager or
+// native OS commands.
 func (h *OSHost) EnsureGroups(ctx context.Context, name string, groups []string) error {
-	if h.mgr == nil {
-		return fmt.Errorf("%w: no account manager configured", ErrInvalidConfig)
+	if h.mgr != nil {
+		if err := h.mgr.EnsureGroups(ctx, name, groups); err != nil {
+			return fmt.Errorf("ensure groups on %s: %w", name, err)
+		}
+		return nil
 	}
-	if err := h.mgr.EnsureGroups(ctx, name, groups); err != nil {
+	cmds, err := BuildEnsureGroupsCommands(h.osName, name, groups)
+	if err != nil {
+		return fmt.Errorf("build ensure-groups commands for %s: %w", name, err)
+	}
+	if err := h.runCommands(ctx, cmds); err != nil {
 		return fmt.Errorf("ensure groups on %s: %w", name, err)
 	}
 	return nil
 }
 
-// RemoveGroups removes groups added during Apply via the configured AccountManager.
+// RemoveGroups removes groups added during Apply via the configured
+// AccountManager or native OS commands.
 func (h *OSHost) RemoveGroups(ctx context.Context, name string, groups []string) error {
-	if h.mgr == nil {
-		return fmt.Errorf("%w: no account manager configured", ErrInvalidConfig)
+	if h.mgr != nil {
+		if err := h.mgr.RemoveGroups(ctx, name, groups); err != nil {
+			return fmt.Errorf("remove groups on %s: %w", name, err)
+		}
+		return nil
 	}
-	if err := h.mgr.RemoveGroups(ctx, name, groups); err != nil {
+	cmds, err := BuildRemoveGroupsCommands(h.osName, name, groups)
+	if err != nil {
+		return fmt.Errorf("build remove-groups commands for %s: %w", name, err)
+	}
+	if err := h.runCommands(ctx, cmds); err != nil {
 		return fmt.Errorf("remove groups on %s: %w", name, err)
 	}
 	return nil
 }
 
-// DeleteAccount deletes a local account via the configured AccountManager.
+// DeleteAccount deletes a local account via the configured AccountManager or
+// native OS commands.
 func (h *OSHost) DeleteAccount(ctx context.Context, name string) error {
-	if h.mgr == nil {
-		return fmt.Errorf("%w: no account manager configured", ErrInvalidConfig)
+	if h.mgr != nil {
+		if err := h.mgr.Delete(ctx, name); err != nil {
+			return fmt.Errorf("delete account %s: %w", name, err)
+		}
+		return nil
 	}
-	if err := h.mgr.Delete(ctx, name); err != nil {
+	cmds, err := BuildDeleteAccountCommands(h.osName, name)
+	if err != nil {
+		return fmt.Errorf("build delete commands for %s: %w", name, err)
+	}
+	if err := h.runCommands(ctx, cmds); err != nil {
 		return fmt.Errorf("delete account %s: %w", name, err)
 	}
 	return nil
@@ -316,7 +459,7 @@ func (u *Unit) Describe(ctx context.Context) (contract.Description, error) {
 		DependsOn:      []contract.UnitID{contract.UnitMachineIdentity},
 		Capabilities:   []contract.Capability{},
 		OwnedPaths:     []string{u.manifestPath()},
-		OwnedStateKeys: []contract.StateKey{},
+		OwnedStateKeys: []contract.StateKey{"accounts.working", "accounts.groups"},
 		Irreversible:   []string{},
 		DeclaredEnv:    []string{},
 	}, nil
@@ -481,6 +624,9 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	if curAcct.Exists != b.workingBefore.Exists {
 		return fmt.Errorf("apply %s: %w: account %s existence changed since plan", u.ID(), ErrPlanDrifted, b.cfg.WorkingUser)
 	}
+	if !b.createdWorking && !sameGroupSet(curAcct.Groups, b.workingBefore.Groups) {
+		return fmt.Errorf("apply %s: %w: account %s groups changed since plan", u.ID(), ErrPlanDrifted, b.cfg.WorkingUser)
+	}
 
 	// Record intended account/group state in the transaction BEFORE mutating
 	// host account/group state so a failure or interruption is always durable
@@ -499,25 +645,36 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 		}
 	}
 
-	// AC-8: Surface keyring/keychain warning BEFORE the password hand-over.
-	tx.Emit(contract.Event{
-		Unit: u.ID(),
-		Kind: contract.EventWarning,
-		Text: PasswordChangeWarning(b.osName, b.cfg.WorkingUser),
-	})
-	tx.Emit(contract.Event{
-		Unit: u.ID(),
-		Kind: contract.EventHandover,
-		Text: AdminHandover(b.osName, b.cfg.AdminUser, "passwd "+b.cfg.WorkingUser),
-	})
+	// AC-1 & AC-8: On macOS when creating a working account with a disabled
+	// password, do NOT tell the operator to set a password right after AC-1
+	// disabled it; emit a note instead. On Linux (or when handing over a
+	// password change), emit the keyring/keychain warning BEFORE the command.
+	if b.osName == OSMacOS && b.createdWorking {
+		tx.Emit(contract.Event{
+			Unit: u.ID(),
+			Kind: contract.EventOutput,
+			Text: fmt.Sprintf("Account %s will be created on macOS with a disabled password (no password required). If you ever set a password later: %s", b.cfg.WorkingUser, PasswordChangeWarning(b.osName, b.cfg.WorkingUser)),
+		})
+	} else {
+		tx.Emit(contract.Event{
+			Unit: u.ID(),
+			Kind: contract.EventWarning,
+			Text: PasswordChangeWarning(b.osName, b.cfg.WorkingUser),
+		})
+		tx.Emit(contract.Event{
+			Unit: u.ID(),
+			Kind: contract.EventHandover,
+			Text: PasswordSetHandover(b.osName, b.cfg.AdminUser, b.cfg.WorkingUser),
+		})
+	}
 
 	if b.createdWorking {
 		disabledPassword := b.osName == OSMacOS
-		if err := u.host.CreateAccount(ctx, b.cfg.WorkingUser, disabledPassword, b.cfg.ExtraGroups); err != nil {
+		if err := u.createAccount(ctx, tx, b.osName, b.cfg.WorkingUser, disabledPassword, b.cfg.ExtraGroups); err != nil {
 			return fmt.Errorf("apply %s: %w", u.ID(), err)
 		}
 	} else if len(b.cfg.ExtraGroups) > 0 && !hasAllGroups(curAcct.Groups, b.cfg.ExtraGroups) {
-		if err := u.host.EnsureGroups(ctx, b.cfg.WorkingUser, b.cfg.ExtraGroups); err != nil {
+		if err := u.ensureGroups(ctx, tx, b.osName, b.cfg.WorkingUser, b.cfg.ExtraGroups); err != nil {
 			return fmt.Errorf("apply %s: %w", u.ID(), err)
 		}
 	}
@@ -575,12 +732,36 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 	return contract.Result{Unit: u.ID(), Outcome: outcome, Checks: checks}, nil
 }
 
+// ArchiveWorkingHome archives the eligible working account's live home
+// directory into u.host.ArchiveDir() bound to manifestDigest so Revert can
+// verify freshness and manifest binding before deleting the account.
+func (u *Unit) ArchiveWorkingHome(ctx context.Context, manifest StateManifest, manifestDigest contract.Digest) (ArchiveRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return ArchiveRecord{}, fmt.Errorf("archive working home %s: %w", manifest.WorkingUser, err)
+	}
+	curAcct, err := u.host.LookupAccount(ctx, manifest.WorkingUser)
+	if err != nil {
+		return ArchiveRecord{}, fmt.Errorf("archive working home %s: %w", manifest.WorkingUser, err)
+	}
+	if !curAcct.Exists || curAcct.HomeDir == "" {
+		return ArchiveRecord{}, fmt.Errorf("%w: account %s has no live home directory to archive", ErrArchiveRequired, manifest.WorkingUser)
+	}
+	archivePath := filepath.Join(u.host.ArchiveDir(), manifest.WorkingUser+".tar.gz")
+	return ArchiveHomeForManifest(ctx, manifest.WorkingUser, curAcct.HomeDir, archivePath, manifestDigest)
+}
+
 // RemoveAccountSafely enforces EPC-014 AC-2, AC-5, and AC-6 using trusted
-// manifest state and live account lookup (never an untrusted caller sign-in):
-//   - Forbids account removal in single topology or for admin/sign-in accounts.
+// manifest state, live active sign-in / SUDO_USER checks, and live account
+// lookup (never an untrusted caller sign-in):
+//   - Forbids account removal in single topology, for admin/sign-in accounts,
+//     or for any live sign-in / SUDO_USER / active-session account.
 //   - Refuses to remove any account until its home archive exists, binds to
-//     the eligible account and its current home, and passes SHA-256 verification.
+//     the eligible account and its non-empty current home, and passes SHA-256.
 func (u *Unit) RemoveAccountSafely(ctx context.Context, manifest StateManifest, archive ArchiveRecord) error {
+	return u.removeAccountSafelyWithTx(ctx, nil, manifest, archive, "")
+}
+
+func (u *Unit) removeAccountSafelyWithTx(ctx context.Context, tx contract.Tx, manifest StateManifest, archive ArchiveRecord, expectedManifestDigest contract.Digest) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("remove account %s: %w", manifest.WorkingUser, err)
 	}
@@ -591,6 +772,13 @@ func (u *Unit) RemoveAccountSafely(ctx context.Context, manifest StateManifest, 
 		manifest.WorkingUser == manifest.AdminUser {
 		return fmt.Errorf("%w: %q cannot be removed (topology=%s, created=%t)", ErrSignInAccountProtected, manifest.WorkingUser, manifest.Topology, manifest.CreatedWorking)
 	}
+	activeUsers, err := u.host.ActiveSignInUsers(ctx)
+	if err != nil {
+		return fmt.Errorf("remove account %s: %w", manifest.WorkingUser, err)
+	}
+	if slices.Contains(activeUsers, manifest.WorkingUser) {
+		return fmt.Errorf("%w: %q is an active sign-in or SUDO_USER session account", ErrSignInAccountProtected, manifest.WorkingUser)
+	}
 	curAcct, err := u.host.LookupAccount(ctx, manifest.WorkingUser)
 	if err != nil {
 		return fmt.Errorf("remove account %s: %w", manifest.WorkingUser, err)
@@ -598,10 +786,10 @@ func (u *Unit) RemoveAccountSafely(ctx context.Context, manifest StateManifest, 
 	if !curAcct.Exists {
 		return nil
 	}
-	if err := VerifyArchive(archive, u.host.ArchiveDir(), manifest.WorkingUser, curAcct.HomeDir); err != nil {
+	if err := VerifyArchiveForManifest(archive, u.host.ArchiveDir(), manifest.WorkingUser, curAcct.HomeDir, expectedManifestDigest); err != nil {
 		return fmt.Errorf("remove account %s: %w", manifest.WorkingUser, err)
 	}
-	if err := u.host.DeleteAccount(ctx, manifest.WorkingUser); err != nil {
+	if err := u.deleteAccount(ctx, tx, manifest.OS, manifest.WorkingUser); err != nil {
 		return fmt.Errorf("remove account %s: %w", manifest.WorkingUser, err)
 	}
 	return nil
@@ -624,6 +812,7 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 	preloaded := make(map[contract.BackupRef][]byte, len(r.Changes))
 	alreadyDone := make([]bool, len(r.Changes))
 	var appliedManifest *StateManifest
+	var appliedManifestDigest contract.Digest
 
 	for i, ch := range r.Changes {
 		switch ch.Action {
@@ -636,13 +825,14 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 				alreadyDone[i] = true
 				continue
 			}
-			if cur.Symlink || !cur.Regular || (ch.After != "" && digestBytes(cur.Data) != ch.After) {
+			if cur.Symlink || !cur.Regular || ch.After == "" || digestBytes(cur.Data) != ch.After {
 				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
 			}
 			if ch.Target == u.manifestPath() {
 				var m StateManifest
 				if err := json.Unmarshal(cur.Data, &m); err == nil {
 					appliedManifest = &m
+					appliedManifestDigest = ch.After
 				}
 			}
 		case contract.ActionReplace:
@@ -669,13 +859,14 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 				alreadyDone[i] = true
 				continue
 			}
-			if ch.After != "" && digestBytes(cur.Data) != ch.After {
+			if ch.After == "" || digestBytes(cur.Data) != ch.After {
 				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
 			}
 			if ch.Target == u.manifestPath() {
 				var m StateManifest
 				if err := json.Unmarshal(cur.Data, &m); err == nil {
 					appliedManifest = &m
+					appliedManifestDigest = ch.After
 				}
 			}
 		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
@@ -687,7 +878,7 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 	// always retry cleanly.
 	if appliedManifest != nil {
 		if !appliedManifest.CreatedWorking && len(appliedManifest.AddedGroups) > 0 {
-			if err := u.host.RemoveGroups(ctx, appliedManifest.WorkingUser, appliedManifest.AddedGroups); err != nil {
+			if err := u.removeGroups(ctx, tx, appliedManifest.OS, appliedManifest.WorkingUser, appliedManifest.AddedGroups); err != nil {
 				return fmt.Errorf("revert %s: %w", u.ID(), err)
 			}
 		} else if appliedManifest.CreatedWorking &&
@@ -703,7 +894,7 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 				if err != nil {
 					return fmt.Errorf("revert %s: %w", u.ID(), err)
 				}
-				if err := u.RemoveAccountSafely(ctx, *appliedManifest, rec); err != nil {
+				if err := u.removeAccountSafelyWithTx(ctx, tx, *appliedManifest, rec, appliedManifestDigest); err != nil {
 					return fmt.Errorf("revert %s: %w", u.ID(), err)
 				}
 			}
@@ -757,6 +948,103 @@ func (u *Unit) lookup(id contract.PlanID) (planBundle, error) {
 		return planBundle{}, fmt.Errorf("%w: %s", ErrPlanUnknown, id)
 	}
 	return b, nil
+}
+
+func (u *Unit) useTxRun() (bool, int) {
+	if nh, ok := u.host.(NativeTxHost); ok && nh.UseTxRun() {
+		return true, nh.MacOSUID()
+	}
+	return false, defaultMacOSUID
+}
+
+func runTxCommands(ctx context.Context, tx contract.Tx, cmds [][]string) error {
+	for _, argv := range cmds {
+		res, err := tx.Run(ctx, contract.Command{Argv: argv, Timeout: 30 * time.Second})
+		if err != nil {
+			return fmt.Errorf("%s: %w", argv[0], err)
+		}
+		if res.ExitCode != 0 {
+			return fmt.Errorf("%s exited with code %d", argv[0], res.ExitCode)
+		}
+	}
+	return nil
+}
+
+func (u *Unit) createAccount(ctx context.Context, tx contract.Tx, osName, name string, disabledPassword bool, groups []string) error {
+	if useTx, macUID := u.useTxRun(); useTx && tx != nil {
+		cmds, err := BuildCreateAccountCommandsWithUID(osName, name, disabledPassword, groups, macUID)
+		if err != nil {
+			return err
+		}
+		for i, argv := range cmds {
+			if err := runTxCommands(ctx, tx, [][]string{argv}); err != nil {
+				if osName == OSMacOS && i > 0 {
+					if cleanupCmds, cErr := BuildDeleteAccountCommands(OSMacOS, name); cErr == nil {
+						_ = runTxCommands(ctx, tx, cleanupCmds)
+					}
+				}
+				return fmt.Errorf("create account %s: %w", name, err)
+			}
+		}
+		return nil
+	}
+	if err := u.host.CreateAccount(ctx, name, disabledPassword, groups); err != nil {
+		return fmt.Errorf("create account %s: %w", name, err)
+	}
+	return nil
+}
+
+func (u *Unit) ensureGroups(ctx context.Context, tx contract.Tx, osName, name string, groups []string) error {
+	if useTx, _ := u.useTxRun(); useTx && tx != nil {
+		cmds, err := BuildEnsureGroupsCommands(osName, name, groups)
+		if err != nil {
+			return err
+		}
+		return runTxCommands(ctx, tx, cmds)
+	}
+	if err := u.host.EnsureGroups(ctx, name, groups); err != nil {
+		return fmt.Errorf("ensure groups on %s: %w", name, err)
+	}
+	return nil
+}
+
+func (u *Unit) removeGroups(ctx context.Context, tx contract.Tx, osName, name string, groups []string) error {
+	if useTx, _ := u.useTxRun(); useTx && tx != nil {
+		cmds, err := BuildRemoveGroupsCommands(osName, name, groups)
+		if err != nil {
+			return err
+		}
+		return runTxCommands(ctx, tx, cmds)
+	}
+	if err := u.host.RemoveGroups(ctx, name, groups); err != nil {
+		return fmt.Errorf("remove groups on %s: %w", name, err)
+	}
+	return nil
+}
+
+func (u *Unit) deleteAccount(ctx context.Context, tx contract.Tx, osName, name string) error {
+	if useTx, _ := u.useTxRun(); useTx && tx != nil {
+		if osName == "" {
+			osName = u.host.OS()
+		}
+		cmds, err := BuildDeleteAccountCommands(osName, name)
+		if err != nil {
+			return err
+		}
+		return runTxCommands(ctx, tx, cmds)
+	}
+	if err := u.host.DeleteAccount(ctx, name); err != nil {
+		return fmt.Errorf("delete account %s: %w", name, err)
+	}
+	return nil
+}
+
+func sameGroupSet(a, b []string) bool {
+	sa := slices.Clone(a)
+	sb := slices.Clone(b)
+	slices.Sort(sa)
+	slices.Sort(sb)
+	return slices.Equal(slices.Compact(sa), slices.Compact(sb))
 }
 
 func hasAllGroups(have, want []string) bool {
