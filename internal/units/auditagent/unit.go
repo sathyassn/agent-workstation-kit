@@ -26,14 +26,21 @@ import (
 const (
 	CheckAccount = "audit_agent.account"
 	CheckExport  = "audit_agent.export"
-	CheckStable  = "audit_agent.stable_gate"
+	CheckSummary = "audit_agent.summary"
 )
 
 const (
 	filePerm       fs.FileMode = 0o600
+	dirPerm        fs.FileMode = 0o700
 	fullModeMask   fs.FileMode = fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
 	maxCachedPlans int         = 32
 )
+
+// DependencyVerifier verifies an upstream S8b agent-scope unit (shell, tools,
+// agent-settings, mcp) via its live unit verifier or receipt store.
+type DependencyVerifier interface {
+	VerifyUnit(ctx context.Context, unit contract.UnitID) (contract.CheckResult, error)
+}
 
 // FileState summarises a filesystem entry inspected without following symlinks.
 type FileState struct {
@@ -55,6 +62,7 @@ type Host interface {
 	DefaultExportPath() (string, error)
 	ReadFile(ctx context.Context, path string) (FileState, error)
 	VerifyPathTrust(ctx context.Context, path string) error
+	EnsureDir(ctx context.Context, dir string, perm fs.FileMode) error
 	RunAgentChecks(ctx context.Context, cfg Config) ([]contract.CheckResult, error)
 }
 
@@ -76,6 +84,7 @@ type BackupMetaReader interface {
 type OSHost struct {
 	goos              string
 	defaultExportPath string
+	verifier          DependencyVerifier
 }
 
 // OSHostOption customises an OSHost.
@@ -87,6 +96,12 @@ func WithOS(goos string) OSHostOption { return func(h *OSHost) { h.goos = goos }
 // WithDefaultExportPath overrides ~/.local/share/wskit/audit-agent/latest.json.
 func WithDefaultExportPath(p string) OSHostOption {
 	return func(h *OSHost) { h.defaultExportPath = p }
+}
+
+// WithDependencyVerifier wires the upstream S8b dependency unit verifier.
+// When unset, RunAgentChecks fails closed for every required check.
+func WithDependencyVerifier(v DependencyVerifier) OSHostOption {
+	return func(h *OSHost) { h.verifier = v }
 }
 
 // NewOSHost constructs an OSHost with user-scope defaults.
@@ -222,64 +237,119 @@ func checkTrustedDir(dir string, curUID int) error {
 	return nil
 }
 
-// RunAgentChecks performs default read-only presence checks for the S8b
-// agent-scope units under the current user's home directory.
+// EnsureDir creates dir (and missing parent directories) with perm after
+// checking that all existing ancestors are trusted non-symlink directories.
+func (h *OSHost) EnsureDir(ctx context.Context, dir string, perm fs.FileMode) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("ensure dir %s: %w", dir, err)
+	}
+	clean := filepath.Clean(dir)
+	if !filepath.IsAbs(clean) {
+		return fmt.Errorf("%w: %s is not absolute", ErrUntrustedPath, dir)
+	}
+	curUID := os.Getuid()
+	parts := strings.Split(strings.TrimPrefix(clean, "/"), string(filepath.Separator))
+	cur := "/"
+	for _, part := range parts {
+		if err := checkTrustedDir(cur, curUID); err != nil {
+			return err
+		}
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%w: lstat %s: %w", ErrUntrustedPath, cur, err)
+			}
+			if mkErr := os.Mkdir(cur, perm); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				return fmt.Errorf("mkdir %s: %w", cur, mkErr)
+			}
+			info, err = os.Lstat(cur)
+			if err != nil {
+				return fmt.Errorf("%w: lstat created %s: %w", ErrUntrustedPath, cur, err)
+			}
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("%w: %s is not a trusted directory", ErrUntrustedPath, cur)
+		}
+		if err := checkTrustedDir(cur, curUID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RunAgentChecks verifies required upstream S8b units via the wired
+// DependencyVerifier. When no verifier is wired, it fails closed and reports
+// every required check as unverified (never passing on bare file existence).
 func (h *OSHost) RunAgentChecks(ctx context.Context, cfg Config) ([]contract.CheckResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("run agent checks: %w", err)
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return nil, fmt.Errorf("resolve user home dir: %w", err)
-	}
 	results := make([]contract.CheckResult, 0, len(cfg.RequireChecks))
 	for _, checkName := range cfg.RequireChecks {
-		var probePath string
-		switch checkName {
-		case checkShell:
-			probePath = filepath.Join(home, ".zshrc")
-		case checkTools:
-			probePath = filepath.Join(home, ".config", "wskit", "tools.toml")
-		case checkAgentSettings:
-			probePath = filepath.Join(home, ".claude", "settings.json")
-		case checkMCP:
-			probePath = filepath.Join(home, ".config", "wskit", "mcp.toml")
-		default:
+		unitID, ok := unitIDForCheck(checkName)
+		if !ok {
 			results = append(results, contract.CheckResult{Name: contract.CheckName(checkName), OK: false, Detail: "unknown check"})
 			continue
 		}
-		st, err := h.ReadFile(ctx, probePath)
+		if h.verifier == nil {
+			results = append(results, contract.CheckResult{
+				Name:   contract.CheckName(checkName),
+				OK:     false,
+				Detail: "dependency unit verifier not wired (unverified)",
+			})
+			continue
+		}
+		res, err := h.verifier.VerifyUnit(ctx, unitID)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("verify dependency %s: %w", unitID, err)
 		}
-		if st.Exists && st.Regular && !st.Symlink {
-			results = append(results, contract.CheckResult{Name: contract.CheckName(checkName), OK: true, Detail: "ok"})
-		} else {
-			results = append(results, contract.CheckResult{Name: contract.CheckName(checkName), OK: false, Detail: probePath + " missing"})
-		}
+		res.Name = contract.CheckName(checkName)
+		results = append(results, res)
 	}
 	return results, nil
 }
 
-// StableGateReady implements the EPC-022 AC-4 gate check: it returns true ONLY
-// when exportPath exists as a non-symlink regular file containing a valid
-// SummaryRecord with Passed == true and StableEligible == true.
-func StableGateReady(ctx context.Context, host Host, exportPath string) (bool, error) {
+func unitIDForCheck(checkName string) (contract.UnitID, bool) {
+	switch checkName {
+	case checkShell:
+		return contract.UnitShell, true
+	case checkTools:
+		return contract.UnitTools, true
+	case checkAgentSettings:
+		return contract.UnitAgentSettings, true
+	case checkMCP:
+		return contract.UnitMCP, true
+	default:
+		return "", false
+	}
+}
+
+// ReadAgentAuditSummary reads the redacted, non-authoritative agent-account
+// summary JSON at exportPath. Agent-owned files are never authority for root
+// steps or stable tagging (root EPC-023 verifies receipts live).
+func ReadAgentAuditSummary(ctx context.Context, host Host, exportPath string) (SummaryRecord, bool, error) {
 	if err := host.VerifyPathTrust(ctx, exportPath); err != nil {
-		return false, fmt.Errorf("stable gate: %w", err)
+		return SummaryRecord{}, false, fmt.Errorf("read summary: %w", err)
 	}
 	st, err := host.ReadFile(ctx, exportPath)
 	if err != nil {
-		return false, fmt.Errorf("stable gate: %w", err)
+		return SummaryRecord{}, false, fmt.Errorf("read summary: %w", err)
 	}
 	if !st.Exists || st.Symlink || !st.Regular {
-		return false, nil
+		return SummaryRecord{}, false, nil
 	}
 	var rec SummaryRecord
 	if err := json.Unmarshal(st.Data, &rec); err != nil {
-		return false, nil
+		return SummaryRecord{}, false, nil
 	}
-	return rec.SchemaVersion == summarySchemaVersion && rec.Unit == contract.UnitAuditAgent && rec.Passed && rec.StableEligible, nil
+	if rec.SchemaVersion != summarySchemaVersion || rec.Unit != contract.UnitAuditAgent {
+		return SummaryRecord{}, false, nil
+	}
+	return rec, true, nil
 }
 
 type planBundle struct {
@@ -339,7 +409,7 @@ func (u *Unit) Describe(ctx context.Context) (contract.Description, error) {
 	}, nil
 }
 
-// Status reports whether the public export summary exists and passes the stable gate.
+// Status reports whether a passing non-authoritative agent audit summary exists.
 func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
@@ -348,15 +418,16 @@ func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
 	if err != nil {
 		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
 	}
-	ready, err := StableGateReady(ctx, u.host, exportPath)
+	rec, ok, err := ReadAgentAuditSummary(ctx, u.host, exportPath)
 	if err != nil {
 		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
 	}
-	return contract.Status{Unit: u.ID(), Applied: ready, Drift: []string{}}, nil
+	return contract.Status{Unit: u.ID(), Applied: ok && rec.Passed, Drift: []string{}}, nil
 }
 
 // Plan validates account boundary, path trust, and config without running
-// side-effecting agent checks.
+// side-effecting agent checks. A missing export parent folder on a fresh
+// account is allowed and created safely during Apply.
 func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
@@ -387,10 +458,8 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	if err != nil {
 		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
 	}
-	if !dirSt.Exists {
-		blockers = append(blockers, exportDir+" directory does not exist")
-	} else if dirSt.Symlink || !dirSt.IsDir {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a directory", u.ID(), ErrInvalidConfig, exportDir)
+	if dirSt.Exists && (dirSt.Symlink || !dirSt.IsDir) {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a directory", u.ID(), ErrUntrustedPath, exportDir)
 	}
 
 	exportBefore, err := u.host.ReadFile(ctx, cfg.ExportPath)
@@ -494,13 +563,12 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	}
 
 	rec := SummaryRecord{
-		SchemaVersion:  summarySchemaVersion,
-		Unit:           u.ID(),
-		OS:             u.host.OS(),
-		Account:        account,
-		Passed:         allPassed,
-		StableEligible: allPassed,
-		Checks:         sanitised,
+		SchemaVersion: summarySchemaVersion,
+		Unit:          u.ID(),
+		OS:            u.host.OS(),
+		Account:       account,
+		Passed:        allPassed,
+		Checks:        sanitised,
 	}
 	data, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
@@ -508,6 +576,12 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	}
 	data = append(data, '\n')
 
+	if err := u.host.EnsureDir(ctx, filepath.Dir(b.exportPath), dirPerm); err != nil {
+		return fmt.Errorf("apply %s: ensure dir: %w", u.ID(), err)
+	}
+	if err := u.host.VerifyPathTrust(ctx, b.exportPath); err != nil {
+		return fmt.Errorf("apply %s: %w", u.ID(), err)
+	}
 	if err := tx.WriteFile(ctx, b.exportPath, data, filePerm, owner); err != nil {
 		return fmt.Errorf("apply %s: write %s: %w", u.ID(), b.exportPath, err)
 	}
@@ -518,7 +592,7 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 }
 
 // Verify confirms account boundary, redacted export file integrity and mode,
-// and StableGateReady == true (AC-4).
+// and that the non-authoritative summary record reports Passed == true.
 func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
@@ -528,7 +602,7 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
 	}
 
-	var acctIssues, exportIssues, stableIssues []string
+	var acctIssues, exportIssues, summaryIssues []string
 	if _, _, err := verifyExecutingAccount(ctx, u.host, b.cfg); err != nil {
 		acctIssues = append(acctIssues, err.Error())
 	}
@@ -543,20 +617,20 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 		exportIssues = append(exportIssues, fmt.Sprintf("%s mode=%#o, want %#o", b.exportPath, st.Mode&fullModeMask, filePerm))
 	}
 
-	ready, err := StableGateReady(ctx, u.host, b.exportPath)
+	rec, ok, err := ReadAgentAuditSummary(ctx, u.host, b.exportPath)
 	if err != nil {
-		stableIssues = append(stableIssues, err.Error())
-	} else if !ready {
-		stableIssues = append(stableIssues, "public export does not yet satisfy AC-4 stable gate")
+		summaryIssues = append(summaryIssues, err.Error())
+	} else if !ok || !rec.Passed {
+		summaryIssues = append(summaryIssues, "agent audit summary missing or not passing")
 	}
 
 	checks := []contract.CheckResult{
 		{Name: CheckAccount, OK: len(acctIssues) == 0, Detail: detailOrOK(acctIssues)},
 		{Name: CheckExport, OK: len(exportIssues) == 0, Detail: detailOrOK(exportIssues)},
-		{Name: CheckStable, OK: len(stableIssues) == 0, Detail: detailOrOK(stableIssues)},
+		{Name: CheckSummary, OK: len(summaryIssues) == 0, Detail: detailOrOK(summaryIssues)},
 	}
 	outcome := contract.OutcomeVerified
-	if len(acctIssues) > 0 || len(exportIssues) > 0 || len(stableIssues) > 0 {
+	if len(acctIssues) > 0 || len(exportIssues) > 0 || len(summaryIssues) > 0 {
 		outcome = contract.OutcomeFailed
 	}
 	return contract.Result{Unit: u.ID(), Outcome: outcome, Checks: checks}, nil

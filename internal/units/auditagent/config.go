@@ -12,7 +12,6 @@ import (
 
 // Configuration keys accepted by auditagent.Unit.Plan.
 const (
-	ConfigKeyExportPath    contract.ConfigKey = "audit_agent.export_path"
 	ConfigKeyAgentAccount  contract.ConfigKey = "audit_agent.agent_account"
 	ConfigKeyRequireChecks contract.ConfigKey = "audit_agent.require_checks"
 )
@@ -27,9 +26,8 @@ const (
 )
 
 var (
-	accountPattern    = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
-	secretTokenRegex  = regexp.MustCompile(`(?i)(bearer\s+[A-Za-z0-9._~+/=-]+|gh[pousr]_[A-Za-z0-9_]+|tskey-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]+)`)
-	exportPathPattern = regexp.MustCompile(`^/[A-Za-z0-9._/-]+$`)
+	accountPattern   = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	secretTokenRegex = regexp.MustCompile(`(?i)(bearer\s+[A-Za-z0-9._~+/=-]+|gh[pousr]_[A-Za-z0-9_]+|tskey-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]+)`)
 )
 
 func allAgentChecks() [4]string {
@@ -43,24 +41,24 @@ type Config struct {
 	RequireChecks []string
 }
 
-// SummaryRecord is the redacted public-export JSON written by audit-agent so
-// downstream stages can gate `stable` tagging (EPC-022 AC-4).
+// SummaryRecord is the redacted, non-authoritative agent-account summary JSON
+// written by audit-agent. Agent-owned files are never authority for root steps
+// or stable tagging (root EPC-023 verifies receipts live).
 type SummaryRecord struct {
-	SchemaVersion  int                    `json:"schema_version"`
-	Unit           contract.UnitID        `json:"unit"`
-	OS             string                 `json:"os"`
-	Account        string                 `json:"account"`
-	Passed         bool                   `json:"passed"`
-	StableEligible bool                   `json:"stable_eligible"`
-	Checks         []contract.CheckResult `json:"checks"`
+	SchemaVersion int                    `json:"schema_version"`
+	Unit          contract.UnitID        `json:"unit"`
+	OS            string                 `json:"os"`
+	Account       string                 `json:"account"`
+	Passed        bool                   `json:"passed"`
+	Checks        []contract.CheckResult `json:"checks"`
 }
 
 // ParseConfig validates inputs and fails closed on unknown keys, root/ask
-// accounts, invalid export paths, or unknown check names.
+// accounts, invalid default export paths, or unknown check names.
 func ParseConfig(defaultExportPath string, raw map[contract.ConfigKey]string) (Config, []contract.ConfigKey, error) {
 	for k := range raw {
 		switch k {
-		case ConfigKeyExportPath, ConfigKeyAgentAccount, ConfigKeyRequireChecks:
+		case ConfigKeyAgentAccount, ConfigKeyRequireChecks:
 		default:
 			return Config{}, nil, fmt.Errorf("%w: unknown config key %q", ErrInvalidConfig, k)
 		}
@@ -68,23 +66,13 @@ func ParseConfig(defaultExportPath string, raw map[contract.ConfigKey]string) (C
 
 	defaults := allAgentChecks()
 	cfg := Config{
-		ExportPath:    defaultExportPath,
+		ExportPath:    filepath.Clean(defaultExportPath),
 		RequireChecks: slices.Clone(defaults[:]),
 	}
 	var nonDefaults []contract.ConfigKey
 
-	if v, ok := raw[ConfigKeyExportPath]; ok {
-		trimmed := strings.TrimSpace(v)
-		if !exportPathPattern.MatchString(trimmed) || hasTraversalSegment(trimmed) {
-			return Config{}, nil, fmt.Errorf("%w: %s %q must be a clean absolute path", ErrInvalidConfig, ConfigKeyExportPath, v)
-		}
-		cfg.ExportPath = filepath.Clean(trimmed)
-		if cfg.ExportPath != defaultExportPath {
-			nonDefaults = append(nonDefaults, ConfigKeyExportPath)
-		}
-	}
-	if cfg.ExportPath == "" || !filepath.IsAbs(cfg.ExportPath) || hasTraversalSegment(cfg.ExportPath) {
-		return Config{}, nil, fmt.Errorf("%w: invalid export path %q", ErrInvalidConfig, cfg.ExportPath)
+	if defaultExportPath == "" || !filepath.IsAbs(defaultExportPath) || hasTraversalSegment(defaultExportPath) {
+		return Config{}, nil, fmt.Errorf("%w: invalid export path %q", ErrInvalidConfig, defaultExportPath)
 	}
 
 	if v, ok := raw[ConfigKeyAgentAccount]; ok {
