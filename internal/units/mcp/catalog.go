@@ -42,9 +42,10 @@ const (
 )
 
 var (
-	serverIDPattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
-	exactSemverRegex  = regexp.MustCompile(`^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$`)
-	floatingTagTokens = []string{"@latest", "@next", "@canary", "@beta", "@alpha"}
+	serverIDPattern     = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+	exactSemverRegex    = regexp.MustCompile(`^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$`)
+	npmPackageNameRegex = regexp.MustCompile(`^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$`)
+	floatingTagTokens   = []string{"@latest", "@next", "@canary", "@beta", "@alpha"}
 )
 
 // Server describes one reviewed MCP server entry in registry/mcp.toml.
@@ -566,6 +567,10 @@ func validateStdioPinArgs(s Server) error {
 			lastAt := strings.LastIndex(spec, "@")
 			if lastAt <= 0 || lastAt == len(spec)-1 {
 				return fmt.Errorf("%w: npx package specifier %q for %q must carry an exact @version pin", ErrUnpinnedVersion, spec, s.ID)
+			}
+			pkgName := spec[:lastAt]
+			if !npmPackageNameRegex.MatchString(pkgName) || strings.Contains(pkgName, "..") {
+				return fmt.Errorf("%w: npx package name %q for %q must be a strict npm registry package name", ErrUnpinnedVersion, pkgName, s.ID)
 			}
 			ver := spec[lastAt+1:]
 			if !exactSemverRegex.MatchString(ver) {

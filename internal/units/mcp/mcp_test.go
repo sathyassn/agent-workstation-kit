@@ -226,6 +226,39 @@ command = "npx"
 args = ["-y", "--shell-auto-fallback", "@example/mcp@1.0.0"]
 version = "1.0.0"`,
 		},
+		{
+			"local_relative_path_package",
+			`schema_version = 1
+[[mcp_server]]
+id = "bad"
+kind = "coding"
+transport = "stdio"
+command = "npx"
+args = ["-y", "./local-pkg@1.0.0"]
+version = "1.0.0"`,
+		},
+		{
+			"file_url_package",
+			`schema_version = 1
+[[mcp_server]]
+id = "bad"
+kind = "coding"
+transport = "stdio"
+command = "npx"
+args = ["-y", "file:../pkg@1.0.0"]
+version = "1.0.0"`,
+		},
+		{
+			"git_url_package",
+			`schema_version = 1
+[[mcp_server]]
+id = "bad"
+kind = "coding"
+transport = "stdio"
+command = "npx"
+args = ["-y", "git+https://example.invalid/org/pkg.git@1.0.0"]
+version = "1.0.0"`,
+		},
 	} {
 		if _, err := mcp.ParseCatalog([]byte(bad.toml)); !errors.Is(err, mcp.ErrUnpinnedVersion) {
 			t.Fatalf("ParseCatalog(%s) = %v, want ErrUnpinnedVersion", bad.name, err)
@@ -376,6 +409,47 @@ func TestPerHomeOwnershipRefusesCollisionInNewlyAddedHome(t *testing.T) {
 	}
 	if _, err := mcp.New(host2).Plan(ctx, contract.Inputs{}); !errors.Is(err, mcp.ErrServerCollision) {
 		t.Fatalf("Plan(added home with user context7) = %v, want ErrServerCollision", err)
+	}
+
+	// Subset apply targeting only home 2 (removing context7) MUST:
+	// (1) NOT remove home 2's user-defined "context7" (since home 2 never owned it), AND
+	// (2) PRESERVE home 1's Manifest.OwnedByHome entry instead of dropping it!
+	hostSubset, err := mcp.NewOSHost(
+		mcp.WithManifestPath(manifestPath),
+		mcp.WithClaudeConfigPaths(claudePath2),
+		mcp.WithClaudeSettingsPaths(claudeSettings2),
+		mcp.WithCodexConfigPaths(codexPath1),
+	)
+	if err != nil {
+		t.Fatalf("NewOSHost(subset): %v", err)
+	}
+	uSub := mcp.New(hostSubset)
+	planSub, err := eng.Plan(ctx, uSub, contract.Inputs{Config: map[contract.ConfigKey]string{
+		mcp.ConfigKeyRemove: "context7",
+	}})
+	if err != nil {
+		t.Fatalf("Plan(subset remove): %v", err)
+	}
+	if err := eng.Apply(ctx, uSub, planSub); err != nil {
+		t.Fatalf("Apply(subset remove): %v", err)
+	}
+	gotClaude2, err := os.ReadFile(claudePath2) //nolint:gosec // temp file
+	if err != nil {
+		t.Fatalf("read claudePath2: %v", err)
+	}
+	if !strings.Contains(string(gotClaude2), `"my-user-ctx7"`) {
+		t.Fatalf("subset remove deleted user-defined context7 in home 2:\n%s", gotClaude2)
+	}
+	rawM, err := os.ReadFile(manifestPath) //nolint:gosec // temp file
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	parsedM, err := mcp.ParseManifestState(rawM)
+	if err != nil {
+		t.Fatalf("ParseManifestState: %v", err)
+	}
+	if got := parsedM.OwnedByHome[claudePath1]; len(got) != 1 || got[0] != "context7" {
+		t.Fatalf("omitted home %s ownership lost after subset apply: got=%v", claudePath1, got)
 	}
 }
 

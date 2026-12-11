@@ -348,14 +348,10 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		srv, _ := cat.Lookup(id)
 		servers = append(servers, srv)
 	}
-	var removedIDs []string
-	for _, oldID := range existingEnabled {
-		if !enabledSet[oldID] {
-			removedIDs = append(removedIDs, oldID)
-		}
+	nextOwnedByHome := make(map[string][]string, len(existingManifest.OwnedByHome)+len(claudePaths)+len(codexPaths))
+	for homePath, owned := range existingManifest.OwnedByHome {
+		nextOwnedByHome[homePath] = slices.Clone(owned)
 	}
-
-	nextOwnedByHome := make(map[string][]string, len(claudePaths)+len(codexPaths))
 	for _, cp := range claudePaths {
 		nextOwnedByHome[cp] = slices.Clone(cfg.Enabled)
 	}
@@ -375,7 +371,14 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		if before.Exists && (before.Symlink || !before.Regular) {
 			return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a regular file", u.ID(), ErrInvalidConfig, cp)
 		}
-		after, err := MergeClaudeJSON(before.Data, servers, existingManifest.OwnedByHome[cp], removedIDs)
+		homeOwned := existingManifest.OwnedByHome[cp]
+		var homeRemoved []string
+		for _, oldID := range homeOwned {
+			if !enabledSet[oldID] {
+				homeRemoved = append(homeRemoved, oldID)
+			}
+		}
+		after, err := MergeClaudeJSON(before.Data, servers, homeOwned, homeRemoved)
 		if err != nil {
 			return contract.Plan{}, fmt.Errorf("plan %s: %s: %w", u.ID(), cp, err)
 		}
