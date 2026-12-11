@@ -242,66 +242,20 @@ func TestConfigValidationAccountGuardPathTrustDefaultFailClosedAndRedaction(t *t
 	if err := osHost.VerifyPathTrust(ctx, filepath.Join(writableDir, "latest.json")); !errors.Is(err, auditagent.ErrUntrustedPath) {
 		t.Fatalf("VerifyPathTrust(0777 dir) = %v, want ErrUntrustedPath", err)
 	}
-	// Fresh account: Plan MUST NOT block when exportDir does not exist yet,
-	// and Apply MUST safely create the missing parent dir (0700) before writing.
-	freshDir := filepath.Join(realTmp, "fresh-home", ".local", "share", "wskit", "audit-agent")
-	freshExport := filepath.Join(freshDir, "latest.json")
-	freshVerifier := &fakeVerifier{
-		results: map[contract.UnitID]contract.CheckResult{
-			contract.UnitShell:         {Name: "shell", OK: true, Detail: "ok"},
-			contract.UnitTools:         {Name: "tools", OK: true, Detail: "ok"},
-			contract.UnitAgentSettings: {Name: "agent-settings", OK: true, Detail: "ok"},
-			contract.UnitMCP:           {Name: "mcp", OK: true, Detail: "ok"},
-		},
-	}
-	freshOSHost, err := auditagent.NewOSHost(
-		auditagent.WithOS("linux"),
-		auditagent.WithDefaultExportPath(freshExport),
-		auditagent.WithDependencyVerifier(freshVerifier),
-	)
-	if err != nil {
-		t.Fatalf("NewOSHost(fresh): %v", err)
-	}
-	freshHost := &fakeHost{OSHost: freshOSHost, username: "agent-01", uid: os.Getuid(), gid: os.Getgid()}
-	freshUnit := auditagent.New(freshHost)
-	freshPlan, err := freshUnit.Plan(ctx, contract.Inputs{Config: map[contract.ConfigKey]string{
-		auditagent.ConfigKeyAgentAccount: "agent-01",
-	}})
-	if err != nil {
-		t.Fatalf("Plan(fresh account): %v", err)
-	}
-	if len(freshPlan.BlockedBy) != 0 {
-		t.Fatalf("Plan(fresh account) blocked unexpectedly: %v", freshPlan.BlockedBy)
-	}
-	freshTx := &revertTx{declared: map[string]bool{freshExport: true}}
-	if err := freshUnit.Apply(ctx, freshTx, freshPlan); err != nil {
-		t.Fatalf("Apply(fresh account): %v", err)
-	}
-	dirInfo, err := os.Stat(freshDir)
-	if err != nil || dirInfo.Mode().Perm() != 0o700 {
-		t.Fatalf("freshDir stat = (%v, %v), want mode 0700", dirInfo, err)
-	}
-	if verRes, err := freshUnit.Verify(ctx, freshPlan); err != nil || verRes.Outcome != contract.OutcomeVerified {
-		t.Fatalf("Verify(fresh account) = (%+v, %v), want OutcomeVerified", verRes, err)
-	}
 }
 
-func TestFreshAccountSummaryRollbackAndInterruptedRevertThroughRealEngine(t *testing.T) {
+func TestMissingExportDirBlockerRollbackAndInterruptedRevertThroughRealEngine(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	realTmp, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	// Note: engine.Engine.Apply currently backs up OwnedPaths before invoking Unit.Apply,
-	// so exportDir exists here while fresh-account parent creation is tested above.
 	exportDir := filepath.Join(realTmp, "export")
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
-	for _, d := range []string{exportDir, journalDir} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			t.Fatalf("mkdir %s: %v", d, err)
-		}
+	if err := os.MkdirAll(journalDir, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", journalDir, err)
 	}
 	exportPath := filepath.Join(exportDir, "latest.json")
 	verifier := &fakeVerifier{
@@ -339,12 +293,31 @@ func TestFreshAccountSummaryRollbackAndInterruptedRevertThroughRealEngine(t *tes
 		t.Fatalf("engine.New: %v", err)
 	}
 
+	// 0. Starting WITHOUT exportDir: real-engine Plan MUST report a clear blocker naming exportDir
+	// so Plan agrees with engine.Engine.Apply (backupOne requires existing parent dir until EPC-005).
+	blockedPlan, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
+		auditagent.ConfigKeyAgentAccount: "agent-01",
+	}})
+	if err != nil {
+		t.Fatalf("engine.Plan(missing exportDir): %v", err)
+	}
+	if len(blockedPlan.BlockedBy) != 1 || !strings.Contains(blockedPlan.BlockedBy[0], exportDir) {
+		t.Fatalf("Plan(missing exportDir).BlockedBy = %v, want 1 blocker naming %s", blockedPlan.BlockedBy, exportDir)
+	}
+	if err := u.Apply(ctx, &revertTx{declared: map[string]bool{exportPath: true}}, blockedPlan); !errors.Is(err, auditagent.ErrPlanBlocked) {
+		t.Fatalf("Apply(blocked plan) = %v, want ErrPlanBlocked", err)
+	}
+
+	// Create exportDir (0700) and re-plan; Plan now succeeds with zero blockers.
+	if err := os.MkdirAll(exportDir, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", exportDir, err)
+	}
+
 	// Before Apply, non-authoritative summary MUST be absent.
 	if _, ok, err := auditagent.ReadAgentAuditSummary(ctx, fh, exportPath); err != nil || ok {
 		t.Fatalf("ReadAgentAuditSummary(before) = (%v, %v), want absent", ok, err)
 	}
 
-	// Plan on a fresh account with missing parent dirs MUST succeed with zero blockers.
 	plan, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
 		auditagent.ConfigKeyAgentAccount: "agent-01",
 	}})
@@ -352,7 +325,7 @@ func TestFreshAccountSummaryRollbackAndInterruptedRevertThroughRealEngine(t *tes
 		t.Fatalf("engine.Plan: %v", err)
 	}
 	if len(plan.BlockedBy) != 0 {
-		t.Fatalf("Plan on fresh account blocked unexpectedly: %v", plan.BlockedBy)
+		t.Fatalf("Plan(with exportDir) blocked unexpectedly: %v", plan.BlockedBy)
 	}
 	if fh.checkCalls != 0 {
 		t.Fatalf("Plan must be side-effect-free; checkCalls=%d", fh.checkCalls)

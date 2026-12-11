@@ -31,7 +31,6 @@ const (
 
 const (
 	filePerm       fs.FileMode = 0o600
-	dirPerm        fs.FileMode = 0o700
 	fullModeMask   fs.FileMode = fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
 	maxCachedPlans int         = 32
 )
@@ -62,7 +61,6 @@ type Host interface {
 	DefaultExportPath() (string, error)
 	ReadFile(ctx context.Context, path string) (FileState, error)
 	VerifyPathTrust(ctx context.Context, path string) error
-	EnsureDir(ctx context.Context, dir string, perm fs.FileMode) error
 	RunAgentChecks(ctx context.Context, cfg Config) ([]contract.CheckResult, error)
 }
 
@@ -237,50 +235,6 @@ func checkTrustedDir(dir string, curUID int) error {
 	return nil
 }
 
-// EnsureDir creates dir (and missing parent directories) with perm after
-// checking that all existing ancestors are trusted non-symlink directories.
-func (h *OSHost) EnsureDir(ctx context.Context, dir string, perm fs.FileMode) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("ensure dir %s: %w", dir, err)
-	}
-	clean := filepath.Clean(dir)
-	if !filepath.IsAbs(clean) {
-		return fmt.Errorf("%w: %s is not absolute", ErrUntrustedPath, dir)
-	}
-	curUID := os.Getuid()
-	parts := strings.Split(strings.TrimPrefix(clean, "/"), string(filepath.Separator))
-	cur := "/"
-	for _, part := range parts {
-		if err := checkTrustedDir(cur, curUID); err != nil {
-			return err
-		}
-		if part == "" {
-			continue
-		}
-		cur = filepath.Join(cur, part)
-		info, err := os.Lstat(cur)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("%w: lstat %s: %w", ErrUntrustedPath, cur, err)
-			}
-			if mkErr := os.Mkdir(cur, perm); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-				return fmt.Errorf("mkdir %s: %w", cur, mkErr)
-			}
-			info, err = os.Lstat(cur)
-			if err != nil {
-				return fmt.Errorf("%w: lstat created %s: %w", ErrUntrustedPath, cur, err)
-			}
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return fmt.Errorf("%w: %s is not a trusted directory", ErrUntrustedPath, cur)
-		}
-		if err := checkTrustedDir(cur, curUID); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // RunAgentChecks verifies required upstream S8b units via the wired
 // DependencyVerifier. When no verifier is wired, it fails closed and reports
 // every required check as unverified (never passing on bare file existence).
@@ -426,8 +380,10 @@ func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
 }
 
 // Plan validates account boundary, path trust, and config without running
-// side-effecting agent checks. A missing export parent folder on a fresh
-// account is allowed and created safely during Apply.
+// side-effecting agent checks. When the export parent directory does not yet
+// exist, Plan reports an explicit blocker so Plan and real-engine Apply agree
+// (engine.backupOne currently requires existing parent directories; tracked
+// under EPC-005).
 func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
@@ -458,7 +414,9 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	if err != nil {
 		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
 	}
-	if dirSt.Exists && (dirSt.Symlink || !dirSt.IsDir) {
+	if !dirSt.Exists {
+		blockers = append(blockers, exportDir+" directory does not exist (create with mode 0700 before apply)")
+	} else if dirSt.Symlink || !dirSt.IsDir {
 		return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a directory", u.ID(), ErrUntrustedPath, exportDir)
 	}
 
@@ -576,12 +534,6 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	}
 	data = append(data, '\n')
 
-	if err := u.host.EnsureDir(ctx, filepath.Dir(b.exportPath), dirPerm); err != nil {
-		return fmt.Errorf("apply %s: ensure dir: %w", u.ID(), err)
-	}
-	if err := u.host.VerifyPathTrust(ctx, b.exportPath); err != nil {
-		return fmt.Errorf("apply %s: %w", u.ID(), err)
-	}
 	if err := tx.WriteFile(ctx, b.exportPath, data, filePerm, owner); err != nil {
 		return fmt.Errorf("apply %s: write %s: %w", u.ID(), b.exportPath, err)
 	}

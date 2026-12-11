@@ -20,15 +20,18 @@ summary JSON under the agent account.
 - **Agent-account boundary:** `Plan`, `Apply`, and `Verify` refuse running as
   `root` (`uid == 0`) or as any user other than `audit_agent.agent_account`
   when configured (`ErrWrongAccount`).
-- **Trusted export path and fresh-account directory creation:** `VerifyPathTrust`
+- **Trusted export path and parent directory prerequisite:** `VerifyPathTrust`
   verifies that every existing ancestor directory of the export path is
   non-symlink, not group/world-writable (`&0o022 == 0`), and owned by `root` or
-  the executing agent user. A missing export parent folder on a fresh account
-  does not block `Plan`; `Apply` creates it with mode `0700` after checking
-  ancestor trust and writes `latest.json` with mode `0600`.
+  the executing agent user. Because `engine.Engine.Apply` currently runs
+  `backupOne` before `Unit.Apply` and requires the parent directory of each
+  owned path to exist, `Plan` reports an explicit blocker when
+  `~/.local/share/wskit/audit-agent` is absent (asking the operator to create it
+  with mode `0700` first) so `Plan` and real-engine `Apply` agree. Automatic
+  missing-parent handling in `backupOne` is tracked under `EPC-005`.
 - **Redacted export and rollback:** `Apply` masks token-like patterns before
-  writing `latest.json`. If any required S8b check fails, `Apply` fails closed
-  with `ErrAuditFailed` and rolls back via `engine.Engine`.
+  writing `latest.json` (`0600`). If any required S8b check fails, `Apply` fails
+  closed with `ErrAuditFailed` and rolls back via `engine.Engine`.
 
 ## How to verify and undo
 
