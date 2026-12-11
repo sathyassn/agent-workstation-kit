@@ -13,6 +13,7 @@ var (
 	ErrUnknownServer         = errors.New("mcp: unknown server in catalog")
 	ErrUnpinnedVersion       = errors.New("mcp: stdio server must be pinned to an exact version")
 	ErrChatConnectorDisabled = errors.New("mcp: chat-account connectors are off by default in coding-agent sessions")
+	ErrServerCollision       = errors.New("mcp: server id collides with existing user-defined server")
 	ErrInvalidMarkers        = errors.New("mcp: invalid managed block markers")
 	ErrPlanUnknown           = errors.New("mcp: unknown plan id")
 	ErrPlanBlocked           = errors.New("mcp: plan has unresolved blockers")

@@ -31,9 +31,10 @@ type revertTx struct {
 	backups      map[contract.BackupRef][]byte
 	backupMeta   map[contract.BackupRef]mcp.FileMetadata
 	failOnPath   string
-	failedOnce   bool
+	failedPaths  map[string]bool
 	events       []contract.Event
 	writtenPerms map[string]fs.FileMode
+	writtenOwner map[string]contract.Owner
 }
 
 var (
@@ -55,12 +56,25 @@ func (r *revertTx) BackupMeta(ref contract.BackupRef) (mcp.FileMetadata, bool) {
 	return m, ok
 }
 
-func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm fs.FileMode, _ contract.Owner) error {
+func (r *revertTx) shouldFail(path string) bool {
+	if r.failOnPath == "" || r.failOnPath != path {
+		return false
+	}
+	if r.failedPaths == nil {
+		r.failedPaths = map[string]bool{}
+	}
+	if r.failedPaths[path] {
+		return false
+	}
+	r.failedPaths[path] = true
+	return true
+}
+
+func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm fs.FileMode, owner contract.Owner) error {
 	if !r.declared[path] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
 	}
-	if r.failOnPath != "" && path == r.failOnPath && !r.failedOnce {
-		r.failedOnce = true
+	if r.shouldFail(path) {
 		return errors.New("injected mid-revert write interruption")
 	}
 	if err := os.WriteFile(path, data, perm); err != nil {
@@ -72,13 +86,20 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 	if r.writtenPerms == nil {
 		r.writtenPerms = map[string]fs.FileMode{}
 	}
+	if r.writtenOwner == nil {
+		r.writtenOwner = map[string]contract.Owner{}
+	}
 	r.writtenPerms[path] = perm
+	r.writtenOwner[path] = owner
 	return nil
 }
 
 func (r *revertTx) Remove(_ context.Context, path string) error {
 	if !r.declared[path] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
+	}
+	if r.shouldFail(path) {
+		return errors.New("injected mid-revert remove interruption")
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
@@ -115,9 +136,8 @@ func (r *revertTx) Run(context.Context, contract.Command) (contract.CommandResul
 	return contract.CommandResult{}, errors.New("not implemented")
 }
 
-func TestCatalogPinsStdioVersionsAndDisablesChatConnectorsByDefault(t *testing.T) {
+func TestCatalogPinsStdioVersionsJSONNullAndCollisionGuards(t *testing.T) {
 	t.Parallel()
-	// Default embedded catalog must pass strict validation (AC-1 & AC-2).
 	cat, err := mcp.LoadDefaultCatalog()
 	if err != nil {
 		t.Fatalf("LoadDefaultCatalog: %v", err)
@@ -128,7 +148,8 @@ func TestCatalogPinsStdioVersionsAndDisablesChatConnectorsByDefault(t *testing.T
 		}
 	}
 
-	// AC-1: Floating @latest or unpinned stdio server MUST be rejected.
+	// AC-1: Floating @latest, version range, and unversioned npx package +
+	// trailing version arg MUST all be rejected!
 	for _, bad := range []struct {
 		name string
 		toml string
@@ -156,14 +177,14 @@ args = ["-y", "@example/mcp@^1.0.0"]
 version = "^1.0.0"`,
 		},
 		{
-			"args_missing_version_pin",
+			"unversioned_npx_pkg_with_trailing_version_arg",
 			`schema_version = 1
 [[mcp_server]]
 id = "bad"
 kind = "coding"
 transport = "stdio"
 command = "npx"
-args = ["-y", "@example/mcp"]
+args = ["-y", "@example/mcp", "1.0.0"]
 version = "1.0.0"`,
 		},
 	} {
@@ -172,8 +193,7 @@ version = "1.0.0"`,
 		}
 	}
 
-	// AC-2: Chat-account connector refused by default in coding-agent sessions,
-	// allowed only when mcp.allow_chat_connectors=on is explicitly set.
+	// AC-2: Chat-account connector refused by default; allowed when opted in.
 	if _, _, err := mcp.ParseConfig(cat, nil, map[contract.ConfigKey]string{
 		mcp.ConfigKeyAdd: "chat-workspace",
 	}); !errors.Is(err, mcp.ErrChatConnectorDisabled) {
@@ -186,9 +206,31 @@ version = "1.0.0"`,
 	if err != nil || len(cfg.Enabled) != 1 || cfg.Enabled[0] != "chat-workspace" {
 		t.Fatalf("ParseConfig(chat-workspace opted in) = (%+v, %v)", cfg, err)
 	}
+
+	ctx7, _ := cat.Lookup("context7")
+
+	// JSON null safety: top-level null rejected without panic; {"mcpServers": null} merged cleanly.
+	if _, err := mcp.MergeClaudeJSON([]byte("null\n"), []mcp.Server{ctx7}, nil, nil, false); !errors.Is(err, mcp.ErrInvalidConfig) {
+		t.Fatalf("MergeClaudeJSON(top-level null) = %v, want ErrInvalidConfig", err)
+	}
+	mergedNull, err := mcp.MergeClaudeJSON([]byte(`{"mcpServers": null}`), []mcp.Server{ctx7}, nil, nil, false)
+	if err != nil {
+		t.Fatalf("MergeClaudeJSON(mcpServers null): %v", err)
+	}
+	if err := mcp.ValidateClaudeJSON(mergedNull, true); err != nil {
+		t.Fatalf("ValidateClaudeJSON(default disableClaudeAiConnectors=true): %v", err)
+	}
+
+	// User server ID collision refused in BOTH Claude JSON and Codex TOML!
+	if _, err := mcp.MergeClaudeJSON([]byte(`{"mcpServers":{"context7":{"command":"custom"}}}`), []mcp.Server{ctx7}, nil, nil, false); !errors.Is(err, mcp.ErrServerCollision) {
+		t.Fatalf("MergeClaudeJSON(user collision) = %v, want ErrServerCollision", err)
+	}
+	if err := mcp.CheckCodexCollisions("[mcp_servers.context7]\ncommand = \"custom\"\n", []mcp.Server{ctx7}); !errors.Is(err, mcp.ErrServerCollision) {
+		t.Fatalf("CheckCodexCollisions(user collision) = %v, want ErrServerCollision", err)
+	}
 }
 
-func TestMultiHomeApplyVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) {
+func TestMultiHomeApplyHandoversVerifyAndEveryBoundaryRevertThroughRealEngine(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -197,38 +239,46 @@ func TestMultiHomeApplyVerifyAndInterruptedRevertThroughRealEngine(t *testing.T)
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
 	wskitDir := filepath.Join(realTmp, "wskit")
-	codexDir := filepath.Join(realTmp, "codex")
+	codexDir1 := filepath.Join(realTmp, "codex-1")
+	codexDir2 := filepath.Join(realTmp, "codex-2")
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
-	for _, d := range []string{wskitDir, codexDir, journalDir} {
+	for _, d := range []string{wskitDir, codexDir1, codexDir2, journalDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
 
 	manifestPath := filepath.Join(wskitDir, "mcp.toml")
-	claudePath := filepath.Join(realTmp, "claude.json")
-	codexPath := filepath.Join(codexDir, "config.toml")
+	claudePath1 := filepath.Join(realTmp, "claude-1.json")
+	claudePath2 := filepath.Join(realTmp, "claude-2.json")
+	codexPath1 := filepath.Join(codexDir1, "config.toml")
+	codexPath2 := filepath.Join(codexDir2, "config.toml")
 
-	// Preserve unrelated large JSON integers and user-defined MCP servers in ~/.claude.json,
-	// and foreign TOML keys in ~/.codex/config.toml!
-	origClaude := []byte("{\n  \"largeId\": 9007199254740993,\n  \"mcpServers\": {\n    \"user-custom\": {\"command\": \"my-server\"}\n  }\n}\n")
-	origCodex := []byte("model = \"o3\"\n")
+	origClaude1 := []byte("{\n  \"largeId\": 9007199254740993,\n  \"mcpServers\": {\n    \"user-custom\": {\"command\": \"my-server\"}\n  }\n}\n")
+	origClaude2 := []byte("{\"mcpServers\": null}\n")
+	origCodex1 := []byte("model = \"o3\"\n")
+	origCodex2 := []byte("model = \"o4-mini\"\n")
 	const origMode fs.FileMode = 0o640
-	if err := os.WriteFile(claudePath, origClaude, 0o600); err != nil {
-		t.Fatalf("write claude: %v", err)
-	}
-	if err := os.Chmod(claudePath, origMode); err != nil {
-		t.Fatalf("chmod claude: %v", err)
-	}
-	if err := os.WriteFile(codexPath, origCodex, 0o600); err != nil {
-		t.Fatalf("write codex: %v", err)
+
+	for path, data := range map[string][]byte{
+		claudePath1: origClaude1,
+		claudePath2: origClaude2,
+		codexPath1:  origCodex1,
+		codexPath2:  origCodex2,
+	} {
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+		if err := os.Chmod(path, origMode); err != nil {
+			t.Fatalf("chmod %s: %v", path, err)
+		}
 	}
 
 	host, err := mcp.NewOSHost(
 		mcp.WithManifestPath(manifestPath),
-		mcp.WithClaudeConfigPath(claudePath),
-		mcp.WithCodexConfigPath(codexPath),
+		mcp.WithClaudeConfigPaths(claudePath1, claudePath2),
+		mcp.WithCodexConfigPaths(codexPath1, codexPath2),
 	)
 	if err != nil {
 		t.Fatalf("NewOSHost: %v", err)
@@ -255,28 +305,35 @@ func TestMultiHomeApplyVerifyAndInterruptedRevertThroughRealEngine(t *testing.T)
 		t.Fatalf("engine.Apply: %v", err)
 	}
 
-	// Verify exact JSON integer + user-custom server preserved in Claude JSON,
-	// foreign TOML preserved in Codex TOML, and Verify passes!
-	gotClaude, err := os.ReadFile(claudePath) //nolint:gosec // temp file
-	if err != nil {
-		t.Fatalf("read claude: %v", err)
-	}
-	for _, want := range []string{"9007199254740993", `"user-custom"`, `"@upstash/context7-mcp@1.0.21"`, `"https://api.githubcopilot.com/mcp/"`} {
-		if !strings.Contains(string(gotClaude), want) {
-			t.Fatalf("claude.json missing %q:\n%s", want, gotClaude)
+	// Verify AC-2 disableClaudeAiConnectors=true, preserved large JSON integer + user-custom server,
+	// and complete TOML/JSON validity across ALL 4 profile homes!
+	for _, cp := range []string{claudePath1, claudePath2} {
+		got, err := os.ReadFile(cp) //nolint:gosec // temp file
+		if err != nil {
+			t.Fatalf("read %s: %v", cp, err)
+		}
+		if err := mcp.ValidateClaudeJSON(got, true); err != nil {
+			t.Fatalf("ValidateClaudeJSON(%s): %v", cp, err)
 		}
 	}
-	gotCodex, err := os.ReadFile(codexPath) //nolint:gosec // temp file
-	if err != nil || !bytes.HasPrefix(gotCodex, origCodex) || !strings.Contains(string(gotCodex), "[mcp_servers.context7]") {
-		t.Fatalf("codex config.toml unexpected: err=%v\n%s", err, gotCodex)
+	if got1, _ := os.ReadFile(claudePath1); !strings.Contains(string(got1), "9007199254740993") || !strings.Contains(string(got1), `"user-custom"`) { //nolint:gosec // temp file
+		t.Fatalf("claude-1.json lost unrelated data:\n%s", got1)
+	}
+	for _, xp := range []string{codexPath1, codexPath2} {
+		got, err := os.ReadFile(xp) //nolint:gosec // temp file
+		if err != nil {
+			t.Fatalf("read %s: %v", xp, err)
+		}
+		if err := mcp.ValidateCodexTOML(got); err != nil {
+			t.Fatalf("ValidateCodexTOML(%s): %v", xp, err)
+		}
 	}
 	res, err := u.Verify(ctx, plan)
 	if err != nil || res.Outcome != contract.OutcomeVerified {
 		t.Fatalf("Verify: outcome=%q err=%v checks=%+v", res.Outcome, err, res.Checks)
 	}
 
-	// Load real receipt + durable backups and simulate mid-revert interruption
-	// AFTER restoring codexPath and BEFORE restoring claudePath!
+	// Load real receipt + durable backups and test interruption at EACH undo boundary!
 	entries, err := os.ReadDir(filepath.Join(journalDir, "receipts"))
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("expected 1 receipt, got %v err=%v", entries, err)
@@ -289,7 +346,6 @@ func TestMultiHomeApplyVerifyAndInterruptedRevertThroughRealEngine(t *testing.T)
 	if err := json.Unmarshal(rawReceipt, &receipt); err != nil {
 		t.Fatalf("unmarshal receipt: %v", err)
 	}
-
 	backupDir := filepath.Join(journalDir, "backups", string(receipt.RunID))
 	rawManifest, err := os.ReadFile(filepath.Join(backupDir, "manifest.json")) //nolint:gosec // temp manifest
 	if err != nil {
@@ -311,7 +367,6 @@ func TestMultiHomeApplyVerifyAndInterruptedRevertThroughRealEngine(t *testing.T)
 		declared:   map[string]bool{},
 		backups:    map[contract.BackupRef][]byte{},
 		backupMeta: map[contract.BackupRef]mcp.FileMetadata{},
-		failOnPath: claudePath,
 	}
 	for _, p := range desc.OwnedPaths {
 		rtx.declared[p] = true
@@ -331,33 +386,40 @@ func TestMultiHomeApplyVerifyAndInterruptedRevertThroughRealEngine(t *testing.T)
 		}
 	}
 
-	// First Revert restores codexPath (reverse order), then fails on claudePath!
-	freshUnit := mcp.New(host)
-	if err := freshUnit.Revert(ctx, rtx, receipt); err == nil {
-		t.Fatal("expected injected mid-revert interruption on claudePath")
+	// Interrupt at EACH undo boundary (codex1, claude2, claude1, manifest), resuming with a fresh Unit!
+	for _, failTarget := range []string{codexPath1, claudePath2, claudePath1, manifestPath} {
+		rtx.failOnPath = failTarget
+		if err := mcp.New(host).Revert(ctx, rtx, receipt); err == nil {
+			t.Fatalf("expected injected interruption on %s", failTarget)
+		}
 	}
-	if midCodex, _ := os.ReadFile(codexPath); !bytes.Equal(midCodex, origCodex) { //nolint:gosec // temp file
-		t.Fatalf("expected codexPath already restored at interruption point, got %q", midCodex)
-	}
-	if midClaude, _ := os.ReadFile(claudePath); bytes.Equal(midClaude, origClaude) { //nolint:gosec // temp file
-		t.Fatal("expected claudePath still un-reverted before resume")
+	rtx.failOnPath = ""
+	if err := mcp.New(host).Revert(ctx, rtx, receipt); err != nil {
+		t.Fatalf("final resumed Revert: %v", err)
 	}
 
-	// Resume from durable state with a brand-new Unit -> completes full revert!
-	resumedUnit := mcp.New(host)
-	if err := resumedUnit.Revert(ctx, rtx, receipt); err != nil {
-		t.Fatalf("resumed Revert: %v", err)
-	}
-	if got, _ := os.ReadFile(claudePath); !bytes.Equal(got, origClaude) { //nolint:gosec // temp file
-		t.Fatalf("restored claudePath mismatch: got=%q want=%q", got, origClaude)
-	}
-	if info, err := os.Stat(claudePath); err != nil || info.Mode().Perm() != origMode {
-		t.Fatalf("restored claudePath mode = %o (err=%v), want %o", info.Mode().Perm(), err, origMode)
+	// Confirm every home restored byte-for-byte with recorded 0640 mode and owner!
+	for path, want := range map[string][]byte{
+		claudePath1: origClaude1,
+		claudePath2: origClaude2,
+		codexPath1:  origCodex1,
+		codexPath2:  origCodex2,
+	} {
+		if got, _ := os.ReadFile(path); !bytes.Equal(got, want) { //nolint:gosec // temp file
+			t.Fatalf("restored %s mismatch: got=%q want=%q", path, got, want)
+		}
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != origMode {
+			t.Fatalf("restored %s mode = %o (err=%v), want %o", path, info.Mode().Perm(), err, origMode)
+		}
+		wantOwner := contract.Owner{UID: entryByPath[path].UID, GID: entryByPath[path].GID}
+		if gotOwner := rtx.writtenOwner[path]; gotOwner != wantOwner {
+			t.Fatalf("restored %s owner = %+v, want %+v", path, gotOwner, wantOwner)
+		}
 	}
 	if _, err := os.Stat(manifestPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected manifestPath removed on Revert, got err=%v", err)
 	}
-	if err := resumedUnit.Revert(ctx, rtx, receipt); err != nil {
+	if err := mcp.New(host).Revert(ctx, rtx, receipt); err != nil {
 		t.Fatalf("idempotent repeat Revert: %v", err)
 	}
 }

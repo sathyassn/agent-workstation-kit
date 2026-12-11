@@ -122,21 +122,8 @@ func ParseCatalog(raw []byte) (*Catalog, error) {
 			if !exactSemverRegex.MatchString(s.Version) {
 				return nil, fmt.Errorf("%w: stdio server %q version %q is not exact SemVer", ErrUnpinnedVersion, s.ID, s.Version)
 			}
-			pinned := false
-			wantSuffix := "@" + s.Version
-			for _, arg := range s.Args {
-				lower := strings.ToLower(arg)
-				for _, flt := range floatingTagTokens {
-					if strings.HasSuffix(lower, flt) {
-						return nil, fmt.Errorf("%w: stdio server %q arg %q uses floating tag", ErrUnpinnedVersion, s.ID, arg)
-					}
-				}
-				if strings.HasSuffix(arg, wantSuffix) || arg == s.Version {
-					pinned = true
-				}
-			}
-			if !pinned {
-				return nil, fmt.Errorf("%w: stdio server %q args %v do not carry exact version pin %s", ErrUnpinnedVersion, s.ID, s.Args, wantSuffix)
+			if err := validateStdioPinArgs(s); err != nil {
+				return nil, err
 			}
 		case TransportHTTP:
 			u, err := url.Parse(strings.TrimSpace(s.URL))
@@ -302,14 +289,19 @@ func RenderManifest(enabled []string) []byte {
 	return []byte(b.String())
 }
 
-// MergeClaudeJSON merges the managed MCP servers into Claude's ~/.claude.json
-// and deletes any removedIDs while preserving all unrelated top-level keys,
-// user-defined mcpServers entries, and exact JSON numbers via json.RawMessage.
-func MergeClaudeJSON(existing []byte, servers []Server, removedIDs []string) ([]byte, error) {
+// MergeClaudeJSON merges the managed MCP servers into Claude's ~/.claude.json,
+// sets disableClaudeAiConnectors (!allowChatConnectors, AC-2), refuses ID
+// collisions with user-defined servers, handles top-level null and
+// {"mcpServers": null} safely, and preserves unrelated JSON keys and exact
+// numbers via json.RawMessage.
+func MergeClaudeJSON(existing []byte, servers []Server, previouslyManaged, removedIDs []string, allowChatConnectors bool) ([]byte, error) {
 	root := map[string]json.RawMessage{}
 	if len(bytes.TrimSpace(existing)) > 0 {
 		if err := json.Unmarshal(existing, &root); err != nil {
 			return nil, fmt.Errorf("%w: parse claude json: %w", ErrInvalidConfig, err)
+		}
+		if root == nil {
+			return nil, fmt.Errorf("%w: claude json root must be an object, not null", ErrInvalidConfig)
 		}
 	}
 
@@ -318,12 +310,22 @@ func MergeClaudeJSON(existing []byte, servers []Server, removedIDs []string) ([]
 		if err := json.Unmarshal(rawMCP, &mcpMap); err != nil {
 			return nil, fmt.Errorf("%w: parse claude mcpServers: %w", ErrInvalidConfig, err)
 		}
+		if mcpMap == nil {
+			mcpMap = map[string]json.RawMessage{}
+		}
 	}
 
+	prevSet := make(map[string]bool, len(previouslyManaged))
+	for _, id := range previouslyManaged {
+		prevSet[id] = true
+	}
 	for _, id := range removedIDs {
 		delete(mcpMap, id)
 	}
 	for _, s := range servers {
+		if _, exists := mcpMap[s.ID]; exists && !prevSet[s.ID] {
+			return nil, fmt.Errorf("%w: claude mcpServers already defines user server %q", ErrServerCollision, s.ID)
+		}
 		var entry map[string]any
 		if s.Transport == TransportStdio {
 			entry = map[string]any{
@@ -349,11 +351,139 @@ func MergeClaudeJSON(existing []byte, servers []Server, removedIDs []string) ([]
 	}
 	root["mcpServers"] = mcpRaw
 
+	disableConnectors, err := json.Marshal(!allowChatConnectors)
+	if err != nil {
+		return nil, fmt.Errorf("marshal disableClaudeAiConnectors: %w", err)
+	}
+	root["disableClaudeAiConnectors"] = disableConnectors
+
 	out, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshal claude json: %w", err)
 	}
-	return append(out, '\n'), nil
+	out = append(out, '\n')
+	if err := ValidateClaudeJSON(out, !allowChatConnectors); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ValidateClaudeJSON parses complete Claude JSON and verifies
+// disableClaudeAiConnectors equals wantDisabled.
+func ValidateClaudeJSON(data []byte, wantDisabled bool) error {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(data, &root); err != nil || root == nil {
+		return fmt.Errorf("%w: invalid rendered claude json: %w", ErrInvalidConfig, err)
+	}
+	rawFlag, ok := root["disableClaudeAiConnectors"]
+	if !ok {
+		return fmt.Errorf("%w: claude json missing disableClaudeAiConnectors", ErrInvalidConfig)
+	}
+	var got bool
+	if err := json.Unmarshal(rawFlag, &got); err != nil {
+		return fmt.Errorf("%w: invalid disableClaudeAiConnectors: %w", ErrInvalidConfig, err)
+	}
+	if got != wantDisabled {
+		return fmt.Errorf("%w: disableClaudeAiConnectors=%v, want %v", ErrInvalidConfig, got, wantDisabled)
+	}
+	return nil
+}
+
+// CheckCodexCollisions parses existing Codex TOML outside the kit-managed block
+// and refuses any server ID that collides with a user-defined [mcp_servers.<id>].
+func CheckCodexCollisions(existing string, servers []Server) error {
+	stripped, err := stripManagedBlock(existing)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(stripped) == "" {
+		return nil
+	}
+	var parsed struct {
+		MCPServers map[string]any `toml:"mcp_servers"`
+	}
+	if _, err := toml.Decode(stripped, &parsed); err != nil {
+		return fmt.Errorf("%w: parse existing codex toml: %w", ErrInvalidConfig, err)
+	}
+	for _, s := range servers {
+		if _, exists := parsed.MCPServers[s.ID]; exists {
+			return fmt.Errorf("%w: codex config already defines user [mcp_servers.%s]", ErrServerCollision, s.ID)
+		}
+	}
+	return nil
+}
+
+// ValidateCodexTOML verifies that the complete rendered Codex TOML parses cleanly.
+func ValidateCodexTOML(data []byte) error {
+	var parsed map[string]any
+	if _, err := toml.Decode(string(data), &parsed); err != nil {
+		return fmt.Errorf("%w: invalid rendered codex toml: %w", ErrInvalidConfig, err)
+	}
+	return nil
+}
+
+func stripManagedBlock(content string) (string, error) {
+	lines := strings.SplitAfter(content, "\n")
+	idx := findMarkerLines(lines, BlockID)
+	switch len(idx) {
+	case 0:
+		return content, nil
+	case 2:
+		if strings.TrimRight(lines[idx[0]], "\r\n") != BlockBegin || strings.TrimRight(lines[idx[1]], "\r\n") != BlockEnd {
+			return "", fmt.Errorf("%w: unexpected marker text", ErrInvalidMarkers)
+		}
+		return strings.Join(lines[:idx[0]], "") + strings.Join(lines[idx[1]+1:], ""), nil
+	default:
+		return "", fmt.Errorf("%w: found %d marker lines for %s", ErrInvalidMarkers, len(idx), BlockID)
+	}
+}
+
+func validateStdioPinArgs(s Server) error {
+	wantSuffix := "@" + s.Version
+	for _, arg := range s.Args {
+		lower := strings.ToLower(arg)
+		for _, flt := range floatingTagTokens {
+			if strings.HasSuffix(lower, flt) {
+				return fmt.Errorf("%w: stdio server %q arg %q uses floating tag", ErrUnpinnedVersion, s.ID, arg)
+			}
+		}
+	}
+	// For npx/uvx/bunx runners, validate the actual package specifier argument
+	// (skipping leading flags such as -y/--yes/-q), never a trailing argument.
+	cmdBase := strings.ToLower(s.Command)
+	if cmdBase == "npx" || strings.HasSuffix(cmdBase, "/npx") {
+		pkgSpec := ""
+		for i := 0; i < len(s.Args); i++ {
+			arg := s.Args[i]
+			if arg == "--" {
+				if i+1 < len(s.Args) {
+					pkgSpec = s.Args[i+1]
+				}
+				break
+			}
+			if arg == "-p" || arg == "--package" {
+				if i+1 < len(s.Args) {
+					pkgSpec = s.Args[i+1]
+				}
+				break
+			}
+			if strings.HasPrefix(arg, "-") {
+				continue
+			}
+			pkgSpec = arg
+			break
+		}
+		if pkgSpec == "" || !strings.HasSuffix(pkgSpec, wantSuffix) {
+			return fmt.Errorf("%w: npx package specifier %q for %q must end with %s", ErrUnpinnedVersion, pkgSpec, s.ID, wantSuffix)
+		}
+		return nil
+	}
+	for _, arg := range s.Args {
+		if strings.HasSuffix(arg, wantSuffix) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: stdio server %q args %v do not carry exact version pin %s", ErrUnpinnedVersion, s.ID, s.Args, wantSuffix)
 }
 
 // RenderCodexManagedBlock builds the managed TOML block for ~/.codex/config.toml.
