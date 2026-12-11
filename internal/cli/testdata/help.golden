@@ -1,5 +1,15 @@
 wskit plans, applies, verifies and reverts the setup of Ubuntu and macOS workstations for AI coding agents. Changes are previewed unless --apply is given.
 
+Exit status:
+    0  Done
+    1  Failed
+    2  Refused or usage error
+    3  A person must act
+    4  Blocked by recovery (an interrupted step, an active executor or an armed timer)
+    5  Root must run the staged binary
+    6  Drift found
+  130  Cancelled
+
 Usage:
   wskit [flags]
   wskit [command]
@@ -54,13 +64,16 @@ Additional Commands:
   version          Print the wskit version
 
 Flags:
-      --apply           make the changes; without it, commands only preview
-      --config string   read configuration from this file
-  -h, --help            help for wskit
-      --json            write the result as versioned JSON on standard output and events as JSON lines on standard error
-      --plain           write plain lines with no styling and no prompts (also WSKIT_PLAIN=1)
-      --quiet           show only results and errors
-      --stage stage     select one setup stage by its ID
-      --verbose         show more detail
+      --apply                 make the changes; without it, commands only preview
+      --approve-plan string   approve a root plan with the first 12 characters of its digest
+      --config string         read configuration from this file
+      --form-factor string    preview a portable or fixed workstation
+  -h, --help                  help for wskit
+      --json                  write the result as versioned JSON on standard output and events as JSON lines on standard error
+      --plain                 write plain lines with no styling and no prompts (also WSKIT_PLAIN=1)
+      --platform string       preview a platform as OS-VERSION or OS-VERSION/ARCH
+      --quiet                 show only results and errors
+      --stage stage           select one setup stage by its ID
+      --verbose               show more detail
 
 Use "wskit [command] --help" for more information about a command.

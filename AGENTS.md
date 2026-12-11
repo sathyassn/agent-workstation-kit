@@ -35,8 +35,8 @@ it before acting. `CLAUDE.md` includes it.
   apply only after a person approves that exact preview. Where a vendor tool has
   its own dry-run mode and the guide calls for it, use that too.
 - **No root unless handed over.** Never run `sudo` or act as root unless the
-  operator hands that step to you. Root runs only the absolute staged path with
-  a system interpreter: `sudo /bin/bash /opt/agent-workstation-kit/scripts/...`.
+  operator hands that step to you. Use a system interpreter and the absolute
+  staged path for scripts: `sudo /bin/bash /opt/agent-workstation-kit/scripts/...`.
   Never `sudo` a file in a user checkout.
 - **Never print or commit secrets:** passwords, tokens, keys, recovery codes,
   licence files or pairing links. Never read credential files you do not need.
@@ -160,6 +160,28 @@ Planned: issue #5, step 2. These steps become `setup-workstation.sh admin`,
   live postconditions`. Exit 0.
 - Verify: `status` for each scope, as in Ubuntu step 4.3.
 - Stop: at every human step above, and on exit 3, 2 or 1.
+
+### Preview a Go setup plan and read the next action
+
+Run `wskit plan` to see the selected units, dependencies, settings, and
+skipped gates. Use `--purpose`, `--tier`, `--topology`, `--unit`, or
+`--stage` to explore a smaller plan. `--platform` and `--form-factor`
+are preview selectors and are refused on apply paths.
+
+Export a plan with `wskit plan --export-plan PRIVATE/workflow-plan.json`.
+Use `wskit plan --plan-file PRIVATE/workflow-plan.json` to inspect it or
+`wskit next --json --plan-file PRIVATE/workflow-plan.json` to read its
+first pending action. Exit 3 accompanies a hand-over. With neither
+`--plan-file` nor `--config`, `wskit next` uses the last exported plan.
+`--export-plan` records its path privately in
+`$XDG_STATE_HOME/agent-workstation-kit/last-plan.json`, with
+`$HOME/.local/state` as the default state directory. If there is no saved
+path or the export is missing, `wskit next` builds a fresh plan. Live gate
+and receipt tracking comes with stage execution.
+
+For planning inputs, `--config FILE` reads TOML with `purpose`, `tier`,
+`topology`, `add` and `remove` keys. `wskit plan` does not read the
+layered configuration that `wskit config` manages yet; EPC-025 joins them.
 
 ### Run the doctor and act on its report
 
@@ -304,6 +326,11 @@ Exit codes of `setup-workstation.sh`:
 | 5 | Refused as root: not the staged copy, or not the system bash |
 | 130 | Cancelled |
 
+For Go root steps, run only the staged `wskit` binary at
+`/opt/agent-workstation-kit/bin/wskit`. A root apply takes
+`--approve-plan SHORT-DIGEST` with the first 12 characters of the preview's
+digest. Go exits 5 for an unstaged root invocation.
+
 ## 6. Hand-over format for human-only steps
 
 When a step needs a person, stop and print one block per step:
@@ -319,6 +346,10 @@ HAND-OVER
 
 Never collect the secret yourself. Do not continue past the step until the
 verify command passes.
+
+For a JSON hand-over from `wskit next`, an empty `verify.argv` means the
+hand-over supplies no automated verification command. Keep the hand-over
+open until the operator provides evidence that the required step is complete.
 
 ## 7. Contributing changes
 
@@ -338,6 +369,9 @@ verify command passes.
   marked "planned: issue #5".
 - Run `make check` while working and `make ci-check` plus `make public-check`
   before review. List live-machine gaps in the pull request.
+- Run `go generate ./internal/cli` after changing CLI help. See the
+  [wskit manual reference](docs/reference/README.md) for
+  `make stage-wskit-release` and manual lookup.
 - Treat `config/profiles/*.example.toml` as templates. Use ignored
   `config/profiles/*.local.toml` files only for experiments; approved profiles
   belong in the private fleet repository.

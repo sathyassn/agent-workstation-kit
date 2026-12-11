@@ -1,0 +1,7 @@
+# Keep this comment with the user's settings.
+Host *
+    HostName fallback.example
+    ServerAliveInterval 19
+
+Host lab-client
+    HostName client.example

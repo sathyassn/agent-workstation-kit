@@ -464,22 +464,12 @@ func hasUnrecordedDroppedXattr(warnings []droppedWarning, recorded []string) boo
 // Engine.Plan and Engine.Resume use finalisePlan so plan digests are compared
 // on the exact same canonical basis.
 func (e *Engine) finalisePlan(ctx context.Context, desc contract.Description, p contract.Plan) (contract.Plan, []droppedWarning, error) {
-	var paths []string
-	paths = append(paths, desc.OwnedPaths...)
-	for _, ch := range p.Changes {
-		if strings.HasPrefix(ch.Target, "/") {
-			paths = append(paths, ch.Target)
-		}
-	}
-	slices.Sort(paths)
-	paths = slices.Compact(paths)
-
 	if len(p.CannotUndo) > 0 {
 		p.CannotUndo = append([]string(nil), p.CannotUndo...)
 	}
 
 	var warnings []droppedWarning
-	for _, path := range paths {
+	for _, path := range planTargets(desc, p) {
 		if err := ctx.Err(); err != nil {
 			return contract.Plan{}, nil, fmt.Errorf("plan %s: %w", desc.Unit, err)
 		}
@@ -503,6 +493,20 @@ func (e *Engine) finalisePlan(ctx context.Context, desc contract.Description, p 
 	return p, warnings, nil
 }
 
+func planTargets(desc contract.Description, p contract.Plan) []string {
+	if p.Outcome != nil && *p.Outcome == contract.OutcomeSkipped {
+		return nil
+	}
+	paths := slices.Clone(desc.OwnedPaths)
+	for _, ch := range p.Changes {
+		if strings.HasPrefix(ch.Target, "/") {
+			paths = append(paths, ch.Target)
+		}
+	}
+	slices.Sort(paths)
+	return slices.Compact(paths)
+}
+
 // planDigest computes the SHA-256 hex digest of p in RFC 8785 canonical JSON
 // without the digest field (SPC-001 "Plans and approvals").
 func planDigest(p contract.Plan) (contract.Digest, error) {
@@ -523,21 +527,25 @@ func planDigest(p contract.Plan) (contract.Digest, error) {
 		cannotUndo = []string{}
 	}
 	raw, err := json.Marshal(struct {
-		ID          contract.PlanID      `json:"id"`
-		Unit        contract.UnitID      `json:"unit"`
-		Changes     []contract.Change    `json:"changes"`
-		NonDefaults []contract.ConfigKey `json:"non_defaults"`
-		BlockedBy   []string             `json:"blocked_by"`
-		CannotUndo  []string             `json:"cannot_undo"`
-		Outcome     *contract.Outcome    `json:"outcome"`
+		ID           contract.PlanID            `json:"id"`
+		Unit         contract.UnitID            `json:"unit"`
+		Changes      []contract.Change          `json:"changes"`
+		NonDefaults  []contract.ConfigKey       `json:"non_defaults"`
+		BlockedBy    []string                   `json:"blocked_by"`
+		CannotUndo   []string                   `json:"cannot_undo"`
+		Outcome      *contract.Outcome          `json:"outcome"`
+		InputHashes  map[string]contract.Digest `json:"input_hashes,omitempty"`
+		InputsDigest contract.Digest            `json:"inputs_digest,omitempty"`
 	}{
-		ID:          p.ID,
-		Unit:        p.Unit,
-		Changes:     changes,
-		NonDefaults: nonDefaults,
-		BlockedBy:   blockedBy,
-		CannotUndo:  cannotUndo,
-		Outcome:     p.Outcome,
+		ID:           p.ID,
+		Unit:         p.Unit,
+		Changes:      changes,
+		NonDefaults:  nonDefaults,
+		BlockedBy:    blockedBy,
+		CannotUndo:   cannotUndo,
+		Outcome:      p.Outcome,
+		InputHashes:  p.InputHashes,
+		InputsDigest: p.InputsDigest,
 	})
 	if err != nil {
 		return "", fmt.Errorf("marshal plan for digest: %w", err)
@@ -597,6 +605,16 @@ func (e *Engine) Apply(ctx context.Context, u contract.Unit, p contract.Plan) er
 	if desc.Unit != u.ID() || p.Unit != u.ID() {
 		return fmt.Errorf("%w: unit %q, description %q, plan %q", ErrUnitMismatch, u.ID(), desc.Unit, p.Unit)
 	}
+	if err := e.rootAdmissionError(desc.Scope); err != nil {
+		return err
+	}
+	if p.Outcome != nil && *p.Outcome == contract.OutcomeSkipped && len(p.Changes) == 0 {
+		return nil
+	}
+	return e.apply(ctx, u, desc, p, nil)
+}
+
+func (e *Engine) apply(ctx context.Context, u contract.Unit, desc contract.Description, p contract.Plan, approval *rootApproval) error {
 	self, err := e.opts.Inspector.Self(ctx)
 	if err != nil {
 		return fmt.Errorf("own identity: %w", err)
@@ -608,10 +626,20 @@ func (e *Engine) Apply(ctx context.Context, u contract.Unit, p contract.Plan) er
 	defer l.releaseHost()
 	var rec *Record
 	if err := l.withJournal(ctx, func() error {
-		if err := e.prepareJournal(); err != nil {
+		if rec, err = e.readRecord(); err != nil || rec.unfinished() {
 			return err
 		}
-		if rec, err = e.readRecord(); err != nil || rec.unfinished() {
+		if approval != nil {
+			staged, err := e.readRootBundle(p.Digest)
+			if err != nil {
+				return err
+			}
+			p, err = e.checkRootInputs(ctx, u, desc, p, staged, approval)
+			if err != nil {
+				return err
+			}
+		}
+		if err := e.prepareJournal(); err != nil {
 			return err
 		}
 		return e.removeOrphanBackups(rec)
@@ -621,7 +649,7 @@ func (e *Engine) Apply(ctx context.Context, u contract.Unit, p contract.Plan) er
 	if rec.unfinished() {
 		return e.blockedBy(ctx, rec)
 	}
-	return e.runApply(ctx, l, self, u, desc, p)
+	return e.runApply(ctx, l, self, u, desc, p, approval)
 }
 
 // blockedBy says why an unfinished record blocks a new apply.
@@ -637,7 +665,7 @@ func (e *Engine) blockedBy(ctx context.Context, rec *Record) error {
 }
 
 // runApply is the transaction. The caller holds the host lock.
-func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessIdentity, u contract.Unit, desc contract.Description, p contract.Plan) error {
+func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessIdentity, u contract.Unit, desc contract.Description, p contract.Plan, approval *rootApproval) error {
 	// Durable bookkeeping runs on even after a cancel request; only the
 	// unit's step is cancelled, and only at the end of the grace period.
 	bk := context.WithoutCancel(ctx)
@@ -652,15 +680,25 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 	e.emitBackupWarnings(runID, desc.Unit, m)
 	digestKind := PlanDigestVerbatim
 	droppedNotes := extractDroppedXattrNotes(p.CannotUndo)
-	if canon, derr := planDigest(p); derr == nil && p.Digest == canon {
+	if approval != nil {
+		digestKind = PlanDigestCanonical
+	} else if canon, derr := planDigest(p); derr == nil && p.Digest == canon {
 		digestKind = PlanDigestCanonical
 	}
 	rec := &Record{
 		Status: StatusApplying, RunID: runID, Unit: desc.Unit, PlanID: p.ID,
 		PlanDigest: p.Digest, PlanDigestKind: digestKind, PlanDroppedNotes: droppedNotes,
 		Scope: e.opts.Scope, Executor: self,
+		RootApproval: approval,
 	}
-	if err := l.withJournal(bk, func() error { return e.writeRecord(rec) }); err != nil {
+	if err := l.withJournal(bk, func() error {
+		if approval != nil {
+			if err := e.writeRootApproval(runID, approval); err != nil {
+				return err
+			}
+		}
+		return e.writeRecord(rec)
+	}); err != nil {
 		return err
 	}
 	e.fault(PointIntent)
@@ -668,7 +706,7 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 	t := newTx(e, l, rec, desc, m)
 	step, stop := e.withGrace(ctx)
 	defer stop()
-	stepErr := e.step(step, t, u, p)
+	preflight, stepErr := e.step(step, t, u, p)
 	if errors.Is(stepErr, ErrEmptinessUnknown) {
 		// Restoring over processes that may still run could be undone by
 		// them; leave the record for a start that can empty the containment.
@@ -677,6 +715,17 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 	if stepErr != nil && errors.Is(context.Cause(step), ErrCancelled) {
 		// Leave the record: the next start empties, restores and reapplies.
 		return fmt.Errorf("%w: run %s stopped after the grace period: %w", ErrCancelled, runID, stepErr)
+	}
+	if preflight && rec.CmdSeq == 0 && len(t.Changes()) == 0 {
+		rec.Status = StatusIdle
+		if err := l.withJournal(bk, func() error { return e.writeRecord(rec) }); err != nil {
+			return errors.Join(stepErr, err)
+		}
+		err := e.writeReceipt(contract.Receipt{
+			RunID: rec.RunID, Unit: rec.Unit, PlanDigest: rec.PlanDigest,
+			Time: e.opts.Now().UTC(), Outcome: contract.OutcomeFailed,
+		})
+		return errors.Join(stepErr, err)
 	}
 	if stepErr != nil {
 		return e.failRun(bk, l, rec, m, stepErr)
@@ -697,14 +746,15 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 }
 
 // step runs the unit's Apply and Verify.
-func (e *Engine) step(ctx context.Context, t *tx, u contract.Unit, p contract.Plan) error {
+func (e *Engine) step(ctx context.Context, t *tx, u contract.Unit, p contract.Plan) (preflight bool, err error) {
 	// A latched failure (a failed event write, or a containment not proven
 	// empty) is always joined to the unit's own result, so a unit error can
 	// never hide it and let a restore run over surviving processes.
-	err := u.Apply(ctx, t, p)
+	err = u.Apply(ctx, t, p)
+	preflight = errors.Is(err, contract.ErrApplyPreflight)
 	e.fault(PointApplied)
 	if err = errors.Join(err, t.sinkErr()); err != nil {
-		return fmt.Errorf("apply %s: %w", u.ID(), err)
+		return preflight, fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
 	res, err := u.Verify(ctx, p)
 	e.fault(PointVerified)
@@ -712,9 +762,9 @@ func (e *Engine) step(ctx context.Context, t *tx, u contract.Unit, p contract.Pl
 		err = fmt.Errorf("%w: %s reported %q", ErrVerifyFailed, u.ID(), res.Outcome)
 	}
 	if err = errors.Join(err, t.sinkErr()); err != nil {
-		return fmt.Errorf("verify %s: %w", u.ID(), err)
+		return false, fmt.Errorf("verify %s: %w", u.ID(), err)
 	}
-	return nil
+	return false, nil
 }
 
 // failRun restores a failed run and closes it with a failed receipt. If the

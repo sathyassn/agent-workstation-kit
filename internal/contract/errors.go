@@ -42,6 +42,11 @@ func (k *TargetKind) UnmarshalJSON(b []byte) error {
 // It is a sentinel for errors.Is and must never be reassigned.
 var ErrUndeclaredTarget = errors.New("target not declared in unit description")
 
+// ErrApplyPreflight tells the engine that the unit refused the plan before
+// invoking any mutating transaction operation. The engine can close the
+// intent without replaying file backups over newer operator edits.
+var ErrApplyPreflight = errors.New("apply preflight refused")
+
 // UndeclaredTargetError reports that a unit attempted to mutate a path or
 // state key, or pass an environment variable, not declared in its Description.
 type UndeclaredTargetError struct {

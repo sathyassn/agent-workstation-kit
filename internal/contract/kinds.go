@@ -178,6 +178,30 @@ func AllExitCodes() []ExitCode {
 // Valid reports whether c is a known ExitCode.
 func (c ExitCode) Valid() bool { return contains(AllExitCodes(), c) }
 
+// Description returns the meaning of a process exit status for CLI help.
+func (c ExitCode) Description() string {
+	switch c {
+	case ExitDone:
+		return "Done"
+	case ExitFailed:
+		return "Failed"
+	case ExitRefused:
+		return "Refused or usage error"
+	case ExitPersonMustAct:
+		return "A person must act"
+	case ExitRecoveryBlocks:
+		return "Blocked by recovery (an interrupted step, an active executor or an armed timer)"
+	case ExitNotStagedRoot:
+		return "Root must run the staged binary"
+	case ExitDriftFound:
+		return "Drift found"
+	case ExitCancelled:
+		return "Cancelled"
+	default:
+		return ""
+	}
+}
+
 func contains[T comparable](values []T, v T) bool {
 	for _, candidate := range values {
 		if candidate == v {

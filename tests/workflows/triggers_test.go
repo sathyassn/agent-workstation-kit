@@ -193,6 +193,8 @@ func TestReportedJobNames(t *testing.T) {
 			"Go (ubuntu-24.04)",
 			"Go fault injection (macos-latest)",
 			"Go fault injection (ubuntu-24.04)",
+			"Go root staging (macos-latest)",
+			"Go root staging (ubuntu-24.04)",
 		},
 	}
 	for filename, want := range expected {
