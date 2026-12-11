@@ -360,7 +360,11 @@ func (h *OSHost) VerifyRuntimeBinary(ctx context.Context, rt Runtime, explicitPa
 }
 
 // RuntimeReady probes whether the resolved rootless container runtime responds
-// cleanly. Context cancellations and non-ExitError exec failures are propagated.
+// cleanly. On macOS ScopeUser it passes the executing user's HOME and a PATH
+// containing the trusted directory of resolvedBinary plus /usr/bin:/bin so
+// helper binaries (such as limactl for colima) resolve without inheriting
+// untrusted caller PATH entries. Context cancellations and non-ExitError exec
+// failures are propagated.
 func (h *OSHost) RuntimeReady(ctx context.Context, rt Runtime, resolvedBinary string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, fmt.Errorf("probe runtime %s: %w", rt, err)
@@ -375,8 +379,21 @@ func (h *OSHost) RuntimeReady(ctx context.Context, rt Runtime, resolvedBinary st
 	if rt == RuntimeColima {
 		args = []string{"status"}
 	}
+	env := []string{envTrustedPath, envLocaleC}
+	if h.goos == osDarwin {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return false, fmt.Errorf("probe runtime %s: resolve user home dir: %w", rt, err)
+		}
+		binDir := filepath.Dir(resolvedBinary)
+		env = []string{
+			"HOME=" + home,
+			"PATH=" + binDir + ":/usr/bin:/bin",
+			envLocaleC,
+		}
+	}
 	cmd := exec.CommandContext(ctx, resolvedBinary, args...) //nolint:gosec // verified resolved binary
-	cmd.Env = []string{envTrustedPath, envLocaleC}
+	cmd.Env = env
 	err := cmd.Run()
 	if err == nil {
 		return true, nil
@@ -582,23 +599,36 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	}
 
 	if b.cfg.Runtime != RuntimeNone {
-		ready, rErr := u.host.RuntimeReady(ctx, b.cfg.Runtime, b.resolvedBinary)
-		if rErr != nil {
-			return fmt.Errorf("apply %s: probe runtime: %w", u.ID(), rErr)
-		}
-		if !ready {
+		if u.host.OS() == osLinux {
+			// Linux runs as ScopeRoot; never execute `<binary> info` as root.
+			// Emit an operator hand-over until agentctl can execute as the agent account.
 			tx.Emit(contract.Event{
 				Unit: u.ID(),
 				Kind: contract.EventHandover,
-				Text: fmt.Sprintf("Account: %s | Step: Initialise rootless %s runtime | Verify: wskit workloads verify", b.cfg.AgentAccount, b.cfg.Runtime),
+				Text: fmt.Sprintf("Account: %s | Step: Verify rootless %s runtime as the agent account (not run from root scope) | Verify: %s info", b.cfg.AgentAccount, b.cfg.Runtime, b.resolvedBinary),
 			})
+		} else {
+			ready, rErr := u.host.RuntimeReady(ctx, b.cfg.Runtime, b.resolvedBinary)
+			if rErr != nil {
+				return fmt.Errorf("apply %s: probe runtime: %w", u.ID(), rErr)
+			}
+			if !ready {
+				tx.Emit(contract.Event{
+					Unit: u.ID(),
+					Kind: contract.EventHandover,
+					Text: fmt.Sprintf("Account: %s | Step: Initialise rootless %s runtime | Verify: wskit workloads verify", b.cfg.AgentAccount, b.cfg.Runtime),
+				})
+			}
 		}
 	}
 	return nil
 }
 
 // Verify checks Linux security invariants, trusted runtime binary and
-// readiness (using the exact resolved binary from Plan), and workloads.toml.
+// readiness (on macOS ScopeUser using the exact resolved binary from Plan; on
+// Linux ScopeRoot binary trust is checked and readiness is reported as
+// not-checked from root scope until agentctl executes as the agent), and
+// workloads.toml.
 func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
@@ -613,9 +643,12 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 		secIssues = append(secIssues, err.Error())
 	}
 
+	rtDetail := ""
 	if b.cfg.Runtime != RuntimeNone {
 		if _, err := u.host.VerifyRuntimeBinary(ctx, b.cfg.Runtime, b.resolvedBinary); err != nil {
 			rtIssues = append(rtIssues, err.Error())
+		} else if u.host.OS() == osLinux {
+			rtDetail = fmt.Sprintf("binary trusted (%s); runtime readiness not checked from root scope (run as %s)", b.resolvedBinary, b.cfg.AgentAccount)
 		} else if ready, err := u.host.RuntimeReady(ctx, b.cfg.Runtime, b.resolvedBinary); err != nil {
 			rtIssues = append(rtIssues, err.Error())
 		} else if !ready {
@@ -629,9 +662,12 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 		cfgIssues = append(cfgIssues, b.configPath+" missing or differs from plan")
 	}
 
+	if len(rtIssues) > 0 || rtDetail == "" {
+		rtDetail = detailOrOK(rtIssues)
+	}
 	checks := []contract.CheckResult{
 		{Name: CheckSecurity, OK: len(secIssues) == 0, Detail: detailOrOK(secIssues)},
-		{Name: CheckRuntime, OK: len(rtIssues) == 0, Detail: detailOrOK(rtIssues)},
+		{Name: CheckRuntime, OK: len(rtIssues) == 0, Detail: rtDetail},
 		{Name: CheckConfig, OK: len(cfgIssues) == 0, Detail: detailOrOK(cfgIssues)},
 	}
 	outcome := contract.OutcomeVerified

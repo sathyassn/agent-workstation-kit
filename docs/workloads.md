@@ -22,16 +22,27 @@ in `workloads.toml`, and verifies runtime readiness.
   binary and every parent directory are not group/world-writable. On Linux
   (`ScopeRoot`), the binary and every parent directory must be strictly
   root-owned (`uid == 0`). On macOS (`ScopeUser`), binaries and parent
-  directories owned by either `root` or the current user (for example Homebrew
-  installs under `/opt/homebrew/bin`) are accepted.
+  directories owned by either `root` or the executing user are accepted. When
+  using Homebrew under `/opt/homebrew/bin`, the Homebrew owner must match the
+  executing `agent_account` (or the binary and its parent directories must be
+  root-owned); binaries owned by another unprivileged account are refused.
 
 ## Scope and current limits
 
-- **Verify-only runtime readiness:** `Plan` is side-effect-free and never runs
-  `podman info` as root. Until `agentctl` runtime execution lands, `workloads`
-  does not start or stop container runtimes; if the runtime is not ready,
-  `Apply` emits an operator hand-over event and `Verify` reports the check as
-  unready.
+- **Linux root-scope readiness is deferred:** `Plan`, `Apply`, and `Verify`
+  never execute `<binary> info` as root on Linux. Until `agentctl` can run
+  probes as the agent account, Linux `Apply` emits an operator hand-over and
+  Linux `Verify` checks binary trust while reporting runtime readiness as not
+  checked from root scope.
+- **macOS user-scope readiness probe:** On macOS (`ScopeUser`), `Apply` and
+  `Verify` probe `<binary> status` (for `colima`) or `<binary> info` (for
+  `podman`) with the executing user's `HOME` and a minimal `PATH` containing
+  the trusted directory of the resolved binary plus `/usr/bin:/bin`. If the
+  runtime is not ready, `Apply` emits an operator hand-over and `Verify` fails
+  `workloads.runtime`.
+- **Verify-only runtime control:** `Plan` is side-effect-free on every OS.
+  Until `agentctl` runtime execution lands, `workloads` does not start or stop
+  container runtimes.
 - **Recorded-only `headless_display`:** `workloads.headless_display` is
   recorded in `workloads.toml` for downstream tooling and does not start Xvfb.
 

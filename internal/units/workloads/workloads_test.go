@@ -209,9 +209,22 @@ func TestConfigSecurityGuardsOSHostResolutionAndBinaryTrust(t *testing.T) {
 	if err := os.MkdirAll(userBinDir, 0o755); err != nil { //nolint:gosec // test bin dir
 		t.Fatalf("mkdir userBinDir: %v", err)
 	}
+	helperBin := filepath.Join(userBinDir, "limactl")
+	if err := os.WriteFile(helperBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil { //nolint:gosec // test helper
+		t.Fatalf("write helperBin: %v", err)
+	}
 	userBin := filepath.Join(userBinDir, "colima")
-	if err := os.WriteFile(userBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil { //nolint:gosec // test binary
+	stubScript := "#!/bin/sh\n" +
+		"[ \"$1\" = \"status\" ] || exit 2\n" +
+		"[ -n \"$HOME\" ] || exit 3\n" +
+		"command -v limactl >/dev/null 2>&1 || exit 4\n" +
+		"exit 0\n"
+	if err := os.WriteFile(userBin, []byte(stubScript), 0o755); err != nil { //nolint:gosec // test binary
 		t.Fatalf("write userBin: %v", err)
+	}
+	unreadyBin := filepath.Join(userBinDir, "colima-down")
+	if err := os.WriteFile(unreadyBin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil { //nolint:gosec // test binary
+		t.Fatalf("write unreadyBin: %v", err)
 	}
 
 	linuxHost, err := workloads.NewOSHost(workloads.WithOS("linux"), workloads.WithConfigPath(filepath.Join(realTmp, "w.toml")))
@@ -230,6 +243,15 @@ func TestConfigSecurityGuardsOSHostResolutionAndBinaryTrust(t *testing.T) {
 	if err != nil || resolved != userBin {
 		t.Fatalf("macOS VerifyRuntimeBinary(current-user) = (%q, %v), want %q", resolved, err, userBin)
 	}
+	// Real stub-script probe on macOS ScopeUser MUST pass HOME and trusted binDir in PATH.
+	ready, err := macHost.RuntimeReady(ctx, workloads.RuntimeColima, resolved)
+	if err != nil || !ready {
+		t.Fatalf("macOS RuntimeReady(stub script) = (%v, %v), want (true, nil)", ready, err)
+	}
+	ready, err = macHost.RuntimeReady(ctx, workloads.RuntimeColima, unreadyBin)
+	if err != nil || ready {
+		t.Fatalf("macOS RuntimeReady(exit 1 stub) = (%v, %v), want (false, nil)", ready, err)
+	}
 	// Context cancellation MUST propagate from OSHost.RuntimeReady.
 	cancelCtx, cancel := context.WithCancel(ctx)
 	cancel()
@@ -244,6 +266,21 @@ func TestConfigSecurityGuardsOSHostResolutionAndBinaryTrust(t *testing.T) {
 	_ = os.Chmod(writableBin, 0o777) //nolint:gosec // intentionally writable test binary
 	if _, err := macHost.VerifyRuntimeBinary(ctx, workloads.RuntimeColima, writableBin); !errors.Is(err, workloads.ErrUntrustedBinary) {
 		t.Fatalf("macOS VerifyRuntimeBinary(0777) = %v, want ErrUntrustedBinary", err)
+	}
+	// Group-writable parent directory MUST be refused even when the binary itself is 0755.
+	gwDir := filepath.Join(realTmp, "gw-bin")
+	if err := os.MkdirAll(gwDir, 0o755); err != nil { //nolint:gosec // test dir
+		t.Fatalf("mkdir gwDir: %v", err)
+	}
+	if err := os.Chmod(gwDir, 0o775); err != nil { //nolint:gosec // intentionally group-writable parent dir
+		t.Fatalf("chmod gwDir: %v", err)
+	}
+	gwBin := filepath.Join(gwDir, "colima")
+	if err := os.WriteFile(gwBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil { //nolint:gosec // test binary
+		t.Fatalf("write gwBin: %v", err)
+	}
+	if _, err := macHost.VerifyRuntimeBinary(ctx, workloads.RuntimeColima, gwBin); !errors.Is(err, workloads.ErrUntrustedBinary) {
+		t.Fatalf("macOS VerifyRuntimeBinary(group-writable parent dir) = %v, want ErrUntrustedBinary", err)
 	}
 
 	// Linux Plan MUST refuse docker group membership, missing subids, and subid read errors!
@@ -342,28 +379,65 @@ func TestLinuxRootAndMacOSUserPlanSideEffectFreeHandoverVerifyAndInterruptedReve
 				t.Fatalf("Plan called RuntimeReady %d times, want 0", fh.readyCalls)
 			}
 
-			// When runtime is not ready, Apply emits EventHandover and Verify fails CheckRuntime.
-			fh.runtimeReady = false
-			if err := eng.Apply(ctx, u, plan); err == nil {
-				t.Fatalf("expected Verify failure when runtime is not ready")
-			}
-			sawHandover := false
-			for _, ev := range sink.events {
-				if ev.Kind == contract.EventHandover && strings.Contains(ev.Text, tc.runtime) {
-					sawHandover = true
+			if tc.goos == "linux" {
+				// Linux ScopeRoot MUST NOT call RuntimeReady as root during Plan, Apply, or Verify!
+				// Apply emits EventHandover and Verify reports readiness as not-checked from root scope.
+				fh.runtimeReady = false
+				if err := eng.Apply(ctx, u, plan); err != nil {
+					t.Fatalf("Linux engine.Apply: %v", err)
 				}
-			}
-			if !sawHandover {
-				t.Fatalf("expected EventHandover when runtime is not ready, got events=%+v", sink.events)
-			}
+				if fh.readyCalls != 0 {
+					t.Fatalf("Linux Apply/Verify called RuntimeReady %d times, want 0", fh.readyCalls)
+				}
+				sawHandover := false
+				for _, ev := range sink.events {
+					if ev.Kind == contract.EventHandover && strings.Contains(ev.Text, tc.runtime) {
+						sawHandover = true
+					}
+				}
+				if !sawHandover {
+					t.Fatalf("expected EventHandover on Linux ScopeRoot apply, got events=%+v", sink.events)
+				}
+				verRes, err := u.Verify(ctx, plan)
+				if err != nil || verRes.Outcome != contract.OutcomeVerified {
+					t.Fatalf("Linux Verify = (%+v, %v), want OutcomeVerified", verRes, err)
+				}
+				if fh.readyCalls != 0 {
+					t.Fatalf("Linux Verify called RuntimeReady %d times, want 0", fh.readyCalls)
+				}
+				sawNotChecked := false
+				for _, ch := range verRes.Checks {
+					if ch.Name == workloads.CheckRuntime && ch.OK && strings.Contains(ch.Detail, "not checked") {
+						sawNotChecked = true
+					}
+				}
+				if !sawNotChecked {
+					t.Fatalf("expected CheckRuntime to report not checked on Linux, got checks=%+v", verRes.Checks)
+				}
+			} else {
+				// macOS ScopeUser: when runtime is not ready, Apply emits EventHandover and Verify fails CheckRuntime.
+				fh.runtimeReady = false
+				if err := eng.Apply(ctx, u, plan); err == nil {
+					t.Fatalf("expected Verify failure when runtime is not ready")
+				}
+				sawHandover := false
+				for _, ev := range sink.events {
+					if ev.Kind == contract.EventHandover && strings.Contains(ev.Text, tc.runtime) {
+						sawHandover = true
+					}
+				}
+				if !sawHandover {
+					t.Fatalf("expected EventHandover when runtime is not ready, got events=%+v", sink.events)
+				}
 
-			// When runtime is ready, Apply writes workloads.toml and passes Verify using resolved binPath!
-			fh.runtimeReady = true
-			if err := eng.Apply(ctx, u, plan); err != nil {
-				t.Fatalf("engine.Apply: %v", err)
-			}
-			if fh.lastReadyPath != tc.binPath {
-				t.Fatalf("RuntimeReady used %q, want resolved %q", fh.lastReadyPath, tc.binPath)
+				// When runtime is ready, Apply writes workloads.toml and passes Verify using resolved binPath!
+				fh.runtimeReady = true
+				if err := eng.Apply(ctx, u, plan); err != nil {
+					t.Fatalf("engine.Apply: %v", err)
+				}
+				if fh.lastReadyPath != tc.binPath {
+					t.Fatalf("RuntimeReady used %q, want resolved %q", fh.lastReadyPath, tc.binPath)
+				}
 			}
 
 			// Interrupted Revert on configPath + idempotent repeat Revert.
