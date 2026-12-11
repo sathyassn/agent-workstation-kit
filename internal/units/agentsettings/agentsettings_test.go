@@ -178,6 +178,23 @@ func TestConfigTrustTrustSyncPlaceholdersAndProjectOverrideDetection(t *testing.
 		t.Fatalf("ValidateSandboxException(valid): %v", err)
 	}
 
+	// High 1: Codex config with pre-existing [table] MUST insert top-level keys BEFORE the first [table],
+	// and Grok config with pre-existing [ui] MUST update permission_mode in place without duplicate [ui]!
+	defCfg, _, err := agentsettings.ParseConfig(nil)
+	if err != nil {
+		t.Fatalf("ParseConfig(nil): %v", err)
+	}
+	codexRendered := string(agentsettings.RenderCodexConfig([]byte("[projects.\"/work/acme\"]\ntrust_level = \"trusted\"\n"), defCfg))
+	idxApproval := strings.Index(codexRendered, "approval_policy = \"never\"")
+	idxTable := strings.Index(codexRendered, "[projects.\"/work/acme\"]")
+	if idxApproval < 0 || idxTable < 0 || idxApproval > idxTable {
+		t.Fatalf("RenderCodexConfig placed top-level key inside [table]:\n%s", codexRendered)
+	}
+	grokRendered := string(agentsettings.RenderGrokConfig([]byte("[ui]\ntheme = \"dark\"\npermission_mode = \"manual\"\n"), defCfg))
+	if strings.Count(grokRendered, "[ui]") != 1 || !strings.Contains(grokRendered, "permission_mode = \"auto\"") || !strings.Contains(grokRendered, "theme = \"dark\"") {
+		t.Fatalf("RenderGrokConfig failed in-place [ui] update:\n%s", grokRendered)
+	}
+
 	// AC-6: Codex folder trust sync only trusts owner-allowlisted repos (excludes third-party clones).
 	updated, trusted := agentsettings.SyncCodexTrust([]byte("approval_policy = \"never\"\n"), []agentsettings.RepoCandidate{
 		{Path: "/work/acme-repo", Owner: "acme"},
@@ -317,6 +334,19 @@ func TestMultiHomeApplyAgyEffectiveModeVerifyMissingDirBlockerAndInterruptedReve
 		}
 	}
 
+	// Pre-populate claude1/settings.json with user keys + mode 0640 to prove:
+	// (a) Apply merges into existing JSON while keeping user keys,
+	// (b) Revert restores the user file byte-for-byte with mode 0640, and
+	// (c) Corrupted backup bytes fail closed with ErrChecksumMismatch before any mutation!
+	claude1File := filepath.Join(claude1, "settings.json")
+	origClaude1 := []byte("{\n  \"theme\": \"dark\",\n  \"customKey\": 42\n}\n")
+	if err := os.WriteFile(claude1File, origClaude1, 0o600); err != nil {
+		t.Fatalf("write origClaude1: %v", err)
+	}
+	if err := os.Chmod(claude1File, 0o640); err != nil { //nolint:gosec // test metadata restore
+		t.Fatalf("chmod claude1File: %v", err)
+	}
+
 	// 1. Multi-home Plan + Apply via real engine.
 	plan, err := eng.Plan(ctx, u, contract.Inputs{})
 	if err != nil || len(plan.BlockedBy) != 0 {
@@ -326,7 +356,8 @@ func TestMultiHomeApplyAgyEffectiveModeVerifyMissingDirBlockerAndInterruptedReve
 		t.Fatalf("eng.Apply: %v", err)
 	}
 
-	// Verify AC-13 Claude instructions route + bypassPermissions in BOTH Claude homes.
+	// Verify AC-13 Claude instructions route + bypassPermissions in BOTH Claude homes,
+	// and verify claude1 preserved existing user keys!
 	for _, cdir := range []string{claude1, claude2} {
 		raw, err := os.ReadFile(filepath.Join(cdir, "settings.json")) //nolint:gosec // temp settings
 		if err != nil {
@@ -336,11 +367,16 @@ func TestMultiHomeApplyAgyEffectiveModeVerifyMissingDirBlockerAndInterruptedReve
 			t.Fatalf("%s/settings.json missing expected AC-3/AC-13 settings:\n%s", cdir, raw)
 		}
 	}
+	rawC1, _ := os.ReadFile(claude1File) //nolint:gosec // temp settings
+	if !strings.Contains(string(rawC1), `"theme": "dark"`) || !strings.Contains(string(rawC1), `"customKey": 42`) {
+		t.Fatalf("claude1/settings.json dropped existing user keys:\n%s", rawC1)
+	}
 
-	// Verify AC-10: simulate agy rewriting settings.json and dropping agentMode while keeping
-	// the AC-9 Orca allow rule; effective mode is still "auto", so Verify MUST still pass!
+	// Verify AC-10: simulate agy rewriting settings.json (dropping agentMode and adding runtime key)
+	// while keeping the AC-9 Orca allow rule; effective mode is still "auto", so Verify MUST still pass!
+	// DO NOT write original bytes back: Revert MUST handle rewritten agy without blocking other homes!
 	agyFile := filepath.Join(agy1, "settings.json")
-	rewritten := fmt.Sprintf("{\n  \"permissions\": {\n    \"allow\": [\n      %q\n    ]\n  }\n}\n", agentsettings.AgyOrcaAllowRule)
+	rewritten := fmt.Sprintf("{\n  \"lastOpened\": 123,\n  \"permissions\": {\n    \"allow\": [\n      %q\n    ]\n  }\n}\n", agentsettings.AgyOrcaAllowRule)
 	if err := os.WriteFile(agyFile, []byte(rewritten), 0o600); err != nil {
 		t.Fatalf("rewrite agyFile: %v", err)
 	}
@@ -348,12 +384,11 @@ func TestMultiHomeApplyAgyEffectiveModeVerifyMissingDirBlockerAndInterruptedReve
 	if err != nil || verRes.Outcome != contract.OutcomeVerified {
 		t.Fatalf("Verify(after agy dropped agentMode, effective=auto) = (%+v, %v), want OutcomeVerified", verRes, err)
 	}
-	// Restore exact agyFile before Revert drift check.
-	if err := os.WriteFile(agyFile, []byte("{\n  \"agentMode\": \"auto\",\n  \"permissions\": {\n    \"allow\": [\n      \""+agentsettings.AgyOrcaAllowRule+"\"\n    ]\n  }\n}\n"), 0o600); err != nil {
-		t.Fatalf("restore agyFile: %v", err)
-	}
 
-	// 2. Interrupted Revert across multi-home files + idempotent repeat Revert.
+	// 2. Load verified receipt and test:
+	// (a) Backup checksum mismatch fails closed BEFORE mutating any file;
+	// (b) Interrupted Revert resumes cleanly, restores claude1 byte-for-byte with mode 0640,
+	//     strips only kit keys from rewritten agyFile while keeping lastOpened=123, and removes created files!
 	entries, _ := os.ReadDir(filepath.Join(journalDir, "receipts"))
 	var receipt contract.Receipt
 	for _, en := range entries {
@@ -366,14 +401,42 @@ func TestMultiHomeApplyAgyEffectiveModeVerifyMissingDirBlockerAndInterruptedReve
 	if receipt.RunID == "" {
 		t.Fatalf("did not find verified receipt")
 	}
+	var c1BackupRef contract.BackupRef
+	for _, ch := range receipt.Changes {
+		if ch.Target == claude1File && ch.Action == contract.ActionReplace {
+			c1BackupRef = ch.Backup
+		}
+	}
+	if c1BackupRef == "" {
+		t.Fatalf("did not find replace backup ref for %s in receipt %+v", claude1File, receipt.Changes)
+	}
+
 	declared := map[string]bool{
-		filepath.Join(claude1, "settings.json"): true,
+		claude1File:                             true,
 		filepath.Join(claude2, "settings.json"): true,
 		filepath.Join(codex1, "config.toml"):    true,
 		filepath.Join(grok1, "config.toml"):     true,
 		agyFile:                                 true,
 	}
-	rtx := &revertTx{declared: declared, failPath: filepath.Join(codex1, "config.toml")}
+
+	// (a) Corrupted backup MUST fail closed with ErrChecksumMismatch.
+	badTx := &revertTx{
+		declared: declared,
+		backups:  map[contract.BackupRef][]byte{c1BackupRef: []byte("corrupted")},
+	}
+	if err := agentsettings.New(fh).Revert(ctx, badTx, receipt); !errors.Is(err, agentsettings.ErrChecksumMismatch) {
+		t.Fatalf("Revert(corrupted backup) = %v, want ErrChecksumMismatch", err)
+	}
+
+	// (b) Interrupted Revert with valid backup + 0640 metadata, with rewritten agyFile still on disk!
+	rtx := &revertTx{
+		declared: declared,
+		backups:  map[contract.BackupRef][]byte{c1BackupRef: origClaude1},
+		backupMeta: map[contract.BackupRef]backupMetaEntry{
+			c1BackupRef: {mode: 0o640, owner: contract.Owner{UID: os.Getuid(), GID: os.Getgid()}},
+		},
+		failPath: filepath.Join(codex1, "config.toml"),
+	}
 	if err := agentsettings.New(fh).Revert(ctx, rtx, receipt); err == nil {
 		t.Fatalf("expected injected revert interruption")
 	}
@@ -381,7 +444,32 @@ func TestMultiHomeApplyAgyEffectiveModeVerifyMissingDirBlockerAndInterruptedReve
 	if err := agentsettings.New(fh).Revert(ctx, rtx, receipt); err != nil {
 		t.Fatalf("resumed Revert: %v", err)
 	}
-	for p := range declared {
+
+	// claude1 MUST be restored byte-for-byte with mode 0640.
+	restoredC1, err := os.ReadFile(claude1File) //nolint:gosec // temp settings
+	if err != nil || !bytes.Equal(restoredC1, origClaude1) {
+		t.Fatalf("claude1 after Revert = (%q, %v), want %q", restoredC1, err, origClaude1)
+	}
+	c1Info, err := os.Stat(claude1File)
+	if err != nil || c1Info.Mode().Perm() != 0o640 {
+		t.Fatalf("claude1 mode after Revert = (%v, %v), want 0640", c1Info, err)
+	}
+
+	// agyFile MUST have kit-owned rule stripped while keeping agy's lastOpened key!
+	rawAgy, err := os.ReadFile(agyFile) //nolint:gosec // temp settings
+	if err != nil {
+		t.Fatalf("read agyFile after Revert: %v", err)
+	}
+	if strings.Contains(string(rawAgy), agentsettings.AgyOrcaAllowRule) || !strings.Contains(string(rawAgy), `"lastOpened": 123`) {
+		t.Fatalf("agyFile after Revert unexpected:\n%s", rawAgy)
+	}
+
+	// Created files in claude2, codex1, grok1 MUST be removed.
+	for _, p := range []string{
+		filepath.Join(claude2, "settings.json"),
+		filepath.Join(codex1, "config.toml"),
+		filepath.Join(grok1, "config.toml"),
+	} {
 		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected %s removed on Revert, got err=%v", p, err)
 		}

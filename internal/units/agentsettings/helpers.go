@@ -98,17 +98,62 @@ func RenderAgySettings(existing []byte, cfg Config) ([]byte, error) {
 }
 
 // RenderCodexConfig updates the kit-managed block in Codex config.toml with
-// approval_policy and default_permissions while preserving unrelated user TOML.
+// top-level approval_policy and default_permissions while preserving unrelated
+// user TOML and any existing [table] sections (inserting before the first table
+// header so top-level keys never fall inside a table).
 func RenderCodexConfig(existing []byte, cfg Config) []byte {
 	body := fmt.Sprintf("approval_policy = %q\ndefault_permissions = %q", cfg.CodexApproval, codexDefaultPerms)
+	return upsertTopLevelManagedBlock(existing, body)
+}
+
+// RenderGrokConfig updates [ui] permission_mode in Grok config.toml while
+// preserving unrelated user TOML. If a [ui] table already exists outside a
+// managed block, permission_mode is updated inside that [ui] table without
+// emitting a duplicate [ui] header.
+func RenderGrokConfig(existing []byte, cfg Config) []byte {
+	body := fmt.Sprintf("[ui]\npermission_mode = %q", cfg.GrokMode)
+	content := string(existing)
+	if strings.Contains(content, managedBegin) && strings.Contains(content, managedEnd) {
+		return upsertManagedBlock(existing, body)
+	}
+	if hasTOMLTable(content, "[ui]") {
+		return upsertKeyInTOMLTable(existing, "[ui]", "permission_mode", fmt.Sprintf("%q", cfg.GrokMode))
+	}
 	return upsertManagedBlock(existing, body)
 }
 
-// RenderGrokConfig updates the kit-managed block in Grok config.toml with
-// [ui] permission_mode while preserving unrelated user TOML.
-func RenderGrokConfig(existing []byte, cfg Config) []byte {
-	body := fmt.Sprintf("[ui]\npermission_mode = %q", cfg.GrokMode)
-	return upsertManagedBlock(existing, body)
+// StripKitKeysFromAgySettings removes only kit-owned keys (AgyOrcaAllowRule
+// from permissions.allow and agentMode) from a rewritten agy settings.json,
+// preserving agy's own runtime keys.
+func StripKitKeysFromAgySettings(existing []byte) ([]byte, error) {
+	root, err := parseJSONObject(existing)
+	if err != nil {
+		return nil, fmt.Errorf("parse agy settings: %w", err)
+	}
+	delete(root, "agentMode")
+	if perms, ok := root["permissions"].(map[string]any); ok && perms != nil {
+		if rawAllow, ok := perms["allow"].([]any); ok {
+			kept := make([]string, 0, len(rawAllow))
+			for _, item := range rawAllow {
+				if s, ok := item.(string); ok && s != AgyOrcaAllowRule {
+					kept = append(kept, s)
+				}
+			}
+			if len(kept) == 0 {
+				delete(perms, "allow")
+			} else {
+				perms["allow"] = kept
+			}
+		}
+		if len(perms) == 0 {
+			delete(root, "permissions")
+		}
+	}
+	out, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal agy settings: %w", err)
+	}
+	return append(out, '\n'), nil
 }
 
 // RepoCandidate describes one local git repository considered for Codex folder
@@ -252,6 +297,86 @@ func ensureMap(parent map[string]any, key string) map[string]any {
 	m := map[string]any{}
 	parent[key] = m
 	return m
+}
+
+func upsertTopLevelManagedBlock(existing []byte, body string) []byte {
+	block := managedBegin + "\n" + body + "\n" + managedEnd + "\n"
+	content := string(existing)
+	start := strings.Index(content, managedBegin)
+	end := strings.Index(content, managedEnd)
+	if start >= 0 && end > start {
+		afterEnd := end + len(managedEnd)
+		if afterEnd < len(content) && content[afterEnd] == '\n' {
+			afterEnd++
+		}
+		return []byte(content[:start] + block + content[afterEnd:])
+	}
+	// Insert before the first [table] header so top-level keys stay at TOML root.
+	lines := strings.SplitAfter(content, "\n")
+	offset := 0
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") {
+			prefix := content[:offset]
+			if len(prefix) > 0 && !strings.HasSuffix(prefix, "\n") {
+				prefix += "\n"
+			}
+			return []byte(prefix + block + "\n" + content[offset:])
+		}
+		offset += len(line)
+	}
+	if len(content) > 0 && !strings.HasSuffix(content, "\n") {
+		content += "\n"
+	}
+	return []byte(content + block)
+}
+
+func hasTOMLTable(content, header string) bool {
+	for _, line := range strings.Split(content, "\n") {
+		if strings.TrimSpace(line) == header {
+			return true
+		}
+	}
+	return false
+}
+
+func upsertKeyInTOMLTable(existing []byte, header, key, renderedVal string) []byte {
+	lines := strings.Split(string(existing), "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	inTable := false
+	keyUpdated := false
+	tableEnd := len(lines)
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") {
+			if inTable {
+				tableEnd = i
+				break
+			}
+			if trimmed == header {
+				inTable = true
+			}
+			continue
+		}
+		if inTable && strings.HasPrefix(trimmed, key) {
+			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, key))
+			if strings.HasPrefix(rest, "=") {
+				lines[i] = key + " = " + renderedVal
+				keyUpdated = true
+				break
+			}
+		}
+	}
+	if !keyUpdated {
+		inserted := make([]string, 0, len(lines)+1)
+		inserted = append(inserted, lines[:tableEnd]...)
+		inserted = append(inserted, key+" = "+renderedVal)
+		inserted = append(inserted, lines[tableEnd:]...)
+		lines = inserted
+	}
+	return []byte(strings.Join(lines, "\n") + "\n")
 }
 
 func upsertManagedBlock(existing []byte, body string) []byte {

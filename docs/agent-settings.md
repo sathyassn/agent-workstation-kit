@@ -27,16 +27,25 @@ agent manager's own Codex runtime home untouched.
 - **Multi-home scope (AC-1, AC-4):** Every configured profile home receives the
   declared settings; the agent manager's own Codex runtime home is
   manager-owned and left unchanged.
-- **Owner-allowlisted Codex folder trust (AC-6):** `SyncCodexTrust` trusts only
-  repositories whose owner is in the configured allowlist, excluding
-  third-party clones.
-- **Claude Linux sandbox placeholders (AC-8):** `ScanClaudePlaceholders`
+- **Owner-allowlisted Codex folder trust (AC-6, helper):** `SyncCodexTrust` is
+  an exported helper for `workspace` clone and `doctor` callers that trusts
+  only repositories whose owner is in the configured allowlist, excluding
+  third-party clones (not invoked automatically inside `Unit.Apply`; CLI and
+  clone-hook wiring are tracked under `EPC-003` and `EPC-021`).
+- **Claude Linux sandbox placeholders (AC-8, helper):** `ScanClaudePlaceholders`
   matches only 0-byte read-only regular files with the 11 exact protected names
-  in `.claude`. `RemoveClaudePlaceholders` runs strictly on demand and refuses
-  when any sandboxed process is active (`ErrSandboxActive`).
+  in `.claude`. `RemoveClaudePlaceholders` is an exported on-demand helper
+  (never invoked automatically inside `Unit.Apply`) that refuses cleanup while
+  any sandboxed process is active (`ErrSandboxActive`); on-demand CLI command
+  wiring is tracked under `EPC-003`.
 - **Missing home directory prerequisite:** Because `engine.Engine.Apply` runs
   `backupOne` before `Unit.Apply` (tracked under `EPC-005`), `Plan` reports an
   explicit blocker for any configured home directory that does not exist yet.
+- **Undo and `agy` rewrite tolerance:** `Revert` pre-validates all backups and
+  metadata before mutating any file and restores existing user files
+  byte-for-byte with original mode and owner. When `agy` has rewritten its
+  `settings.json` after apply, `Revert` removes only the kit-owned keys (and
+  emits a warning) so normal `agy` rewrites never block reverting other homes.
 
 ## How to verify and undo
 

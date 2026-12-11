@@ -20,6 +20,7 @@ import (
 	"syscall"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 )
 
 // Check names reported by Verify.
@@ -212,8 +213,9 @@ func (h *OSHost) ReadFile(ctx context.Context, path string) (FileState, error) {
 	return st, nil
 }
 
-// VerifyPathTrust checks that every existing ancestor directory of path is
-// non-symlink, not group/world-writable, and owned by root or the current user.
+// VerifyPathTrust delegates to platform.CheckTrustedAncestors on the deepest
+// existing ancestor directory of path (supporting root-owned sticky /tmp and
+// refusing symlinks, group/world-writable dirs, and untrusted owners).
 func (h *OSHost) VerifyPathTrust(ctx context.Context, path string) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("verify path trust %s: %w", path, err)
@@ -222,42 +224,23 @@ func (h *OSHost) VerifyPathTrust(ctx context.Context, path string) error {
 	if !filepath.IsAbs(clean) {
 		return fmt.Errorf("%w: %s is not absolute", ErrUntrustedPath, path)
 	}
-	curUID := os.Getuid()
 	dir := filepath.Dir(clean)
-	parts := strings.Split(strings.TrimPrefix(dir, "/"), string(filepath.Separator))
-	cur := "/"
-	for _, part := range parts {
-		if err := checkTrustedDir(cur, curUID); err != nil {
-			return err
+	for {
+		_, err := os.Lstat(dir)
+		if err == nil {
+			break
 		}
-		if part == "" {
-			continue
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: lstat %s: %w", ErrUntrustedPath, dir, err)
 		}
-		cur = filepath.Join(cur, part)
-	}
-	return checkTrustedDir(cur, curUID)
-}
-
-func checkTrustedDir(dir string, curUID int) error {
-	info, err := os.Lstat(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
 		}
-		return fmt.Errorf("%w: lstat %s: %w", ErrUntrustedPath, dir, err)
+		dir = parent
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: directory %s must not be a symlink", ErrUntrustedPath, dir)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("%w: %s is not a directory", ErrUntrustedPath, dir)
-	}
-	if info.Mode().Perm()&0o022 != 0 {
-		return fmt.Errorf("%w: directory %s is group or world writable", ErrUntrustedPath, dir)
-	}
-	sys, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || (int(sys.Uid) != 0 && int(sys.Uid) != curUID) {
-		return fmt.Errorf("%w: directory %s owner uid=%d not permitted", ErrUntrustedPath, dir, sys.Uid)
+	if err := platform.CheckTrustedAncestors(dir); err != nil {
+		return fmt.Errorf("%w: %w", ErrUntrustedPath, err)
 	}
 	return nil
 }
@@ -540,6 +523,9 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 
 // Revert pre-validates all backups, metadata, and drift BEFORE mutating any
 // file and restores or removes every file in reverse order (retry-safe).
+// When agy has rewritten its settings.json after apply (AC-10), Revert strips
+// only kit-owned keys from agy's settings.json (emitting a warning) so normal
+// agy rewrites never block reverting other homes.
 func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("revert %s: %w", u.ID(), err)
@@ -548,6 +534,11 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 	if err != nil {
 		return fmt.Errorf("revert %s: %w", u.ID(), err)
 	}
+	agyTargets := make(map[string]bool, len(u.host.Homes().Agy))
+	for _, h := range u.host.Homes().Agy {
+		agyTargets[filepath.Join(filepath.Clean(h), "settings.json")] = true
+	}
+
 	type backupMeta struct {
 		mode  fs.FileMode
 		owner contract.Owner
@@ -557,8 +548,10 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 	preloaded := make(map[contract.BackupRef][]byte, len(r.Changes))
 	preloadedMeta := make(map[contract.BackupRef]backupMeta, len(r.Changes))
 	alreadyDone := make([]bool, len(r.Changes))
+	agyStripped := make(map[int][]byte)
 
 	for i, ch := range r.Changes {
+		isAgy := agyTargets[filepath.Clean(ch.Target)]
 		switch ch.Action {
 		case contract.ActionCreate:
 			cur, err := u.host.ReadFile(ctx, ch.Target)
@@ -569,7 +562,21 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 				alreadyDone[i] = true
 				continue
 			}
-			if cur.Symlink || !cur.Regular || (ch.After != "" && digestBytes(cur.Data) != ch.After) {
+			if cur.Symlink || !cur.Regular {
+				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
+			}
+			if ch.After != "" && digestBytes(cur.Data) != ch.After {
+				if isAgy {
+					stripped, sErr := StripKitKeysFromAgySettings(cur.Data)
+					if sErr == nil {
+						if bytes.Equal(stripped, cur.Data) {
+							alreadyDone[i] = true
+						} else {
+							agyStripped[i] = stripped
+						}
+						continue
+					}
+				}
 				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
 			}
 		case contract.ActionReplace:
@@ -612,6 +619,17 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 				continue
 			}
 			if ch.After != "" && digestBytes(cur.Data) != ch.After {
+				if isAgy {
+					stripped, sErr := StripKitKeysFromAgySettings(cur.Data)
+					if sErr == nil {
+						if bytes.Equal(stripped, cur.Data) {
+							alreadyDone[i] = true
+						} else {
+							agyStripped[i] = stripped
+						}
+						continue
+					}
+				}
 				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
 			}
 		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
@@ -623,6 +641,17 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			continue
 		}
 		ch := r.Changes[i]
+		if stripped, ok := agyStripped[i]; ok {
+			tx.Emit(contract.Event{
+				Unit: u.ID(),
+				Kind: contract.EventWarning,
+				Text: fmt.Sprintf("%s was rewritten by agy; removed kit-owned keys only", ch.Target),
+			})
+			if err := tx.WriteFile(ctx, ch.Target, stripped, filePerm, defaultOwner); err != nil {
+				return fmt.Errorf("revert %s: strip kit keys in %s: %w", u.ID(), ch.Target, err)
+			}
+			continue
+		}
 		switch ch.Action {
 		case contract.ActionCreate:
 			if err := tx.Remove(ctx, ch.Target); err != nil {
