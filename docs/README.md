@@ -72,6 +72,7 @@ restating changing product choices, field definitions, or operating rules.
 | Required decisions and optional-tool interview | [Planning worksheet](01-planning.md) |
 | Profile workflow and private-fleet boundary | [Profile onboarding](01a-onboarding-profile.md) |
 | Every TOML field and allowed value | [Profile field reference](01b-profile-field-reference.md) |
+| Schema 4 generated configuration reference (`wskit config explain`) | [Configuration schema reference](reference/config-schema.md) |
 | Linux configuration phases | [Linux setup](02-linux-setup.md) |
 | macOS configuration phases | [macOS setup](03-macos-setup.md) |
 | Local users, privileges, and `agentctl` | [Accounts and access](04-accounts-and-access.md) |
