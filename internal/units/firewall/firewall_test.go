@@ -514,6 +514,47 @@ func TestDeadManGatesAndMeshVPNPreservation(t *testing.T) {
 		t.Fatalf("Revert(unknown state target) = %v, want ErrInvalidConfig", err)
 	}
 
+	// 5c. Revert restores UFW when ONLY DefaultOutgoing differs (deny -> allow -> deny).
+	ufwOut := &fakeUFW{snap: firewall.UFWSnapshot{
+		Version:         1,
+		Enabled:         true,
+		DefaultIncoming: "deny",
+		DefaultOutgoing: "allow",
+		DefaultRouted:   "deny",
+		MeshSSHAllowed:  true,
+		MeshInterface:   "tailscale0",
+		SSHPort:         22,
+		MDNSInterfaces:  []string{},
+	}}
+	wantDenyOut, _ := json.Marshal(firewall.UFWSnapshot{
+		Version:         1,
+		Enabled:         true,
+		DefaultIncoming: "deny",
+		DefaultOutgoing: "deny",
+		DefaultRouted:   "deny",
+		MeshSSHAllowed:  true,
+		MeshInterface:   "tailscale0",
+		SSHPort:         22,
+		MDNSInterfaces:  []string{},
+	})
+	uOut := firewall.New(firewall.NewOSHost(firewall.OSLinux,
+		firewall.WithDeadManStatus(&fakeDeadMan{bootID: "boot-1", consoleOnly: true}),
+		firewall.WithUFWController(ufwOut),
+	))
+	recOut := contract.Receipt{
+		Unit:  contract.UnitFirewall,
+		RunID: "run-out",
+		Changes: []contract.AppliedChange{
+			{Change: contract.Change{Target: string(contract.ProviderUFW) + ":" + string(firewall.StateKeyUFW), Action: contract.ActionSet}, Backup: "b-out"},
+		},
+	}
+	if err := uOut.Revert(ctx, &revertTx{backups: map[contract.BackupRef][]byte{"b-out": wantDenyOut}}, recOut); err != nil {
+		t.Fatalf("Revert(DefaultOutgoing=deny): %v", err)
+	}
+	if ufwOut.snap.DefaultOutgoing != "deny" {
+		t.Fatalf("Revert did not restore DefaultOutgoing=deny: got %q", ufwOut.snap.DefaultOutgoing)
+	}
+
 	dmRec := &fakeDeadMan{
 		earlierBoot:   true,
 		bootID:        "boot-2",

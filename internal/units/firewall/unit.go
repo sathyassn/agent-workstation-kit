@@ -134,7 +134,10 @@ type AppFirewallSnapshot struct {
 	BlockBonjourIncoming bool `json:"block_bonjour_incoming"`
 }
 
-// UFWController abstracts Linux UFW queries and mutations.
+// UFWController abstracts Linux UFW queries and mutations. Production
+// implementations manage only the default policies (incoming, outgoing,
+// routed), the mesh-VPN SSH rule, and kit-managed 5353/udp rules; unmodeled
+// operator UFW rules must be preserved untouched.
 type UFWController interface {
 	Read(ctx context.Context) (UFWSnapshot, error)
 	Apply(ctx context.Context, snap UFWSnapshot) error
@@ -1506,6 +1509,9 @@ func compareUFW(cur, want UFWSnapshot) []string {
 	}
 	if !strings.EqualFold(cur.DefaultIncoming, want.DefaultIncoming) {
 		issues = append(issues, fmt.Sprintf("ufw default_incoming=%q (want %q)", cur.DefaultIncoming, want.DefaultIncoming))
+	}
+	if !strings.EqualFold(cur.DefaultOutgoing, want.DefaultOutgoing) {
+		issues = append(issues, fmt.Sprintf("ufw default_outgoing=%q (want %q)", cur.DefaultOutgoing, want.DefaultOutgoing))
 	}
 	if !strings.EqualFold(cur.DefaultRouted, want.DefaultRouted) {
 		issues = append(issues, fmt.Sprintf("ufw default_routed=%q (want %q)", cur.DefaultRouted, want.DefaultRouted))
