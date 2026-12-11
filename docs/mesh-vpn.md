@@ -37,5 +37,10 @@ interactive tailnet sign-in kept as an explicit human hand-over.
 - **Undo:** Once live CLI wiring lands under `EPC-003`, run
   `wskit mesh-vpn revert`. Revert pre-validates config backups and drift before
   mutating anything, stops the daemon via `tx.SetState` only if it was inactive
-  before apply (preserving launchd registration on macOS), and restores or
-  removes the config file last so an interrupted revert resumes cleanly.
+  before apply (on macOS, `launchctl disable` + `launchctl bootout` stops
+  `KeepAlive` services cleanly and `StartDaemon` re-enables + `bootstrap`s from
+  `/Library/LaunchDaemons/com.tailscale.tailscaled.plist` + `kickstart`s), and
+  restores or removes the config file last so an interrupted revert resumes
+  cleanly. When the daemon was already signed in and apply ran `tailscale set`,
+  those preference changes are declared in `Plan.CannotUndo` and are not
+  automatically reset by revert (reset manually with `sudo tailscale set`).

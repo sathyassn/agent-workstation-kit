@@ -202,32 +202,45 @@ func (h *OSHost) ReadFile(ctx context.Context, path string) (FileState, error) {
 	return st, nil
 }
 
-// VerifyTrustedBinary checks that path resolves to a regular, executable,
-// root-owned, non-group/world-writable file and that every parent directory
-// from '/' down is root-owned and not group/world-writable.
-func VerifyTrustedBinary(path string) error {
+// VerifyTrustedBinary checks that path's original parent directories, the
+// symlink-resolved executable, and every parent directory of the resolved
+// executable are all root-owned and not group/world-writable. It returns the
+// verified resolved path so callers execute the exact checked file.
+func VerifyTrustedBinary(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("%w: %s is not absolute", ErrInvalidConfig, path)
+	}
+	if err := checkRootAncestors(filepath.Dir(path)); err != nil {
+		return "", err
+	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return fmt.Errorf("resolve %s: %w", path, err)
+		return "", fmt.Errorf("resolve %s: %w", path, err)
 	}
 	if !filepath.IsAbs(resolved) {
-		return fmt.Errorf("%w: %s is not absolute", ErrInvalidConfig, resolved)
+		return "", fmt.Errorf("%w: %s is not absolute", ErrInvalidConfig, resolved)
 	}
 	info, err := os.Lstat(resolved)
 	if err != nil {
-		return fmt.Errorf("lstat %s: %w", resolved, err)
+		return "", fmt.Errorf("lstat %s: %w", resolved, err)
 	}
 	if !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
-		return fmt.Errorf("%w: %s is not an executable regular file", ErrInvalidConfig, resolved)
+		return "", fmt.Errorf("%w: %s is not an executable regular file", ErrInvalidConfig, resolved)
 	}
 	if info.Mode().Perm()&0o022 != 0 {
-		return fmt.Errorf("%w: %s is group or world writable", ErrInvalidConfig, resolved)
+		return "", fmt.Errorf("%w: %s is group or world writable", ErrInvalidConfig, resolved)
 	}
 	sys, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || sys.Uid != 0 {
-		return fmt.Errorf("%w: %s is not owned by root", ErrInvalidConfig, resolved)
+		return "", fmt.Errorf("%w: %s is not owned by root", ErrInvalidConfig, resolved)
 	}
-	dir := filepath.Dir(resolved)
+	if err := checkRootAncestors(filepath.Dir(resolved)); err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
+func checkRootAncestors(dir string) error {
 	parts := strings.Split(strings.TrimPrefix(filepath.Clean(dir), "/"), string(filepath.Separator))
 	cur := "/"
 	for _, part := range parts {
@@ -262,8 +275,8 @@ func checkRootDir(dir string) error {
 
 func resolveTrusted(candidates []string, name string) (string, error) {
 	for _, p := range candidates {
-		if err := VerifyTrustedBinary(p); err == nil {
-			return p, nil
+		if resolved, err := VerifyTrustedBinary(p); err == nil {
+			return resolved, nil
 		}
 	}
 	return "", fmt.Errorf("%w: trusted root-owned %s executable not found", ErrInvalidConfig, name)
@@ -343,8 +356,10 @@ func (h *OSHost) StartDaemon(ctx context.Context) error {
 	return err
 }
 
-// StopDaemon stops and disables the platform Tailscale daemon without deleting
-// the macOS launchd registration so later starts continue to work.
+// StopDaemon stops and disables the platform Tailscale daemon. On macOS,
+// launchctl disable followed by bootout stops KeepAlive services cleanly
+// without respawning; StartDaemon pairs with this via enable + bootstrap
+// (from darwinTailscalePlist) + kickstart.
 func (h *OSHost) StopDaemon(ctx context.Context) error {
 	if h.goos == osDarwin {
 		bin, err := resolveTrusted(trustedLaunchctlPaths(), "launchctl")
@@ -354,9 +369,9 @@ func (h *OSHost) StopDaemon(ctx context.Context) error {
 		if _, err := runTrusted(ctx, bin, "disable", "system/com.tailscale.tailscaled"); err != nil {
 			return err
 		}
-		if _, err := runTrusted(ctx, bin, "kill", "SIGTERM", "system/com.tailscale.tailscaled"); err != nil {
+		if out, err := runTrusted(ctx, bin, "bootout", "system/com.tailscale.tailscaled"); err != nil {
 			var exitErr *exec.ExitError
-			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 113 {
+			if (!errors.As(err, &exitErr) || exitErr.ExitCode() != 113) && !strings.Contains(string(out), "Could not find service") {
 				return err
 			}
 		}
@@ -546,6 +561,7 @@ type planBundle struct {
 	applyPrefs   bool
 	needsSignIn  bool
 	blockers     []string
+	cannotUndo   []string
 	changes      []contract.Change
 }
 
@@ -593,7 +609,7 @@ func (u *Unit) Describe(ctx context.Context) (contract.Description, error) {
 		Capabilities:   []contract.Capability{},
 		OwnedPaths:     []string{u.host.ConfigPath()},
 		OwnedStateKeys: []contract.StateKey{StateKeyDaemon},
-		Irreversible:   []string{},
+		Irreversible:   []string{"tailscale set non-auth preferences (accept-dns, ssh, hostname) when already signed in"},
 		DeclaredEnv:    []string{},
 	}, nil
 }
@@ -696,6 +712,11 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	}
 	changes = append(changes, fileChange(configPath, configBefore, configAfter))
 
+	cannotUndo := []string{}
+	if applyPrefs {
+		cannotUndo = append(cannotUndo, fmt.Sprintf("tailscale set preferences (accept-dns=%t, ssh=%t, hostname=%q) are not automatically undone by revert; reset with sudo tailscale set", cfg.AcceptDNS, cfg.EnableSSH, cfg.Hostname))
+	}
+
 	b := planBundle{
 		cfg:          cfg,
 		configPath:   configPath,
@@ -707,6 +728,7 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		applyPrefs:   applyPrefs,
 		needsSignIn:  needsSignIn,
 		blockers:     slices.Clone(blockers),
+		cannotUndo:   slices.Clone(cannotUndo),
 		changes:      slices.Clone(changes),
 	}
 	planID, planDigest := computePlanID(b)
@@ -719,7 +741,7 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		Changes:     changes,
 		NonDefaults: nonDefaults,
 		BlockedBy:   blockers,
-		CannotUndo:  []string{},
+		CannotUndo:  cannotUndo,
 	}, nil
 }
 
@@ -1088,6 +1110,7 @@ type planDigestPayload struct {
 	ApplyPrefs   bool              `json:"apply_prefs"`
 	NeedsSignIn  bool              `json:"needs_signin"`
 	Blockers     []string          `json:"blockers"`
+	CannotUndo   []string          `json:"cannot_undo"`
 	Changes      []contract.Change `json:"changes"`
 }
 
@@ -1102,6 +1125,7 @@ func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
 		ApplyPrefs:   b.applyPrefs,
 		NeedsSignIn:  b.needsSignIn,
 		Blockers:     b.blockers,
+		CannotUndo:   b.cannotUndo,
 		Changes:      b.changes,
 	}
 	raw, _ := json.Marshal(payload)

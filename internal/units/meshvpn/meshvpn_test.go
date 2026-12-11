@@ -196,13 +196,22 @@ func TestConfigValidationAndStatusJSONParsing(t *testing.T) {
 		}
 	}
 
-	// VerifyTrustedBinary MUST reject non-root-owned executable files.
-	tmpBin := filepath.Join(t.TempDir(), "fake-tailscale")
+	// VerifyTrustedBinary MUST reject non-root-owned executable files AND
+	// symlinks inside non-root-owned dirs even when pointing to a root binary!
+	tmpDir := t.TempDir()
+	tmpBin := filepath.Join(tmpDir, "fake-tailscale")
 	if err := os.WriteFile(tmpBin, []byte("#!/bin/sh\n"), 0o755); err != nil { //nolint:gosec // temp test binary
 		t.Fatalf("write tmpBin: %v", err)
 	}
-	if err := meshvpn.VerifyTrustedBinary(tmpBin); err == nil {
+	if _, err := meshvpn.VerifyTrustedBinary(tmpBin); err == nil {
 		t.Fatalf("VerifyTrustedBinary(%s) unexpectedly accepted non-root binary", tmpBin)
+	}
+	linkInUserDir := filepath.Join(tmpDir, "link-to-sh")
+	if err := os.Symlink("/bin/sh", linkInUserDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, err := meshvpn.VerifyTrustedBinary(linkInUserDir); err == nil {
+		t.Fatalf("VerifyTrustedBinary(%s) unexpectedly accepted symlink in non-root dir", linkInUserDir)
 	}
 
 	cfg, _, err := meshvpn.ParseConfig(map[contract.ConfigKey]string{
@@ -476,6 +485,9 @@ func TestDaemonRollbackApplyPrefsVerifyMismatchesAndReplaceRevert(t *testing.T) 
 	}})
 	if err != nil {
 		t.Fatalf("Plan(run): %v", err)
+	}
+	if len(planRun.CannotUndo) == 0 || !strings.Contains(planRun.CannotUndo[0], "tailscale set") {
+		t.Fatalf("expected CannotUndo to declare tailscale set pref changes, got %v", planRun.CannotUndo)
 	}
 	if err := engRun.Apply(ctx, uRun, planRun); err != nil {
 		t.Fatalf("Apply(run): %v", err)
