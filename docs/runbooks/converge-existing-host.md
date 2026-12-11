@@ -2,46 +2,48 @@
 
 [Documentation home](../README.md) · [Fleet migration guide](../fleet-migration.md) · [Resumable setup](resumable-setup.md)
 
+> **Applies from `wskit` 1.0.0:** This runbook covers hosts managed by the Go
+> `wskit` 1.0.0 release. Until `wskit` 1.0.0 is installed on the host, keep
+> using [automated and resumable setup](resumable-setup.md) with the frozen
+> scripts. Preview every command before passing `--apply`.
+
 Use this runbook to bring an already configured Linux or macOS workstation under
 `wskit` management (`EPC-032`). On the first convergence run, `wskit` captures
 an **as-found baseline** so earlier hand changes are recorded and preserved
 rather than reverted.
 
-> **Prerequisite:** Full live convergence and `wskit` fleet adoption require
-> `EPC-018` (fleet commands), `EPC-029` (organisation units, where used), and
-> `EPC-030` (1.0.0 acceptance) to be installed on the host. Preview every step
-> before passing `--apply`.
-
 ## What convergence does and does not do
 
 - **Records the as-found baseline:** Before changing any managed file or system
-  state, the `baseline` unit records the host's current state and its match
-  digest. Earlier hand edits that sit outside kit-managed blocks or units are
-  recorded as-found, not deleted.
+  state, the `baseline` unit captures the host's current state and its match
+  digest. This as-found baseline represents the host as it stood at first
+  convergence (not a clean pre-kit OS install).
+- **Records earlier hand changes instead of reverting them:** Earlier hand
+  changes on the host (both outside kit-managed paths and recorded local
+  overrides) are preserved and documented in the machine record
+  (`records/HOST.toml`, via `wskit propose-change` with kind `machine` or
+  `wskit fleet host record`) rather than overwritten.
 - **Previews before changing anything:** Every `wskit` command previews by
   default. Nothing is modified until an operator approves the preview and runs
   with `--apply`.
-- **Preserves user ownership boundaries:** Files or settings that an operator
-  keeps outside kit ownership stay unmanaged; `revert --to baseline` restores
-  only kit-owned changes back to the as-found baseline, never earlier operator
-  work.
-- **Stops at human gates:** Root steps (`sudo /opt/agent-workstation-kit/current/bin/wskit ...`),
-  disk-encryption checks, vendor sign-ins, firewall or SSH changes, and recovery
-  ceremonies always stop for a person.
+- **Stops at human gates:** Root steps
+  (`sudo /opt/agent-workstation-kit/current/bin/wskit ...`), disk-encryption
+  checks, vendor sign-ins, firewall or SSH changes, remote-access disarm, and
+  recovery ceremonies always stop for a person.
 
 ## Before you start
 
-1. Confirm you have an approved machine profile (schema v4) or migrate an
+1. Confirm you have an approved schema v4 machine profile, or migrate an
    existing schema v3 profile first:
 
    ```sh
-   wskit migrate-profile --config /path/to/machines/acme-ws-001.toml
+   wskit migrate-profile /path/to/machines/acme-ws-001.toml
    wskit validate --config /path/to/machines/acme-ws-001.toml
    ```
 
-2. Confirm `wskit` is staged at the trusted root path for privileged stages:
-   `/opt/agent-workstation-kit/current/bin/wskit`. Never run `sudo` against a
-   binary inside a user checkout.
+2. Confirm `wskit` 1.0.0 is staged at the trusted root path for privileged
+   stages: `/opt/agent-workstation-kit/current/bin/wskit`. Never run `sudo`
+   against a binary inside a user checkout.
 3. Confirm you have a tested recovery path (console access on Linux, or local
    admin and FileVault recovery key on macOS) before touching remote-access
    units.
@@ -58,8 +60,10 @@ Check the plan output carefully:
 
 - Confirm every unit that will capture or touch an existing file shows its
   current state and intended change.
-- Confirm any hand-edited configuration you intend to keep is either outside
-  kit-owned paths or listed for adoption rather than replacement.
+- Identify any earlier hand changes you intend to keep and record them in
+  `records/HOST.toml` (`wskit propose-change` with kind `machine`, or
+  `wskit fleet host record`) so future checks distinguish approved hand changes
+  from unplanned drift.
 - Stop if the plan reports a conflict, an unexpected replacement, or an
   unexplained drift finding.
 
@@ -83,8 +87,15 @@ digest before moving to any further stage.
 
 ## Step 3: Converge one stage at a time
 
-Work through the remaining stages in order (`packages`, `identity`, `services`,
-`remote`, `agent`, `resources`, `audit`), previewing each stage before applying:
+Work through the remaining stages in order:
+
+- **Linux:** `packages`, `identity`, `services`, `remote`, `agent`,
+  `resources`, `audit`, `audit-agent`
+- **macOS:** `packages-user` (as the Homebrew package owner, never root),
+  `packages`, `identity`, `services`, `remote`, `agent`, `resources`, `audit`,
+  `audit-agent`
+
+For each stage:
 
 1. **Preview the stage:**
 
@@ -93,10 +104,22 @@ Work through the remaining stages in order (`packages`, `identity`, `services`,
    ```
 
 2. **Apply only after approving the exact preview:**
-   - Root stages run via the staged binary (`sudo /opt/agent-workstation-kit/current/bin/wskit setup --stage STAGE --config ... --apply`).
-   - User or agent stages (`agent`, `audit-agent`, and `packages-user` on macOS)
-     run under the owning non-root account without `sudo`.
-3. **If a run is interrupted:** Do not force-reapply or manually delete lock
+   - Root stages run via the staged binary
+     (`sudo /opt/agent-workstation-kit/current/bin/wskit setup --stage STAGE --config ... --apply`).
+   - Non-root stages (`packages-user` on macOS, `agent`, `audit-agent`) run
+     under the owning non-root account without `sudo`.
+3. **Remote-access stage (`remote`) mesh-VPN proof and disarm:** Applying
+   firewall or SSH changes arms the dead-man timer. Open a fresh SSH session
+   over the mesh VPN to prove remote access still works, then disarm the run
+   before the timer expires:
+
+   ```sh
+   wskit disarm --run RUN-ID
+   ```
+
+   Do not advance to later stages or VPN migration until the remote-access
+   disarm barrier succeeds.
+4. **If a run is interrupted:** Do not force-reapply or manually delete lock
    files. Inspect state and resume cleanly:
 
    ```sh
@@ -118,13 +141,14 @@ Work through the remaining stages in order (`packages`, `identity`, `services`,
 
 2. Confirm `wskit doctor` reports no failures and no unexpected drift against
    the approved profile.
-3. Record the convergence run ID, baseline match digest, and doctor outcome in
-   the private fleet host record (`records/HOST.toml`).
+3. Record the convergence run ID, baseline match digest, earlier hand changes,
+   and doctor outcome in the private fleet host record (`records/HOST.toml`,
+   via `wskit fleet host record` or `wskit propose-change` with kind `machine`).
 
 ## How to undo
 
-To roll back kit-applied changes to a recorded restore point or to the as-found
-baseline without losing earlier hand changes:
+To roll back `wskit`-applied changes to a recorded restore point or to the
+as-found baseline:
 
 ```sh
 wskit restore-points
@@ -132,6 +156,16 @@ wskit revert --to baseline --config /path/to/machines/acme-ws-001.toml
 ```
 
 Review the revert preview first, then add `--apply` (using the staged binary for
-root-owned units). After revert completes, rerun `wskit status` and
-`wskit doctor` to confirm the host matches the recorded as-found baseline
-digest.
+root-owned units). Remember:
+
+- **As-found baseline is not a pre-kit OS install:** Reverting to `baseline`
+  returns kit-managed targets to the state captured on the first convergence
+  run, preserving earlier hand changes.
+- **Match digest and unlisted diffs:** The revert report checks the baseline
+  match digest and lists any unlisted diffs discovered on disk so an operator
+  can inspect them before accepting the result.
+- **Protected remote-access closure:** Revert preserves the proven remote-access
+  closure (such as an active mesh-VPN SSH listener and sign-in account) rather
+  than severing access to the host.
+- After revert completes, rerun `wskit status` and `wskit doctor` to confirm
+  the host state.

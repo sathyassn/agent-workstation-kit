@@ -17,8 +17,8 @@ sequence.
 | Plan, run and resume the setup of a host | [Automated and resumable setup](runbooks/resumable-setup.md) |
 | Set up a Mac | [Day-zero macOS](runbooks/day-zero-macos.md) |
 | Configure an already prepared host | [Linux setup](02-linux-setup.md) or [macOS setup](03-macos-setup.md) |
-| Converge an existing host onto `wskit` | [Converge an existing host](runbooks/converge-existing-host.md) |
-| Migrate a private fleet from frozen scripts to `wskit` | [Fleet migration guide](fleet-migration.md) |
+| Converge an existing host onto `wskit` (`wskit` 1.0.0+) | [Converge an existing host](runbooks/converge-existing-host.md) |
+| Migrate a private fleet from frozen scripts to `wskit` (`wskit` 1.0.0+) | [Fleet migration guide](fleet-migration.md) |
 | Create or change a machine profile | [Profile onboarding](01a-onboarding-profile.md) |
 | Operate, validate, or troubleshoot a host | [Validation and operations](09-validation-and-operations.md) |
 | Contribute to the toolkit | [Contributing guide](../CONTRIBUTING.md) |
@@ -85,7 +85,7 @@ restating changing product choices, field definitions, or operating rules.
 | Human/script/setup-agent boundaries | [Responsibility matrix](10-human-script-agent-matrix.md) |
 | Vendor claims and research dates | [Primary-source register](11-primary-sources.md) |
 | Inventory, migrations, canaries, and cohorts | [Fleet rollout and change management](12-fleet-rollout-and-change-management.md) |
-| Migrating a private fleet to `wskit` | [Fleet migration guide](fleet-migration.md) |
+| Migrating a private fleet to `wskit` (`wskit` 1.0.0+) | [Fleet migration guide](fleet-migration.md) |
 | Publication and production gates | [Production and public-release checklist](13-public-release-checklist.md) |
 | Product purpose, users and non-goals | [Product](product.md) |
 | What the kit does, by capability | [Capabilities](capabilities.md) |
@@ -107,7 +107,7 @@ restating changing product choices, field definitions, or operating rules.
 | Accept Minisforum MS-S1 Max hardware | [MS-S1 Max acceptance](hardware/minisforum-ms-s1-max.md) |
 | Create a draft PR or MR as the agent identity | [Draft change](runbooks/create-draft-change.md) |
 | Migrate legacy profiles | [Pre-v2 migration](runbooks/migrate-v1-to-v2.md) or [schema 2 to 3](runbooks/migrate-v2-to-v3.md) |
-| Converge an existing host onto `wskit` | [Converge an existing host](runbooks/converge-existing-host.md) |
+| Converge an existing host onto `wskit` (`wskit` 1.0.0+) | [Converge an existing host](runbooks/converge-existing-host.md) |
 
 ## Maintaining the kit
 
