@@ -229,20 +229,28 @@ func (h *OSHost) ReadFile(ctx context.Context, path string) (FileState, error) {
 }
 
 // VerifyRootPathTrust checks that every existing ancestor directory of path is
-// a non-symlink directory, not group/world-writable, and strictly root-owned.
+// a non-symlink directory owned by root (uid == 0). System parent directories
+// above the kit-owned folder (such as stock /var/log 0775 root:syslog or
+// /Library/Logs 0775 root:admin) may be group-writable but must never be
+// world-writable (0002). The kit-owned directory itself (filepath.Dir(path))
+// enforces strict non-group/world-writable permissions (0022 == 0).
 func (h *OSHost) VerifyRootPathTrust(ctx context.Context, path string) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("verify root path trust %s: %w", path, err)
 	}
+	return verifyPathTrustPolicy(path, 0)
+}
+
+func verifyPathTrustPolicy(path string, requiredUID int) error {
 	clean := filepath.Clean(path)
 	if !filepath.IsAbs(clean) {
 		return fmt.Errorf("%w: %s is not absolute", ErrUntrustedPath, path)
 	}
-	dir := filepath.Dir(clean)
-	parts := strings.Split(strings.TrimPrefix(dir, "/"), string(filepath.Separator))
+	kitDir := filepath.Dir(clean)
+	parts := strings.Split(strings.TrimPrefix(kitDir, "/"), string(filepath.Separator))
 	cur := "/"
 	for _, part := range parts {
-		if err := checkRootDir(cur); err != nil {
+		if err := checkDirTrust(cur, requiredUID, cur == kitDir); err != nil {
 			return err
 		}
 		if part == "" {
@@ -250,10 +258,10 @@ func (h *OSHost) VerifyRootPathTrust(ctx context.Context, path string) error {
 		}
 		cur = filepath.Join(cur, part)
 	}
-	return checkRootDir(cur)
+	return checkDirTrust(cur, requiredUID, true)
 }
 
-func checkRootDir(dir string) error {
+func checkDirTrust(dir string, requiredUID int, strictGroup bool) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -267,12 +275,17 @@ func checkRootDir(dir string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("%w: %s is not a directory", ErrUntrustedPath, dir)
 	}
-	if info.Mode().Perm()&0o022 != 0 {
-		return fmt.Errorf("%w: directory %s is group or world writable", ErrUntrustedPath, dir)
+	perm := info.Mode().Perm()
+	if strictGroup {
+		if perm&0o022 != 0 {
+			return fmt.Errorf("%w: kit directory %s is group or world writable", ErrUntrustedPath, dir)
+		}
+	} else if perm&0o002 != 0 {
+		return fmt.Errorf("%w: ancestor directory %s is world writable", ErrUntrustedPath, dir)
 	}
 	sys, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || int(sys.Uid) != 0 {
-		return fmt.Errorf("%w: directory %s owner uid=%d must be root (0)", ErrUntrustedPath, dir, sys.Uid)
+	if !ok || (int(sys.Uid) != 0 && (requiredUID == 0 || int(sys.Uid) != requiredUID)) {
+		return fmt.Errorf("%w: directory %s owner uid=%d not permitted", ErrUntrustedPath, dir, sys.Uid)
 	}
 	return nil
 }
@@ -438,9 +451,11 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 }
 
 // Apply collects read-only host audit data, evaluates drift/EOS/policy/health,
-// writes the masked 0600 full report and redacted 0600 public export via
-// tx.WriteFile, emits a summary event, and returns DriftError (exit code 6)
-// when live state differs from receipts.
+// masks the serialised full report and public export bytes, writes both 0600
+// files via tx.WriteFile, and emits a redacted summary event. Apply returns
+// nil even when drift is recorded so engine.Engine commits the report on disk;
+// drift is surfaced via Verify, Status().Drift, and ReadDriftError (for EPC-003
+// CLI exit code 6 wiring).
 func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("apply %s: %w", u.ID(), err)
@@ -480,13 +495,13 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	if err != nil {
 		return fmt.Errorf("apply %s: marshal full report: %w", u.ID(), err)
 	}
-	fullBytes = append(fullBytes, '\n')
+	fullBytes = []byte(RedactString(string(fullBytes)) + "\n")
 
 	exportBytes, err := json.MarshalIndent(publicSummary, "", "  ")
 	if err != nil {
 		return fmt.Errorf("apply %s: marshal public export: %w", u.ID(), err)
 	}
-	exportBytes = append(exportBytes, '\n')
+	exportBytes = []byte(RedactString(string(exportBytes)) + "\n")
 
 	owner, err := u.host.Owner(ctx)
 	if err != nil {
@@ -499,21 +514,43 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 		return fmt.Errorf("apply %s: write %s: %w", u.ID(), b.cfg.ExportPath, err)
 	}
 
+	summaryText := RedactString(fmt.Sprintf("doctor summary: passed=%t drifts=%d warnings=%d failures=%d log=%s",
+		publicSummary.Passed, publicSummary.DriftCount, publicSummary.WarningCount, publicSummary.FailureCount, b.cfg.FullReportPath))
 	tx.Emit(contract.Event{
 		Unit: u.ID(),
 		Kind: contract.EventOutput,
-		Text: fmt.Sprintf("doctor summary: passed=%t drifts=%d warnings=%d failures=%d log=%s",
-			publicSummary.Passed, publicSummary.DriftCount, publicSummary.WarningCount, publicSummary.FailureCount, b.cfg.FullReportPath),
+		Text: summaryText,
 	})
+	return nil
+}
 
-	if len(fullReport.Drifts) > 0 {
-		return &DriftError{Differences: fullReport.Drifts}
+// ReadDriftError reads the committed full report and returns a *DriftError
+// (wrapping ErrDriftDetected with ExitCode() == 6) when drift was recorded,
+// or nil when no drift is present. EPC-003 CLI uses this to exit 6 after
+// engine.Engine commits the report on disk.
+func ReadDriftError(ctx context.Context, host Host) error {
+	st, err := host.ReadFile(ctx, host.FullReportPath())
+	if err != nil {
+		return fmt.Errorf("read drift report: %w", err)
+	}
+	if !st.Exists || st.Symlink || !st.Regular {
+		return nil
+	}
+	var rep FullReport
+	if err := json.Unmarshal(st.Data, &rep); err != nil {
+		return fmt.Errorf("parse drift report: %w", err)
+	}
+	if len(rep.Drifts) > 0 {
+		return &DriftError{Differences: rep.Drifts}
 	}
 	return nil
 }
 
 // Verify checks root path trust, 0600 permissions, and valid JSON structure on
-// both the full root report and the redacted public export summary.
+// both the full root report and the redacted public export summary. Drift
+// recorded in a valid report is surfaced in CheckDrift (OK: false) without
+// failing OutcomeVerified so engine.Engine preserves the committed report on
+// disk (CLI exit-6 mapping uses ReadDriftError / Status().Drift).
 func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
@@ -565,7 +602,7 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 		{Name: CheckDrift, OK: len(driftIssues) == 0, Detail: detailOrOK(driftIssues)},
 	}
 	outcome := contract.OutcomeVerified
-	if len(reportIssues) > 0 || len(exportIssues) > 0 || len(driftIssues) > 0 {
+	if len(reportIssues) > 0 || len(exportIssues) > 0 {
 		outcome = contract.OutcomeFailed
 	}
 	return contract.Result{Unit: u.ID(), Outcome: outcome, Checks: checks}, nil

@@ -12,17 +12,25 @@ reboot plans.
 ## Checks and invariants
 
 - **Drift and exit code 6 (AC-1, AC-3):** When live state differs from recorded
-  receipts, `Apply` returns `*DriftError` wrapping `ErrDriftDetected` with
-  `ExitCode() == 6`, naming each difference and listing the `adopt`, `re-apply`,
-  and `ignore` choices without overwriting manual changes.
+  receipts, `Apply` commits the `0600` full report and redacted public export
+  on disk (never rolling back the report) and records each difference with the
+  `adopt`, `re-apply`, and `ignore` choices. Drift is surfaced through
+  `Verify` (`doctor.drift`), `Status().Drift`, and `ReadDriftError` (returning
+  `*DriftError` wrapping `ErrDriftDetected` with `ExitCode() == 6` for
+  `EPC-003` CLI wiring).
 - **90-day OS end-of-support warning (AC-2):** `EvaluateOSLifecycle` warns
   within 90 days of an OS end-of-support date and fails once past it.
-- **Dual output and masking (AC-7):** `Apply` masks token and password patterns
-  before writing the `0600` full report (`/var/log/agent-workstation-kit/doctor/latest.json`
-  on Linux; `/Library/Logs/agent-workstation-kit/doctor/latest.json` on macOS)
-  and the `0600` redacted public export summary (`/var/lib/agent-workstation-kit/export/doctor-latest.json`
-  on Linux; `/Library/Application Support/agent-workstation-kit/export/doctor-latest.json`
-  on macOS).
+- **Dual output and masking (AC-7, partial):** `Apply` runs `RedactString`
+  over the final serialised bytes of both reports and the emitted summary event
+  (masking bearer, GitHub, GitLab, Slack, Tailscale, AWS, API-key, password,
+  and PEM private-key patterns) before writing `0600` files at
+  `/var/log/agent-workstation-kit/doctor/latest.json` and
+  `/var/lib/agent-workstation-kit/export/doctor-latest.json` on Linux (or
+  `/Library/Logs/agent-workstation-kit/doctor/latest.json` and
+  `/Library/Application Support/agent-workstation-kit/export/doctor-latest.json`
+  on macOS). Per-run `<run-id>/` subdirectories and a `latest` pointer are
+  tracked as an AC-7 follow-up once `EPC-005` exposes `tx.RunID()` and
+  missing-parent `backupOne` support.
 - **Declared-policy and health diagnostics (AC-8 to AC-12):**
   - Recognises configured remote-desktop services and declared grants while
     failing undeclared ones.
@@ -36,11 +44,13 @@ reboot plans.
     overrides inhibitors only after the pause steps.
 - **Fail-closed default host and root path trust:** `OSHost.CollectHostAudit`
   fails closed with `ErrProviderNotWired` until an `AuditProvider` is wired.
-  `VerifyRootPathTrust` requires every existing ancestor directory of the
-  report and export paths to be non-symlink, not group/world-writable, and
-  strictly root-owned (`uid == 0`). Because `engine.Engine.Apply` runs
-  `backupOne` before `Unit.Apply` (tracked under `EPC-005`), `Plan` reports an
-  explicit blocker when either parent directory does not exist yet.
+  `VerifyRootPathTrust` requires every existing ancestor directory to be
+  non-symlink, root-owned (`uid == 0`), and not world-writable (allowing stock
+  `0775` OS log roots such as `/var/log` and `/Library/Logs`), while enforcing
+  strict non-group/world-writable permissions (`0755`/`0700`) on the kit-owned
+  directory itself. Because `engine.Engine.Apply` runs `backupOne` before
+  `Unit.Apply` (tracked under `EPC-005`), `Plan` reports an explicit blocker
+  when either parent directory does not exist yet.
 
 ## How to verify and undo
 
