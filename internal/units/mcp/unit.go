@@ -1,0 +1,698 @@
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/user"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+
+	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+)
+
+// Check names reported by Verify.
+const (
+	CheckManifest   = "mcp.manifest"
+	CheckClaudeJSON = "mcp.claude_config"
+	CheckCodexTOML  = "mcp.codex_config"
+)
+
+const (
+	filePerm       fs.FileMode = 0o600
+	fullModeMask   fs.FileMode = fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
+	maxCachedPlans int         = 32
+)
+
+// FileState summarises a target file inspected without following symlinks.
+type FileState struct {
+	Exists   bool
+	Regular  bool
+	Symlink  bool
+	Mode     fs.FileMode
+	HasOwner bool
+	Owner    contract.Owner
+	Data     []byte
+}
+
+// FileMetadata holds recorded permissions and ownership from an engine backup
+// manifest entry.
+type FileMetadata struct {
+	Mode  fs.FileMode
+	Owner contract.Owner
+}
+
+// Host abstracts filesystem and catalog access for the mcp unit.
+type Host interface {
+	Catalog() *Catalog
+	ManifestPath() string
+	ClaudeConfigPath() string
+	CodexConfigPath() string
+	Owner(ctx context.Context) (contract.Owner, error)
+	ReadFile(ctx context.Context, path string) (FileState, error)
+}
+
+// BackupReader is the optional backup-lookup capability supplied by a revert Tx.
+type BackupReader interface {
+	Backup(ref contract.BackupRef) ([]byte, bool)
+}
+
+// BackupMetaReader is the optional metadata-lookup capability supplied by a
+// manifest-backed revert Tx.
+type BackupMetaReader interface {
+	BackupMeta(ref contract.BackupRef) (FileMetadata, bool)
+}
+
+// OSHost is the default Host backed by the local filesystem and embedded catalog.
+type OSHost struct {
+	catalog          *Catalog
+	manifestPath     string
+	claudeConfigPath string
+	codexConfigPath  string
+}
+
+// OSHostOption customises an OSHost.
+type OSHostOption func(*OSHost)
+
+// WithCatalog overrides the default embedded registry/mcp.toml catalog.
+func WithCatalog(c *Catalog) OSHostOption { return func(h *OSHost) { h.catalog = c } }
+
+// WithManifestPath overrides ~/.config/wskit/mcp.toml.
+func WithManifestPath(p string) OSHostOption { return func(h *OSHost) { h.manifestPath = p } }
+
+// WithClaudeConfigPath overrides ~/.claude.json.
+func WithClaudeConfigPath(p string) OSHostOption { return func(h *OSHost) { h.claudeConfigPath = p } }
+
+// WithCodexConfigPath overrides ~/.codex/config.toml.
+func WithCodexConfigPath(p string) OSHostOption { return func(h *OSHost) { h.codexConfigPath = p } }
+
+// NewOSHost constructs an OSHost with default agent config home paths.
+func NewOSHost(opts ...OSHostOption) (*OSHost, error) {
+	cat, err := LoadDefaultCatalog()
+	if err != nil {
+		return nil, err
+	}
+	home, _ := os.UserHomeDir()
+	h := &OSHost{
+		catalog:          cat,
+		manifestPath:     filepath.Join(home, ".config", "wskit", "mcp.toml"),
+		claudeConfigPath: filepath.Join(home, ".claude.json"),
+		codexConfigPath:  filepath.Join(home, ".codex", "config.toml"),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
+	}
+	return h, nil
+}
+
+// Catalog returns the loaded MCP server catalog.
+func (h *OSHost) Catalog() *Catalog { return h.catalog }
+
+// ManifestPath returns ~/.config/wskit/mcp.toml.
+func (h *OSHost) ManifestPath() string { return h.manifestPath }
+
+// ClaudeConfigPath returns ~/.claude.json.
+func (h *OSHost) ClaudeConfigPath() string { return h.claudeConfigPath }
+
+// CodexConfigPath returns ~/.codex/config.toml.
+func (h *OSHost) CodexConfigPath() string { return h.codexConfigPath }
+
+// Owner returns the current process UID/GID as a contract.Owner.
+func (h *OSHost) Owner(ctx context.Context) (contract.Owner, error) {
+	if err := ctx.Err(); err != nil {
+		return contract.Owner{}, fmt.Errorf("owner: %w", err)
+	}
+	u, err := user.Current()
+	if err != nil {
+		return contract.Owner{}, fmt.Errorf("current user: %w", err)
+	}
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return contract.Owner{}, fmt.Errorf("parse uid %q: %w", u.Uid, err)
+	}
+	gid, err := strconv.Atoi(u.Gid)
+	if err != nil {
+		return contract.Owner{}, fmt.Errorf("parse gid %q: %w", u.Gid, err)
+	}
+	return contract.Owner{UID: uid, GID: gid}, nil
+}
+
+// ReadFile inspects path with Lstat and reads its bytes if it is a regular file.
+func (h *OSHost) ReadFile(ctx context.Context, path string) (FileState, error) {
+	if err := ctx.Err(); err != nil {
+		return FileState{}, fmt.Errorf("read %s: %w", path, err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return FileState{Exists: false}, nil
+		}
+		return FileState{}, fmt.Errorf("lstat %s: %w", path, err)
+	}
+	st := FileState{
+		Exists:  true,
+		Regular: info.Mode().IsRegular(),
+		Symlink: info.Mode()&os.ModeSymlink != 0,
+		Mode:    info.Mode() & fullModeMask,
+	}
+	if sys, ok := info.Sys().(*syscall.Stat_t); ok {
+		st.HasOwner = true
+		st.Owner = contract.Owner{UID: int(sys.Uid), GID: int(sys.Gid)}
+	}
+	if !st.Regular || st.Symlink {
+		return st, nil
+	}
+	data, err := os.ReadFile(path) //nolint:gosec // owned agent config path
+	if err != nil {
+		return FileState{}, fmt.Errorf("read %s: %w", path, err)
+	}
+	st.Data = data
+	return st, nil
+}
+
+type planBundle struct {
+	cfg            Config
+	servers        []Server
+	manifestPath   string
+	manifestBefore FileState
+	manifestAfter  []byte
+	claudePath     string
+	claudeBefore   FileState
+	claudeAfter    []byte
+	codexPath      string
+	codexBefore    FileState
+	codexBlock     contract.ManagedBlock
+	codexAfter     []byte
+	blockers       []string
+	changes        []contract.Change
+}
+
+// Unit implements contract.Unit for contract.UnitMCP (EPC-012).
+type Unit struct {
+	host  Host
+	mu    sync.Mutex
+	plans map[contract.PlanID]planBundle
+	order []contract.PlanID
+}
+
+var _ contract.Unit = (*Unit)(nil)
+
+// New constructs an mcp Unit backed by host.
+func New(host Host) *Unit {
+	return &Unit{
+		host:  host,
+		plans: make(map[contract.PlanID]planBundle),
+	}
+}
+
+// ID returns contract.UnitMCP.
+func (u *Unit) ID() contract.UnitID { return contract.UnitMCP }
+
+// Describe returns static metadata and owned paths across every agent config home.
+func (u *Unit) Describe(ctx context.Context) (contract.Description, error) {
+	if err := ctx.Err(); err != nil {
+		return contract.Description{}, fmt.Errorf("describe %s: %w", u.ID(), err)
+	}
+	return contract.Description{
+		Unit:           u.ID(),
+		Scope:          contract.ScopeUser,
+		DependsOn:      []contract.UnitID{contract.UnitAgentSettings},
+		Capabilities:   []contract.Capability{},
+		OwnedPaths:     []string{u.host.ManifestPath(), u.host.ClaudeConfigPath(), u.host.CodexConfigPath()},
+		OwnedStateKeys: []contract.StateKey{},
+		Irreversible:   []string{},
+		DeclaredEnv:    []string{},
+	}, nil
+}
+
+// Status reports whether the managed MCP manifest exists on the host.
+func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
+	if err := ctx.Err(); err != nil {
+		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
+	}
+	st, err := u.host.ReadFile(ctx, u.host.ManifestPath())
+	if err != nil {
+		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
+	}
+	return contract.Status{Unit: u.ID(), Applied: st.Exists && st.Regular && !st.Symlink, Drift: []string{}}, nil
+}
+
+// Plan resolves MCP server additions/removals against registry/mcp.toml,
+// enforces exact stdio version pins (AC-1) and chat-connector default-off
+// policy (AC-2), and builds the deterministic multi-home plan.
+func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, error) {
+	if err := ctx.Err(); err != nil {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+	}
+	cat := u.host.Catalog()
+	manifestPath := u.host.ManifestPath()
+	claudePath := u.host.ClaudeConfigPath()
+	codexPath := u.host.CodexConfigPath()
+
+	blockers := []string{}
+	for _, target := range []string{manifestPath, claudePath, codexPath} {
+		dir := filepath.Dir(target)
+		dirSt, err := u.host.ReadFile(ctx, dir)
+		if err != nil {
+			return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+		}
+		if !dirSt.Exists {
+			blockers = append(blockers, dir+" directory does not exist")
+		} else if dirSt.Symlink || dirSt.Regular {
+			return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a directory", u.ID(), ErrInvalidConfig, dir)
+		}
+	}
+
+	manifestBefore, err := u.host.ReadFile(ctx, manifestPath)
+	if err != nil {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+	}
+	if manifestBefore.Exists && (manifestBefore.Symlink || !manifestBefore.Regular) {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a regular file", u.ID(), ErrInvalidConfig, manifestPath)
+	}
+	existingEnabled, err := ParseManifest(manifestBefore.Data)
+	if err != nil {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+	}
+
+	cfg, nonDefaults, err := ParseConfig(cat, existingEnabled, in.Config)
+	if err != nil {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+	}
+	if nonDefaults == nil {
+		nonDefaults = []contract.ConfigKey{}
+	}
+
+	enabledSet := make(map[string]bool, len(cfg.Enabled))
+	servers := make([]Server, 0, len(cfg.Enabled))
+	for _, id := range cfg.Enabled {
+		enabledSet[id] = true
+		srv, _ := cat.Lookup(id)
+		servers = append(servers, srv)
+	}
+	var removedIDs []string
+	for _, oldID := range existingEnabled {
+		if !enabledSet[oldID] {
+			removedIDs = append(removedIDs, oldID)
+		}
+	}
+
+	claudeBefore, err := u.host.ReadFile(ctx, claudePath)
+	if err != nil {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+	}
+	if claudeBefore.Exists && (claudeBefore.Symlink || !claudeBefore.Regular) {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a regular file", u.ID(), ErrInvalidConfig, claudePath)
+	}
+	claudeAfter, err := MergeClaudeJSON(claudeBefore.Data, servers, removedIDs)
+	if err != nil {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+	}
+
+	codexBefore, err := u.host.ReadFile(ctx, codexPath)
+	if err != nil {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+	}
+	if codexBefore.Exists && (codexBefore.Symlink || !codexBefore.Regular) {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a regular file", u.ID(), ErrInvalidConfig, codexPath)
+	}
+	codexBlock := RenderCodexManagedBlock(servers)
+	codexAfterStr, err := ApplyManagedBlock(string(codexBefore.Data), codexBlock)
+	if err != nil {
+		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+	}
+	codexAfter := []byte(codexAfterStr)
+	manifestAfter := RenderManifest(cfg.Enabled)
+
+	changes := []contract.Change{
+		fileChange(manifestPath, manifestBefore, manifestAfter),
+		fileChange(claudePath, claudeBefore, claudeAfter),
+		fileChange(codexPath, codexBefore, codexAfter),
+	}
+
+	b := planBundle{
+		cfg:            cfg,
+		servers:        servers,
+		manifestPath:   manifestPath,
+		manifestBefore: manifestBefore,
+		manifestAfter:  manifestAfter,
+		claudePath:     claudePath,
+		claudeBefore:   claudeBefore,
+		claudeAfter:    claudeAfter,
+		codexPath:      codexPath,
+		codexBefore:    codexBefore,
+		codexBlock:     codexBlock,
+		codexAfter:     codexAfter,
+		blockers:       slices.Clone(blockers),
+		changes:        slices.Clone(changes),
+	}
+	planID, planDigest := computePlanID(b)
+	u.cachePlan(planID, b)
+
+	return contract.Plan{
+		ID:          planID,
+		Unit:        u.ID(),
+		Digest:      planDigest,
+		Changes:     changes,
+		NonDefaults: nonDefaults,
+		BlockedBy:   blockers,
+		CannotUndo:  []string{},
+	}, nil
+}
+
+// Apply updates the manifest and every agent config home atomically via tx,
+// and emits sign-in hand-overs for servers requiring interactive authentication.
+func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("apply %s: %w", u.ID(), err)
+	}
+	b, err := u.lookup(p.ID)
+	if err != nil {
+		return fmt.Errorf("apply %s: %w", u.ID(), err)
+	}
+	if p.Unit != u.ID() || !slices.Equal(p.Changes, b.changes) {
+		return fmt.Errorf("apply %s: %w: plan does not match approved change set", u.ID(), ErrPlanDrifted)
+	}
+	if len(b.blockers) > 0 {
+		return fmt.Errorf("apply %s: %w: %s", u.ID(), ErrPlanBlocked, strings.Join(b.blockers, "; "))
+	}
+
+	if err := verifyPreApplyState(ctx, u.host, b.manifestPath, b.manifestBefore); err != nil {
+		return fmt.Errorf("apply %s: %w", u.ID(), err)
+	}
+	if err := verifyPreApplyState(ctx, u.host, b.claudePath, b.claudeBefore); err != nil {
+		return fmt.Errorf("apply %s: %w", u.ID(), err)
+	}
+	if err := verifyPreApplyState(ctx, u.host, b.codexPath, b.codexBefore); err != nil {
+		return fmt.Errorf("apply %s: %w", u.ID(), err)
+	}
+
+	owner, err := u.host.Owner(ctx)
+	if err != nil {
+		return fmt.Errorf("apply %s: read owner: %w", u.ID(), err)
+	}
+	if !b.manifestBefore.Exists || !bytes.Equal(b.manifestBefore.Data, b.manifestAfter) {
+		if err := tx.WriteFile(ctx, b.manifestPath, b.manifestAfter, filePerm, owner); err != nil {
+			return fmt.Errorf("apply %s: write %s: %w", u.ID(), b.manifestPath, err)
+		}
+	}
+	if !b.claudeBefore.Exists || !bytes.Equal(b.claudeBefore.Data, b.claudeAfter) {
+		perm := filePerm
+		if b.claudeBefore.Exists {
+			perm = b.claudeBefore.Mode & fullModeMask
+		}
+		if err := tx.WriteFile(ctx, b.claudePath, b.claudeAfter, perm, owner); err != nil {
+			return fmt.Errorf("apply %s: write %s: %w", u.ID(), b.claudePath, err)
+		}
+	}
+	if !b.codexBefore.Exists {
+		if err := tx.WriteFile(ctx, b.codexPath, b.codexAfter, filePerm, owner); err != nil {
+			return fmt.Errorf("apply %s: write %s: %w", u.ID(), b.codexPath, err)
+		}
+	} else if !bytes.Equal(b.codexBefore.Data, b.codexAfter) {
+		if err := tx.EnsureBlock(ctx, b.codexPath, b.codexBlock); err != nil {
+			return fmt.Errorf("apply %s: ensure block %s: %w", u.ID(), b.codexPath, err)
+		}
+	}
+
+	for _, srv := range b.servers {
+		if !srv.RequiresSignIn {
+			continue
+		}
+		note := srv.SignInNote
+		if note == "" {
+			note = fmt.Sprintf("Complete interactive sign-in for MCP server %q in each agent client.", srv.ID)
+		}
+		tx.Emit(contract.Event{
+			Unit: u.ID(),
+			Kind: contract.EventHandover,
+			Text: note,
+		})
+	}
+	return nil
+}
+
+// Verify checks the manifest, Claude ~/.claude.json, and Codex ~/.codex/config.toml.
+func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
+	}
+	b, err := u.lookup(p.ID)
+	if err != nil {
+		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
+	}
+
+	var manifestIssues, claudeIssues, codexIssues []string
+	if st, err := u.host.ReadFile(ctx, b.manifestPath); err != nil {
+		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
+	} else if !st.Exists || st.Symlink || !st.Regular || !bytes.Equal(st.Data, b.manifestAfter) {
+		manifestIssues = append(manifestIssues, b.manifestPath+" missing or differs from plan")
+	}
+	if st, err := u.host.ReadFile(ctx, b.claudePath); err != nil {
+		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
+	} else if !st.Exists || st.Symlink || !st.Regular || !bytes.Equal(st.Data, b.claudeAfter) {
+		claudeIssues = append(claudeIssues, b.claudePath+" missing or differs from plan")
+	}
+	if st, err := u.host.ReadFile(ctx, b.codexPath); err != nil {
+		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
+	} else if !st.Exists || st.Symlink || !st.Regular {
+		codexIssues = append(codexIssues, b.codexPath+" missing or not a regular file")
+	} else {
+		body, found, err := ExtractManagedBlock(string(st.Data))
+		switch {
+		case err != nil:
+			codexIssues = append(codexIssues, err.Error())
+		case !found:
+			codexIssues = append(codexIssues, b.codexPath+" missing managed block "+string(BlockID))
+		case body != b.codexBlock.Body:
+			codexIssues = append(codexIssues, b.codexPath+" managed block differs from plan")
+		}
+	}
+
+	checks := []contract.CheckResult{
+		{Name: CheckManifest, OK: len(manifestIssues) == 0, Detail: detailOrOK(manifestIssues)},
+		{Name: CheckClaudeJSON, OK: len(claudeIssues) == 0, Detail: detailOrOK(claudeIssues)},
+		{Name: CheckCodexTOML, OK: len(codexIssues) == 0, Detail: detailOrOK(codexIssues)},
+	}
+	outcome := contract.OutcomeVerified
+	if len(manifestIssues) > 0 || len(claudeIssues) > 0 || len(codexIssues) > 0 {
+		outcome = contract.OutcomeFailed
+	}
+	return contract.Result{Unit: u.ID(), Outcome: outcome, Checks: checks}, nil
+}
+
+// Revert pre-validates post-apply drift and all required backups BEFORE
+// mutating anything, then restores/removes every agent config home cleanly.
+// Retry-safe and idempotent if interrupted mid-revert (AC-3).
+func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("revert %s: %w", u.ID(), err)
+	}
+	defaultOwner, err := u.host.Owner(ctx)
+	if err != nil {
+		return fmt.Errorf("revert %s: read owner: %w", u.ID(), err)
+	}
+	reader, _ := tx.(BackupReader)
+	metaReader, _ := tx.(BackupMetaReader)
+	preloaded := make(map[contract.BackupRef][]byte, len(r.Changes))
+	preloadedMeta := make(map[contract.BackupRef]FileMetadata, len(r.Changes))
+	alreadyDone := make([]bool, len(r.Changes))
+
+	for i, ch := range r.Changes {
+		switch ch.Action {
+		case contract.ActionCreate:
+			cur, err := u.host.ReadFile(ctx, ch.Target)
+			if err != nil {
+				return fmt.Errorf("revert %s: read %s: %w", u.ID(), ch.Target, err)
+			}
+			if !cur.Exists {
+				alreadyDone[i] = true
+				continue
+			}
+			if cur.Symlink || !cur.Regular || (ch.After != "" && digestBytes(cur.Data) != ch.After) {
+				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
+			}
+		case contract.ActionReplace:
+			if reader == nil {
+				return fmt.Errorf("revert %s: %w: no backup reader for %s", u.ID(), ErrBackupMissing, ch.Target)
+			}
+			orig, ok := reader.Backup(ch.Backup)
+			if !ok {
+				return fmt.Errorf("revert %s: %w: backup %s for %s", u.ID(), ErrBackupMissing, ch.Backup, ch.Target)
+			}
+			if ch.Before != "" && digestBytes(orig) != ch.Before {
+				return fmt.Errorf("revert %s: %w: backup %s for %s does not match receipt before digest", u.ID(), ErrChecksumMismatch, ch.Backup, ch.Target)
+			}
+			preloaded[ch.Backup] = orig
+			if metaReader != nil {
+				if meta, ok := metaReader.BackupMeta(ch.Backup); ok {
+					preloadedMeta[ch.Backup] = meta
+				}
+			}
+
+			cur, err := u.host.ReadFile(ctx, ch.Target)
+			if err != nil {
+				return fmt.Errorf("revert %s: read %s: %w", u.ID(), ch.Target, err)
+			}
+			if !cur.Exists || cur.Symlink || !cur.Regular {
+				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
+			}
+			if bytes.Equal(cur.Data, orig) {
+				metaMatches := true
+				if meta, hasMeta := preloadedMeta[ch.Backup]; hasMeta {
+					if (cur.Mode & fullModeMask) != (meta.Mode & fullModeMask) {
+						metaMatches = false
+					}
+					if cur.HasOwner && cur.Owner != meta.Owner {
+						metaMatches = false
+					}
+				}
+				if metaMatches {
+					alreadyDone[i] = true
+				}
+				continue
+			}
+			if ch.After != "" && digestBytes(cur.Data) != ch.After {
+				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
+			}
+		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
+		}
+	}
+
+	for i := len(r.Changes) - 1; i >= 0; i-- {
+		if alreadyDone[i] {
+			continue
+		}
+		ch := r.Changes[i]
+		switch ch.Action {
+		case contract.ActionCreate:
+			if err := tx.Remove(ctx, ch.Target); err != nil {
+				return fmt.Errorf("revert %s: remove %s: %w", u.ID(), ch.Target, err)
+			}
+		case contract.ActionReplace:
+			perm := filePerm
+			targetOwner := defaultOwner
+			if meta, hasMeta := preloadedMeta[ch.Backup]; hasMeta {
+				perm = meta.Mode & fullModeMask
+				targetOwner = meta.Owner
+			} else if cur, err := u.host.ReadFile(ctx, ch.Target); err == nil && cur.Exists && cur.Regular {
+				perm = cur.Mode & fullModeMask
+			}
+			if err := tx.WriteFile(ctx, ch.Target, preloaded[ch.Backup], perm, targetOwner); err != nil {
+				return fmt.Errorf("revert %s: restore %s: %w", u.ID(), ch.Target, err)
+			}
+		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
+		}
+	}
+	return nil
+}
+
+func (u *Unit) cachePlan(id contract.PlanID, b planBundle) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if _, exists := u.plans[id]; !exists {
+		if len(u.order) >= maxCachedPlans {
+			delete(u.plans, u.order[0])
+			u.order = u.order[1:]
+		}
+		u.order = append(u.order, id)
+	}
+	u.plans[id] = b
+}
+
+func (u *Unit) lookup(id contract.PlanID) (planBundle, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	b, ok := u.plans[id]
+	if !ok {
+		return planBundle{}, fmt.Errorf("%w: %s", ErrPlanUnknown, id)
+	}
+	return b, nil
+}
+
+func fileChange(target string, before FileState, want []byte) contract.Change {
+	after := digestBytes(want)
+	if !before.Exists {
+		return contract.Change{Target: target, Action: contract.ActionCreate, After: after, Risk: contract.RiskLow}
+	}
+	beforeDigest := digestBytes(before.Data)
+	if beforeDigest == after {
+		return contract.Change{Target: target, Action: contract.ActionNone, Before: beforeDigest, After: after, Risk: contract.RiskLow}
+	}
+	return contract.Change{Target: target, Action: contract.ActionReplace, Before: beforeDigest, After: after, Risk: contract.RiskLow}
+}
+
+func verifyPreApplyState(ctx context.Context, host Host, path string, planned FileState) error {
+	cur, err := host.ReadFile(ctx, path)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if cur.Exists != planned.Exists || cur.Regular != planned.Regular || cur.Symlink != planned.Symlink || !bytes.Equal(cur.Data, planned.Data) {
+		return fmt.Errorf("%w: %s changed since plan", ErrPlanDrifted, path)
+	}
+	return nil
+}
+
+type planDigestPayload struct {
+	ManifestPath   string            `json:"manifest_path"`
+	ManifestExists bool              `json:"manifest_exists"`
+	ManifestBefore []byte            `json:"manifest_before"`
+	ManifestAfter  []byte            `json:"manifest_after"`
+	ClaudePath     string            `json:"claude_path"`
+	ClaudeExists   bool              `json:"claude_exists"`
+	ClaudeBefore   []byte            `json:"claude_before"`
+	ClaudeAfter    []byte            `json:"claude_after"`
+	CodexPath      string            `json:"codex_path"`
+	CodexExists    bool              `json:"codex_exists"`
+	CodexBefore    []byte            `json:"codex_before"`
+	CodexAfter     []byte            `json:"codex_after"`
+	Blockers       []string          `json:"blockers"`
+	Changes        []contract.Change `json:"changes"`
+}
+
+func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
+	payload := planDigestPayload{
+		ManifestPath:   b.manifestPath,
+		ManifestExists: b.manifestBefore.Exists,
+		ManifestBefore: b.manifestBefore.Data,
+		ManifestAfter:  b.manifestAfter,
+		ClaudePath:     b.claudePath,
+		ClaudeExists:   b.claudeBefore.Exists,
+		ClaudeBefore:   b.claudeBefore.Data,
+		ClaudeAfter:    b.claudeAfter,
+		CodexPath:      b.codexPath,
+		CodexExists:    b.codexBefore.Exists,
+		CodexBefore:    b.codexBefore.Data,
+		CodexAfter:     b.codexAfter,
+		Blockers:       b.blockers,
+		Changes:        b.changes,
+	}
+	raw, _ := json.Marshal(payload)
+	sum := sha256.Sum256(raw)
+	hexSum := hex.EncodeToString(sum[:])
+	return contract.PlanID("mcp-" + hexSum[:16]), contract.Digest(hexSum)
+}
+
+func digestBytes(b []byte) contract.Digest {
+	sum := sha256.Sum256(b)
+	return contract.Digest(hex.EncodeToString(sum[:]))
+}
+
+func detailOrOK(issues []string) string {
+	if len(issues) == 0 {
+		return "ok"
+	}
+	return strings.Join(issues, "; ")
+}
