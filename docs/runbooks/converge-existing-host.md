@@ -37,8 +37,8 @@ rather than reverted.
    existing schema v3 profile first:
 
    ```sh
-   wskit migrate-profile /path/to/machines/acme-ws-001.toml
-   wskit validate --config /path/to/machines/acme-ws-001.toml
+   wskit migrate /path/to/machines/acme-ws-001.toml
+   wskit config validate --config /path/to/machines/acme-ws-001.toml
    ```
 
 2. Confirm `wskit` 1.0.0 is staged at the trusted root path for privileged
@@ -78,7 +78,7 @@ HAND-OVER
   Account:  the admin account (root via sudo)
   Step:     Preview, then apply the baseline stage to record the as-found state
   Command:  sudo /opt/agent-workstation-kit/current/bin/wskit setup --stage baseline --config /path/to/machines/acme-ws-001.toml
-            sudo /opt/agent-workstation-kit/current/bin/wskit setup --stage baseline --config /path/to/machines/acme-ws-001.toml --apply
+            sudo /opt/agent-workstation-kit/current/bin/wskit setup --stage baseline --config /path/to/machines/acme-ws-001.toml --apply --approve-plan SHORT-DIGEST
   Verify:   wskit restore-points
 ```
 
@@ -92,7 +92,7 @@ Work through the remaining stages in order:
 - **Linux:** `packages`, `identity`, `services`, `remote`, `agent`,
   `resources`, `audit`, `audit-agent`
 - **macOS:** `packages-user` (as the Homebrew package owner, never root),
-  `packages`, `identity`, `services`, `remote`, `agent`, `resources`, `audit`,
+  `packages`, `identity`, `remote`, `agent`, `resources`, `audit`,
   `audit-agent`
 
 For each stage:
@@ -104,31 +104,37 @@ For each stage:
    ```
 
 2. **Apply only after approving the exact preview:**
-   - Root stages run via the staged binary
-     (`sudo /opt/agent-workstation-kit/current/bin/wskit setup --stage STAGE --config ... --apply`).
+   - Root stages run via the staged binary with the previewed plan's short
+     digest:
+     `sudo /opt/agent-workstation-kit/current/bin/wskit setup --stage STAGE --config /path/to/machines/acme-ws-001.toml --apply --approve-plan SHORT-DIGEST`.
    - Non-root stages (`packages-user` on macOS, `agent`, `audit-agent`) run
      under the owning non-root account without `sudo`.
-3. **Remote-access stage (`remote`) mesh-VPN proof and disarm:** Applying
-   firewall or SSH changes arms the dead-man timer. Open a fresh SSH session
-   over the mesh VPN to prove remote access still works, then disarm the run
-   before the timer expires:
+3. **Remote-access stage (`remote`) mesh-VPN proof, disarm, and re-run:**
+   Applying firewall or SSH changes arms the dead-man timer. Open a fresh SSH
+   session over the mesh VPN (from another terminal/session) to prove remote
+   access still works, then disarm the run as root from that new session before
+   the timer expires:
 
    ```sh
-   wskit disarm --run RUN-ID
+   sudo /opt/agent-workstation-kit/current/bin/wskit disarm --run RUN-ID
    ```
 
-   Do not advance to later stages or VPN migration until the remote-access
-   disarm barrier succeeds.
+   After disarm succeeds, preview and re-run the `remote` stage
+   (`sudo /opt/agent-workstation-kit/current/bin/wskit setup --stage remote --config /path/to/machines/acme-ws-001.toml --apply --approve-plan SHORT-DIGEST`)
+   so units gated on the remote-access disarm barrier (`vpn` and
+   `remote-desktop`) apply.
 4. **If a run is interrupted:** Do not force-reapply or manually delete lock
-   files. Inspect state and resume cleanly:
+   files. Inspect state and resume cleanly (for root stages, run `resume` with
+   `sudo /opt/agent-workstation-kit/current/bin/wskit`; for non-root stages, run
+   `wskit` under the owning account):
 
    ```sh
    wskit status
-   wskit resume --config /path/to/machines/acme-ws-001.toml
+   sudo /opt/agent-workstation-kit/current/bin/wskit resume --config /path/to/machines/acme-ws-001.toml
    ```
 
-   Use `wskit resume --restore-only` to roll back an interrupted stage without
-   reapplying it.
+   Use `--restore-only` to roll back an interrupted stage without reapplying
+   it.
 
 ## Step 4: Verify convergence and record evidence
 
@@ -155,8 +161,15 @@ wskit restore-points
 wskit revert --to baseline --config /path/to/machines/acme-ws-001.toml
 ```
 
-Review the revert preview first, then add `--apply` (using the staged binary for
-root-owned units). Remember:
+Review the revert preview first. To apply the revert for root-owned units, run
+the staged binary with `sudo` and the previewed plan's short digest:
+
+```sh
+sudo /opt/agent-workstation-kit/current/bin/wskit revert --to baseline --config /path/to/machines/acme-ws-001.toml --apply --approve-plan SHORT-DIGEST
+```
+
+For user- or agent-owned units, run `wskit revert --to baseline --apply` under
+the owning account without `sudo`. Remember:
 
 - **As-found baseline is not a pre-kit OS install:** Reverting to `baseline`
   returns kit-managed targets to the state captured on the first convergence

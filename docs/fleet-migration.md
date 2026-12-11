@@ -49,9 +49,11 @@ into the public kit.
 
 ## Step 2: Migrate machine profiles to Schema v4 and fleet values
 
-1. Move shared fleet-wide defaults (organisation domain, timezone, preset tier,
-   shared VPN settings) into fleet values with `wskit fleet values set` rather
-   than repeating them in every host file, then inspect the resolved layers:
+1. Move shared fleet-wide defaults (organisation domain, timezone, preset tier)
+   into fleet values with `wskit fleet values set` rather than repeating them in
+   every host file, then inspect the resolved layers. Leave `vpn` values unset
+   until Step 4 so the `vpn` unit is skipped while the canary converges through
+   the remote-access disarm barrier:
 
    ```sh
    wskit fleet values set KEY VALUE
@@ -61,7 +63,7 @@ into the public kit.
 2. Migrate each host profile from schema v3 to schema v4 (preview first):
 
    ```sh
-   wskit migrate-profile machines/acme-ws-001.toml
+   wskit migrate machines/acme-ws-001.toml
    wskit fleet check --host acme-ws-001
    ```
 
@@ -78,16 +80,22 @@ canary onto `wskit` by following
 1. Capture the as-found baseline (`baseline` stage) and record any earlier hand
    changes in `records/HOST.toml` (`wskit propose-change` with kind `machine`
    or `wskit fleet host record`).
-2. Converge through the `remote` stage (`packages-user` on macOS, `packages`,
-   `identity`, `services`, `remote`), prove fresh SSH access over the mesh VPN,
-   and complete the remote-access disarm barrier:
+2. Converge through the `remote` stage (Linux: `packages`, `identity`,
+   `services`, `remote`; macOS: `packages-user`, `packages`, `identity`,
+   `remote`). With `vpn` values unset, `wskit` skips `vpn` during this pass.
+   Open a fresh SSH session over the mesh VPN (from another session) to prove
+   remote access still works, then disarm the run as root from that new
+   session:
 
    ```sh
-   wskit disarm --run RUN-ID
+   sudo /opt/agent-workstation-kit/current/bin/wskit disarm --run RUN-ID
    ```
 
-3. Do not start VPN migration until `wskit disarm --run RUN-ID` has succeeded
-   and `wskit status` shows the `remote` stage verified.
+3. Re-run the `remote` stage
+   (`sudo /opt/agent-workstation-kit/current/bin/wskit setup --stage remote --config /path/to/machines/acme-ws-001.toml --apply --approve-plan SHORT-DIGEST`)
+   so any other unit gated on the remote-access disarm barrier (such as
+   `remote-desktop`) applies, and confirm `wskit status` shows `remote`
+   verified before starting Step 4.
 
 ## Step 4: Stop the legacy VPN on the canary and migrate to wskit vpn
 
@@ -113,7 +121,9 @@ by fleet values (`EPC-032` AC-2):
 4. Confirm the plan passes the remote-access disarm barrier and does not
    disturb the proven mesh-VPN listener.
 5. Have the operator apply and verify `wskit vpn` on the canary host using the
-   staged binary, prove mesh-VPN SSH access again, and disarm if armed:
+   staged binary (or re-run `setup --stage remote` after adding VPN values),
+   and confirm the corporate/site VPN works locally while keeping a fresh
+   mesh-VPN SSH check as the remote-access check:
 
    ```text
    HAND-OVER
@@ -121,9 +131,9 @@ by fleet values (`EPC-032` AC-2):
      Account:  the admin account (root via sudo)
      Step:     Preview, then apply and verify the vpn unit with fleet values
      Command:  sudo /opt/agent-workstation-kit/current/bin/wskit vpn plan --config /path/to/machines/acme-ws-001.toml
-               sudo /opt/agent-workstation-kit/current/bin/wskit vpn apply --config /path/to/machines/acme-ws-001.toml --apply
+               sudo /opt/agent-workstation-kit/current/bin/wskit vpn apply --config /path/to/machines/acme-ws-001.toml --apply --approve-plan SHORT-DIGEST
                sudo /opt/agent-workstation-kit/current/bin/wskit vpn verify --config /path/to/machines/acme-ws-001.toml
-     Verify:   Open a fresh SSH session over the mesh VPN, run `wskit disarm --run RUN-ID` if armed, and run `wskit doctor`
+     Verify:   Confirm `wskit vpn verify` passes and VPN routing works locally; open a fresh mesh-VPN SSH session as the remote-access check (running `sudo /opt/agent-workstation-kit/current/bin/wskit disarm --run RUN-ID` if armed) and run `wskit doctor`
    ```
 
 6. Record the canary VPN verification in `records/acme-ws-001.toml` via
