@@ -14,8 +14,15 @@ points where supported (`btrfs` or `zfs`).
   `failed`) in `/etc/wskit/snapshots.toml`, emits an informational or warning
   event, and returns success so setup continues cleanly.
 - **Revert never depends on snapshots:** `wskit snapshots revert` restores or
-  removes only `/etc/wskit/snapshots.toml` using pre-validated engine backups
-  and never invokes `btrfs`, `zfs`, or any snapshot rollback command.
+  removes only `/etc/wskit/snapshots.toml` using pre-validated backups and
+  never invokes `btrfs`, `zfs`, or any snapshot rollback command. Created
+  filesystem snapshots are declared in `Describe.Irreversible` and
+  `Plan.CannotUndo` because revert does not delete them.
+- **Contained execution and ZFS dataset resolution:** `snapshots.target` must
+  be an absolute mount path (default `/`). During `Apply`, `btrfs`, `zfs`, and
+  `findmnt -no SOURCE` (when `snapshots.zfs_dataset` is unset) run inside
+  `tx.Run` containment. Repeat `Apply` for a label already recorded as `taken`
+  is an idempotent no-op.
 
 ## How to verify and undo
 

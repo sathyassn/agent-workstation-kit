@@ -3,6 +3,8 @@ package snapshots_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +19,11 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/snapshots"
 )
+
+func sha256Hex(b []byte) contract.Digest {
+	sum := sha256.Sum256(b)
+	return contract.Digest(hex.EncodeToString(sum[:]))
+}
 
 type fakeInspector struct{ id platform.ProcessIdentity }
 
@@ -38,15 +45,22 @@ func (f *fakeHost) DetectBackend(context.Context, string) (snapshots.Backend, er
 	return f.detected, nil
 }
 
-func (f *fakeHost) CreateSnapshot(_ context.Context, backend snapshots.Backend, target, destDir, label string) (string, error) {
+func (f *fakeHost) CreateSnapshot(_ context.Context, tx contract.Tx, backend snapshots.Backend, cfg snapshots.Config) (string, error) {
 	f.createCalls++
+	if tx == nil {
+		return "", errors.New("expected non-nil tx for contained snapshot execution")
+	}
 	if f.createErr != nil {
 		return "", f.createErr
 	}
 	if backend == snapshots.BackendZFS {
-		return target + "@wskit-" + label, nil
+		ds := cfg.ZFSDataset
+		if ds == "" {
+			ds = "rpool/ROOT/ubuntu"
+		}
+		return ds + "@wskit-" + cfg.Label, nil
 	}
-	return filepath.Join(destDir, "wskit-"+label), nil
+	return filepath.Join(cfg.DestDir, "wskit-"+cfg.Label), nil
 }
 
 type revertTx struct {
@@ -152,9 +166,12 @@ func TestConfigValidation(t *testing.T) {
 		name string
 		in   map[contract.ConfigKey]string
 	}{
+		{"unknown_key", map[contract.ConfigKey]string{contract.ConfigKey("snapshots.extra"): "1"}},
 		{"bad_backend", map[contract.ConfigKey]string{snapshots.ConfigKeyBackend: "ext4"}},
 		{"bad_label", map[contract.ConfigKey]string{snapshots.ConfigKeyLabel: "../bad"}},
-		{"bad_target", map[contract.ConfigKey]string{snapshots.ConfigKeyTarget: "-flag"}},
+		{"bad_target_flag", map[contract.ConfigKey]string{snapshots.ConfigKeyTarget: "-flag"}},
+		{"relative_target", map[contract.ConfigKey]string{snapshots.ConfigKeyTarget: "rpool/ROOT"}},
+		{"bad_zfs_dataset", map[contract.ConfigKey]string{snapshots.ConfigKeyZFSDataset: "rpool@bad"}},
 		{"relative_dest_dir", map[contract.ConfigKey]string{snapshots.ConfigKeyDestDir: "relative/snaps"}},
 		{"max_keep_zero", map[contract.ConfigKey]string{snapshots.ConfigKeyMaxKeep: "0"}},
 	} {
@@ -168,17 +185,20 @@ func TestAC1SnapshotOutcomesNeverChangeExitCodeAndRevertNeverDependsOnSnapshots(
 	t.Parallel()
 	ctx := context.Background()
 
-	// Exercise all 3 non-fatal backend scenarios: taken (btrfs), unsupported (ext4/none),
-	// and backend error (simulated ENOSPC) — EVERY one MUST succeed through real engine.Apply!
+	// Exercise all 4 non-fatal backend scenarios: taken (btrfs), taken (zfs with dataset),
+	// unsupported (ext4/none), and backend error (simulated ENOSPC) — EVERY one MUST succeed!
 	for _, tc := range []struct {
-		name       string
-		detected   snapshots.Backend
-		createErr  error
-		wantStatus snapshots.Status
+		name           string
+		detected       snapshots.Backend
+		zfsDataset     string
+		createErr      error
+		wantStatus     snapshots.Status
+		wantCannotUndo bool
 	}{
-		{"btrfs_taken", snapshots.BackendBtrfs, nil, snapshots.StatusTaken},
-		{"unsupported_ext4", snapshots.BackendNone, nil, snapshots.StatusUnsupported},
-		{"btrfs_tool_failed", snapshots.BackendBtrfs, errors.New("no space left on device"), snapshots.StatusFailed},
+		{"btrfs_taken", snapshots.BackendBtrfs, "", nil, snapshots.StatusTaken, true},
+		{"zfs_taken", snapshots.BackendZFS, "rpool/ROOT/ubuntu", nil, snapshots.StatusTaken, true},
+		{"unsupported_ext4", snapshots.BackendNone, "", nil, snapshots.StatusUnsupported, false},
+		{"btrfs_tool_failed", snapshots.BackendBtrfs, "", errors.New("no space left on device"), snapshots.StatusFailed, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -201,6 +221,10 @@ func TestAC1SnapshotOutcomesNeverChangeExitCodeAndRevertNeverDependsOnSnapshots(
 				createErr: tc.createErr,
 			}
 			u := snapshots.New(fh)
+			desc, err := u.Describe(ctx)
+			if err != nil || len(desc.Irreversible) == 0 {
+				t.Fatalf("Describe.Irreversible must declare non-deleted snapshots, got (%+v, %v)", desc, err)
+			}
 			eng, err := engine.New(engine.Options{
 				JournalDir:  journalDir,
 				HostLock:    lockPath,
@@ -212,11 +236,21 @@ func TestAC1SnapshotOutcomesNeverChangeExitCodeAndRevertNeverDependsOnSnapshots(
 				t.Fatalf("engine.New: %v", err)
 			}
 
-			plan, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
+			inCfg := map[contract.ConfigKey]string{
 				snapshots.ConfigKeyLabel: "baseline",
-			}})
+			}
+			if tc.zfsDataset != "" {
+				inCfg[snapshots.ConfigKeyZFSDataset] = tc.zfsDataset
+			}
+			plan, err := eng.Plan(ctx, u, contract.Inputs{Config: inCfg})
 			if err != nil {
 				t.Fatalf("engine.Plan: %v", err)
+			}
+			if tc.wantCannotUndo && len(plan.CannotUndo) == 0 {
+				t.Fatalf("Plan(%s).CannotUndo must be non-empty", tc.name)
+			}
+			if !tc.wantCannotUndo && len(plan.CannotUndo) != 0 {
+				t.Fatalf("Plan(%s).CannotUndo = %v, want empty", tc.name, plan.CannotUndo)
 			}
 			if err := eng.Apply(ctx, u, plan); err != nil {
 				t.Fatalf("AC-1 violated: engine.Apply failed on %s: %v", tc.name, err)
@@ -229,21 +263,50 @@ func TestAC1SnapshotOutcomesNeverChangeExitCodeAndRevertNeverDependsOnSnapshots(
 			if err != nil || len(rec.Entries) != 1 || rec.Entries[0].Status != tc.wantStatus {
 				t.Fatalf("record = %+v err=%v, want status=%q", rec, err, tc.wantStatus)
 			}
+			// Verify planned After digest matches written record on nominal paths (taken/unsupported).
+			if tc.wantStatus != snapshots.StatusFailed && len(plan.Changes) == 1 && plan.Changes[0].After != "" {
+				if gotDigest := sha256Hex(raw); gotDigest != plan.Changes[0].After {
+					t.Fatalf("written record digest %s != planned After %s", gotDigest, plan.Changes[0].After)
+				}
+			}
+
+			// Repeat Apply on a taken label MUST be idempotent (0 extra CreateSnapshot calls, ActionNone).
+			if tc.wantStatus == snapshots.StatusTaken {
+				beforeRepeat := fh.createCalls
+				plan2, err := eng.Plan(ctx, u, contract.Inputs{Config: inCfg})
+				if err != nil {
+					t.Fatalf("repeat Plan(%s): %v", tc.name, err)
+				}
+				if len(plan2.Changes) != 1 || plan2.Changes[0].Action != contract.ActionNone {
+					t.Fatalf("repeat Plan(%s) changes = %+v, want ActionNone", tc.name, plan2.Changes)
+				}
+				if err := eng.Apply(ctx, u, plan2); err != nil {
+					t.Fatalf("repeat Apply(%s): %v", tc.name, err)
+				}
+				if fh.createCalls != beforeRepeat {
+					t.Fatalf("repeat Apply(%s) called CreateSnapshot again (%d -> %d)", tc.name, beforeRepeat, fh.createCalls)
+				}
+			}
 
 			// AC-1 + AC-2: Revert NEVER calls snapshot tools and resumes cleanly after interruption!
 			entries, err := os.ReadDir(filepath.Join(journalDir, "receipts"))
-			if err != nil || len(entries) != 1 {
-				t.Fatalf("expected 1 receipt, got %v err=%v", entries, err)
-			}
-			rawReceipt, err := os.ReadFile(filepath.Join(journalDir, "receipts", entries[0].Name())) //nolint:gosec // temp receipt
-			if err != nil {
-				t.Fatalf("read receipt: %v", err)
+			if err != nil || len(entries) == 0 {
+				t.Fatalf("expected at least 1 receipt, got %v err=%v", entries, err)
 			}
 			var receipt contract.Receipt
-			if err := json.Unmarshal(rawReceipt, &receipt); err != nil {
-				t.Fatalf("unmarshal receipt: %v", err)
+			for _, en := range entries {
+				rawReceipt, err := os.ReadFile(filepath.Join(journalDir, "receipts", en.Name())) //nolint:gosec // temp receipt
+				if err != nil {
+					t.Fatalf("read receipt: %v", err)
+				}
+				var cand contract.Receipt
+				if err := json.Unmarshal(rawReceipt, &cand); err == nil && cand.Outcome == contract.OutcomeVerified && len(cand.Changes) > 0 {
+					receipt = cand
+				}
 			}
-			desc, _ := u.Describe(ctx)
+			if receipt.RunID == "" {
+				t.Fatalf("did not find verified receipt with changes")
+			}
 			rtx := &revertTx{declared: map[string]bool{}, failPath: configPath}
 			for _, p := range desc.OwnedPaths {
 				rtx.declared[p] = true

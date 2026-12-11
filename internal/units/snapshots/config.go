@@ -15,11 +15,12 @@ import (
 
 // Configuration keys accepted by snapshots.Unit.Plan.
 const (
-	ConfigKeyBackend contract.ConfigKey = "snapshots.backend"
-	ConfigKeyLabel   contract.ConfigKey = "snapshots.label"
-	ConfigKeyTarget  contract.ConfigKey = "snapshots.target"
-	ConfigKeyDestDir contract.ConfigKey = "snapshots.dest_dir"
-	ConfigKeyMaxKeep contract.ConfigKey = "snapshots.max_keep"
+	ConfigKeyBackend    contract.ConfigKey = "snapshots.backend"
+	ConfigKeyLabel      contract.ConfigKey = "snapshots.label"
+	ConfigKeyTarget     contract.ConfigKey = "snapshots.target"
+	ConfigKeyDestDir    contract.ConfigKey = "snapshots.dest_dir"
+	ConfigKeyMaxKeep    contract.ConfigKey = "snapshots.max_keep"
+	ConfigKeyZFSDataset contract.ConfigKey = "snapshots.zfs_dataset"
 )
 
 // Backend identifies a native copy-on-write snapshot backend.
@@ -54,15 +55,19 @@ const (
 	maxAllowedKeep      = 100
 )
 
-var labelPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,47}$`)
+var (
+	labelPattern      = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,47}$`)
+	zfsDatasetPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`)
+)
 
 // Config is the validated snapshots unit configuration.
 type Config struct {
-	Backend Backend
-	Label   string
-	Target  string
-	DestDir string
-	MaxKeep int
+	Backend    Backend
+	Label      string
+	Target     string
+	DestDir    string
+	MaxKeep    int
+	ZFSDataset string
 }
 
 // Entry records one snapshot attempt in /etc/wskit/snapshots.toml.
@@ -85,8 +90,17 @@ type Record struct {
 	Entries       []Entry `toml:"entries"`
 }
 
-// ParseConfig validates snapshot configuration inputs against defaults.
+// ParseConfig validates snapshot configuration inputs against defaults and
+// fails closed on unknown keys or relative target/dest_dir paths.
 func ParseConfig(raw map[contract.ConfigKey]string) (Config, []contract.ConfigKey, error) {
+	for k := range raw {
+		switch k {
+		case ConfigKeyBackend, ConfigKeyLabel, ConfigKeyTarget, ConfigKeyDestDir, ConfigKeyMaxKeep, ConfigKeyZFSDataset:
+		default:
+			return Config{}, nil, fmt.Errorf("%w: unknown config key %q", ErrInvalidConfig, k)
+		}
+	}
+
 	cfg := Config{
 		Backend: BackendAuto,
 		Label:   defaultLabel,
@@ -122,11 +136,11 @@ func ParseConfig(raw map[contract.ConfigKey]string) (Config, []contract.ConfigKe
 
 	if v, ok := raw[ConfigKeyTarget]; ok {
 		trimmed := strings.TrimSpace(v)
-		if trimmed == "" || containsControlChar(trimmed) || strings.HasPrefix(trimmed, "-") || hasTraversalSegment(trimmed) {
-			return Config{}, nil, fmt.Errorf("%w: invalid %s %q", ErrInvalidConfig, ConfigKeyTarget, v)
+		if trimmed == "" || !filepath.IsAbs(trimmed) || containsControlChar(trimmed) || strings.HasPrefix(trimmed, "-") || hasTraversalSegment(trimmed) {
+			return Config{}, nil, fmt.Errorf("%w: %s %q must be a clean absolute mount path", ErrInvalidConfig, ConfigKeyTarget, v)
 		}
-		cfg.Target = trimmed
-		if trimmed != defaultTarget {
+		cfg.Target = filepath.Clean(trimmed)
+		if cfg.Target != defaultTarget {
 			nonDefaults = append(nonDefaults, ConfigKeyTarget)
 		}
 	}
@@ -150,6 +164,17 @@ func ParseConfig(raw map[contract.ConfigKey]string) (Config, []contract.ConfigKe
 		cfg.MaxKeep = n
 		if n != defaultMaxKeep {
 			nonDefaults = append(nonDefaults, ConfigKeyMaxKeep)
+		}
+	}
+
+	if v, ok := raw[ConfigKeyZFSDataset]; ok {
+		trimmed := strings.TrimSpace(v)
+		if trimmed != "" {
+			if !zfsDatasetPattern.MatchString(trimmed) || strings.Contains(trimmed, "..") || strings.Contains(trimmed, "@") {
+				return Config{}, nil, fmt.Errorf("%w: invalid %s %q", ErrInvalidConfig, ConfigKeyZFSDataset, v)
+			}
+			cfg.ZFSDataset = trimmed
+			nonDefaults = append(nonDefaults, ConfigKeyZFSDataset)
 		}
 	}
 

@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 )
@@ -34,13 +35,20 @@ const (
 	fullModeMask   fs.FileMode = fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
 	maxCachedPlans int         = 32
 	osLinux                    = "linux"
+
+	cmdTimeout               = 30 * time.Second
+	probeTimeout             = 10 * time.Second
+	subcmdSnapshot           = "snapshot"
+	detailSkippedDisabled    = "snapshots disabled by config"
+	detailUnsupportedFS      = "filesystem does not support native snapshots"
+	irreversibleSnapshotNote = "filesystem snapshots created by btrfs or zfs are not deleted by revert"
 )
 
-var (
-	trustedBtrfsPaths   = []string{"/usr/bin/btrfs", "/sbin/btrfs", "/usr/sbin/btrfs", "/bin/btrfs"}
-	trustedZFSPaths     = []string{"/usr/sbin/zfs", "/sbin/zfs", "/usr/bin/zfs"}
-	trustedFindmntPaths = []string{"/usr/bin/findmnt", "/bin/findmnt"}
-)
+func trustedBtrfsPaths() [4]string {
+	return [4]string{"/usr/bin/btrfs", "/sbin/btrfs", "/usr/sbin/btrfs", "/bin/btrfs"}
+}
+func trustedZFSPaths() [3]string     { return [3]string{"/usr/sbin/zfs", "/sbin/zfs", "/usr/bin/zfs"} }
+func trustedFindmntPaths() [2]string { return [2]string{"/usr/bin/findmnt", "/bin/findmnt"} }
 
 // FileState summarises a filesystem entry inspected without following symlinks.
 type FileState struct {
@@ -68,7 +76,7 @@ type Host interface {
 	Owner(ctx context.Context) (contract.Owner, error)
 	ReadFile(ctx context.Context, path string) (FileState, error)
 	DetectBackend(ctx context.Context, target string) (Backend, error)
-	CreateSnapshot(ctx context.Context, backend Backend, target, destDir, label string) (string, error)
+	CreateSnapshot(ctx context.Context, tx contract.Tx, backend Backend, cfg Config) (string, error)
 }
 
 // BackupReader is the optional backup-lookup capability supplied by a revert Tx.
@@ -180,8 +188,10 @@ func resolveTrusted(candidates []string, name string) (string, error) {
 	return "", fmt.Errorf("trusted %s executable not found", name)
 }
 
-func runTrusted(ctx context.Context, bin string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // trusted absolute executable
+func runProbeTrusted(ctx context.Context, bin string, args ...string) ([]byte, error) {
+	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(pctx, bin, args...) //nolint:gosec // trusted absolute read-only probe executable
 	cmd.Env = []string{
 		"PATH=/usr/bin:/bin:/usr/sbin:/sbin",
 		"LC_ALL=C",
@@ -193,17 +203,51 @@ func runTrusted(ctx context.Context, bin string, args ...string) ([]byte, error)
 	return out, nil
 }
 
+func runViaTx(ctx context.Context, tx contract.Tx, argv []string) error {
+	res, err := tx.Run(ctx, contract.Command{
+		Argv:    argv,
+		Timeout: cmdTimeout,
+	})
+	if err != nil {
+		return fmt.Errorf("%s: %w", filepath.Base(argv[0]), err)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("%s exited %d", filepath.Base(argv[0]), res.ExitCode)
+	}
+	return nil
+}
+
+// resolveZFSDataset probes the backing ZFS dataset for mount target using
+// read-only findmnt -n -o SOURCE.
+func resolveZFSDataset(ctx context.Context, target string) (string, error) {
+	fpaths := trustedFindmntPaths()
+	fbin, err := resolveTrusted(fpaths[:], "findmnt")
+	if err != nil {
+		return "", err
+	}
+	out, err := runProbeTrusted(ctx, fbin, "-n", "-o", "SOURCE", "--target", target)
+	if err != nil {
+		return "", fmt.Errorf("derive zfs dataset for %s: %w", target, err)
+	}
+	dataset := strings.TrimSpace(string(out))
+	if dataset == "" || !zfsDatasetPattern.MatchString(dataset) {
+		return "", fmt.Errorf("invalid derived zfs dataset %q for %s", dataset, target)
+	}
+	return dataset, nil
+}
+
 // DetectBackend probes the filesystem type at target using trusted findmnt.
 // Non-Linux hosts and unsupported filesystems return BackendNone cleanly.
 func (h *OSHost) DetectBackend(ctx context.Context, target string) (Backend, error) {
 	if h.goos != osLinux {
 		return BackendNone, nil
 	}
-	bin, err := resolveTrusted(trustedFindmntPaths, "findmnt")
+	paths := trustedFindmntPaths()
+	bin, err := resolveTrusted(paths[:], "findmnt")
 	if err != nil {
 		return BackendNone, nil
 	}
-	out, err := runTrusted(ctx, bin, "-n", "-o", "FSTYPE", "--target", target)
+	out, err := runProbeTrusted(ctx, bin, "-n", "-o", "FSTYPE", "--target", target)
 	if err != nil {
 		return BackendNone, nil
 	}
@@ -217,26 +261,41 @@ func (h *OSHost) DetectBackend(ctx context.Context, target string) (Backend, err
 	}
 }
 
-// CreateSnapshot invokes trusted btrfs or zfs tools to take a read-only snapshot.
-func (h *OSHost) CreateSnapshot(ctx context.Context, backend Backend, target, destDir, label string) (string, error) {
+// CreateSnapshot invokes trusted btrfs or zfs tools inside tx.Run containment
+// to take a read-only snapshot. For ZFS, cfg.ZFSDataset is used when set;
+// otherwise the dataset name is derived from cfg.Target via findmnt -no SOURCE
+// inside tx.Run.
+func (h *OSHost) CreateSnapshot(ctx context.Context, tx contract.Tx, backend Backend, cfg Config) (string, error) {
 	switch backend {
 	case BackendBtrfs:
-		bin, err := resolveTrusted(trustedBtrfsPaths, "btrfs")
+		paths := trustedBtrfsPaths()
+		bin, err := resolveTrusted(paths[:], "btrfs")
 		if err != nil {
 			return "", err
 		}
-		dest := filepath.Join(destDir, "wskit-"+label)
-		if _, err := runTrusted(ctx, bin, "subvolume", "snapshot", "-r", "--", target, dest); err != nil {
+		dest := filepath.Join(cfg.DestDir, "wskit-"+cfg.Label)
+		if _, err := os.Lstat(dest); err == nil {
+			return dest, nil
+		}
+		if err := runViaTx(ctx, tx, []string{bin, "subvolume", subcmdSnapshot, "-r", "--", cfg.Target, dest}); err != nil {
 			return "", err
 		}
 		return dest, nil
 	case BackendZFS:
-		bin, err := resolveTrusted(trustedZFSPaths, "zfs")
+		paths := trustedZFSPaths()
+		bin, err := resolveTrusted(paths[:], "zfs")
 		if err != nil {
 			return "", err
 		}
-		ref := target + "@wskit-" + label
-		if _, err := runTrusted(ctx, bin, "snapshot", "--", ref); err != nil {
+		dataset := cfg.ZFSDataset
+		if dataset == "" {
+			dataset, err = resolveZFSDataset(ctx, cfg.Target)
+			if err != nil {
+				return "", err
+			}
+		}
+		ref := dataset + "@wskit-" + cfg.Label
+		if err := runViaTx(ctx, tx, []string{bin, subcmdSnapshot, "--", ref}); err != nil {
 			return "", err
 		}
 		return ref, nil
@@ -250,11 +309,13 @@ func (h *OSHost) CreateSnapshot(ctx context.Context, backend Backend, target, de
 type planBundle struct {
 	cfg             Config
 	resolvedBackend Backend
+	alreadyTaken    bool
 	configPath      string
 	configBefore    FileState
 	prevRecord      Record
 	previewAfter    []byte
 	blockers        []string
+	cannotUndo      []string
 	changes         []contract.Change
 }
 
@@ -291,7 +352,7 @@ func (u *Unit) Describe(ctx context.Context) (contract.Description, error) {
 		Capabilities:   []contract.Capability{},
 		OwnedPaths:     []string{u.host.ConfigPath()},
 		OwnedStateKeys: []contract.StateKey{},
-		Irreversible:   []string{},
+		Irreversible:   []string{irreversibleSnapshotNote},
 		DeclaredEnv:    []string{},
 	}, nil
 }
@@ -357,39 +418,60 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		}
 	}
 
-	plannedStatus := StatusTaken
-	switch resolved {
-	case BackendOff:
-		plannedStatus = StatusSkipped
-	case BackendNone:
-		plannedStatus = StatusUnsupported
-	case BackendAuto, BackendBtrfs, BackendZFS:
-	}
+	alreadyTaken := hasTakenEntry(prevRec.Entries, cfg.Label, cfg.Target)
 
-	previewEntries := append(slices.Clone(prevRec.Entries), Entry{
-		Label:   cfg.Label,
-		Backend: resolved,
-		Target:  cfg.Target,
-		Status:  plannedStatus,
-	})
-	previewAfter := RenderRecord(Record{
-		SchemaVersion: recordSchemaVersion,
-		Backend:       resolved,
-		Target:        cfg.Target,
-		DestDir:       cfg.DestDir,
-		MaxKeep:       cfg.MaxKeep,
-		Entries:       previewEntries,
-	})
+	var previewAfter []byte
+	cannotUndo := []string{}
+	if alreadyTaken {
+		previewAfter = configBefore.Data
+	} else {
+		plannedEntry := Entry{
+			Label:   cfg.Label,
+			Backend: resolved,
+			Target:  cfg.Target,
+			Status:  StatusTaken,
+		}
+		switch resolved {
+		case BackendOff:
+			plannedEntry.Status = StatusSkipped
+			plannedEntry.Detail = detailSkippedDisabled
+		case BackendNone:
+			plannedEntry.Status = StatusUnsupported
+			plannedEntry.Detail = detailUnsupportedFS
+		case BackendBtrfs:
+			plannedEntry.Ref = filepath.Join(cfg.DestDir, "wskit-"+cfg.Label)
+			cannotUndo = append(cannotUndo, fmt.Sprintf("%s snapshot %q (%s) is not deleted by revert", resolved, cfg.Label, plannedEntry.Ref))
+		case BackendZFS:
+			if cfg.ZFSDataset != "" {
+				plannedEntry.Ref = cfg.ZFSDataset + "@wskit-" + cfg.Label
+			}
+			cannotUndo = append(cannotUndo, fmt.Sprintf("%s snapshot %q is not deleted by revert", resolved, cfg.Label))
+		case BackendAuto:
+			plannedEntry.Status = StatusUnsupported
+		}
+
+		previewEntries := append(slices.Clone(prevRec.Entries), plannedEntry)
+		previewAfter = RenderRecord(Record{
+			SchemaVersion: recordSchemaVersion,
+			Backend:       resolved,
+			Target:        cfg.Target,
+			DestDir:       cfg.DestDir,
+			MaxKeep:       cfg.MaxKeep,
+			Entries:       previewEntries,
+		})
+	}
 
 	changes := []contract.Change{fileChange(configPath, configBefore, previewAfter)}
 	b := planBundle{
 		cfg:             cfg,
 		resolvedBackend: resolved,
+		alreadyTaken:    alreadyTaken,
 		configPath:      configPath,
 		configBefore:    configBefore,
 		prevRecord:      prevRec,
 		previewAfter:    previewAfter,
 		blockers:        slices.Clone(blockers),
+		cannotUndo:      slices.Clone(cannotUndo),
 		changes:         slices.Clone(changes),
 	}
 	planID, planDigest := computePlanID(b)
@@ -402,7 +484,7 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		Changes:     changes,
 		NonDefaults: nonDefaults,
 		BlockedBy:   blockers,
-		CannotUndo:  []string{},
+		CannotUndo:  cannotUndo,
 	}, nil
 }
 
@@ -427,6 +509,14 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	if err := verifyPreApplyFile(ctx, u.host, b.configPath, b.configBefore); err != nil {
 		return fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
+	if b.alreadyTaken {
+		tx.Emit(contract.Event{
+			Unit: u.ID(),
+			Kind: contract.EventOutput,
+			Text: fmt.Sprintf("Snapshot %q on %s is already recorded; skipping duplicate creation.", b.cfg.Label, b.cfg.Target),
+		})
+		return nil
+	}
 
 	entry := Entry{
 		Label:   b.cfg.Label,
@@ -436,14 +526,14 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	switch b.resolvedBackend {
 	case BackendOff:
 		entry.Status = StatusSkipped
-		entry.Detail = "snapshots disabled by config"
+		entry.Detail = detailSkippedDisabled
 		tx.Emit(contract.Event{Unit: u.ID(), Kind: contract.EventOutput, Text: "Snapshots skipped (snapshots.backend=off)."})
 	case BackendNone:
 		entry.Status = StatusUnsupported
-		entry.Detail = "filesystem does not support native snapshots"
+		entry.Detail = detailUnsupportedFS
 		tx.Emit(contract.Event{Unit: u.ID(), Kind: contract.EventOutput, Text: fmt.Sprintf("Snapshots unsupported on %s; continuing without snapshot.", b.cfg.Target)})
 	case BackendBtrfs, BackendZFS:
-		ref, sErr := u.host.CreateSnapshot(ctx, b.resolvedBackend, b.cfg.Target, b.cfg.DestDir, b.cfg.Label)
+		ref, sErr := u.host.CreateSnapshot(ctx, tx, b.resolvedBackend, b.cfg)
 		if sErr != nil {
 			// AC-1: snapshot failures NEVER fail Apply or change exit code.
 			entry.Status = StatusFailed
@@ -711,6 +801,15 @@ func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
 func digestBytes(b []byte) contract.Digest {
 	sum := sha256.Sum256(b)
 	return contract.Digest(hex.EncodeToString(sum[:]))
+}
+
+func hasTakenEntry(entries []Entry, label, target string) bool {
+	for _, e := range entries {
+		if e.Label == label && e.Target == target && e.Status == StatusTaken {
+			return true
+		}
+	}
+	return false
 }
 
 func detailOrOK(issues []string) string {
