@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
@@ -20,10 +21,16 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/units/remotedesktop"
 )
 
-type fakeInspector struct{ id platform.ProcessIdentity }
+type fakeInspector struct {
+	id       platform.ProcessIdentity
+	deadPIDs map[int]bool
+}
 
 func (f fakeInspector) Self(context.Context) (platform.ProcessIdentity, error) { return f.id, nil }
-func (f fakeInspector) Alive(context.Context, platform.ProcessIdentity) (bool, error) {
+func (f fakeInspector) Alive(_ context.Context, id platform.ProcessIdentity) (bool, error) {
+	if f.deadPIDs != nil && f.deadPIDs[id.PID] {
+		return false, nil
+	}
 	return true, nil
 }
 
@@ -52,17 +59,21 @@ type fakeService struct {
 	reloaded        int
 	failReleaseOnce bool
 	failReloadOnce  bool
+	onRelease       func(context.Context) error
 }
 
 func (s *fakeService) Masked(context.Context) (bool, error)  { return s.masked, nil }
 func (s *fakeService) Enabled(context.Context) (bool, error) { return s.enabled, nil }
 func (s *fakeService) Active(context.Context) (bool, error)  { return s.active, nil }
 
-func (s *fakeService) Release(context.Context) error {
+func (s *fakeService) Release(ctx context.Context) error {
 	s.released++
 	s.masked = false
 	s.enabled = true
 	s.active = true
+	if s.onRelease != nil {
+		return s.onRelease(ctx)
+	}
 	if s.failReleaseOnce {
 		s.failReleaseOnce = false
 		return errors.New("injected nxserver release failure")
@@ -88,10 +99,12 @@ func (s *fakeService) Reload(context.Context) error {
 }
 
 type revertTx struct {
-	declared map[string]bool
-	backups  map[contract.BackupRef][]byte
-	modes    map[contract.BackupRef]fs.FileMode
-	events   []contract.Event
+	declared      map[string]bool
+	backups       map[contract.BackupRef][]byte
+	modes         map[contract.BackupRef]fs.FileMode
+	owners        map[contract.BackupRef]contract.Owner
+	writtenOwners map[string]contract.Owner
+	events        []contract.Event
 }
 
 var (
@@ -113,7 +126,12 @@ func (r *revertTx) BackupMode(ref contract.BackupRef) (fs.FileMode, bool) {
 	return m, ok
 }
 
-func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm fs.FileMode, _ contract.Owner) error {
+func (r *revertTx) BackupOwner(ref contract.BackupRef) (contract.Owner, bool) {
+	o, ok := r.owners[ref]
+	return o, ok
+}
+
+func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm fs.FileMode, owner contract.Owner) error {
 	if !r.declared[path] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
 	}
@@ -123,6 +141,10 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 	if err := os.Chmod(path, perm); err != nil {
 		return fmt.Errorf("chmod %s: %w", path, err)
 	}
+	if r.writtenOwners == nil {
+		r.writtenOwners = make(map[string]contract.Owner)
+	}
+	r.writtenOwners[path] = owner
 	return nil
 }
 
@@ -209,6 +231,7 @@ func loadVerifiedReceiptAndBackups(t *testing.T, journalDir string, desc contrac
 		declared: make(map[string]bool, len(desc.OwnedPaths)),
 		backups:  make(map[contract.BackupRef][]byte, len(manifest.Entries)),
 		modes:    make(map[contract.BackupRef]fs.FileMode, len(manifest.Entries)),
+		owners:   make(map[contract.BackupRef]contract.Owner, len(manifest.Entries)),
 	}
 	for _, p := range desc.OwnedPaths {
 		rtx.declared[p] = true
@@ -225,6 +248,7 @@ func loadVerifiedReceiptAndBackups(t *testing.T, journalDir string, desc contrac
 			if ch.Target == ent.Path && ch.Backup != "" {
 				rtx.backups[ch.Backup] = b
 				rtx.modes[ch.Backup] = ent.Mode
+				rtx.owners[ch.Backup] = contract.Owner{UID: ent.UID, GID: ent.GID}
 			}
 		}
 	}
@@ -290,18 +314,17 @@ func TestConfigParsingAndDefaults(t *testing.T) {
 		t.Fatalf("ParseConfig(macos virtual) = %v, want ErrUnsupportedMode", err)
 	}
 
-	// Unknown remote_desktop.* key fails closed.
-	if _, _, err := remotedesktop.ParseConfig(remotedesktop.OSLinux, map[contract.ConfigKey]string{
-		"remote_desktop.unknown_key": "1",
-	}); !errors.Is(err, remotedesktop.ErrInvalidConfig) {
-		t.Fatalf("ParseConfig(unknown key) = %v, want ErrInvalidConfig", err)
-	}
-
-	// Relative config path refused.
-	if _, _, err := remotedesktop.ParseConfig(remotedesktop.OSLinux, map[contract.ConfigKey]string{
-		remotedesktop.ConfigKeyServerCfgPath: "relative/server.cfg",
-	}); !errors.Is(err, remotedesktop.ErrInvalidConfig) {
-		t.Fatalf("ParseConfig(relative path) = %v, want ErrInvalidConfig", err)
+	// Unknown remote_desktop.* keys (including removed path keys) fail closed.
+	for _, badKey := range []contract.ConfigKey{
+		"remote_desktop.unknown_key",
+		"remote_desktop.server_cfg_path",
+		"remote_desktop.node_cfg_path",
+	} {
+		if _, _, err := remotedesktop.ParseConfig(remotedesktop.OSLinux, map[contract.ConfigKey]string{
+			badKey: "/tmp/x",
+		}); !errors.Is(err, remotedesktop.ErrInvalidConfig) {
+			t.Fatalf("ParseConfig(%s) = %v, want ErrInvalidConfig", badKey, err)
+		}
 	}
 }
 
@@ -417,7 +440,63 @@ func TestPlanNoticesAndFirewallS5Gates(t *testing.T) {
 		t.Fatalf("Apply(no s5) = %v, want ErrS5DisarmRequired", err)
 	}
 
-	// 3. Pre-apply mode drift -> ErrPlanDrifted.
+	// 3. Missing config file blocks Plan AND fails Apply before releasing service.
+	missingSrv := filepath.Join(realTmp, "missing-server.cfg")
+	hostMissing := remotedesktop.NewOSHost(remotedesktop.OSLinux,
+		remotedesktop.WithServerCfgPath(missingSrv),
+		remotedesktop.WithNodeCfgPath(nodePath),
+		remotedesktop.WithFirewallChecker(&fakeFirewall{active: true}),
+		remotedesktop.WithS5BarrierChecker(&fakeS5{disarmed: true}),
+		remotedesktop.WithServiceController(svc),
+	)
+	uMissing := remotedesktop.New(hostMissing)
+	planMissing, err := uMissing.Plan(ctx, contract.Inputs{})
+	if err != nil {
+		t.Fatalf("Plan(missing): %v", err)
+	}
+	if len(planMissing.BlockedBy) == 0 {
+		t.Fatal("expected Plan blocker when server.cfg is missing")
+	}
+	if err := uMissing.Apply(ctx, rtx, planMissing); !errors.Is(err, remotedesktop.ErrInvalidConfig) {
+		t.Fatalf("Apply(missing server.cfg) = %v, want ErrInvalidConfig", err)
+	}
+	if svc.released != 0 {
+		t.Fatalf("service released despite missing server.cfg: %+v", svc)
+	}
+
+	// 4. Custom NXPort 4040 in server.cfg appears in Linux handover text.
+	customSrv := filepath.Join(realTmp, "custom-server.cfg")
+	if err := os.WriteFile(customSrv, []byte("NXPort 4040\nCreateDisplay 1\n"), 0o644); err != nil { //nolint:gosec // temp fixture
+		t.Fatalf("write custom server.cfg: %v", err)
+	}
+	svcPort := &fakeService{masked: true}
+	hostPort := remotedesktop.NewOSHost(remotedesktop.OSLinux,
+		remotedesktop.WithServerCfgPath(customSrv),
+		remotedesktop.WithNodeCfgPath(nodePath),
+		remotedesktop.WithFirewallChecker(&fakeFirewall{active: true}),
+		remotedesktop.WithS5BarrierChecker(&fakeS5{disarmed: true}),
+		remotedesktop.WithServiceController(svcPort),
+	)
+	uPort := remotedesktop.New(hostPort)
+	planPort, err := uPort.Plan(ctx, contract.Inputs{})
+	if err != nil {
+		t.Fatalf("Plan(custom port): %v", err)
+	}
+	portTx := &revertTx{declared: map[string]bool{customSrv: true, nodePath: true}}
+	if err := uPort.Apply(ctx, portTx, planPort); err != nil {
+		t.Fatalf("Apply(custom port): %v", err)
+	}
+	foundPort := false
+	for _, ev := range portTx.events {
+		if ev.Kind == contract.EventHandover && strings.Contains(ev.Text, "port 4040") {
+			foundPort = true
+		}
+	}
+	if !foundPort {
+		t.Fatalf("expected Linux handover to mention actual NXPort 4040, got events: %+v", portTx.events)
+	}
+
+	// 5. Pre-apply mode drift -> ErrPlanDrifted.
 	hostOK := remotedesktop.NewOSHost(remotedesktop.OSLinux,
 		remotedesktop.WithServerCfgPath(srvPath),
 		remotedesktop.WithNodeCfgPath(nodePath),
@@ -525,6 +604,27 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 		t.Fatalf("Verify: outcome=%q err=%v checks=%+v", res.Outcome, err, res.Checks)
 	}
 
+	// 2b. Status reports Applied: true and zero drift right after Apply,
+	// and reports real directive + service drift when mutated!
+	stClean, err := u.Status(ctx)
+	if err != nil || !stClean.Applied || len(stClean.Drift) != 0 {
+		t.Fatalf("Status(clean) = %+v err=%v, want Applied=true Drift=[]", stClean, err)
+	}
+	appliedSrv, _ := os.ReadFile(srvPath)                                                                                                    //nolint:gosec // temp file
+	if err := os.WriteFile(srvPath, bytes.ReplaceAll(appliedSrv, []byte("CreateDisplay 0"), []byte("CreateDisplay 1")), 0o640); err != nil { //nolint:gosec // temp drift test
+		t.Fatalf("inject directive drift: %v", err)
+	}
+	svc.masked = true
+	stDrift, err := u.Status(ctx)
+	if err != nil || stDrift.Applied || len(stDrift.Drift) < 2 {
+		t.Fatalf("Status(drifted) = %+v err=%v, want Applied=false and >=2 drift items", stDrift, err)
+	}
+	// Restore applied state before Revert tests.
+	if err := os.WriteFile(srvPath, appliedSrv, 0o640); err != nil { //nolint:gosec // temp restore
+		t.Fatalf("restore appliedSrv: %v", err)
+	}
+	svc.masked = false
+
 	// 3. Revert preflight guards: wrong r.Unit and corrupted backup refuse before mutating anything.
 	desc, _ := u.Describe(ctx)
 	receipt, rtx := loadVerifiedReceiptAndBackups(t, journalDir, desc)
@@ -567,7 +667,7 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 		t.Fatalf("retry Revert did not reload nxserver: got %d want %d", svc.reloaded, reloadsBefore+1)
 	}
 
-	// 5. Restore original masked/inactive snapshot via Revert and verify mode + masked state.
+	// 5. Restore original masked/inactive snapshot via Revert and verify mode, owner, + masked state.
 	rtx.backups[setBackupRef] = origSetSnap
 	if err := remotedesktop.New(host).Revert(ctx, rtx, receipt); err != nil {
 		t.Fatalf("Revert(masked restore): %v", err)
@@ -578,21 +678,112 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 	if st, err := os.Stat(srvPath); err != nil || st.Mode().Perm() != 0o640 {
 		t.Fatalf("expected restored server.cfg mode 0640, got err=%v mode=%v", err, st.Mode().Perm())
 	}
+	if gotOwner, ok := rtx.writtenOwners[srvPath]; !ok || gotOwner != owner {
+		t.Fatalf("expected restored server.cfg owner %+v, got %+v (ok=%v)", owner, gotOwner, ok)
+	}
+
+	// 6. Real-engine interrupted Apply + eng.Resume(RestoreOnly: true) recovers
+	// BOTH server.cfg and node.cfg byte-for-byte with original mode and re-masks nxserver!
+	resumeJournal := filepath.Join(realTmp, "journal-resume")
+	resumeLock := filepath.Join(realTmp, "host-resume.lock")
+	if err := os.MkdirAll(resumeJournal, 0o700); err != nil {
+		t.Fatalf("mkdir resumeJournal: %v", err)
+	}
+	applyCtx, cancelApply := context.WithCancel(ctx)
+	svcRes := &fakeService{masked: true, enabled: false, active: false}
+	svcRes.onRelease = func(rctx context.Context) error {
+		cancelApply()
+		<-rctx.Done()
+		return rctx.Err()
+	}
+	svcResProv := remotedesktop.NewServiceStateProvider(svcRes)
+	hostRes := remotedesktop.NewOSHost(remotedesktop.OSLinux,
+		remotedesktop.WithServerCfgPath(srvPath),
+		remotedesktop.WithNodeCfgPath(nodePath),
+		remotedesktop.WithOwner(owner),
+		remotedesktop.WithFirewallChecker(&fakeFirewall{active: true}),
+		remotedesktop.WithS5BarrierChecker(&fakeS5{disarmed: true}),
+		remotedesktop.WithServiceController(svcRes),
+		remotedesktop.WithServiceStateProvider(svcResProv),
+	)
+	uRes := remotedesktop.New(hostRes)
+	deadPID := 999992
+	eng1, err := engine.New(engine.Options{
+		JournalDir:  resumeJournal,
+		HostLock:    resumeLock,
+		Scope:       contract.ScopeRoot,
+		Grace:       15 * time.Millisecond,
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-rd-res")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: deadPID, BootID: "boot-rd-res"}},
+		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcResProv},
+	})
+	if err != nil {
+		t.Fatalf("engine.New(resume 1): %v", err)
+	}
+	planRes, err := eng1.Plan(ctx, uRes, contract.Inputs{})
+	if err != nil {
+		t.Fatalf("eng1.Plan: %v", err)
+	}
+	if err := eng1.Apply(applyCtx, uRes, planRes); !errors.Is(err, engine.ErrCancelled) {
+		t.Fatalf("eng1.Apply(cancelled) = %v, want engine.ErrCancelled", err)
+	}
+	eng2, err := engine.New(engine.Options{
+		JournalDir:  resumeJournal,
+		HostLock:    resumeLock,
+		Scope:       contract.ScopeRoot,
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-rd-res")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-rd-res"}, deadPIDs: map[int]bool{deadPID: true}},
+		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcResProv},
+	})
+	if err != nil {
+		t.Fatalf("engine.New(resume 2): %v", err)
+	}
+	resAct, err := eng2.Resume(ctx, nil, engine.ResumeOptions{RestoreOnly: true})
+	if err != nil || resAct.Action != engine.ResumeRestored {
+		t.Fatalf("eng2.Resume = %+v err=%v, want Action=%q", resAct, err, engine.ResumeRestored)
+	}
+	if got, _ := os.ReadFile(srvPath); !bytes.Equal(got, origSrv) { //nolint:gosec // temp file
+		t.Fatalf("eng.Resume did not restore server.cfg: %q", got)
+	}
+	if got, _ := os.ReadFile(nodePath); !bytes.Equal(got, origNode) { //nolint:gosec // temp file
+		t.Fatalf("eng.Resume did not restore node.cfg: %q", got)
+	}
+	if !svcRes.masked || svcRes.active {
+		t.Fatalf("eng.Resume did not restore masked nxserver: %+v", svcRes)
+	}
 }
 
 func TestMacOSGuidanceApplyAndVerify(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	// Fail closed when Screen Sharing is disabled.
+	// 1. Firewall inactive blocks macOS Plan and refuses Apply with ErrFirewallRequired.
+	fw := &fakeFirewall{active: false}
 	checker := &fakeMacSharing{status: remotedesktop.MacOSScreenSharingStatus{Enabled: false}}
 	host := remotedesktop.NewOSHost(remotedesktop.OSMacOS,
+		remotedesktop.WithFirewallChecker(fw),
 		remotedesktop.WithMacOSScreenSharingChecker(checker),
 	)
 	u := remotedesktop.New(host)
+	planNoFW, err := u.Plan(ctx, contract.Inputs{})
+	if err != nil {
+		t.Fatalf("macOS Plan(no fw): %v", err)
+	}
+	if len(planNoFW.BlockedBy) == 0 {
+		t.Fatal("expected macOS Plan blocker when firewall is inactive")
+	}
+	if err := u.Apply(ctx, &revertTx{}, planNoFW); !errors.Is(err, remotedesktop.ErrFirewallRequired) {
+		t.Fatalf("macOS Apply(no fw) = %v, want ErrFirewallRequired", err)
+	}
+
+	// 2. With firewall active, Plan clears blockers and Apply emits warnings + handover.
+	fw.active = true
 	plan, err := u.Plan(ctx, contract.Inputs{})
 	if err != nil {
 		t.Fatalf("macOS Plan: %v", err)
+	}
+	if len(plan.BlockedBy) != 0 {
+		t.Fatalf("unexpected macOS blockers with active firewall: %v", plan.BlockedBy)
 	}
 	rtx := &revertTx{}
 	if err := u.Apply(ctx, rtx, plan); err != nil {
@@ -601,15 +792,37 @@ func TestMacOSGuidanceApplyAndVerify(t *testing.T) {
 	if len(rtx.events) < 2 {
 		t.Fatalf("expected warning + handover events on macOS Apply, got %+v", rtx.events)
 	}
+
+	// 3. Verify fails closed when Screen Sharing is disabled OR LockOnExit is false under privacy=on!
 	resFail, err := u.Verify(ctx, plan)
 	if err != nil || resFail.Outcome != contract.OutcomeFailed {
 		t.Fatalf("Verify(disabled macOS sharing) = %q err=%v, want failed", resFail.Outcome, err)
 	}
+	checker.status = remotedesktop.MacOSScreenSharingStatus{Enabled: true, LockOnExit: false}
+	resNoLock, err := u.Verify(ctx, plan)
+	if err != nil || resNoLock.Outcome != contract.OutcomeFailed {
+		t.Fatalf("Verify(LockOnExit=false with privacy=on) = %q err=%v, want failed", resNoLock.Outcome, err)
+	}
+	stDrift, err := u.Status(ctx)
+	if err != nil || !stDrift.Applied || len(stDrift.Drift) == 0 {
+		t.Fatalf("Status(macOS LockOnExit=false with privacy=on) = %+v err=%v, want Applied=true and Drift", stDrift, err)
+	}
 
-	// Passes when Screen Sharing is enabled.
+	// 4. Passes when Enabled && LockOnExit under privacy=on, OR when privacy=off!
 	checker.status = remotedesktop.MacOSScreenSharingStatus{Enabled: true, LockOnExit: true}
 	resOK, err := u.Verify(ctx, plan)
 	if err != nil || resOK.Outcome != contract.OutcomeVerified {
-		t.Fatalf("Verify(enabled macOS sharing) = %q err=%v, want verified", resOK.Outcome, err)
+		t.Fatalf("Verify(enabled + LockOnExit) = %q err=%v, want verified", resOK.Outcome, err)
+	}
+	planNoPriv, err := u.Plan(ctx, contract.Inputs{Config: map[contract.ConfigKey]string{
+		remotedesktop.ConfigKeyPrivacy: "off",
+	}})
+	if err != nil {
+		t.Fatalf("macOS Plan(privacy=off): %v", err)
+	}
+	checker.status = remotedesktop.MacOSScreenSharingStatus{Enabled: true, LockOnExit: false}
+	resNoPrivOK, err := u.Verify(ctx, planNoPriv)
+	if err != nil || resNoPrivOK.Outcome != contract.OutcomeVerified {
+		t.Fatalf("Verify(privacy=off, LockOnExit=false) = %q err=%v, want verified", resNoPrivOK.Outcome, err)
 	}
 }

@@ -3,10 +3,19 @@
 [Documentation home](README.md) · [Network, remote access, and files](08-network-remote-access-and-files.md)
 
 The `remote-desktop` unit (`EPC-017`, `TSK-048`, root scope, depends on
-`packages` and `firewall`, waits for the `s5-disarm` barrier) configures
-NoMachine on Linux to share the physical desktop by default with privacy
-controls, keeps `nxserver` masked until the firewall is active and S5 is
-disarmed, and provides guided checks and hand-overs for macOS Screen Sharing.
+`packages` and `firewall`, waits for the `s5-disarm` barrier) runs on Linux
+(`stage = "remote"` in `registry/units.toml`) to configure NoMachine for
+physical-session sharing and privacy while keeping `nxserver` masked until the
+firewall is active and S5 is disarmed. On macOS (`stage.macos = "-"` in
+`registry/units.toml`), this package is guidance-and-check-only: Screen Sharing
+is enabled manually via System Settings and verified against firewall and
+lock-on-disconnect requirements.
+
+> **Live-host proof (`TSK-048` AC-5):** Automated unit and real-engine tests
+> prove the configuration, firewall/S5 gates, rollback, `Resume`, and `Revert`
+> with fakes; the end-to-end live Linux desktop journey run (connecting to an
+> active console session and verifying blanking/locking on physical hardware)
+> is an owner/host-proof follow-up.
 
 ## Session modes (`remote_desktop.mode`)
 

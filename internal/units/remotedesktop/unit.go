@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
@@ -47,18 +48,21 @@ type BackupReader interface {
 }
 
 // BackupMetaReader is an optional capability on a revert transaction that
-// exposes recorded file mode metadata for a backup ref.
+// exposes recorded file mode and owner metadata for a backup ref.
 type BackupMetaReader interface {
 	BackupMode(ref contract.BackupRef) (fs.FileMode, bool)
+	BackupOwner(ref contract.BackupRef) (contract.Owner, bool)
 }
 
 // FileState is a read-only snapshot of a configuration file or directory.
 type FileState struct {
-	Exists  bool
-	Regular bool
-	Symlink bool
-	Mode    fs.FileMode
-	Data    []byte
+	Exists   bool
+	Regular  bool
+	Symlink  bool
+	Mode     fs.FileMode
+	HasOwner bool
+	Owner    contract.Owner
+	Data     []byte
 }
 
 // ServiceSnapshot captures the Linux NoMachine service state before Apply.
@@ -362,12 +366,17 @@ func (h *OSHost) ReadFile(_ context.Context, path string) (FileState, error) {
 	if err != nil {
 		return FileState{}, fmt.Errorf("read %s: %w", path, err)
 	}
-	return FileState{
+	fsState := FileState{
 		Exists:  true,
 		Regular: true,
 		Mode:    fi.Mode().Perm(),
 		Data:    data,
-	}, nil
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
+		fsState.HasOwner = true
+		fsState.Owner = contract.Owner{UID: int(st.Uid), GID: int(st.Gid)}
+	}
+	return fsState, nil
 }
 
 // FirewallActive reports whether the host firewall is active (fails closed if
@@ -510,33 +519,67 @@ func (u *Unit) Describe(context.Context) (contract.Description, error) {
 }
 
 // Status reports whether the remote-desktop configuration is applied and
-// detects directive drift on Linux.
+// detects live directive and service drift on Linux or privacy drift on macOS.
 func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
 	}
+	cfg := u.latestConfig()
 	if u.host.OS() == OSMacOS {
 		st, err := u.host.CheckMacOSScreenSharing(ctx)
 		if err != nil {
 			return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
 		}
-		return contract.Status{Unit: u.ID(), Applied: st.Enabled, Drift: []string{}}, nil
+		drift := []string{}
+		if st.Enabled && cfg.Privacy && !st.LockOnExit {
+			drift = append(drift, "macOS Screen Sharing lock-on-disconnect is not enabled")
+		}
+		return contract.Status{Unit: u.ID(), Applied: st.Enabled, Drift: drift}, nil
 	}
+
+	drift := []string{}
 	srv, err := u.host.ReadFile(ctx, u.host.ServerCfgPath())
 	if err != nil {
 		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
 	}
+	if !srv.Exists || !srv.Regular || srv.Symlink {
+		drift = append(drift, u.host.ServerCfgPath()+" missing or not a regular file")
+	} else {
+		for _, iss := range CheckNXDirectives(srv.Data, DesiredServerDirectives(cfg)) {
+			drift = append(drift, "server.cfg: "+iss)
+		}
+	}
+
 	node, err := u.host.ReadFile(ctx, u.host.NodeCfgPath())
 	if err != nil {
 		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
+	}
+	if !node.Exists || !node.Regular || node.Symlink {
+		drift = append(drift, u.host.NodeCfgPath()+" missing or not a regular file")
+	} else {
+		for _, iss := range CheckNXDirectives(node.Data, DesiredNodeDirectives(cfg)) {
+			drift = append(drift, "node.cfg: "+iss)
+		}
+	}
+
+	masked, err := u.host.IsServiceMasked(ctx)
+	if err != nil {
+		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
+	}
+	if masked {
+		drift = append(drift, "nxserver service is masked")
 	}
 	active, err := u.host.IsServiceActive(ctx)
 	if err != nil {
 		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
 	}
+	if !active {
+		drift = append(drift, "nxserver service is not active")
+	}
+
 	applied := srv.Exists && srv.Regular && !srv.Symlink &&
-		node.Exists && node.Regular && !node.Symlink && active
-	return contract.Status{Unit: u.ID(), Applied: applied, Drift: []string{}}, nil
+		node.Exists && node.Regular && !node.Symlink && !masked && active
+	return contract.Status{Unit: u.ID(), Applied: applied, Drift: drift}, nil
 }
 
 // Plan validates settings, checks firewall and S5 disarm prerequisites on Linux
@@ -556,6 +599,14 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	notices := PlanNotices(cfg)
 
 	if osName == OSMacOS {
+		blockers := []string{}
+		fwActive, err := u.host.FirewallActive(ctx)
+		if err != nil {
+			return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+		}
+		if !fwActive {
+			blockers = append(blockers, "firewall must be active before enabling macOS Screen Sharing")
+		}
 		b := planBundle{
 			cfg:     cfg,
 			notices: notices,
@@ -569,19 +620,13 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 			Digest:      planDigest,
 			Changes:     []contract.Change{},
 			NonDefaults: nonDefaults,
-			BlockedBy:   []string{},
+			BlockedBy:   blockers,
 			CannotUndo:  []string{},
 		}, nil
 	}
 
 	serverPath := u.host.ServerCfgPath()
 	nodePath := u.host.NodeCfgPath()
-	if in.Config[ConfigKeyServerCfgPath] != "" {
-		serverPath = cfg.ServerCfgPath
-	}
-	if in.Config[ConfigKeyNodeCfgPath] != "" {
-		nodePath = cfg.NodeCfgPath
-	}
 
 	blockers := []string{}
 	fwActive, err := u.host.FirewallActive(ctx)
@@ -673,6 +718,13 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	}
 
 	if b.cfg.OS == OSMacOS {
+		fwActive, err := u.host.FirewallActive(ctx)
+		if err != nil {
+			return fmt.Errorf("apply %s: %w", u.ID(), err)
+		}
+		if !fwActive {
+			return fmt.Errorf("apply %s: %w", u.ID(), ErrFirewallRequired)
+		}
 		emitNotices(tx, u.ID(), b.notices)
 		tx.Emit(contract.Event{
 			Kind: contract.EventHandover,
@@ -697,6 +749,12 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	if !s5Done {
 		return fmt.Errorf("apply %s: %w", u.ID(), ErrS5DisarmRequired)
 	}
+	if !b.serverBefore.Exists {
+		return fmt.Errorf("apply %s: %w: %s does not exist (install NoMachine first)", u.ID(), ErrInvalidConfig, b.serverPath)
+	}
+	if !b.nodeBefore.Exists {
+		return fmt.Errorf("apply %s: %w: %s does not exist (install NoMachine first)", u.ID(), ErrInvalidConfig, b.nodePath)
+	}
 
 	if err := verifyPreApplyState(ctx, u.host, b.serverPath, b.serverBefore); err != nil {
 		return fmt.Errorf("apply %s: %w", u.ID(), err)
@@ -709,21 +767,23 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	if svcProv == nil {
 		return fmt.Errorf("apply %s: %w: no remote-desktop service state provider configured", u.ID(), ErrInvalidConfig)
 	}
-	owner, err := u.host.Owner(ctx)
+	defaultOwner, err := u.host.Owner(ctx)
 	if err != nil {
 		return fmt.Errorf("apply %s: read owner: %w", u.ID(), err)
 	}
 
 	filesWritten := false
-	if !b.serverBefore.Exists || !bytes.Equal(b.serverBefore.Data, b.serverWant) {
+	if !bytes.Equal(b.serverBefore.Data, b.serverWant) {
 		perm := modeOrDefault(b.serverBefore)
+		owner := ownerOrDefault(b.serverBefore, defaultOwner)
 		if err := tx.WriteFile(ctx, b.serverPath, b.serverWant, perm, owner); err != nil {
 			return fmt.Errorf("apply %s: write %s: %w", u.ID(), b.serverPath, err)
 		}
 		filesWritten = true
 	}
-	if !b.nodeBefore.Exists || !bytes.Equal(b.nodeBefore.Data, b.nodeWant) {
+	if !bytes.Equal(b.nodeBefore.Data, b.nodeWant) {
 		perm := modeOrDefault(b.nodeBefore)
+		owner := ownerOrDefault(b.nodeBefore, defaultOwner)
 		if err := tx.WriteFile(ctx, b.nodePath, b.nodeWant, perm, owner); err != nil {
 			return fmt.Errorf("apply %s: write %s: %w", u.ID(), b.nodePath, err)
 		}
@@ -747,7 +807,7 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	tx.Emit(contract.Event{
 		Kind: contract.EventHandover,
 		Unit: u.ID(),
-		Text: linuxNoMachineHandover(b.cfg),
+		Text: linuxNoMachineHandover(b.cfg, b.serverWant),
 	})
 	return nil
 }
@@ -768,23 +828,26 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 		if err != nil {
 			return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
 		}
-		detail := st.Detail
-		if detail == "" {
-			if st.Enabled {
-				detail = "ok"
-			} else {
-				detail = "macOS Screen Sharing is not enabled"
-			}
-		}
-		outcome := contract.OutcomeVerified
+		var issues []string
 		if !st.Enabled {
+			if st.Detail != "" {
+				issues = append(issues, st.Detail)
+			} else {
+				issues = append(issues, "macOS Screen Sharing is not enabled")
+			}
+		} else if b.cfg.Privacy && !st.LockOnExit {
+			issues = append(issues, "macOS Screen Sharing lock-on-disconnect is not enabled (required when remote_desktop.privacy=on)")
+		}
+		ok := len(issues) == 0
+		outcome := contract.OutcomeVerified
+		if !ok {
 			outcome = contract.OutcomeFailed
 		}
 		return contract.Result{
 			Unit:    u.ID(),
 			Outcome: outcome,
 			Checks: []contract.CheckResult{
-				{Name: CheckMacOSSharing, OK: st.Enabled, Detail: detail},
+				{Name: CheckMacOSSharing, OK: ok, Detail: detailOrOK(issues)},
 			},
 		}, nil
 	}
@@ -956,14 +1019,28 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			}
 		case contract.ActionReplace:
 			perm := defaultFilePerm
+			fileOwner := owner
+			cur, curErr := u.host.ReadFile(ctx, ch.Target)
 			if metaReader != nil {
 				if m, ok := metaReader.BackupMode(ch.Backup); ok && m != 0 {
 					perm = m
+				} else if curErr == nil && cur.Exists && cur.Regular && cur.Mode != 0 {
+					perm = cur.Mode
 				}
-			} else if cur, err := u.host.ReadFile(ctx, ch.Target); err == nil && cur.Exists && cur.Regular && cur.Mode != 0 {
-				perm = cur.Mode
+				if o, ok := metaReader.BackupOwner(ch.Backup); ok {
+					fileOwner = o
+				} else if curErr == nil && cur.Exists && cur.HasOwner {
+					fileOwner = cur.Owner
+				}
+			} else if curErr == nil && cur.Exists && cur.Regular {
+				if cur.Mode != 0 {
+					perm = cur.Mode
+				}
+				if cur.HasOwner {
+					fileOwner = cur.Owner
+				}
 			}
-			if err := tx.WriteFile(ctx, ch.Target, preloaded[ch.Backup], perm, owner); err != nil {
+			if err := tx.WriteFile(ctx, ch.Target, preloaded[ch.Backup], perm, fileOwner); err != nil {
 				return fmt.Errorf("revert %s: restore %s: %w", u.ID(), ch.Target, err)
 			}
 		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
@@ -1021,6 +1098,21 @@ func (u *Unit) lookup(id contract.PlanID) (planBundle, error) {
 	return b, nil
 }
 
+func (u *Unit) latestConfig() Config {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.order) > 0 {
+		if b, ok := u.plans[u.order[len(u.order)-1]]; ok {
+			return b.cfg
+		}
+	}
+	cfg, _, err := ParseConfig(u.host.OS(), nil)
+	if err != nil {
+		return Config{OS: u.host.OS(), Mode: ModePhysical, Privacy: true, Context: contextWork}
+	}
+	return cfg
+}
+
 func emitNotices(tx contract.Tx, id contract.UnitID, notices []string) {
 	for _, msg := range notices {
 		tx.Emit(contract.Event{
@@ -1031,10 +1123,14 @@ func emitNotices(tx contract.Tx, id contract.UnitID, notices []string) {
 	}
 }
 
-func linuxNoMachineHandover(cfg Config) string {
+func linuxNoMachineHandover(cfg Config, serverData []byte) string {
+	port := "4000"
+	if vals := ParseNXKeyValues(serverData)["NXPort"]; len(vals) > 0 && strings.TrimSpace(vals[0]) != "" {
+		port = strings.TrimSpace(vals[0])
+	}
 	return fmt.Sprintf(
-		"NoMachine client setup (mode=%s, privacy=%v): connect over the mesh-VPN address on port 4000, attach to the existing physical display (or unlock keyring in virtual mode), and verify blank/lock behaviour per docs/remote-desktop.md",
-		cfg.Mode, cfg.Privacy,
+		"NoMachine client setup (mode=%s, privacy=%v): connect over the mesh-VPN address on port %s, attach to the existing physical display (or unlock keyring in virtual mode), and verify blank/lock behaviour per docs/remote-desktop.md",
+		cfg.Mode, cfg.Privacy, port,
 	)
 }
 
@@ -1064,51 +1160,64 @@ func modeOrDefault(st FileState) fs.FileMode {
 	return defaultFilePerm
 }
 
+func ownerOrDefault(st FileState, fallback contract.Owner) contract.Owner {
+	if st.Exists && st.HasOwner {
+		return st.Owner
+	}
+	return fallback
+}
+
 func verifyPreApplyState(ctx context.Context, host Host, path string, planned FileState) error {
 	cur, err := host.ReadFile(ctx, path)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
 	if cur.Exists != planned.Exists || cur.Regular != planned.Regular || cur.Symlink != planned.Symlink ||
-		(cur.Exists && cur.Mode != planned.Mode) || !bytes.Equal(cur.Data, planned.Data) {
+		(cur.Exists && cur.Mode != planned.Mode) ||
+		(cur.Exists && cur.HasOwner && planned.HasOwner && cur.Owner != planned.Owner) ||
+		!bytes.Equal(cur.Data, planned.Data) {
 		return fmt.Errorf("%w: %s changed since plan", ErrPlanDrifted, path)
 	}
 	return nil
 }
 
 type planDigestPayload struct {
-	OS               string            `json:"os"`
-	Mode             Mode              `json:"mode"`
-	Privacy          bool              `json:"privacy"`
-	ServerPath       string            `json:"server_path"`
-	NodePath         string            `json:"node_path"`
-	ServerBeforeEx   bool              `json:"server_before_exists"`
-	ServerBeforeMode fs.FileMode       `json:"server_before_mode"`
-	ServerBeforeData []byte            `json:"server_before_data"`
-	NodeBeforeEx     bool              `json:"node_before_exists"`
-	NodeBeforeMode   fs.FileMode       `json:"node_before_mode"`
-	NodeBeforeData   []byte            `json:"node_before_data"`
-	ServerWant       []byte            `json:"server_want"`
-	NodeWant         []byte            `json:"node_want"`
-	Changes          []contract.Change `json:"changes"`
+	OS                string            `json:"os"`
+	Mode              Mode              `json:"mode"`
+	Privacy           bool              `json:"privacy"`
+	ServerPath        string            `json:"server_path"`
+	NodePath          string            `json:"node_path"`
+	ServerBeforeEx    bool              `json:"server_before_exists"`
+	ServerBeforeMode  fs.FileMode       `json:"server_before_mode"`
+	ServerBeforeOwner contract.Owner    `json:"server_before_owner"`
+	ServerBeforeData  []byte            `json:"server_before_data"`
+	NodeBeforeEx      bool              `json:"node_before_exists"`
+	NodeBeforeMode    fs.FileMode       `json:"node_before_mode"`
+	NodeBeforeOwner   contract.Owner    `json:"node_before_owner"`
+	NodeBeforeData    []byte            `json:"node_before_data"`
+	ServerWant        []byte            `json:"server_want"`
+	NodeWant          []byte            `json:"node_want"`
+	Changes           []contract.Change `json:"changes"`
 }
 
 func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
 	payload := planDigestPayload{
-		OS:               b.cfg.OS,
-		Mode:             b.cfg.Mode,
-		Privacy:          b.cfg.Privacy,
-		ServerPath:       b.serverPath,
-		NodePath:         b.nodePath,
-		ServerBeforeEx:   b.serverBefore.Exists,
-		ServerBeforeMode: b.serverBefore.Mode,
-		ServerBeforeData: b.serverBefore.Data,
-		NodeBeforeEx:     b.nodeBefore.Exists,
-		NodeBeforeMode:   b.nodeBefore.Mode,
-		NodeBeforeData:   b.nodeBefore.Data,
-		ServerWant:       b.serverWant,
-		NodeWant:         b.nodeWant,
-		Changes:          b.changes,
+		OS:                b.cfg.OS,
+		Mode:              b.cfg.Mode,
+		Privacy:           b.cfg.Privacy,
+		ServerPath:        b.serverPath,
+		NodePath:          b.nodePath,
+		ServerBeforeEx:    b.serverBefore.Exists,
+		ServerBeforeMode:  b.serverBefore.Mode,
+		ServerBeforeOwner: b.serverBefore.Owner,
+		ServerBeforeData:  b.serverBefore.Data,
+		NodeBeforeEx:      b.nodeBefore.Exists,
+		NodeBeforeMode:    b.nodeBefore.Mode,
+		NodeBeforeOwner:   b.nodeBefore.Owner,
+		NodeBeforeData:    b.nodeBefore.Data,
+		ServerWant:        b.serverWant,
+		NodeWant:          b.nodeWant,
+		Changes:           b.changes,
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)

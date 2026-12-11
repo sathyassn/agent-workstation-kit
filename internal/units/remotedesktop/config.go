@@ -3,7 +3,6 @@ package remotedesktop
 import (
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -12,11 +11,9 @@ import (
 
 // Configuration keys for the remote-desktop unit.
 const (
-	ConfigKeyMode          contract.ConfigKey = "remote_desktop.mode"
-	ConfigKeyPrivacy       contract.ConfigKey = "remote_desktop.privacy"
-	ConfigKeyContext       contract.ConfigKey = "machine.context"
-	ConfigKeyServerCfgPath contract.ConfigKey = "remote_desktop.server_cfg_path"
-	ConfigKeyNodeCfgPath   contract.ConfigKey = "remote_desktop.node_cfg_path"
+	ConfigKeyMode    contract.ConfigKey = "remote_desktop.mode"
+	ConfigKeyPrivacy contract.ConfigKey = "remote_desktop.privacy"
+	ConfigKeyContext contract.ConfigKey = "machine.context"
 )
 
 // Supported operating systems and default NoMachine configuration paths.
@@ -75,19 +72,15 @@ var (
 
 // Config holds the parsed, validated remote-desktop settings.
 type Config struct {
-	OS            string
-	Mode          Mode
-	Privacy       bool
-	Context       string
-	ServerCfgPath string
-	NodeCfgPath   string
+	OS      string
+	Mode    Mode
+	Privacy bool
+	Context string
 }
 
 var knownConfigKeys = map[contract.ConfigKey]bool{
-	ConfigKeyMode:          true,
-	ConfigKeyPrivacy:       true,
-	ConfigKeyServerCfgPath: true,
-	ConfigKeyNodeCfgPath:   true,
+	ConfigKeyMode:    true,
+	ConfigKeyPrivacy: true,
 }
 
 // ParseConfig validates inputs and applies best-practice defaults:
@@ -144,35 +137,12 @@ func ParseConfig(osName string, raw map[contract.ConfigKey]string) (Config, []co
 		}
 	}
 
-	serverPath := DefaultLinuxServerCfgPath
-	nodePath := DefaultLinuxNodeCfgPath
-	if osName == OSMacOS {
-		serverPath = DefaultMacOSServerCfgPath
-		nodePath = DefaultMacOSNodeCfgPath
-	}
-	if v := strings.TrimSpace(raw[ConfigKeyServerCfgPath]); v != "" {
-		if err := validateConfigPath(ConfigKeyServerCfgPath, v); err != nil {
-			return Config{}, nil, err
-		}
-		serverPath = filepath.Clean(v)
-		nonDefaults = append(nonDefaults, ConfigKeyServerCfgPath)
-	}
-	if v := strings.TrimSpace(raw[ConfigKeyNodeCfgPath]); v != "" {
-		if err := validateConfigPath(ConfigKeyNodeCfgPath, v); err != nil {
-			return Config{}, nil, err
-		}
-		nodePath = filepath.Clean(v)
-		nonDefaults = append(nonDefaults, ConfigKeyNodeCfgPath)
-	}
-
 	slices.Sort(nonDefaults)
 	return Config{
-		OS:            osName,
-		Mode:          mode,
-		Privacy:       privacy,
-		Context:       machineCtx,
-		ServerCfgPath: serverPath,
-		NodeCfgPath:   nodePath,
+		OS:      osName,
+		Mode:    mode,
+		Privacy: privacy,
+		Context: machineCtx,
 	}, nonDefaults, nil
 }
 
@@ -185,18 +155,6 @@ func parseBoolSetting(v string) (bool, bool) {
 	default:
 		return false, false
 	}
-}
-
-func validateConfigPath(key contract.ConfigKey, p string) error {
-	for i := 0; i < len(p); i++ {
-		if p[i] < 0x20 || p[i] == 0x7f {
-			return fmt.Errorf("%w: %s contains control characters", ErrInvalidConfig, key)
-		}
-	}
-	if !filepath.IsAbs(p) {
-		return fmt.Errorf("%w: %s must be an absolute path", ErrInvalidConfig, key)
-	}
-	return nil
 }
 
 // DesiredServerDirectives returns the ordered key/value pairs managed in
