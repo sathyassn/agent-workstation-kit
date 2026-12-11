@@ -44,16 +44,18 @@ const (
 	osDarwin                   = "darwin"
 )
 
-var (
-	trustedTailscalePaths = []string{
+func trustedTailscalePaths() []string {
+	return []string{
 		"/usr/bin/tailscale",
-		"/opt/homebrew/bin/tailscale",
 		"/usr/local/bin/tailscale",
 		"/Applications/Tailscale.app/Contents/MacOS/Tailscale",
 	}
-	trustedSystemctlPaths = []string{"/usr/bin/systemctl", "/bin/systemctl"}
-	trustedLaunchctlPaths = []string{"/bin/launchctl"}
-)
+}
+
+func trustedSystemctlPaths() []string { return []string{"/usr/bin/systemctl", "/bin/systemctl"} }
+func trustedLaunchctlPaths() []string { return []string{"/bin/launchctl"} }
+
+const darwinTailscalePlist = "/Library/LaunchDaemons/com.tailscale.tailscaled.plist"
 
 // FileState summarises a filesystem entry inspected without following symlinks.
 type FileState struct {
@@ -200,17 +202,75 @@ func (h *OSHost) ReadFile(ctx context.Context, path string) (FileState, error) {
 	return st, nil
 }
 
+// VerifyTrustedBinary checks that path resolves to a regular, executable,
+// root-owned, non-group/world-writable file and that every parent directory
+// from '/' down is root-owned and not group/world-writable.
+func VerifyTrustedBinary(path string) error {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return fmt.Errorf("resolve %s: %w", path, err)
+	}
+	if !filepath.IsAbs(resolved) {
+		return fmt.Errorf("%w: %s is not absolute", ErrInvalidConfig, resolved)
+	}
+	info, err := os.Lstat(resolved)
+	if err != nil {
+		return fmt.Errorf("lstat %s: %w", resolved, err)
+	}
+	if !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+		return fmt.Errorf("%w: %s is not an executable regular file", ErrInvalidConfig, resolved)
+	}
+	if info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%w: %s is group or world writable", ErrInvalidConfig, resolved)
+	}
+	sys, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || sys.Uid != 0 {
+		return fmt.Errorf("%w: %s is not owned by root", ErrInvalidConfig, resolved)
+	}
+	dir := filepath.Dir(resolved)
+	parts := strings.Split(strings.TrimPrefix(filepath.Clean(dir), "/"), string(filepath.Separator))
+	cur := "/"
+	for _, part := range parts {
+		if err := checkRootDir(cur); err != nil {
+			return err
+		}
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+	}
+	return checkRootDir(cur)
+}
+
+func checkRootDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("lstat dir %s: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%w: %s is not a directory", ErrInvalidConfig, dir)
+	}
+	if info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%w: directory %s is group or world writable", ErrInvalidConfig, dir)
+	}
+	sys, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || sys.Uid != 0 {
+		return fmt.Errorf("%w: directory %s is not owned by root", ErrInvalidConfig, dir)
+	}
+	return nil
+}
+
 func resolveTrusted(candidates []string, name string) (string, error) {
 	for _, p := range candidates {
-		if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+		if err := VerifyTrustedBinary(p); err == nil {
 			return p, nil
 		}
 	}
-	return "", fmt.Errorf("%w: trusted %s executable not found", ErrInvalidConfig, name)
+	return "", fmt.Errorf("%w: trusted root-owned %s executable not found", ErrInvalidConfig, name)
 }
 
 func runTrusted(ctx context.Context, bin string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // trusted absolute executable
+	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // trusted root-owned absolute executable
 	cmd.Env = []string{
 		"PATH=/usr/bin:/bin:/usr/sbin:/sbin",
 		"LC_ALL=C",
@@ -223,37 +283,59 @@ func runTrusted(ctx context.Context, bin string, args ...string) ([]byte, error)
 }
 
 // DaemonActive reports whether the platform Tailscale daemon is currently active.
+// Unexpected service-manager errors fail closed instead of being treated as inactive.
 func (h *OSHost) DaemonActive(ctx context.Context) (bool, error) {
 	if h.goos == osDarwin {
-		bin, err := resolveTrusted(trustedLaunchctlPaths, "launchctl")
+		bin, err := resolveTrusted(trustedLaunchctlPaths(), "launchctl")
 		if err != nil {
 			return false, err
 		}
-		_, err = runTrusted(ctx, bin, "print", "system/com.tailscale.tailscaled")
-		return err == nil, nil
+		out, err := runTrusted(ctx, bin, "print", "system/com.tailscale.tailscaled")
+		if err == nil {
+			return strings.Contains(string(out), "state = running"), nil
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && (exitErr.ExitCode() == 113 || strings.Contains(string(out), "Could not find service")) {
+			return false, nil
+		}
+		return false, fmt.Errorf("launchctl print tailscaled: %w", err)
 	}
-	bin, err := resolveTrusted(trustedSystemctlPaths, "systemctl")
+	bin, err := resolveTrusted(trustedSystemctlPaths(), "systemctl")
 	if err != nil {
 		return false, err
 	}
 	out, err := runTrusted(ctx, bin, "is-active", "tailscaled")
-	if err != nil {
+	state := strings.TrimSpace(string(out))
+	if err == nil {
+		return state == "active", nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 3 && (state == "inactive" || state == "deactivating" || state == "failed") {
 		return false, nil
 	}
-	return strings.TrimSpace(string(out)) == "active", nil
+	return false, fmt.Errorf("systemctl is-active tailscaled: %w", err)
 }
 
 // StartDaemon enables and starts the platform Tailscale daemon.
 func (h *OSHost) StartDaemon(ctx context.Context) error {
 	if h.goos == osDarwin {
-		bin, err := resolveTrusted(trustedLaunchctlPaths, "launchctl")
+		bin, err := resolveTrusted(trustedLaunchctlPaths(), "launchctl")
 		if err != nil {
 			return err
+		}
+		_, _ = runTrusted(ctx, bin, "enable", "system/com.tailscale.tailscaled")
+		if _, err := runTrusted(ctx, bin, "kickstart", "-k", "system/com.tailscale.tailscaled"); err == nil {
+			return nil
+		}
+		if _, statErr := os.Stat(darwinTailscalePlist); statErr == nil {
+			if _, bErr := runTrusted(ctx, bin, "bootstrap", "system", darwinTailscalePlist); bErr != nil {
+				return bErr
+			}
 		}
 		_, err = runTrusted(ctx, bin, "kickstart", "-k", "system/com.tailscale.tailscaled")
 		return err
 	}
-	bin, err := resolveTrusted(trustedSystemctlPaths, "systemctl")
+	bin, err := resolveTrusted(trustedSystemctlPaths(), "systemctl")
 	if err != nil {
 		return err
 	}
@@ -261,17 +343,26 @@ func (h *OSHost) StartDaemon(ctx context.Context) error {
 	return err
 }
 
-// StopDaemon stops and disables the platform Tailscale daemon.
+// StopDaemon stops and disables the platform Tailscale daemon without deleting
+// the macOS launchd registration so later starts continue to work.
 func (h *OSHost) StopDaemon(ctx context.Context) error {
 	if h.goos == osDarwin {
-		bin, err := resolveTrusted(trustedLaunchctlPaths, "launchctl")
+		bin, err := resolveTrusted(trustedLaunchctlPaths(), "launchctl")
 		if err != nil {
 			return err
 		}
-		_, err = runTrusted(ctx, bin, "bootout", "system/com.tailscale.tailscaled")
-		return err
+		if _, err := runTrusted(ctx, bin, "disable", "system/com.tailscale.tailscaled"); err != nil {
+			return err
+		}
+		if _, err := runTrusted(ctx, bin, "kill", "SIGTERM", "system/com.tailscale.tailscaled"); err != nil {
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 113 {
+				return err
+			}
+		}
+		return nil
 	}
-	bin, err := resolveTrusted(trustedSystemctlPaths, "systemctl")
+	bin, err := resolveTrusted(trustedSystemctlPaths(), "systemctl")
 	if err != nil {
 		return err
 	}
@@ -313,7 +404,7 @@ func ParseTailscaleStatusJSON(data []byte) (TailscaleStatus, error) {
 
 // QueryStatus runs `tailscale status --json` and parses non-secret status fields.
 func (h *OSHost) QueryStatus(ctx context.Context) (TailscaleStatus, error) {
-	bin, err := resolveTrusted(trustedTailscalePaths, "tailscale")
+	bin, err := resolveTrusted(trustedTailscalePaths(), "tailscale")
 	if err != nil {
 		return TailscaleStatus{}, err
 	}
@@ -326,7 +417,7 @@ func (h *OSHost) QueryStatus(ctx context.Context) (TailscaleStatus, error) {
 
 // ApplyPrefs applies non-auth preferences via `tailscale set` when already signed in.
 func (h *OSHost) ApplyPrefs(ctx context.Context, cfg Config) error {
-	bin, err := resolveTrusted(trustedTailscalePaths, "tailscale")
+	bin, err := resolveTrusted(trustedTailscalePaths(), "tailscale")
 	if err != nil {
 		return err
 	}
@@ -348,6 +439,7 @@ type daemonSnapshot struct {
 
 type daemonWritePayload struct {
 	StartDaemon bool   `json:"start_daemon"`
+	StopDaemon  bool   `json:"stop_daemon"`
 	ApplyPrefs  bool   `json:"apply_prefs"`
 	Config      Config `json:"config"`
 }
@@ -406,6 +498,11 @@ func (p *StateProvider) Write(ctx context.Context, key contract.StateKey, desire
 	if payload.StartDaemon {
 		if err := p.host.StartDaemon(ctx); err != nil {
 			return fmt.Errorf("start mesh-vpn daemon: %w", err)
+		}
+	}
+	if payload.StopDaemon {
+		if err := p.host.StopDaemon(ctx); err != nil {
+			return fmt.Errorf("stop mesh-vpn daemon: %w", err)
 		}
 	}
 	if payload.ApplyPrefs {
@@ -689,7 +786,7 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 		tx.Emit(contract.Event{
 			Unit: u.ID(),
 			Kind: contract.EventHandover,
-			Text: fmt.Sprintf("Sign in to tailnet %q interactively: %s", b.cfg.Tailnet, HandoverCommand(b.cfg)),
+			Text: fmt.Sprintf("Account: root (admin) | Step: Sign in to tailnet %q interactively | Command: %s | Verify: wskit mesh-vpn verify", b.cfg.Tailnet, HandoverCommand(b.cfg)),
 		})
 	}
 	return nil
@@ -743,6 +840,9 @@ func (u *Unit) verify(ctx context.Context, p contract.Plan, requireConnected boo
 		} else if qs.BackendState == backendRunning {
 			if qs.CurrentTailnet != b.cfg.Tailnet {
 				connIssues = append(connIssues, fmt.Sprintf("tailnet=%q want %q", qs.CurrentTailnet, b.cfg.Tailnet))
+			}
+			if b.cfg.Hostname != "" && qs.HostName != b.cfg.Hostname {
+				connIssues = append(connIssues, fmt.Sprintf("hostname=%q want %q", qs.HostName, b.cfg.Hostname))
 			}
 			if len(qs.MeshIPs) == 0 {
 				connIssues = append(connIssues, "no mesh IP address assigned")
@@ -871,14 +971,18 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 		}
 	}
 
-	// 1. Restore daemon state FIRST (stop only if it was inactive before Apply).
+	// 1. Restore daemon state FIRST through tx.SetState (stop only if it was inactive before Apply).
 	if hasAppliedRec && !appliedRec.WasDaemonActive {
 		active, err := u.host.DaemonActive(ctx)
 		if err != nil {
 			return fmt.Errorf("revert %s: check daemon: %w", u.ID(), err)
 		}
 		if active {
-			if err := u.host.StopDaemon(ctx); err != nil {
+			rawStop, err := json.Marshal(daemonWritePayload{StopDaemon: true})
+			if err != nil {
+				return fmt.Errorf("revert %s: encode stop payload: %w", u.ID(), err)
+			}
+			if err := tx.SetState(ctx, u.provider, StateKeyDaemon, contract.State{Value: string(rawStop)}); err != nil {
 				return fmt.Errorf("revert %s: stop daemon: %w", u.ID(), err)
 			}
 		}
@@ -915,6 +1019,9 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 
 func statusMatchesConfig(st TailscaleStatus, cfg Config) bool {
 	if st.BackendState != backendRunning || st.CurrentTailnet != cfg.Tailnet || len(st.MeshIPs) == 0 {
+		return false
+	}
+	if cfg.Hostname != "" && st.HostName != cfg.Hostname {
 		return false
 	}
 	for _, want := range cfg.Tags {

@@ -56,6 +56,17 @@ type ConfigRecord struct {
 
 // ParseConfig validates inputs and returns Config plus non-default keys.
 func ParseConfig(raw map[contract.ConfigKey]string) (Config, []contract.ConfigKey, error) {
+	for k, v := range raw {
+		switch k {
+		case ConfigKeyTailnet, ConfigKeyTags, ConfigKeyHostname, ConfigKeyAcceptDNS, ConfigKeySSH:
+		default:
+			return Config{}, nil, fmt.Errorf("%w: unknown config key %q", ErrInvalidConfig, k)
+		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(v)), "tskey-") {
+			return Config{}, nil, fmt.Errorf("%w: %s must not contain an auth key (tskey-*)", ErrInvalidConfig, k)
+		}
+	}
+
 	var cfg Config
 	var nonDefaults []contract.ConfigKey
 
@@ -92,7 +103,7 @@ func ParseConfig(raw map[contract.ConfigKey]string) (Config, []contract.ConfigKe
 	if h, ok := raw[ConfigKeyHostname]; ok {
 		trimmed := strings.TrimSpace(h)
 		if trimmed != "" {
-			if !hostnamePattern.MatchString(trimmed) {
+			if strings.EqualFold(trimmed, "ask") || !hostnamePattern.MatchString(trimmed) {
 				return Config{}, nil, fmt.Errorf("%w: invalid %s %q", ErrInvalidConfig, ConfigKeyHostname, trimmed)
 			}
 			cfg.Hostname = trimmed

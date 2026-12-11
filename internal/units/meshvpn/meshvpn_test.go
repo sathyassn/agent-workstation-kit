@@ -71,12 +71,14 @@ func (f *fakeHost) ApplyPrefs(_ context.Context, _ meshvpn.Config) error {
 }
 
 type revertTx struct {
-	declared   map[string]bool
-	backups    map[contract.BackupRef][]byte
-	backupMeta map[contract.BackupRef]meshvpn.FileMetadata
-	failPath   string
-	failedOnce map[string]bool
-	events     []contract.Event
+	declared      map[string]bool
+	declaredKeys  map[contract.StateKey]bool
+	backups       map[contract.BackupRef][]byte
+	backupMeta    map[contract.BackupRef]meshvpn.FileMetadata
+	failPath      string
+	failedOnce    map[string]bool
+	events        []contract.Event
+	setStateCalls int
 }
 
 var (
@@ -160,8 +162,12 @@ func (r *revertTx) UserGroup(context.Context, contract.UserGroupState) error {
 func (r *revertTx) Check(context.Context, contract.CheckSpec) (contract.CheckResult, error) {
 	return contract.CheckResult{}, errors.New("not implemented")
 }
-func (r *revertTx) SetState(context.Context, contract.StateProvider, contract.StateKey, contract.State) error {
-	return errors.New("not implemented")
+func (r *revertTx) SetState(ctx context.Context, p contract.StateProvider, key contract.StateKey, want contract.State) error {
+	if !r.declaredKeys[key] {
+		return &contract.UndeclaredTargetError{Kind: contract.TargetStateKey, Target: string(key)}
+	}
+	r.setStateCalls++
+	return p.Write(ctx, key, want)
 }
 func (r *revertTx) Run(context.Context, contract.Command) (contract.CommandResult, error) {
 	return contract.CommandResult{}, errors.New("not implemented")
@@ -171,20 +177,32 @@ func TestConfigValidationAndStatusJSONParsing(t *testing.T) {
 	t.Parallel()
 	const syntheticTailnet = "acme-lab.example.invalid"
 
-	// Reject unresolved "ask", missing tags, bad tag prefix, and bad boolean.
+	// Reject unresolved "ask", tskey- prefix, unknown keys, missing tags, bad tag prefix, bad/ask hostname, and bad boolean.
 	for _, tc := range []struct {
 		name string
 		in   map[contract.ConfigKey]string
 	}{
 		{"ask_tailnet", map[contract.ConfigKey]string{meshvpn.ConfigKeyTailnet: "ask", meshvpn.ConfigKeyTags: "tag:acme-ws"}},
+		{"tskey_in_tailnet", map[contract.ConfigKey]string{meshvpn.ConfigKeyTailnet: "tskey-auth-synthetic-001", meshvpn.ConfigKeyTags: "tag:acme-ws"}},
+		{"unknown_key", map[contract.ConfigKey]string{meshvpn.ConfigKeyTailnet: syntheticTailnet, meshvpn.ConfigKeyTags: "tag:acme-ws", contract.ConfigKey("mesh_vpn.auth_key"): "unused"}},
 		{"missing_tags", map[contract.ConfigKey]string{meshvpn.ConfigKeyTailnet: syntheticTailnet}},
 		{"bad_tag_prefix", map[contract.ConfigKey]string{meshvpn.ConfigKeyTailnet: syntheticTailnet, meshvpn.ConfigKeyTags: "acme-ws"}},
+		{"ask_hostname", map[contract.ConfigKey]string{meshvpn.ConfigKeyTailnet: syntheticTailnet, meshvpn.ConfigKeyTags: "tag:acme-ws", meshvpn.ConfigKeyHostname: "ask"}},
 		{"bad_hostname", map[contract.ConfigKey]string{meshvpn.ConfigKeyTailnet: syntheticTailnet, meshvpn.ConfigKeyTags: "tag:acme-ws", meshvpn.ConfigKeyHostname: "-bad"}},
 		{"bad_accept_dns", map[contract.ConfigKey]string{meshvpn.ConfigKeyTailnet: syntheticTailnet, meshvpn.ConfigKeyTags: "tag:acme-ws", meshvpn.ConfigKeyAcceptDNS: "maybe"}},
 	} {
 		if _, _, err := meshvpn.ParseConfig(tc.in); !errors.Is(err, meshvpn.ErrInvalidConfig) {
 			t.Fatalf("ParseConfig(%s) = %v, want ErrInvalidConfig", tc.name, err)
 		}
+	}
+
+	// VerifyTrustedBinary MUST reject non-root-owned executable files.
+	tmpBin := filepath.Join(t.TempDir(), "fake-tailscale")
+	if err := os.WriteFile(tmpBin, []byte("#!/bin/sh\n"), 0o755); err != nil { //nolint:gosec // temp test binary
+		t.Fatalf("write tmpBin: %v", err)
+	}
+	if err := meshvpn.VerifyTrustedBinary(tmpBin); err == nil {
+		t.Fatalf("VerifyTrustedBinary(%s) unexpectedly accepted non-root binary", tmpBin)
 	}
 
 	cfg, _, err := meshvpn.ParseConfig(map[contract.ConfigKey]string{
@@ -266,15 +284,18 @@ func TestApplyHandoverVerifyAndEveryBoundaryInterruptedRevertThroughRealEngine(t
 		t.Fatalf("expected daemon active after Apply")
 	}
 
-	// Assert interactive sign-in hand-over event was emitted!
+	// Assert interactive sign-in hand-over event includes Account, Command, and Verify!
 	sawHandover := false
 	for _, ev := range sink.events {
-		if ev.Kind == contract.EventHandover && ev.Unit == contract.UnitMeshVPN && strings.Contains(ev.Text, "sudo tailscale up") {
+		if ev.Kind == contract.EventHandover && ev.Unit == contract.UnitMeshVPN &&
+			strings.Contains(ev.Text, "Account:") &&
+			strings.Contains(ev.Text, "sudo tailscale up") &&
+			strings.Contains(ev.Text, "Verify:") {
 			sawHandover = true
 		}
 	}
 	if !sawHandover {
-		t.Fatalf("expected EventHandover for interactive sign-in, got events=%+v", sink.events)
+		t.Fatalf("expected structured EventHandover with Account/Command/Verify, got events=%+v", sink.events)
 	}
 
 	// Before human sign-in, VerifyConnected MUST report OutcomeFailed on mesh_vpn.connection.
@@ -310,9 +331,12 @@ func TestApplyHandoverVerifyAndEveryBoundaryInterruptedRevertThroughRealEngine(t
 		t.Fatalf("unmarshal receipt: %v", err)
 	}
 	desc, _ := u.Describe(ctx)
-	rtx := &revertTx{declared: map[string]bool{}}
+	rtx := &revertTx{declared: map[string]bool{}, declaredKeys: map[contract.StateKey]bool{}}
 	for _, p := range desc.OwnedPaths {
 		rtx.declared[p] = true
+	}
+	for _, k := range desc.OwnedStateKeys {
+		rtx.declaredKeys[k] = true
 	}
 
 	// Boundary 1: interrupt while stopping daemon -> config file stays intact so retry knows to stop daemon.
@@ -341,8 +365,204 @@ func TestApplyHandoverVerifyAndEveryBoundaryInterruptedRevertThroughRealEngine(t
 	if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected configPath removed on Revert, got err=%v", err)
 	}
+	if rtx.setStateCalls == 0 {
+		t.Fatalf("expected Revert to stop daemon via tx.SetState")
+	}
 	// Repeat Revert MUST be idempotent.
 	if err := meshvpn.New(fh).Revert(ctx, rtx, receipt); err != nil {
 		t.Fatalf("idempotent repeat Revert: %v", err)
+	}
+}
+
+func TestDaemonRollbackApplyPrefsVerifyMismatchesAndReplaceRevert(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	etcDir := filepath.Join(realTmp, "etc-wskit")
+	journalDir := filepath.Join(realTmp, "journal")
+	lockPath := filepath.Join(realTmp, "host.lock")
+	for _, d := range []string{etcDir, journalDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	const syntheticTailnet = "acme-lab.example.invalid"
+	syntheticIP := netip.AddrFrom4([4]byte{198, 51, 100, 10}).String()
+	configPath := filepath.Join(etcDir, "mesh-vpn.toml")
+
+	// 1. Failed daemon start MUST fail Apply cleanly and leave configPath absent.
+	failHost := &fakeHost{
+		OSHost:       meshvpn.NewOSHost(meshvpn.WithConfigPath(configPath), meshvpn.WithOS("linux")),
+		daemonActive: false,
+		failStart:    true,
+	}
+	uFail := meshvpn.New(failHost)
+	engFail, err := engine.New(engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Scope:       contract.ScopeRoot,
+		Providers:   map[contract.StateProviderName]contract.StateProvider{meshvpn.ProviderName: uFail.Provider()},
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc016-fail")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc016-fail"}},
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	planFail, err := engFail.Plan(ctx, uFail, contract.Inputs{Config: map[contract.ConfigKey]string{
+		meshvpn.ConfigKeyTailnet:  syntheticTailnet,
+		meshvpn.ConfigKeyTags:     "tag:acme-workstation",
+		meshvpn.ConfigKeyHostname: "acme-ws-001",
+	}})
+	if err != nil {
+		t.Fatalf("Plan(failStart): %v", err)
+	}
+	if err := engFail.Apply(ctx, uFail, planFail); err == nil {
+		t.Fatalf("expected Apply error on failStart")
+	}
+	if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("configPath must not exist after failStart rollback, got err=%v", err)
+	}
+
+	// 2. Already-running daemon + existing config -> ApplyPrefs runs, no handover when matched,
+	// and Verify catches wrong tailnet, missing tag, and wrong hostname.
+	origCfg := meshvpn.RenderConfigRecord(meshvpn.ConfigRecord{
+		SchemaVersion:   1,
+		Tailnet:         syntheticTailnet,
+		Tags:            []string{"tag:acme-workstation"},
+		Hostname:        "acme-ws-001",
+		WasDaemonActive: true,
+	})
+	if err := os.WriteFile(configPath, origCfg, 0o600); err != nil {
+		t.Fatalf("write origCfg: %v", err)
+	}
+	if err := os.Chmod(configPath, 0o640); err != nil { //nolint:gosec // test fixture verifying mode preservation on revert
+		t.Fatalf("chmod origCfg: %v", err)
+	}
+
+	runningHost := &fakeHost{
+		OSHost:       meshvpn.NewOSHost(meshvpn.WithConfigPath(configPath), meshvpn.WithOS("linux")),
+		daemonActive: true,
+		status: meshvpn.TailscaleStatus{
+			BackendState:   "Running",
+			CurrentTailnet: syntheticTailnet,
+			HostName:       "acme-ws-002",
+			Tags:           []string{"tag:acme-workstation"},
+			MeshIPs:        []string{syntheticIP},
+		},
+	}
+	uRun := meshvpn.New(runningHost)
+	sink := &recordingSink{}
+	engRun, err := engine.New(engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Scope:       contract.ScopeRoot,
+		Sink:        sink,
+		Providers:   map[contract.StateProviderName]contract.StateProvider{meshvpn.ProviderName: uRun.Provider()},
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc016-run")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc016-run"}},
+	})
+	if err != nil {
+		t.Fatalf("engine.New(run): %v", err)
+	}
+	planRun, err := engRun.Plan(ctx, uRun, contract.Inputs{Config: map[contract.ConfigKey]string{
+		meshvpn.ConfigKeyTailnet:   syntheticTailnet,
+		meshvpn.ConfigKeyTags:      "tag:acme-workstation",
+		meshvpn.ConfigKeyHostname:  "acme-ws-002",
+		meshvpn.ConfigKeyAcceptDNS: "on",
+	}})
+	if err != nil {
+		t.Fatalf("Plan(run): %v", err)
+	}
+	if err := engRun.Apply(ctx, uRun, planRun); err != nil {
+		t.Fatalf("Apply(run): %v", err)
+	}
+	if runningHost.prefsApplied != 1 {
+		t.Fatalf("expected ApplyPrefs called once, got %d", runningHost.prefsApplied)
+	}
+	for _, ev := range sink.events {
+		if ev.Kind == contract.EventHandover {
+			t.Fatalf("unexpected EventHandover when already signed in and matching: %+v", ev)
+		}
+	}
+
+	// Verify MUST fail on wrong tailnet, missing tag, and wrong hostname!
+	for _, tc := range []struct {
+		name string
+		st   meshvpn.TailscaleStatus
+	}{
+		{"wrong_tailnet", meshvpn.TailscaleStatus{BackendState: "Running", CurrentTailnet: "other.example.invalid", HostName: "acme-ws-002", Tags: []string{"tag:acme-workstation"}, MeshIPs: []string{syntheticIP}}},
+		{"missing_tag", meshvpn.TailscaleStatus{BackendState: "Running", CurrentTailnet: syntheticTailnet, HostName: "acme-ws-002", Tags: []string{"tag:other"}, MeshIPs: []string{syntheticIP}}},
+		{"wrong_hostname", meshvpn.TailscaleStatus{BackendState: "Running", CurrentTailnet: syntheticTailnet, HostName: "wrong-host", Tags: []string{"tag:acme-workstation"}, MeshIPs: []string{syntheticIP}}},
+	} {
+		runningHost.status = tc.st
+		res, err := uRun.Verify(ctx, planRun)
+		if err != nil || res.Outcome != contract.OutcomeFailed {
+			t.Fatalf("Verify(%s) = (%q, %v), want OutcomeFailed", tc.name, res.Outcome, err)
+		}
+	}
+
+	// 3. ActionReplace revert: missing backup MUST fail closed with ErrBackupMissing;
+	// valid backup MUST restore origCfg with mode 0640 and keep daemon running!
+	receiptFiles, _ := os.ReadDir(filepath.Join(journalDir, "receipts"))
+	var replaceReceipt contract.Receipt
+	for _, rf := range receiptFiles {
+		raw, _ := os.ReadFile(filepath.Join(journalDir, "receipts", rf.Name())) //nolint:gosec // temp receipt
+		var cand contract.Receipt
+		if err := json.Unmarshal(raw, &cand); err == nil {
+			for _, ch := range cand.Changes {
+				if ch.Target == configPath && ch.Action == contract.ActionReplace {
+					replaceReceipt = cand
+				}
+			}
+		}
+	}
+	if replaceReceipt.RunID == "" {
+		t.Fatalf("expected ActionReplace receipt")
+	}
+
+	emptyTx := &revertTx{declared: map[string]bool{configPath: true}, declaredKeys: map[contract.StateKey]bool{meshvpn.StateKeyDaemon: true}}
+	if err := meshvpn.New(runningHost).Revert(ctx, emptyTx, replaceReceipt); !errors.Is(err, meshvpn.ErrBackupMissing) {
+		t.Fatalf("Revert(missing backup) = %v, want ErrBackupMissing", err)
+	}
+
+	backupDir := filepath.Join(journalDir, "backups", string(replaceReceipt.RunID))
+	rawMan, _ := os.ReadFile(filepath.Join(backupDir, "manifest.json")) //nolint:gosec // temp manifest
+	var engMan engine.Manifest
+	_ = json.Unmarshal(rawMan, &engMan)
+	rtx := &revertTx{
+		declared:     map[string]bool{configPath: true},
+		declaredKeys: map[contract.StateKey]bool{meshvpn.StateKeyDaemon: true},
+		backups:      map[contract.BackupRef][]byte{},
+		backupMeta:   map[contract.BackupRef]meshvpn.FileMetadata{},
+	}
+	for _, ch := range replaceReceipt.Changes {
+		if ch.Action == contract.ActionReplace && ch.Target == configPath {
+			for _, en := range engMan.Entries {
+				if en.Kind == engine.KindFile && en.Path == configPath {
+					b, _ := os.ReadFile(filepath.Join(backupDir, en.Data)) //nolint:gosec // temp backup
+					rtx.backups[ch.Backup] = b
+					rtx.backupMeta[ch.Backup] = meshvpn.FileMetadata{
+						Mode:  en.Mode,
+						Owner: contract.Owner{UID: en.UID, GID: en.GID},
+					}
+				}
+			}
+		}
+	}
+	if err := meshvpn.New(runningHost).Revert(ctx, rtx, replaceReceipt); err != nil {
+		t.Fatalf("Revert(replace): %v", err)
+	}
+	if got, _ := os.ReadFile(configPath); !bytes.Equal(got, origCfg) { //nolint:gosec // temp file
+		t.Fatalf("configPath not restored byte-for-byte")
+	}
+	if info, err := os.Stat(configPath); err != nil || info.Mode().Perm() != 0o640 {
+		t.Fatalf("restored mode = %o (err=%v), want 0640", info.Mode().Perm(), err)
+	}
+	if !runningHost.daemonActive {
+		t.Fatalf("originally active daemon must stay running on replace revert")
 	}
 }
