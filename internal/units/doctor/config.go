@@ -37,7 +37,7 @@ const (
 
 var (
 	pemPrivateKeyRegex = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\\n|[\s\S])*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	secretTokenRegex   = regexp.MustCompile(`(?i)(bearer\s+[A-Za-z0-9._~+/=-]+|github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+|xox[abp]-[A-Za-z0-9-]+|tskey-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]+|AKIA[0-9A-Z]{16}|--password(?:=|\s+)[^\s"\\]+|\b(?:password|passwd|token|api_key|apikey|secret)\s*[:=]\s*[^\s"',}\\]+)`)
+	secretTokenRegex   = regexp.MustCompile(`(?i)(bearer\s+[A-Za-z0-9._~+/=-]+|github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+|xox[abp]-[A-Za-z0-9-]+|tskey-[A-Za-z0-9_-]+|\bsk-[A-Za-z0-9_-]+|AKIA[0-9A-Z]{16}|--password(?:=|\s+)[^\s"\\]+|\b(?:password|passwd|token|api_key|apikey|secret)\s*[:=]\s*[^\s"',}\\]+)`)
 )
 
 func allowedGrants() [3]string {

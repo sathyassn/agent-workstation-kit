@@ -28,9 +28,8 @@ reboot plans.
   `/var/lib/agent-workstation-kit/export/doctor-latest.json` on Linux (or
   `/Library/Logs/agent-workstation-kit/doctor/latest.json` and
   `/Library/Application Support/agent-workstation-kit/export/doctor-latest.json`
-  on macOS). Per-run `<run-id>/` subdirectories and a `latest` pointer are
-  tracked as an AC-7 follow-up once `EPC-005` exposes `tx.RunID()` and
-  missing-parent `backupOne` support.
+  on macOS). AC-7 per-run `<run-id>/` directory layout and `latest` pointer
+  are deferred to a follow-up task.
 - **Declared-policy and health diagnostics (AC-8 to AC-12):**
   - Recognises configured remote-desktop services and declared grants while
     failing undeclared ones.

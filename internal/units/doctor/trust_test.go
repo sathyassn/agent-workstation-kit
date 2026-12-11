@@ -16,6 +16,7 @@ func TestVerifyPathTrustPolicyRealLayouts(t *testing.T) {
 	uid := os.Getuid()
 
 	// 1. Stock OS layout: 0775 parent (like /var/log or /Library/Logs) + 0700 kit dir -> PASS!
+	// Anchor walk at realTmp so Linux world-writable /tmp above t.TempDir() does not mask the layout check.
 	stockParent := filepath.Join(realTmp, "var-log")
 	stockKitDir := filepath.Join(stockParent, "doctor")
 	if err := os.MkdirAll(stockKitDir, 0o700); err != nil {
@@ -24,12 +25,12 @@ func TestVerifyPathTrustPolicyRealLayouts(t *testing.T) {
 	if err := os.Chmod(stockParent, 0o775); err != nil { //nolint:gosec // stock OS 0775 log parent
 		t.Fatalf("chmod stockParent: %v", err)
 	}
-	if err := verifyPathTrustPolicy(filepath.Join(stockKitDir, "latest.json"), uid); err != nil {
+	if err := verifyPathTrustPolicyFrom(filepath.Join(stockKitDir, "latest.json"), realTmp, uid); err != nil {
 		t.Fatalf("stock 0775 parent + 0700 kit dir should pass, got: %v", err)
 	}
 
 	// 2. Non-root owner refused when requiredUID == 0.
-	if err := verifyPathTrustPolicy(filepath.Join(stockKitDir, "latest.json"), 0); !errors.Is(err, ErrUntrustedPath) {
+	if err := verifyPathTrustPolicyFrom(filepath.Join(stockKitDir, "latest.json"), realTmp, 0); !errors.Is(err, ErrUntrustedPath) {
 		t.Fatalf("non-root owner = %v, want ErrUntrustedPath", err)
 	}
 
@@ -41,7 +42,7 @@ func TestVerifyPathTrustPolicyRealLayouts(t *testing.T) {
 	if err := os.Chmod(badKitDir, 0o775); err != nil { //nolint:gosec // intentionally group-writable kit dir
 		t.Fatalf("chmod badKitDir: %v", err)
 	}
-	if err := verifyPathTrustPolicy(filepath.Join(badKitDir, "latest.json"), uid); !errors.Is(err, ErrUntrustedPath) {
+	if err := verifyPathTrustPolicyFrom(filepath.Join(badKitDir, "latest.json"), realTmp, uid); !errors.Is(err, ErrUntrustedPath) {
 		t.Fatalf("group-writable kit dir = %v, want ErrUntrustedPath", err)
 	}
 
@@ -54,7 +55,7 @@ func TestVerifyPathTrustPolicyRealLayouts(t *testing.T) {
 	if err := os.Chmod(worldParent, 0o777); err != nil { //nolint:gosec // intentionally world-writable ancestor
 		t.Fatalf("chmod worldParent: %v", err)
 	}
-	if err := verifyPathTrustPolicy(filepath.Join(worldKit, "latest.json"), uid); !errors.Is(err, ErrUntrustedPath) {
+	if err := verifyPathTrustPolicyFrom(filepath.Join(worldKit, "latest.json"), realTmp, uid); !errors.Is(err, ErrUntrustedPath) {
 		t.Fatalf("world-writable ancestor = %v, want ErrUntrustedPath", err)
 	}
 
@@ -63,7 +64,12 @@ func TestVerifyPathTrustPolicyRealLayouts(t *testing.T) {
 	if err := os.Symlink(stockParent, linkParent); err != nil {
 		t.Fatalf("symlink linkParent: %v", err)
 	}
-	if err := verifyPathTrustPolicy(filepath.Join(linkParent, "doctor", "latest.json"), uid); !errors.Is(err, ErrUntrustedPath) {
+	if err := verifyPathTrustPolicyFrom(filepath.Join(linkParent, "doctor", "latest.json"), realTmp, uid); !errors.Is(err, ErrUntrustedPath) {
 		t.Fatalf("symlinked ancestor = %v, want ErrUntrustedPath", err)
+	}
+
+	// 6. RedactString word-boundary check: disk-01 and task-42 MUST NOT be redacted!
+	if got := RedactString("disk-01 and task-42"); got != "disk-01 and task-42" {
+		t.Fatalf("RedactString over-redacted normal words: %q", got)
 	}
 }

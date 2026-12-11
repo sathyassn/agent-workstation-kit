@@ -242,18 +242,28 @@ func (h *OSHost) VerifyRootPathTrust(ctx context.Context, path string) error {
 }
 
 func verifyPathTrustPolicy(path string, requiredUID int) error {
+	return verifyPathTrustPolicyFrom(path, "/", requiredUID)
+}
+
+func verifyPathTrustPolicyFrom(path, startDir string, requiredUID int) error {
 	clean := filepath.Clean(path)
 	if !filepath.IsAbs(clean) {
 		return fmt.Errorf("%w: %s is not absolute", ErrUntrustedPath, path)
 	}
 	kitDir := filepath.Dir(clean)
-	parts := strings.Split(strings.TrimPrefix(kitDir, "/"), string(filepath.Separator))
-	cur := "/"
+	start := filepath.Clean(startDir)
+	rel, err := filepath.Rel(start, kitDir)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		start = "/"
+		rel = strings.TrimPrefix(kitDir, "/")
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	cur := start
 	for _, part := range parts {
 		if err := checkDirTrust(cur, requiredUID, cur == kitDir); err != nil {
 			return err
 		}
-		if part == "" {
+		if part == "" || part == "." {
 			continue
 		}
 		cur = filepath.Join(cur, part)
@@ -284,7 +294,10 @@ func checkDirTrust(dir string, requiredUID int, strictGroup bool) error {
 		return fmt.Errorf("%w: ancestor directory %s is world writable", ErrUntrustedPath, dir)
 	}
 	sys, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || (int(sys.Uid) != 0 && (requiredUID == 0 || int(sys.Uid) != requiredUID)) {
+	if !ok || sys == nil {
+		return fmt.Errorf("%w: directory %s missing owner metadata", ErrUntrustedPath, dir)
+	}
+	if int(sys.Uid) != 0 && (requiredUID == 0 || int(sys.Uid) != requiredUID) {
 		return fmt.Errorf("%w: directory %s owner uid=%d not permitted", ErrUntrustedPath, dir, sys.Uid)
 	}
 	return nil
@@ -867,7 +880,7 @@ func verifyPreApplyFile(ctx context.Context, host Host, path string, planned Fil
 }
 
 type planDigestPayload struct {
-	OS              string            `json:"os"`
+	FullReportPath  string            `json:"full_report_path"`
 	AccountTopology string            `json:"account_topology"`
 	RemoteDesktop   string            `json:"remote_desktop"`
 	DeclaredGrants  []string          `json:"declared_grants"`
@@ -881,7 +894,7 @@ type planDigestPayload struct {
 
 func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
 	payload := planDigestPayload{
-		OS:              b.cfg.FullReportPath,
+		FullReportPath:  b.cfg.FullReportPath,
 		AccountTopology: b.cfg.AccountTopology,
 		RemoteDesktop:   b.cfg.RemoteDesktop,
 		DeclaredGrants:  b.cfg.DeclaredGrants,
