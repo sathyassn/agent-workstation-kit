@@ -509,3 +509,261 @@ func TestApplyRollbackOnSecondRepoFailureAndOriginMismatchGuard(t *testing.T) {
 		t.Fatalf("Plan(mismatched origin) = %v, want ErrRepoMismatch", err)
 	}
 }
+
+func TestCleanlinessFailClosedIgnoredStashUnpushedAndMissingGit(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	wskitDir := filepath.Join(realTmp, "wskit")
+	remotesDir := filepath.Join(realTmp, "remotes")
+	journalDir := filepath.Join(realTmp, "journal")
+	lockPath := filepath.Join(realTmp, "host.lock")
+	wsRoot := filepath.Join(realTmp, "workspace")
+	for _, d := range []string{wskitDir, remotesDir, journalDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	urlA := mustInitBareRepo(t, remotesDir, "main")
+	manifestPath := filepath.Join(wskitDir, "workspace.toml")
+	host := workspace.NewOSHost(workspace.WithManifestPath(manifestPath), workspace.WithDefaultRoot(wsRoot))
+	u := workspace.New(host)
+	eng, err := engine.New(engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Scope:       contract.ScopeUser,
+		Providers:   map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u.Provider()},
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-clean")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc021-clean"}},
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	reposJSON, _ := json.Marshal([]workspace.RepoSpec{{Name: "repo-a", URL: urlA, Branch: "main", Path: "repo-a"}})
+	plan, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
+		workspace.ConfigKeyRoot:    wsRoot,
+		workspace.ConfigKeySubdirs: "",
+		workspace.ConfigKeyRepos:   string(reposJSON),
+	}})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if err := eng.Apply(ctx, u, plan); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	entries, _ := os.ReadDir(filepath.Join(journalDir, "receipts"))
+	rawReceipt, _ := os.ReadFile(filepath.Join(journalDir, "receipts", entries[0].Name())) //nolint:gosec // temp receipt
+	var receipt contract.Receipt
+	if err := json.Unmarshal(rawReceipt, &receipt); err != nil {
+		t.Fatalf("unmarshal receipt: %v", err)
+	}
+	rtx := &revertTx{declared: map[string]bool{manifestPath: true}}
+	repoAPath := filepath.Join(wsRoot, "repo-a")
+
+	// 1. Missing/unresolvable git MUST fail closed (ErrRepoDirty) and never RemoveAll!
+	badGitHost := workspace.NewOSHost(
+		workspace.WithManifestPath(manifestPath),
+		workspace.WithDefaultRoot(wsRoot),
+		workspace.WithGitPath("/nonexistent/git-bin"),
+	)
+	if err := workspace.New(badGitHost).Revert(ctx, rtx, receipt); !errors.Is(err, workspace.ErrRepoDirty) {
+		t.Fatalf("Revert(unresolvable git) = %v, want ErrRepoDirty", err)
+	}
+	if _, err := os.Stat(repoAPath); err != nil {
+		t.Fatalf("repo-a must stay intact when git fails: %v", err)
+	}
+
+	// 2. Ignored file MUST block Revert with ErrRepoDirty!
+	if err := os.WriteFile(filepath.Join(repoAPath, ".git", "info", "exclude"), []byte("*.ignored\n"), 0o600); err != nil {
+		t.Fatalf("write exclude: %v", err)
+	}
+	ignoredFile := filepath.Join(repoAPath, "notes.ignored")
+	if err := os.WriteFile(ignoredFile, []byte("local notes\n"), 0o600); err != nil {
+		t.Fatalf("write ignoredFile: %v", err)
+	}
+	if err := workspace.New(host).Revert(ctx, rtx, receipt); !errors.Is(err, workspace.ErrRepoDirty) {
+		t.Fatalf("Revert(ignored file) = %v, want ErrRepoDirty", err)
+	}
+	_ = os.Remove(ignoredFile)
+
+	// 3. Stashed change MUST block Revert with ErrRepoDirty!
+	if err := os.WriteFile(filepath.Join(repoAPath, "README.md"), []byte("stashed\n"), 0o600); err != nil {
+		t.Fatalf("modify README: %v", err)
+	}
+	runGitCmd(t, repoAPath, "-c", "user.name=Lab", "-c", "user.email=lab", "stash", "push", "-m", "wip")
+	if err := workspace.New(host).Revert(ctx, rtx, receipt); !errors.Is(err, workspace.ErrRepoDirty) {
+		t.Fatalf("Revert(git stash) = %v, want ErrRepoDirty", err)
+	}
+	runGitCmd(t, repoAPath, "stash", "drop")
+
+	// 4. Unpushed local commit MUST block Revert with ErrRepoDirty!
+	if err := os.WriteFile(filepath.Join(repoAPath, "README.md"), []byte("unpushed\n"), 0o600); err != nil {
+		t.Fatalf("modify README: %v", err)
+	}
+	runGitCmd(t, repoAPath, "add", "README.md")
+	runGitCmd(t, repoAPath, "-c", "user.name=Lab", "-c", "user.email=lab", "commit", "-m", "local commit")
+	if err := workspace.New(host).Revert(ctx, rtx, receipt); !errors.Is(err, workspace.ErrRepoDirty) {
+		t.Fatalf("Revert(unpushed commit) = %v, want ErrRepoDirty", err)
+	}
+}
+
+func TestReplaceReceiptDeltaRevertTombstoneSweepAndNonEmptyDirPreservation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	wskitDir := filepath.Join(realTmp, "wskit")
+	remotesDir := filepath.Join(realTmp, "remotes")
+	journalDir := filepath.Join(realTmp, "journal")
+	lockPath := filepath.Join(realTmp, "host.lock")
+	wsRoot := filepath.Join(realTmp, "workspace")
+	for _, d := range []string{wskitDir, remotesDir, journalDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	urlA := mustInitBareRepo(t, remotesDir, "main")
+	urlB := mustInitBareRepo(t, remotesDir, "dev")
+
+	manifestPath := filepath.Join(wskitDir, "workspace.toml")
+	host := workspace.NewOSHost(workspace.WithManifestPath(manifestPath), workspace.WithDefaultRoot(wsRoot))
+	u := workspace.New(host)
+	eng, err := engine.New(engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Scope:       contract.ScopeUser,
+		Providers:   map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u.Provider()},
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-delta")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc021-delta"}},
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+
+	// Apply 1: repo-a + scratch.
+	repos1, _ := json.Marshal([]workspace.RepoSpec{{Name: "repo-a", URL: urlA, Branch: "main", Path: "repo-a"}})
+	plan1, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
+		workspace.ConfigKeyRoot:    wsRoot,
+		workspace.ConfigKeySubdirs: "scratch",
+		workspace.ConfigKeyRepos:   string(repos1),
+	}})
+	if err != nil {
+		t.Fatalf("Plan(1): %v", err)
+	}
+	if err := eng.Apply(ctx, u, plan1); err != nil {
+		t.Fatalf("Apply(1): %v", err)
+	}
+	manifestAfter1, err := os.ReadFile(manifestPath) //nolint:gosec // temp file
+	if err != nil {
+		t.Fatalf("read manifestAfter1: %v", err)
+	}
+
+	// Apply 2: add repo-b + extra (replaces manifest).
+	repos2, _ := json.Marshal([]workspace.RepoSpec{
+		{Name: "repo-a", URL: urlA, Branch: "main", Path: "repo-a"},
+		{Name: "repo-b", URL: urlB, Branch: "dev", Path: "repo-b"},
+	})
+	plan2, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
+		workspace.ConfigKeyRoot:    wsRoot,
+		workspace.ConfigKeySubdirs: "scratch,extra",
+		workspace.ConfigKeyRepos:   string(repos2),
+	}})
+	if err != nil {
+		t.Fatalf("Plan(2): %v", err)
+	}
+	if err := eng.Apply(ctx, u, plan2); err != nil {
+		t.Fatalf("Apply(2): %v", err)
+	}
+
+	// Load Apply 2's replace receipt and backup manifest.
+	receiptFiles, err := os.ReadDir(filepath.Join(journalDir, "receipts"))
+	if err != nil || len(receiptFiles) != 2 {
+		t.Fatalf("expected 2 receipts, got %v err=%v", receiptFiles, err)
+	}
+	var replaceReceipt contract.Receipt
+	for _, rf := range receiptFiles {
+		raw, _ := os.ReadFile(filepath.Join(journalDir, "receipts", rf.Name())) //nolint:gosec // temp receipt
+		var cand contract.Receipt
+		if err := json.Unmarshal(raw, &cand); err == nil {
+			for _, ch := range cand.Changes {
+				if ch.Target == manifestPath && ch.Action == contract.ActionReplace {
+					replaceReceipt = cand
+				}
+			}
+		}
+	}
+	if replaceReceipt.RunID == "" {
+		t.Fatalf("did not find ActionReplace receipt for Apply 2")
+	}
+	backupDir := filepath.Join(journalDir, "backups", string(replaceReceipt.RunID))
+	rawMan, _ := os.ReadFile(filepath.Join(backupDir, "manifest.json")) //nolint:gosec // temp manifest
+	var engMan engine.Manifest
+	_ = json.Unmarshal(rawMan, &engMan)
+	rtx := &revertTx{
+		declared:   map[string]bool{manifestPath: true},
+		backups:    map[contract.BackupRef][]byte{},
+		backupMeta: map[contract.BackupRef]workspace.FileMetadata{},
+	}
+	for _, ch := range replaceReceipt.Changes {
+		if ch.Action == contract.ActionReplace && ch.Target == manifestPath {
+			for _, en := range engMan.Entries {
+				if en.Kind == engine.KindFile && en.Path == manifestPath {
+					b, _ := os.ReadFile(filepath.Join(backupDir, en.Data)) //nolint:gosec // temp backup
+					rtx.backups[ch.Backup] = b
+					rtx.backupMeta[ch.Backup] = workspace.FileMetadata{
+						Mode:  en.Mode,
+						Owner: contract.Owner{UID: en.UID, GID: en.GID},
+					}
+				}
+			}
+		}
+	}
+
+	// Med 6: add user file inside extra/ -> Revert MUST preserve extra/user.txt and emit EventWarning.
+	extraUserFile := filepath.Join(wsRoot, "extra", "user.txt")
+	if err := os.WriteFile(extraUserFile, []byte("keep me\n"), 0o600); err != nil {
+		t.Fatalf("write extraUserFile: %v", err)
+	}
+	// Med 5: simulate an interrupted tombstone rename of repo-b -> Revert MUST sweep tombstone cleanly!
+	repoBPath := filepath.Join(wsRoot, "repo-b")
+	tombPath := workspace.TombstonePath(repoBPath)
+	if err := os.Rename(repoBPath, tombPath); err != nil {
+		t.Fatalf("simulate tombstone rename: %v", err)
+	}
+
+	if err := workspace.New(host).Revert(ctx, rtx, replaceReceipt); err != nil {
+		t.Fatalf("Revert(replace receipt): %v", err)
+	}
+
+	// Tombstone swept, repo-a + scratch from Apply 1 PRESERVED, extra/user.txt PRESERVED, manifest restored!
+	if _, err := os.Stat(tombPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected tombstone %s swept, got err=%v", tombPath, err)
+	}
+	if _, err := os.Stat(filepath.Join(wsRoot, "repo-a")); err != nil {
+		t.Fatalf("High 3 violated: Apply 1 repo-a should be preserved on Apply 2 revert: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(wsRoot, "scratch")); err != nil {
+		t.Fatalf("High 3 violated: Apply 1 scratch should be preserved on Apply 2 revert: %v", err)
+	}
+	if got, err := os.ReadFile(extraUserFile); err != nil || string(got) != "keep me\n" { //nolint:gosec // temp file
+		t.Fatalf("Med 6 violated: extra/user.txt lost: got=%q err=%v", got, err)
+	}
+	sawWarn := false
+	for _, ev := range rtx.events {
+		if ev.Kind == contract.EventWarning {
+			sawWarn = true
+		}
+	}
+	if !sawWarn {
+		t.Fatalf("expected EventWarning for preserved non-empty directory, got events=%+v", rtx.events)
+	}
+	if gotMan, _ := os.ReadFile(manifestPath); !bytes.Equal(gotMan, manifestAfter1) { //nolint:gosec // temp file
+		t.Fatalf("manifest not restored to Apply 1 state")
+	}
+}

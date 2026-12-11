@@ -42,10 +42,19 @@ const (
 	maxCachedPlans int         = 32
 )
 
-var trustedGitPaths = []string{
-	"/usr/bin/git",
-	"/opt/homebrew/bin/git",
-	"/usr/local/bin/git",
+func trustedGitPaths() [3]string {
+	return [3]string{
+		"/usr/bin/git",
+		"/opt/homebrew/bin/git",
+		"/usr/local/bin/git",
+	}
+}
+
+// TombstonePath returns the deterministic sibling tombstone path used before
+// os.RemoveAll deletes a kit-created repository, allowing interrupted reverts
+// to sweep leftover tombstones cleanly on resume.
+func TombstonePath(repoPath string) string {
+	return filepath.Join(filepath.Dir(repoPath), ".wskit-removing-"+filepath.Base(repoPath))
 }
 
 // FileState summarises a filesystem entry inspected without following symlinks.
@@ -69,13 +78,15 @@ type FileMetadata struct {
 
 // RepoState summarises the live state of a target repository path.
 type RepoState struct {
-	Exists    bool
-	IsDir     bool
-	Symlink   bool
-	IsGitRepo bool
-	OriginURL string
-	Branch    string
-	Dirty     bool
+	Exists      bool
+	IsDir       bool
+	Symlink     bool
+	IsGitRepo   bool
+	OriginURL   string
+	Branch      string
+	Dirty       bool
+	CleanProven bool
+	DirtyReason string
 }
 
 // Host abstracts filesystem and Git operations for the workspace unit.
@@ -84,21 +95,26 @@ type Host interface {
 	DefaultRoot() string
 	Owner(ctx context.Context) (contract.Owner, error)
 	ReadFile(ctx context.Context, path string) (FileState, error)
+	ListDir(ctx context.Context, path string) ([]string, error)
 	CheckNoSymlinkAncestors(ctx context.Context, path string) error
 	EnsureDir(ctx context.Context, path string, perm fs.FileMode) error
 	RemoveEmptyDir(ctx context.Context, path string) error
 	InspectRepo(ctx context.Context, path string) (RepoState, error)
 	CloneRepo(ctx context.Context, spec RepoSpec, destPath string) error
 	RemoveRepo(ctx context.Context, path string) error
+	SweepTombstone(ctx context.Context, repoPath string) error
 }
 
-// BackupReader is the optional backup-lookup capability supplied by a revert Tx.
+// BackupReader is the unit-local optional backup-lookup interface matching the
+// engine/contract backup reader shape without introducing an internal/engine
+// import cycle.
 type BackupReader interface {
 	Backup(ref contract.BackupRef) ([]byte, bool)
 }
 
-// BackupMetaReader is the optional metadata-lookup capability supplied by a
-// manifest-backed revert Tx.
+// BackupMetaReader is the unit-local optional metadata-lookup interface
+// matching the manifest-backed revert Tx shape without introducing an
+// internal/engine import cycle.
 type BackupMetaReader interface {
 	BackupMeta(ref contract.BackupRef) (FileMetadata, bool)
 }
@@ -197,6 +213,25 @@ func (h *OSHost) ReadFile(ctx context.Context, path string) (FileState, error) {
 	return st, nil
 }
 
+// ListDir returns entry names inside directory path (nil if absent).
+func (h *OSHost) ListDir(ctx context.Context, path string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("list dir %s: %w", path, err)
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("readdir %s: %w", path, err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, en := range entries {
+		names = append(names, en.Name())
+	}
+	return names, nil
+}
+
 // CheckNoSymlinkAncestors walks every existing path component from '/' down to
 // path using Lstat and refuses any symlink.
 func (h *OSHost) CheckNoSymlinkAncestors(ctx context.Context, path string) error {
@@ -240,10 +275,10 @@ func (h *OSHost) EnsureDir(ctx context.Context, path string, perm fs.FileMode) e
 	return nil
 }
 
-// RemoveEmptyDir removes path only if it is an empty directory.
+// RemoveEmptyDir removes path only if it is an empty directory with no symlink ancestors.
 func (h *OSHost) RemoveEmptyDir(ctx context.Context, path string) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("rmdir %s: %w", path, err)
+	if err := h.CheckNoSymlinkAncestors(ctx, path); err != nil {
+		return err
 	}
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -271,7 +306,7 @@ func (h *OSHost) resolveGit() (string, error) {
 		}
 		return h.gitPath, nil
 	}
-	for _, candidate := range trustedGitPaths {
+	for _, candidate := range trustedGitPaths() {
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
 			return candidate, nil
 		}
@@ -331,9 +366,42 @@ func (h *OSHost) InspectRepo(ctx context.Context, path string) (RepoState, error
 	if branch, err := h.runGit(ctx, "-C", path, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
 		st.Branch = branch
 	}
-	if porcelain, err := h.runGit(ctx, "-C", path, "status", "--porcelain"); err == nil {
-		st.Dirty = strings.TrimSpace(porcelain) != ""
+	// Fail-closed cleanliness proof: ALL THREE checks (working tree + ignored,
+	// stashes, and unpushed local commits) must exit 0 and produce empty output.
+	porcelain, err := h.runGit(ctx, "-C", path, "status", "--porcelain", "--ignored")
+	if err != nil {
+		st.Dirty = true
+		st.DirtyReason = "git status failed: " + err.Error()
+		return st, nil
 	}
+	if strings.TrimSpace(porcelain) != "" {
+		st.Dirty = true
+		st.DirtyReason = "uncommitted, untracked, or ignored files present"
+		return st, nil
+	}
+	stashes, err := h.runGit(ctx, "-C", path, "stash", "list")
+	if err != nil {
+		st.Dirty = true
+		st.DirtyReason = "git stash list failed: " + err.Error()
+		return st, nil
+	}
+	if strings.TrimSpace(stashes) != "" {
+		st.Dirty = true
+		st.DirtyReason = "git stashes present"
+		return st, nil
+	}
+	unpushed, err := h.runGit(ctx, "-C", path, "rev-list", "--branches", "--not", "--remotes")
+	if err != nil {
+		st.Dirty = true
+		st.DirtyReason = "git rev-list failed: " + err.Error()
+		return st, nil
+	}
+	if strings.TrimSpace(unpushed) != "" {
+		st.Dirty = true
+		st.DirtyReason = "unpushed local commits present"
+		return st, nil
+	}
+	st.CleanProven = true
 	return st, nil
 }
 
@@ -353,15 +421,16 @@ func (h *OSHost) CloneRepo(ctx context.Context, spec RepoSpec, destPath string) 
 	return nil
 }
 
-// RemoveRepo deletes a kit-cloned Git checkout after verifying it is not a symlink.
+// RemoveRepo deletes a kit-cloned Git checkout by first renaming it to a
+// deterministic sibling tombstone and then removing the tombstone.
 func (h *OSHost) RemoveRepo(ctx context.Context, path string) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("remove repo %s: %w", path, err)
+	if err := h.CheckNoSymlinkAncestors(ctx, path); err != nil {
+		return err
 	}
 	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return h.SweepTombstone(ctx, path)
 		}
 		return fmt.Errorf("lstat %s: %w", path, err)
 	}
@@ -374,8 +443,38 @@ func (h *OSHost) RemoveRepo(ctx context.Context, path string) error {
 	if _, err := os.Lstat(filepath.Join(path, ".git")); err != nil {
 		return fmt.Errorf("%w: %s is not a git repository", ErrPlanDrifted, path)
 	}
-	if err := os.RemoveAll(path); err != nil {
-		return fmt.Errorf("remove repo %s: %w", path, err)
+	tomb := TombstonePath(path)
+	if err := h.SweepTombstone(ctx, path); err != nil {
+		return err
+	}
+	if err := os.Rename(path, tomb); err != nil {
+		return fmt.Errorf("tombstone rename %s -> %s: %w", path, tomb, err)
+	}
+	if err := os.RemoveAll(tomb); err != nil {
+		return fmt.Errorf("remove tombstone %s: %w", tomb, err)
+	}
+	return nil
+}
+
+// SweepTombstone removes any leftover sibling tombstone left behind by an
+// interrupted RemoveRepo after rename and before RemoveAll completed.
+func (h *OSHost) SweepTombstone(ctx context.Context, repoPath string) error {
+	tomb := TombstonePath(repoPath)
+	if err := h.CheckNoSymlinkAncestors(ctx, tomb); err != nil {
+		return err
+	}
+	info, err := os.Lstat(tomb)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("lstat tombstone %s: %w", tomb, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: tombstone %s", ErrSymlinkRefused, tomb)
+	}
+	if err := os.RemoveAll(tomb); err != nil {
+		return fmt.Errorf("sweep tombstone %s: %w", tomb, err)
 	}
 	return nil
 }
@@ -540,21 +639,31 @@ func (p *StateProvider) Restore(ctx context.Context, s contract.Snapshot) error 
 		return fmt.Errorf("decode workspace snapshot: %w", err)
 	}
 	var reposToRemove []string
+	var reposToSweep []string
 	for rp, entry := range snap.Repos {
 		if entry.Exists {
 			continue
+		}
+		if err := p.host.CheckNoSymlinkAncestors(ctx, rp); err != nil {
+			return fmt.Errorf("check %s for restore: %w", rp, err)
 		}
 		rs, err := p.host.InspectRepo(ctx, rp)
 		if err != nil {
 			return fmt.Errorf("inspect %s for restore: %w", rp, err)
 		}
 		if !rs.Exists {
+			reposToSweep = append(reposToSweep, rp)
 			continue
 		}
-		if rs.Dirty {
-			return fmt.Errorf("%w: %s", ErrRepoDirty, rp)
+		if rs.Dirty || !rs.CleanProven {
+			return fmt.Errorf("%w: %s (%s)", ErrRepoDirty, rp, rs.DirtyReason)
 		}
 		reposToRemove = append(reposToRemove, rp)
+	}
+	for _, rp := range reposToSweep {
+		if err := p.host.SweepTombstone(ctx, rp); err != nil {
+			return fmt.Errorf("sweep tombstone %s: %w", rp, err)
+		}
 	}
 	slices.Sort(reposToRemove)
 	for i := len(reposToRemove) - 1; i >= 0; i-- {
@@ -566,6 +675,9 @@ func (p *StateProvider) Restore(ctx context.Context, s contract.Snapshot) error 
 	var dirsToRemove []string
 	for dp, existed := range snap.Dirs {
 		if !existed {
+			if err := p.host.CheckNoSymlinkAncestors(ctx, dp); err != nil {
+				return fmt.Errorf("check %s for restore: %w", dp, err)
+			}
 			dirsToRemove = append(dirsToRemove, dp)
 		}
 	}
@@ -1001,6 +1113,8 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 
 	var appliedManifest Manifest
 	hasAppliedManifest := false
+	var backupManifest Manifest
+	hasBackupManifest := false
 
 	for i, ch := range r.Changes {
 		switch ch.Action {
@@ -1072,40 +1186,114 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 				if err != nil {
 					return fmt.Errorf("revert %s: %w", u.ID(), err)
 				}
+				bm, err := ParseManifest(orig)
+				if err != nil {
+					return fmt.Errorf("revert %s: parse backup manifest: %w", u.ID(), err)
+				}
 				appliedManifest = m
 				hasAppliedManifest = true
+				backupManifest = bm
+				hasBackupManifest = true
 			}
 		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
 		}
 	}
 
-	// Pre-validate every kit-created repository BEFORE mutating anything.
+	// Pre-validate every delta repo (cleanliness + symlink ancestors) and
+	// directory emptiness BEFORE mutating anything.
 	var reposToRemove []string
+	var reposToSweep []string
 	var dirsToRemove []string
+	var skippedNonEmpty []string
 	if hasAppliedManifest {
+		prevRepos := make(map[string]bool)
+		prevDirs := make(map[string]bool)
+		if hasBackupManifest {
+			for _, pr := range backupManifest.Repos {
+				prevRepos[pr.Path] = true
+			}
+			for _, pd := range backupManifest.CreatedDirs {
+				prevDirs[pd] = true
+			}
+		}
+
 		for _, rec := range appliedManifest.Repos {
-			if !rec.CreatedByKit {
+			if !rec.CreatedByKit || prevRepos[rec.Path] {
 				continue
+			}
+			if err := u.host.CheckNoSymlinkAncestors(ctx, rec.Path); err != nil {
+				return fmt.Errorf("revert %s: %w", u.ID(), err)
 			}
 			rs, err := u.host.InspectRepo(ctx, rec.Path)
 			if err != nil {
 				return fmt.Errorf("revert %s: inspect %s: %w", u.ID(), rec.Path, err)
 			}
 			if !rs.Exists {
+				reposToSweep = append(reposToSweep, rec.Path)
 				continue
 			}
 			if rs.Symlink || !rs.IsGitRepo {
 				return fmt.Errorf("revert %s: %w: %s is no longer a git repository", u.ID(), ErrPlanDrifted, rec.Path)
 			}
-			if rs.Dirty {
-				return fmt.Errorf("revert %s: %w: %s", u.ID(), ErrRepoDirty, rec.Path)
+			if rs.Dirty || !rs.CleanProven {
+				return fmt.Errorf("revert %s: %w: %s (%s)", u.ID(), ErrRepoDirty, rec.Path, rs.DirtyReason)
 			}
 			reposToRemove = append(reposToRemove, rec.Path)
 		}
-		dirsToRemove = slices.Clone(appliedManifest.CreatedDirs)
+
+		var candidateDirs []string
+		for _, d := range appliedManifest.CreatedDirs {
+			if prevDirs[d] {
+				continue
+			}
+			if err := u.host.CheckNoSymlinkAncestors(ctx, d); err != nil {
+				return fmt.Errorf("revert %s: %w", u.ID(), err)
+			}
+			candidateDirs = append(candidateDirs, d)
+		}
+		// Evaluate directory emptiness deepest-first BEFORE removing any repos so
+		// unexpected user files cause a clean skip+warning rather than mid-revert failure.
+		slices.SortFunc(candidateDirs, func(a, b string) int {
+			if len(a) != len(b) {
+				return len(b) - len(a)
+			}
+			return strings.Compare(b, a)
+		})
+		willRemove := make(map[string]bool, len(reposToRemove)*2+len(reposToSweep)+len(candidateDirs))
+		for _, rp := range reposToRemove {
+			willRemove[rp] = true
+			willRemove[TombstonePath(rp)] = true
+		}
+		for _, rp := range reposToSweep {
+			willRemove[TombstonePath(rp)] = true
+		}
+		for _, dp := range candidateDirs {
+			entries, err := u.host.ListDir(ctx, dp)
+			if err != nil {
+				return fmt.Errorf("revert %s: %w", u.ID(), err)
+			}
+			hasUnexpected := false
+			for _, name := range entries {
+				if !willRemove[filepath.Join(dp, name)] {
+					hasUnexpected = true
+					break
+				}
+			}
+			if hasUnexpected {
+				skippedNonEmpty = append(skippedNonEmpty, dp)
+				continue
+			}
+			dirsToRemove = append(dirsToRemove, dp)
+			willRemove[dp] = true
+		}
 	}
 
-	// 1. Remove kit-created clean repos in reverse order.
+	// 1. Sweep any leftover tombstones and remove kit-created clean repos in reverse order.
+	for _, rp := range reposToSweep {
+		if err := u.host.SweepTombstone(ctx, rp); err != nil {
+			return fmt.Errorf("revert %s: %w", u.ID(), err)
+		}
+	}
 	slices.Sort(reposToRemove)
 	for i := len(reposToRemove) - 1; i >= 0; i-- {
 		if err := u.host.RemoveRepo(ctx, reposToRemove[i]); err != nil {
@@ -1113,13 +1301,14 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 		}
 	}
 
-	// 2. Remove kit-created empty directories deepest-first.
-	slices.SortFunc(dirsToRemove, func(a, b string) int {
-		if len(a) != len(b) {
-			return len(b) - len(a)
-		}
-		return strings.Compare(b, a)
-	})
+	// 2. Remove kit-created empty directories deepest-first; report preserved non-empty dirs.
+	for _, dp := range skippedNonEmpty {
+		tx.Emit(contract.Event{
+			Unit: u.ID(),
+			Kind: contract.EventWarning,
+			Text: fmt.Sprintf("Preserving non-empty directory %s during revert.", dp),
+		})
+	}
 	for _, dp := range dirsToRemove {
 		if err := u.host.RemoveEmptyDir(ctx, dp); err != nil {
 			return fmt.Errorf("revert %s: %w", u.ID(), err)

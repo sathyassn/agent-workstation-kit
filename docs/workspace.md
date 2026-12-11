@@ -29,8 +29,12 @@ repositories from profile inputs on Linux and macOS.
   `wskit workspace verify` to confirm the manifest, workspace directories, and
   configured repositories match the plan.
 - **Undo:** Once live CLI wiring lands under `EPC-003`, run
-  `wskit workspace revert`. Before mutating anything, revert checks every
-  kit-created repository for uncommitted or untracked changes and refuses if any
-  repository is dirty. Clean kit-created repositories are removed first, empty
-  kit-created directories deepest-first, and the manifest last so an interrupted
-  revert resumes cleanly.
+  `wskit workspace revert`. Before mutating anything, revert checks symlink
+  ancestors, computes the receipt delta (removing only repos and directories
+  created by that apply when reverting a replacement receipt), and verifies
+  every target repository is provably clean (`git status --porcelain --ignored`,
+  `git stash list`, and `git rev-list --branches --not --remotes` must all exit
+  0 with empty output; any dirty state or git error fails closed with
+  `ErrRepoDirty`). Clean repositories are renamed to a sibling tombstone before
+  deletion (swept cleanly on interrupted-revert resume), non-empty directories
+  are preserved with a warning, and the manifest is restored or removed last.
