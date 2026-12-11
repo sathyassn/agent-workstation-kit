@@ -55,3 +55,6 @@ disk_encryption = "warn"
 [defaults.indexing]
 macos_development_volumes = "off"
 keep_spotlight = false
+
+[defaults.firewall]
+mdns = "off"

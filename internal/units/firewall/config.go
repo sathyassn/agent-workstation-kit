@@ -236,7 +236,7 @@ func PlanNotices(cfg Config) []string {
 	var notices []string
 	if cfg.MDNS == MDNSOff {
 		notices = append(notices,
-			"firewall.mdns=off (work default, TSK-038): automatic printer, AirPlay, and cast discovery stop working; printers added by hand keep working")
+			"firewall.mdns=off (default from registry/presets.toml [defaults.firewall], TSK-038): automatic printer, AirPlay, and cast discovery stop working; printers added by hand keep working")
 	}
 	if cfg.OS == OSMacOS {
 		notices = append(notices,
@@ -286,13 +286,15 @@ func RenderAvahiConfig(existing []byte, mode MDNSMode, allowIfaces []string, mes
 		return len(sections) - 1
 	}
 
-	// Update [server]
+	// Update [server]: preserve operator's existing deny-interfaces entries and
+	// append meshIface if absent.
 	srvIdx := findOrAdd("server")
+	mergedDeny := mergeDenyInterfaces(sections[srvIdx].lines, meshIface)
 	srvSet := map[string]string{
-		avahiKeyDenyIfaces: meshIface,
+		avahiKeyDenyIfaces: strings.Join(mergedDeny, ","),
 	}
 	srvRemove := map[string]bool{}
-	if mode == MDNSOff {
+	if mode == MDNSOff || len(sortedAllow) == 0 {
 		srvRemove[avahiKeyAllowIfaces] = true
 	} else {
 		srvSet[avahiKeyAllowIfaces] = strings.Join(sortedAllow, ",")
@@ -314,6 +316,37 @@ func RenderAvahiConfig(existing []byte, mode MDNSMode, allowIfaces []string, mes
 		out = append(out, s.lines...)
 	}
 	return []byte(strings.Join(out, "\n") + "\n")
+}
+
+func mergeDenyInterfaces(lines []string, meshIface string) []string {
+	var out []string
+	hasMesh := false
+	seen := make(map[string]bool)
+	for _, line := range lines {
+		k, ok := parseINIKey(line)
+		if !ok || k != avahiKeyDenyIfaces {
+			continue
+		}
+		_, val, _ := strings.Cut(strings.TrimSpace(line), "=")
+		for _, tok := range strings.Split(val, ",") {
+			name := strings.TrimSpace(tok)
+			if name == "" {
+				continue
+			}
+			low := strings.ToLower(name)
+			if low == strings.ToLower(meshIface) {
+				hasMesh = true
+			}
+			if !seen[low] {
+				seen[low] = true
+				out = append(out, name)
+			}
+		}
+	}
+	if !hasMesh {
+		out = append(out, meshIface)
+	}
+	return out
 }
 
 func updateINISection(lines []string, set map[string]string, remove map[string]bool, order []string) []string {
@@ -410,9 +443,9 @@ func CheckAvahiConfig(raw []byte, mode MDNSMode, wantAllow []string, meshIface s
 	}
 
 	allow := secs["server"][avahiKeyAllowIfaces]
-	if mode == MDNSOff {
+	if mode == MDNSOff || len(wantAllow) == 0 {
 		if len(allow) > 0 {
-			issues = append(issues, fmt.Sprintf("[server] allow-interfaces=%v should be unset when mdns=off", allow))
+			issues = append(issues, fmt.Sprintf("[server] allow-interfaces=%v should be unset when mdns=%s and no LAN interfaces are selected", allow, mode))
 		}
 		return issues
 	}

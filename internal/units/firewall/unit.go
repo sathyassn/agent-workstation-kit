@@ -658,10 +658,11 @@ type planBundle struct {
 
 // Unit implements contract.Unit for contract.UnitFirewall (EPC-015 Unit 1, TSK-038).
 type Unit struct {
-	host  Host
-	mu    sync.Mutex
-	plans map[contract.PlanID]planBundle
-	order []contract.PlanID
+	host    Host
+	mu      sync.Mutex
+	plans   map[contract.PlanID]planBundle
+	order   []contract.PlanID
+	applied *planBundle
 }
 
 var _ contract.Unit = (*Unit)(nil)
@@ -709,7 +710,7 @@ func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
 	}
-	cfg, wantMDNS := u.latestConfigAndMDNS()
+	cfg, wantMDNS := u.appliedConfigAndMDNS()
 	if u.host.OS() == OSMacOS {
 		prov := u.host.AppFirewallProvider()
 		if prov == nil {
@@ -729,6 +730,15 @@ func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
 	}
 
 	var drift []string
+	wantIfaces := wantMDNS
+	if cfg.MDNS == MDNSOn {
+		liveLAN, lErr := u.host.ListLANInterfaces(ctx, cfg.MeshInterface)
+		if lErr != nil {
+			return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), lErr)
+		}
+		wantIfaces = liveLAN
+	}
+
 	ufwApplied := false
 	if prov := u.host.UFWProvider(); prov != nil {
 		st, err := prov.Read(ctx, StateKeyUFW)
@@ -740,14 +750,6 @@ func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
 			return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
 		}
 		ufwApplied = cur.Enabled
-		wantIfaces := wantMDNS
-		if cfg.MDNS == MDNSOn {
-			liveLAN, lErr := u.host.ListLANInterfaces(ctx, cfg.MeshInterface)
-			if lErr != nil {
-				return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), lErr)
-			}
-			wantIfaces = liveLAN
-		}
 		drift = append(drift, compareUFW(cur, desiredUFW(cfg, wantIfaces))...)
 	} else {
 		drift = append(drift, "UFW state provider not configured")
@@ -760,7 +762,7 @@ func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
 	if !avahiFile.Exists || !avahiFile.Regular || avahiFile.Symlink {
 		drift = append(drift, u.host.AvahiConfigPath()+" missing or not a regular file")
 	} else {
-		drift = append(drift, CheckAvahiConfig(avahiFile.Data, cfg.MDNS, wantMDNS, cfg.MeshInterface)...)
+		drift = append(drift, CheckAvahiConfig(avahiFile.Data, cfg.MDNS, wantIfaces, cfg.MeshInterface)...)
 	}
 
 	if prov := u.host.AvahiProvider(); prov != nil {
@@ -839,6 +841,7 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		changes := []contract.Change{
 			{Target: string(contract.ProviderAppFirewall) + ":" + string(StateKeyAppFirewall), Action: contract.ActionSet, Risk: contract.RiskHigh},
 		}
+		changes = appendNoticeChanges(changes, notices)
 		b := planBundle{
 			cfg:       cfg,
 			wantAppFW: wantAppFW,
@@ -892,6 +895,7 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		{Target: string(contract.ProviderUFW) + ":" + string(StateKeyUFW), Action: contract.ActionSet, Risk: contract.RiskHigh},
 		{Target: string(contract.ProviderUnitMasks) + ":" + string(StateKeyAvahi), Action: contract.ActionSet, Risk: contract.RiskMedium},
 	}
+	changes = appendNoticeChanges(changes, notices)
 
 	b := planBundle{
 		cfg:          cfg,
@@ -979,6 +983,7 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 		if err := tx.SetState(ctx, appProv, StateKeyAppFirewall, contract.State{Value: string(raw)}); err != nil {
 			return fmt.Errorf("apply %s: set macOS app-firewall: %w", u.ID(), err)
 		}
+		u.setApplied(b)
 		emitNotices(tx, u.ID(), b.notices)
 		emitDisarmIfRemote(tx, u.ID(), b.cfg.RemoteAccess)
 		return nil
@@ -1046,6 +1051,7 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 		}
 	}
 
+	u.setApplied(b)
 	emitNotices(tx, u.ID(), b.notices)
 	emitDisarmIfRemote(tx, u.ID(), b.cfg.RemoteAccess)
 	return nil
@@ -1251,22 +1257,81 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			if !ok {
 				return fmt.Errorf("revert %s: %w: state snapshot %s for %s", u.ID(), ErrBackupMissing, ch.Backup, ch.Target)
 			}
+			if ch.Before != "" && digestBytes(snapBytes) != ch.Before {
+				return fmt.Errorf("revert %s: %w: state snapshot %s for %s does not match receipt before digest", u.ID(), ErrChecksumMismatch, ch.Backup, ch.Target)
+			}
 			switch {
 			case strings.HasSuffix(ch.Target, ":"+string(StateKeyUFW)):
-				if _, err := parseUFWSnapshot(snapBytes); err != nil {
+				wantSnap, err := parseUFWSnapshot(snapBytes)
+				if err != nil {
 					return fmt.Errorf("revert %s: validate UFW snapshot: %w", u.ID(), err)
+				}
+				prov := u.host.UFWProvider()
+				if prov == nil {
+					return fmt.Errorf("revert %s: %w: no UFW provider configured", u.ID(), ErrInvalidConfig)
+				}
+				curState, err := prov.Read(ctx, StateKeyUFW)
+				if err != nil {
+					return fmt.Errorf("revert %s: read live UFW state: %w", u.ID(), err)
+				}
+				curSnap, err := parseUFWSnapshot([]byte(curState.Value))
+				if err != nil {
+					return fmt.Errorf("revert %s: parse live UFW state: %w", u.ID(), err)
+				}
+				if len(compareUFW(curSnap, wantSnap)) == 0 {
+					alreadyDone[i] = true
+				} else if ch.After != "" && digestBytes([]byte(curState.Value)) != ch.After {
+					return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
 				}
 				ufwSnapData = snapBytes
 			case strings.HasSuffix(ch.Target, ":"+string(StateKeyAvahi)):
-				if _, err := parseAvahiSnapshot(snapBytes); err != nil {
+				wantSnap, err := parseAvahiSnapshot(snapBytes)
+				if err != nil {
 					return fmt.Errorf("revert %s: validate avahi snapshot: %w", u.ID(), err)
+				}
+				prov := u.host.AvahiProvider()
+				if prov == nil {
+					return fmt.Errorf("revert %s: %w: no avahi provider configured", u.ID(), ErrInvalidConfig)
+				}
+				curState, err := prov.Read(ctx, StateKeyAvahi)
+				if err != nil {
+					return fmt.Errorf("revert %s: read live avahi state: %w", u.ID(), err)
+				}
+				curSnap, err := parseAvahiSnapshot([]byte(curState.Value))
+				if err != nil {
+					return fmt.Errorf("revert %s: parse live avahi state: %w", u.ID(), err)
+				}
+				if curSnap == wantSnap {
+					alreadyDone[i] = true
+				} else if ch.After != "" && digestBytes([]byte(curState.Value)) != ch.After {
+					return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
 				}
 				avahiSnapData = snapBytes
 			case strings.HasSuffix(ch.Target, ":"+string(StateKeyAppFirewall)):
-				if _, err := parseAppFirewallSnapshot(snapBytes); err != nil {
+				wantSnap, err := parseAppFirewallSnapshot(snapBytes)
+				if err != nil {
 					return fmt.Errorf("revert %s: validate app-firewall snapshot: %w", u.ID(), err)
 				}
+				prov := u.host.AppFirewallProvider()
+				if prov == nil {
+					return fmt.Errorf("revert %s: %w: no macOS app-firewall provider configured", u.ID(), ErrInvalidConfig)
+				}
+				curState, err := prov.Read(ctx, StateKeyAppFirewall)
+				if err != nil {
+					return fmt.Errorf("revert %s: read live app-firewall state: %w", u.ID(), err)
+				}
+				curSnap, err := parseAppFirewallSnapshot([]byte(curState.Value))
+				if err != nil {
+					return fmt.Errorf("revert %s: parse live app-firewall state: %w", u.ID(), err)
+				}
+				if curSnap == wantSnap {
+					alreadyDone[i] = true
+				} else if ch.After != "" && digestBytes([]byte(curState.Value)) != ch.After {
+					return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
+				}
 				appFWSnapData = snapBytes
+			default:
+				return fmt.Errorf("revert %s: %w: unknown state target %q", u.ID(), ErrInvalidConfig, ch.Target)
 			}
 		case contract.ActionNone, contract.ActionRemove:
 		}
@@ -1322,35 +1387,22 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			if err := tx.WriteFile(ctx, ch.Target, preloaded[ch.Backup], perm, fileOwner); err != nil {
 				return fmt.Errorf("revert %s: restore %s: %w", u.ID(), ch.Target, err)
 			}
-		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
-		}
-	}
-
-	if ufwSnapData != nil {
-		prov := u.host.UFWProvider()
-		if prov == nil {
-			return fmt.Errorf("revert %s: %w: no UFW provider configured", u.ID(), ErrInvalidConfig)
-		}
-		if err := tx.SetState(ctx, prov, StateKeyUFW, contract.State{Value: string(ufwSnapData)}); err != nil {
-			return fmt.Errorf("revert %s: restore UFW: %w", u.ID(), err)
-		}
-	}
-	if avahiSnapData != nil {
-		prov := u.host.AvahiProvider()
-		if prov == nil {
-			return fmt.Errorf("revert %s: %w: no avahi provider configured", u.ID(), ErrInvalidConfig)
-		}
-		if err := tx.SetState(ctx, prov, StateKeyAvahi, contract.State{Value: string(avahiSnapData)}); err != nil {
-			return fmt.Errorf("revert %s: restore avahi: %w", u.ID(), err)
-		}
-	}
-	if appFWSnapData != nil {
-		prov := u.host.AppFirewallProvider()
-		if prov == nil {
-			return fmt.Errorf("revert %s: %w: no macOS app-firewall provider configured", u.ID(), ErrInvalidConfig)
-		}
-		if err := tx.SetState(ctx, prov, StateKeyAppFirewall, contract.State{Value: string(appFWSnapData)}); err != nil {
-			return fmt.Errorf("revert %s: restore macOS app-firewall: %w", u.ID(), err)
+		case contract.ActionSet:
+			switch {
+			case strings.HasSuffix(ch.Target, ":"+string(StateKeyUFW)):
+				if err := tx.SetState(ctx, u.host.UFWProvider(), StateKeyUFW, contract.State{Value: string(ufwSnapData)}); err != nil {
+					return fmt.Errorf("revert %s: restore UFW: %w", u.ID(), err)
+				}
+			case strings.HasSuffix(ch.Target, ":"+string(StateKeyAvahi)):
+				if err := tx.SetState(ctx, u.host.AvahiProvider(), StateKeyAvahi, contract.State{Value: string(avahiSnapData)}); err != nil {
+					return fmt.Errorf("revert %s: restore avahi: %w", u.ID(), err)
+				}
+			case strings.HasSuffix(ch.Target, ":"+string(StateKeyAppFirewall)):
+				if err := tx.SetState(ctx, u.host.AppFirewallProvider(), StateKeyAppFirewall, contract.State{Value: string(appFWSnapData)}); err != nil {
+					return fmt.Errorf("revert %s: restore macOS app-firewall: %w", u.ID(), err)
+				}
+			}
+		case contract.ActionNone, contract.ActionRemove:
 		}
 	}
 
@@ -1565,19 +1617,36 @@ func (u *Unit) lookup(id contract.PlanID) (planBundle, error) {
 	return b, nil
 }
 
-func (u *Unit) latestConfigAndMDNS() (Config, []string) {
+func (u *Unit) setApplied(b planBundle) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if len(u.order) > 0 {
-		if b, ok := u.plans[u.order[len(u.order)-1]]; ok {
-			return b.cfg, slices.Clone(b.resolvedMDNS)
-		}
+	copied := b
+	copied.resolvedMDNS = slices.Clone(b.resolvedMDNS)
+	u.applied = &copied
+}
+
+func (u *Unit) appliedConfigAndMDNS() (Config, []string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.applied != nil {
+		return u.applied.cfg, slices.Clone(u.applied.resolvedMDNS)
 	}
 	cfg, _, err := ParseConfig(u.host.OS(), nil)
 	if err != nil {
 		return Config{OS: u.host.OS(), MDNS: MDNSOff, MeshInterface: DefaultLinuxMeshIface, SSHPort: DefaultSSHPort, RemoteAccess: true}, nil
 	}
 	return cfg, nil
+}
+
+func appendNoticeChanges(changes []contract.Change, notices []string) []contract.Change {
+	for _, n := range notices {
+		changes = append(changes, contract.Change{
+			Target: "notice:" + n,
+			Action: contract.ActionNone,
+			Risk:   contract.RiskLow,
+		})
+	}
+	return changes
 }
 
 func emitNotices(tx contract.Tx, id contract.UnitID, notices []string) {

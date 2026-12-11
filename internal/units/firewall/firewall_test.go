@@ -345,9 +345,10 @@ func TestConfigParsingAndMDNSValidation(t *testing.T) {
 
 func TestAvahiConfigRenderAndCheck(t *testing.T) {
 	t.Parallel()
-	orig := []byte("# avahi\n[server]\nuse-ipv4=yes\nallow-interfaces=eth0,tailscale0\n[publish]\npublish-workstation=yes\n")
+	orig := []byte("# avahi\n[server]\nuse-ipv4=yes\ndeny-interfaces=docker0,virbr0\nallow-interfaces=eth0,tailscale0\n[publish]\npublish-workstation=yes\n")
 
-	// mdns=off removes allow-interfaces, denies tailscale0, sets publish-workstation=no.
+	// mdns=off preserves operator deny-interfaces (docker0,virbr0) while appending tailscale0,
+	// removes allow-interfaces, and sets publish-workstation=no.
 	offBytes := firewall.RenderAvahiConfig(orig, firewall.MDNSOff, nil, "tailscale0")
 	if issues := firewall.CheckAvahiConfig(offBytes, firewall.MDNSOff, nil, "tailscale0"); len(issues) != 0 {
 		t.Fatalf("CheckAvahiConfig(off): %v\n%s", issues, offBytes)
@@ -355,8 +356,17 @@ func TestAvahiConfigRenderAndCheck(t *testing.T) {
 	if !strings.Contains(string(offBytes), "use-ipv4=yes") {
 		t.Fatalf("unrelated line lost:\n%s", offBytes)
 	}
+	if !strings.Contains(string(offBytes), "deny-interfaces=docker0,virbr0,tailscale0") {
+		t.Fatalf("operator deny-interfaces not preserved:\n%s", offBytes)
+	}
 
-	// mdns=on-interfaces sets allow-interfaces=eth0,wlan0 and denies tailscale0.
+	// mdns=on with empty discovered LAN interfaces omits allow-interfaces cleanly.
+	onEmpty := firewall.RenderAvahiConfig(orig, firewall.MDNSOn, nil, "tailscale0")
+	if issues := firewall.CheckAvahiConfig(onEmpty, firewall.MDNSOn, nil, "tailscale0"); len(issues) != 0 {
+		t.Fatalf("CheckAvahiConfig(on empty): %v\n%s", issues, onEmpty)
+	}
+
+	// mdns=on-interfaces sets allow-interfaces=eth0,wlan0 and preserves operator deny-interfaces.
 	onBytes := firewall.RenderAvahiConfig(orig, firewall.MDNSOnInterfaces, []string{"wlan0", "eth0"}, "tailscale0")
 	if issues := firewall.CheckAvahiConfig(onBytes, firewall.MDNSOnInterfaces, []string{"eth0", "wlan0"}, "tailscale0"); len(issues) != 0 {
 		t.Fatalf("CheckAvahiConfig(on-interfaces): %v\n%s", issues, onBytes)
@@ -397,6 +407,18 @@ func TestDeadManGatesAndMeshVPNPreservation(t *testing.T) {
 	plan, err := u.Plan(ctx, contract.Inputs{})
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
+	}
+	// Blocking 1: Plan() directly surfaces mDNS default reason, source, and discovery impact.
+	foundMDNSNotice := false
+	for _, ch := range plan.Changes {
+		if ch.Action == contract.ActionNone &&
+			strings.Contains(ch.Target, "registry/presets.toml") &&
+			strings.Contains(ch.Target, "AirPlay") {
+			foundMDNSNotice = true
+		}
+	}
+	if !foundMDNSNotice {
+		t.Fatalf("expected Plan.Changes to surface mDNS default reason/source/impact, got %+v", plan.Changes)
 	}
 	if err := u.Apply(ctx, &revertTx{declared: map[string]bool{avahiPath: true}}, plan); !errors.Is(err, firewall.ErrDeadManRequired) {
 		t.Fatalf("Apply without tx.RunID() = %v, want ErrDeadManRequired", err)
@@ -457,6 +479,39 @@ func TestDeadManGatesAndMeshVPNPreservation(t *testing.T) {
 	}
 	if err := u.Revert(ctx, &revertTx{backups: map[contract.BackupRef][]byte{"b-ufw": badUFWSnap}}, badRec); !errors.Is(err, firewall.ErrMeshListenerSevered) {
 		t.Fatalf("Revert(severing mesh SSH) = %v, want ErrMeshListenerSevered", err)
+	}
+
+	// 5b. Blocking 2: Revert verifies state snapshot digest (ErrChecksumMismatch),
+	// live state drift (ErrPlanDrifted), and fails closed on unknown state target!
+	corruptRec := contract.Receipt{
+		Unit:  contract.UnitFirewall,
+		RunID: "run-fw-1",
+		Changes: []contract.AppliedChange{
+			{Change: contract.Change{Target: string(contract.ProviderUFW) + ":" + string(firewall.StateKeyUFW), Action: contract.ActionSet, Before: "deadbeef"}, Backup: "b-ufw"},
+		},
+	}
+	if err := u.Revert(ctx, &revertTx{backups: map[contract.BackupRef][]byte{"b-ufw": badUFWSnap}}, corruptRec); !errors.Is(err, firewall.ErrChecksumMismatch) {
+		t.Fatalf("Revert(state snapshot checksum mismatch) = %v, want ErrChecksumMismatch", err)
+	}
+	driftRec := contract.Receipt{
+		Unit:  contract.UnitFirewall,
+		RunID: "run-fw-1",
+		Changes: []contract.AppliedChange{
+			{Change: contract.Change{Target: string(contract.ProviderUFW) + ":" + string(firewall.StateKeyUFW), Action: contract.ActionSet, After: "wrong-after-digest"}, Backup: "b-ufw"},
+		},
+	}
+	if err := u.Revert(ctx, &revertTx{backups: map[contract.BackupRef][]byte{"b-ufw": badUFWSnap}}, driftRec); !errors.Is(err, firewall.ErrPlanDrifted) {
+		t.Fatalf("Revert(live state drifted) = %v, want ErrPlanDrifted", err)
+	}
+	unknownStateRec := contract.Receipt{
+		Unit:  contract.UnitFirewall,
+		RunID: "run-fw-1",
+		Changes: []contract.AppliedChange{
+			{Change: contract.Change{Target: "unknown:firewall.unknown", Action: contract.ActionSet}, Backup: "b-unk"},
+		},
+	}
+	if err := u.Revert(ctx, &revertTx{backups: map[contract.BackupRef][]byte{"b-unk": []byte("{}")}}, unknownStateRec); !errors.Is(err, firewall.ErrInvalidConfig) {
+		t.Fatalf("Revert(unknown state target) = %v, want ErrInvalidConfig", err)
 	}
 
 	dmRec := &fakeDeadMan{
@@ -557,6 +612,18 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 		t.Fatalf("Status(clean) = %+v err=%v", stClean, err)
 	}
 
+	// Blocking 5: Previewing a different Plan (mdns=off) MUST NOT mutate Status baseline!
+	if _, err := u.Plan(ctx, contract.Inputs{Config: map[contract.ConfigKey]string{
+		firewall.ConfigKeyMDNS:         "off",
+		firewall.ConfigKeyRemoteAccess: "off",
+	}}); err != nil {
+		t.Fatalf("preview Plan(off): %v", err)
+	}
+	stAfterPreview, err := u.Status(ctx)
+	if err != nil || !stAfterPreview.Applied || len(stAfterPreview.Drift) != 0 {
+		t.Fatalf("Status drifted after preview-only Plan: %+v err=%v", stAfterPreview, err)
+	}
+
 	// 3. Interrupted Revert (avahi Reload fails after file restore) resumes cleanly!
 	desc, _ := u.Describe(ctx)
 	receipt, rtx := loadVerifiedReceiptAndBackups(t, journalDir, desc)
@@ -579,17 +646,37 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 	}
 
 	// 4. mdns=on discovers non-mesh LAN interfaces (eth0, wlan0), excludes tailscale0,
-	// and detects a newly added LAN interface (eth1) as drift in Verify & Status (TSK-038 AC-2)!
+	// detects a newly added LAN interface (eth1) as drift in Verify & Status (TSK-038 AC-2),
+	// and reverts cleanly!
+	onJournal := filepath.Join(realTmp, "journal-on")
+	onLock := filepath.Join(realTmp, "host-on.lock")
+	if err := os.MkdirAll(onJournal, 0o700); err != nil {
+		t.Fatalf("mkdir onJournal: %v", err)
+	}
+	engOn, err := engine.New(engine.Options{
+		JournalDir:  onJournal,
+		HostLock:    onLock,
+		Scope:       contract.ScopeRoot,
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-fw")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-fw"}},
+		Providers: map[contract.StateProviderName]contract.StateProvider{
+			contract.ProviderUFW:       ufwProv,
+			contract.ProviderUnitMasks: avahiProv,
+		},
+	})
+	if err != nil {
+		t.Fatalf("engine.New(on): %v", err)
+	}
 	inOn := contract.Inputs{Config: map[contract.ConfigKey]string{
 		firewall.ConfigKeyMDNS:         "on",
 		firewall.ConfigKeyRemoteAccess: "off",
 	}}
-	planOn, err := eng.Plan(ctx, u, inOn)
+	planOn, err := engOn.Plan(ctx, u, inOn)
 	if err != nil {
-		t.Fatalf("eng.Plan(on): %v", err)
+		t.Fatalf("engOn.Plan(on): %v", err)
 	}
-	if err := eng.Apply(ctx, u, planOn); err != nil {
-		t.Fatalf("eng.Apply(on): %v", err)
+	if err := engOn.Apply(ctx, u, planOn); err != nil {
+		t.Fatalf("engOn.Apply(on): %v", err)
 	}
 	if !slices.Equal(ufw.snap.MDNSInterfaces, []string{"eth0", "wlan0"}) {
 		t.Fatalf("mdns=on UFW interfaces = %v, want [eth0 wlan0]", ufw.snap.MDNSInterfaces)
@@ -604,21 +691,55 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 	if err != nil || len(stDrift.Drift) == 0 {
 		t.Fatalf("Status after new LAN iface = %+v err=%v, want drift", stDrift, err)
 	}
+	// Revert mdns=on restores exact earlier UFW + Avahi state.
+	recOn, rtxOn := loadVerifiedReceiptAndBackups(t, onJournal, desc)
+	if err := firewall.New(host).Revert(ctx, rtxOn, recOn); err != nil {
+		t.Fatalf("Revert(linux mdns=on): %v", err)
+	}
+	if ufw.snap.Enabled || len(ufw.snap.MDNSInterfaces) != 0 {
+		t.Fatalf("Revert(linux mdns=on) did not restore UFW: %+v", ufw.snap)
+	}
 
-	// 5. mdns=off stops & disables avahi-daemon and removes 5353/udp rules!
+	// 5. mdns=off stops & disables avahi-daemon, removes 5353/udp rules, verifies, and reverts!
+	offJournal := filepath.Join(realTmp, "journal-off")
+	offLock := filepath.Join(realTmp, "host-off.lock")
+	if err := os.MkdirAll(offJournal, 0o700); err != nil {
+		t.Fatalf("mkdir offJournal: %v", err)
+	}
+	engOff, err := engine.New(engine.Options{
+		JournalDir:  offJournal,
+		HostLock:    offLock,
+		Scope:       contract.ScopeRoot,
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-fw")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-fw"}},
+		Providers: map[contract.StateProviderName]contract.StateProvider{
+			contract.ProviderUFW:       ufwProv,
+			contract.ProviderUnitMasks: avahiProv,
+		},
+	})
+	if err != nil {
+		t.Fatalf("engine.New(off): %v", err)
+	}
 	inOff := contract.Inputs{Config: map[contract.ConfigKey]string{
 		firewall.ConfigKeyMDNS:         "off",
 		firewall.ConfigKeyRemoteAccess: "off",
 	}}
-	planOff, err := eng.Plan(ctx, u, inOff)
+	planOff, err := engOff.Plan(ctx, u, inOff)
 	if err != nil {
-		t.Fatalf("eng.Plan(off): %v", err)
+		t.Fatalf("engOff.Plan(off): %v", err)
 	}
-	if err := eng.Apply(ctx, u, planOff); err != nil {
-		t.Fatalf("eng.Apply(off): %v", err)
+	if err := engOff.Apply(ctx, u, planOff); err != nil {
+		t.Fatalf("engOff.Apply(off): %v", err)
 	}
 	if len(ufw.snap.MDNSInterfaces) != 0 || avahi.snap.Active || avahi.snap.Enabled {
 		t.Fatalf("mdns=off expected no 5353/udp and avahi stopped/disabled: ufw=%+v avahi=%+v", ufw.snap, avahi.snap)
+	}
+	recOff, rtxOff := loadVerifiedReceiptAndBackups(t, offJournal, desc)
+	if err := firewall.New(host).Revert(ctx, rtxOff, recOff); err != nil {
+		t.Fatalf("Revert(linux mdns=off): %v", err)
+	}
+	if ufw.snap.Enabled || !avahi.snap.Active || !avahi.snap.Enabled {
+		t.Fatalf("Revert(linux mdns=off) did not restore UFW/avahi: ufw=%+v avahi=%+v", ufw.snap, avahi.snap)
 	}
 
 	// 6. Real-engine interrupted Apply + eng.Resume(RestoreOnly: true) restores prior state!
@@ -718,48 +839,64 @@ func TestMacOSAppFirewallModesAndRevert(t *testing.T) {
 		t.Fatalf("engine.New: %v", err)
 	}
 
-	// 1. mdns=off turns on GlobalEnabled, StealthMode, and BlockBonjourIncoming.
-	planOff, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
-		firewall.ConfigKeyMDNS:         "off",
-		firewall.ConfigKeyRemoteAccess: "off",
-	}})
-	if err != nil {
-		t.Fatalf("Plan(mac off): %v", err)
-	}
-	if err := eng.Apply(ctx, u, planOff); err != nil {
-		t.Fatalf("Apply(mac off): %v", err)
-	}
-	if !appFW.snap.GlobalEnabled || !appFW.snap.StealthMode || !appFW.snap.BlockBonjourIncoming {
-		t.Fatalf("macOS mdns=off mismatch: %+v", appFW.snap)
-	}
-	resOff, err := u.Verify(ctx, planOff)
-	if err != nil || resOff.Outcome != contract.OutcomeVerified {
-		t.Fatalf("Verify(mac off) = %q err=%v", resOff.Outcome, err)
-	}
-
-	// 2. Revert restores exact earlier AppFirewallSnapshot.
+	// Exercise all 3 macOS mDNS modes (off, on, on-interfaces) with Plan notice check,
+	// Apply, Verify, and exact Revert!
 	desc, _ := u.Describe(ctx)
-	receipt, rtx := loadVerifiedReceiptAndBackups(t, journalDir, desc)
-	if err := firewall.New(host).Revert(ctx, rtx, receipt); err != nil {
-		t.Fatalf("Revert(mac off): %v", err)
+	for _, tc := range []struct {
+		name        string
+		cfg         map[contract.ConfigKey]string
+		wantStealth bool
+	}{
+		{"off", map[contract.ConfigKey]string{firewall.ConfigKeyMDNS: "off", firewall.ConfigKeyRemoteAccess: "off"}, true},
+		{"on", map[contract.ConfigKey]string{firewall.ConfigKeyMDNS: "on", firewall.ConfigKeyRemoteAccess: "off"}, false},
+		{"on_interfaces", map[contract.ConfigKey]string{firewall.ConfigKeyMDNS: "on-interfaces", firewall.ConfigKeyMDNSInterfaces: "en0", firewall.ConfigKeyRemoteAccess: "off"}, false},
+	} {
+		modeJournal := filepath.Join(realTmp, "journal-mac-"+tc.name)
+		modeLock := filepath.Join(realTmp, "host-mac-"+tc.name+".lock")
+		if err := os.MkdirAll(modeJournal, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", modeJournal, err)
+		}
+		modeEng, err := engine.New(engine.Options{
+			JournalDir:  modeJournal,
+			HostLock:    modeLock,
+			Scope:       contract.ScopeRoot,
+			Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-mac-fw")),
+			Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-mac-fw"}},
+			Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderAppFirewall: appProv},
+		})
+		if err != nil {
+			t.Fatalf("engine.New(%s): %v", tc.name, err)
+		}
+		plan, err := modeEng.Plan(ctx, u, contract.Inputs{Config: tc.cfg})
+		if err != nil {
+			t.Fatalf("Plan(mac %s): %v", tc.name, err)
+		}
+		foundGap := false
+		for _, ch := range plan.Changes {
+			if ch.Action == contract.ActionNone && strings.Contains(ch.Target, "mDNSResponder") {
+				foundGap = true
+			}
+		}
+		if !foundGap {
+			t.Fatalf("Plan(mac %s) did not surface mDNSResponder gap: %+v", tc.name, plan.Changes)
+		}
+		if err := modeEng.Apply(ctx, u, plan); err != nil {
+			t.Fatalf("Apply(mac %s): %v", tc.name, err)
+		}
+		if !appFW.snap.GlobalEnabled || appFW.snap.StealthMode != tc.wantStealth || appFW.snap.BlockBonjourIncoming != tc.wantStealth {
+			t.Fatalf("macOS mdns=%s mismatch: %+v", tc.name, appFW.snap)
+		}
+		res, err := u.Verify(ctx, plan)
+		if err != nil || res.Outcome != contract.OutcomeVerified {
+			t.Fatalf("Verify(mac %s) = %q err=%v", tc.name, res.Outcome, err)
+		}
+		receipt, rtx := loadVerifiedReceiptAndBackups(t, modeJournal, desc)
+		if err := firewall.New(host).Revert(ctx, rtx, receipt); err != nil {
+			t.Fatalf("Revert(mac %s): %v", tc.name, err)
+		}
+		if appFW.snap != origSnap {
+			t.Fatalf("Revert(mac %s) did not restore app-firewall: got %+v want %+v", tc.name, appFW.snap, origSnap)
+		}
 	}
-	if appFW.snap != origSnap {
-		t.Fatalf("Revert did not restore macOS app-firewall: got %+v want %+v", appFW.snap, origSnap)
-	}
-
-	// 3. mdns=on-interfaces behaves as on (StealthMode=false, BlockBonjourIncoming=false).
-	planOnIf, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
-		firewall.ConfigKeyMDNS:           "on-interfaces",
-		firewall.ConfigKeyMDNSInterfaces: "en0",
-		firewall.ConfigKeyRemoteAccess:   "off",
-	}})
-	if err != nil {
-		t.Fatalf("Plan(mac on-interfaces): %v", err)
-	}
-	if err := eng.Apply(ctx, u, planOnIf); err != nil {
-		t.Fatalf("Apply(mac on-interfaces): %v", err)
-	}
-	if !appFW.snap.GlobalEnabled || appFW.snap.StealthMode || appFW.snap.BlockBonjourIncoming {
-		t.Fatalf("macOS mdns=on-interfaces mismatch: %+v", appFW.snap)
-	}
+	_ = eng
 }
