@@ -53,11 +53,6 @@ func ArchiveHomeForManifest(ctx context.Context, account, homeDir, archivePath s
 		return ArchiveRecord{}, fmt.Errorf("archive %s: %w", account, err)
 	}
 	cleanHome := filepath.Clean(homeDir)
-	rootFD, err := unix.Open(cleanHome, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return ArchiveRecord{}, fmt.Errorf("%w: open home %s nofollow: %w", ErrInvalidConfig, cleanHome, err)
-	}
-	defer func() { _ = unix.Close(rootFD) }()
 
 	archiveDir := filepath.Dir(archivePath)
 	if err := os.MkdirAll(archiveDir, 0o700); err != nil {
@@ -78,23 +73,9 @@ func ArchiveHomeForManifest(ctx context.Context, account, homeDir, archivePath s
 
 	hasher := sha256.New()
 	mw := io.MultiWriter(tmpFile, hasher)
-	gz := gzip.NewWriter(mw)
-	tw := tar.NewWriter(gz)
-
-	if err := archiveDirFD(ctx, rootFD, "", tw); err != nil {
-		_ = tw.Close()
-		_ = gz.Close()
+	if err := streamHomeTar(ctx, cleanHome, mw); err != nil {
 		_ = tmpFile.Close()
-		return ArchiveRecord{}, fmt.Errorf("archive %s: %w", cleanHome, err)
-	}
-	if err := tw.Close(); err != nil {
-		_ = gz.Close()
-		_ = tmpFile.Close()
-		return ArchiveRecord{}, fmt.Errorf("close tar: %w", err)
-	}
-	if err := gz.Close(); err != nil {
-		_ = tmpFile.Close()
-		return ArchiveRecord{}, fmt.Errorf("close gzip: %w", err)
+		return ArchiveRecord{}, err
 	}
 	if err := tmpFile.Chmod(0o600); err != nil {
 		_ = tmpFile.Close()
@@ -129,6 +110,44 @@ func ArchiveHomeForManifest(ctx context.Context, account, homeDir, archivePath s
 		return ArchiveRecord{}, fmt.Errorf("write archive metadata: %w", err)
 	}
 	return rec, nil
+}
+
+// HashHomeArchive re-streams the live homeDir through archiveDirFD into a
+// deterministic tar.gz SHA-256 hash without writing to disk, so Revert can
+// prove the live home has not changed since ArchiveHome ran (EPC-014 AC-2).
+func HashHomeArchive(ctx context.Context, homeDir string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("hash live home %s: %w", homeDir, err)
+	}
+	hasher := sha256.New()
+	if err := streamHomeTar(ctx, filepath.Clean(homeDir), hasher); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func streamHomeTar(ctx context.Context, cleanHome string, w io.Writer) error {
+	rootFD, err := unix.Open(cleanHome, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return fmt.Errorf("%w: open home %s nofollow: %w", ErrInvalidConfig, cleanHome, err)
+	}
+	defer func() { _ = unix.Close(rootFD) }()
+
+	gz := gzip.NewWriter(w)
+	tw := tar.NewWriter(gz)
+	if err := archiveDirFD(ctx, rootFD, "", tw); err != nil {
+		_ = tw.Close()
+		_ = gz.Close()
+		return fmt.Errorf("archive %s: %w", cleanHome, err)
+	}
+	if err := tw.Close(); err != nil {
+		_ = gz.Close()
+		return fmt.Errorf("close tar: %w", err)
+	}
+	if err := gz.Close(); err != nil {
+		return fmt.Errorf("close gzip: %w", err)
+	}
+	return nil
 }
 
 func archiveDirFD(ctx context.Context, dirFD int, relPrefix string, tw *tar.Writer) error {

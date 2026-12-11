@@ -84,6 +84,15 @@ type NativeTxHost interface {
 	MacOSUID() int
 }
 
+// UIDChecker is an optional Host capability for probing whether a numeric UID
+// is already allocated on the host (used on macOS to avoid UniqueID collisions).
+type UIDChecker interface {
+	UIDExists(ctx context.Context, uid int) (bool, error)
+}
+
+// UIDLookupFunc reports whether uid is already allocated on the host.
+type UIDLookupFunc func(ctx context.Context, uid int) (bool, error)
+
 // BackupReader is the optional backup-lookup capability supplied by a revert Tx.
 type BackupReader interface {
 	Backup(ref contract.BackupRef) ([]byte, bool)
@@ -120,6 +129,7 @@ type OSHost struct {
 	activeSignIns []string
 	hasSignIns    bool
 	macOSUID      int
+	uidLookup     UIDLookupFunc
 }
 
 // OSHostOption customises an OSHost.
@@ -147,8 +157,11 @@ func WithActiveSignInUsers(users []string) OSHostOption {
 	}
 }
 
-// WithMacOSUID overrides the UniqueID allocated for new macOS accounts (>= 501).
+// WithMacOSUID overrides the starting UniqueID allocated for new macOS accounts (>= 501).
 func WithMacOSUID(uid int) OSHostOption { return func(h *OSHost) { h.macOSUID = uid } }
+
+// WithUIDLookup injects a UID allocation probe for tests.
+func WithUIDLookup(fn UIDLookupFunc) OSHostOption { return func(h *OSHost) { h.uidLookup = fn } }
 
 // NewOSHost constructs an OSHost for osName ("linux" or "macos").
 func NewOSHost(osName string, opts ...OSHostOption) *OSHost {
@@ -171,12 +184,30 @@ func NewOSHost(osName string, opts ...OSHostOption) *OSHost {
 // is injected).
 func (h *OSHost) UseTxRun() bool { return h.mgr == nil && h.cmdRunner == nil }
 
-// MacOSUID returns the UniqueID used when creating a new macOS account.
+// MacOSUID returns the starting UniqueID used when creating a new macOS account.
 func (h *OSHost) MacOSUID() int {
 	if h.macOSUID >= 501 {
 		return h.macOSUID
 	}
 	return defaultMacOSUID
+}
+
+// UIDExists reports whether numeric uid is already allocated on the host.
+func (h *OSHost) UIDExists(ctx context.Context, uid int) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, fmt.Errorf("lookup uid %d: %w", uid, err)
+	}
+	if h.uidLookup != nil {
+		return h.uidLookup(ctx, uid)
+	}
+	if _, err := user.LookupId(strconv.Itoa(uid)); err != nil {
+		var unknown user.UnknownUserIdError
+		if errors.As(err, &unknown) {
+			return false, nil
+		}
+		return false, fmt.Errorf("lookup uid %d: %w", uid, err)
+	}
+	return true, nil
 }
 
 // ActiveSignInUsers returns the deduplicated list of live sign-in, SUDO_USER,
@@ -425,6 +456,7 @@ type planBundle struct {
 	manifestBefore FileState
 	workingBefore  AccountState
 	createdWorking bool
+	chosenMacUID   int
 }
 
 // Unit implements contract.Unit for contract.UnitAccounts (EPC-014).
@@ -513,6 +545,31 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	}
 
 	createdWorking := !workingBefore.Exists
+	chosenMacUID := 0
+	if osName == OSMacOS && createdWorking {
+		_, startUID := u.useTxRun()
+		if nh, ok := u.host.(NativeTxHost); ok {
+			startUID = nh.MacOSUID()
+		}
+		if checker, ok := u.host.(UIDChecker); ok {
+			const maxUIDProbe = 100
+			for cand := startUID; cand < startUID+maxUIDProbe; cand++ {
+				taken, uErr := checker.UIDExists(ctx, cand)
+				if uErr != nil {
+					return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), uErr)
+				}
+				if !taken {
+					chosenMacUID = cand
+					break
+				}
+			}
+			if chosenMacUID == 0 {
+				blockers = append(blockers, fmt.Sprintf("no free macOS UniqueID found in range %d..%d", startUID, startUID+maxUIDProbe-1))
+			}
+		} else {
+			chosenMacUID = startUID
+		}
+	}
 	addedGroups := []string{}
 	if !createdWorking {
 		for _, g := range cfg.ExtraGroups {
@@ -587,6 +644,7 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		manifestBefore: manifestBefore,
 		workingBefore:  workingBefore,
 		createdWorking: createdWorking,
+		chosenMacUID:   chosenMacUID,
 	}
 	planID, planDigest := computePlanID(b)
 	u.cachePlan(planID, b)
@@ -645,32 +703,33 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 		}
 	}
 
-	// AC-1 & AC-8: On macOS when creating a working account with a disabled
-	// password, do NOT tell the operator to set a password right after AC-1
-	// disabled it; emit a note instead. On Linux (or when handing over a
-	// password change), emit the keyring/keychain warning BEFORE the command.
-	if b.osName == OSMacOS && b.createdWorking {
-		tx.Emit(contract.Event{
-			Unit: u.ID(),
-			Kind: contract.EventOutput,
-			Text: fmt.Sprintf("Account %s will be created on macOS with a disabled password (no password required). If you ever set a password later: %s", b.cfg.WorkingUser, PasswordChangeWarning(b.osName, b.cfg.WorkingUser)),
-		})
-	} else {
-		tx.Emit(contract.Event{
-			Unit: u.ID(),
-			Kind: contract.EventWarning,
-			Text: PasswordChangeWarning(b.osName, b.cfg.WorkingUser),
-		})
-		tx.Emit(contract.Event{
-			Unit: u.ID(),
-			Kind: contract.EventHandover,
-			Text: PasswordSetHandover(b.osName, b.cfg.AdminUser, b.cfg.WorkingUser),
-		})
+	// AC-1 & AC-8: Only emit password guidance when creating a new working
+	// account. On macOS, AC-1 disables the password so emit a note rather than
+	// a passwd handover. On Linux, emit the keyring warning BEFORE the command.
+	if b.createdWorking {
+		if b.osName == OSMacOS {
+			tx.Emit(contract.Event{
+				Unit: u.ID(),
+				Kind: contract.EventOutput,
+				Text: fmt.Sprintf("Account %s will be created on macOS with a disabled password (it cannot sign in with a password). If you ever set a password later: %s", b.cfg.WorkingUser, PasswordChangeWarning(b.osName, b.cfg.WorkingUser)),
+			})
+		} else {
+			tx.Emit(contract.Event{
+				Unit: u.ID(),
+				Kind: contract.EventWarning,
+				Text: PasswordChangeWarning(b.osName, b.cfg.WorkingUser),
+			})
+			tx.Emit(contract.Event{
+				Unit: u.ID(),
+				Kind: contract.EventHandover,
+				Text: PasswordSetHandover(b.osName, b.cfg.AdminUser, b.cfg.WorkingUser),
+			})
+		}
 	}
 
 	if b.createdWorking {
 		disabledPassword := b.osName == OSMacOS
-		if err := u.createAccount(ctx, tx, b.osName, b.cfg.WorkingUser, disabledPassword, b.cfg.ExtraGroups); err != nil {
+		if err := u.createAccount(ctx, tx, b.osName, b.cfg.WorkingUser, disabledPassword, b.cfg.ExtraGroups, b.chosenMacUID); err != nil {
 			return fmt.Errorf("apply %s: %w", u.ID(), err)
 		}
 	} else if len(b.cfg.ExtraGroups) > 0 && !hasAllGroups(curAcct.Groups, b.cfg.ExtraGroups) {
@@ -789,6 +848,13 @@ func (u *Unit) removeAccountSafelyWithTx(ctx context.Context, tx contract.Tx, ma
 	if err := VerifyArchiveForManifest(archive, u.host.ArchiveDir(), manifest.WorkingUser, curAcct.HomeDir, expectedManifestDigest); err != nil {
 		return fmt.Errorf("remove account %s: %w", manifest.WorkingUser, err)
 	}
+	liveHash, err := HashHomeArchive(ctx, curAcct.HomeDir)
+	if err != nil {
+		return fmt.Errorf("remove account %s: %w: hash live home: %w", manifest.WorkingUser, ErrArchiveRequired, err)
+	}
+	if liveHash != archive.SHA256 {
+		return fmt.Errorf("remove account %s: %w: live home %s changed since archive was created", manifest.WorkingUser, ErrArchiveRequired, curAcct.HomeDir)
+	}
 	if err := u.deleteAccount(ctx, tx, manifest.OS, manifest.WorkingUser); err != nil {
 		return fmt.Errorf("remove account %s: %w", manifest.WorkingUser, err)
 	}
@@ -878,8 +944,22 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 	// always retry cleanly.
 	if appliedManifest != nil {
 		if !appliedManifest.CreatedWorking && len(appliedManifest.AddedGroups) > 0 {
-			if err := u.removeGroups(ctx, tx, appliedManifest.OS, appliedManifest.WorkingUser, appliedManifest.AddedGroups); err != nil {
+			curAcct, err := u.host.LookupAccount(ctx, appliedManifest.WorkingUser)
+			if err != nil {
 				return fmt.Errorf("revert %s: %w", u.ID(), err)
+			}
+			if curAcct.Exists {
+				var stillPresent []string
+				for _, g := range appliedManifest.AddedGroups {
+					if slices.Contains(curAcct.Groups, g) {
+						stillPresent = append(stillPresent, g)
+					}
+				}
+				if len(stillPresent) > 0 {
+					if err := u.removeGroups(ctx, tx, appliedManifest.OS, appliedManifest.WorkingUser, stillPresent); err != nil {
+						return fmt.Errorf("revert %s: %w", u.ID(), err)
+					}
+				}
 			}
 		} else if appliedManifest.CreatedWorking &&
 			appliedManifest.Topology == TopologySeparate &&
@@ -970,8 +1050,11 @@ func runTxCommands(ctx context.Context, tx contract.Tx, cmds [][]string) error {
 	return nil
 }
 
-func (u *Unit) createAccount(ctx context.Context, tx contract.Tx, osName, name string, disabledPassword bool, groups []string) error {
+func (u *Unit) createAccount(ctx context.Context, tx contract.Tx, osName, name string, disabledPassword bool, groups []string, chosenMacUID int) error {
 	if useTx, macUID := u.useTxRun(); useTx && tx != nil {
+		if chosenMacUID >= 501 {
+			macUID = chosenMacUID
+		}
 		cmds, err := BuildCreateAccountCommandsWithUID(osName, name, disabledPassword, groups, macUID)
 		if err != nil {
 			return err
@@ -1102,6 +1185,9 @@ func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
 		_, _ = h.Write([]byte("pwd=enabled:"))
 	}
 	_, _ = h.Write([]byte(strings.Join(b.workingBefore.Groups, ",")))
+	if b.chosenMacUID != 0 {
+		_, _ = h.Write([]byte("\x00uid=" + strconv.Itoa(b.chosenMacUID)))
+	}
 	sum := hex.EncodeToString(h.Sum(nil))
 	return contract.PlanID("accounts-" + sum[:16]), contract.Digest(sum)
 }

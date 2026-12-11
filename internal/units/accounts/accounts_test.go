@@ -115,6 +115,43 @@ func (m *fakeAccountManager) Delete(_ context.Context, name string) error {
 	return nil
 }
 
+// strictRemoveGroupManager simulates Linux `gpasswd -d` failing if asked to
+// remove a group the account is no longer a member of.
+type strictRemoveGroupManager struct {
+	inner       *fakeAccountManager
+	removeCalls int
+}
+
+func (s *strictRemoveGroupManager) Lookup(ctx context.Context, name string) (accounts.AccountState, error) {
+	return s.inner.Lookup(ctx, name)
+}
+
+func (s *strictRemoveGroupManager) Create(ctx context.Context, name string, disabledPassword bool, groups []string) error {
+	return s.inner.Create(ctx, name, disabledPassword, groups)
+}
+
+func (s *strictRemoveGroupManager) EnsureGroups(ctx context.Context, name string, groups []string) error {
+	return s.inner.EnsureGroups(ctx, name, groups)
+}
+
+func (s *strictRemoveGroupManager) RemoveGroups(ctx context.Context, name string, groups []string) error {
+	s.removeCalls++
+	st, err := s.inner.Lookup(ctx, name)
+	if err != nil {
+		return err
+	}
+	for _, g := range groups {
+		if !slices.Contains(st.Groups, g) {
+			return fmt.Errorf("gpasswd: user %s is not a member of %s", name, g)
+		}
+	}
+	return s.inner.RemoveGroups(ctx, name, groups)
+}
+
+func (s *strictRemoveGroupManager) Delete(ctx context.Context, name string) error {
+	return s.inner.Delete(ctx, name)
+}
+
 type revertTx struct {
 	declared       map[string]bool
 	backups        map[contract.BackupRef][]byte
@@ -459,7 +496,20 @@ func TestHomeArchiveRequiredAndSignInAccountProtected(t *testing.T) {
 		t.Fatalf("RemoveAccountSafely when WorkingUser is active SUDO_USER = %v, want ErrSignInAccountProtected", err)
 	}
 
-	// AC-2 + AC-5: Succeeds once verified archive exists for eligible non-sign-in account.
+	// AC-2: Writing a file to live home AFTER archiving MUST fail with ErrArchiveRequired!
+	afterArchiveFile := filepath.Join(homeDir, "post-archive-edit.txt")
+	if err := os.WriteFile(afterArchiveFile, []byte("unsaved work\n"), 0o600); err != nil {
+		t.Fatalf("write post-archive file: %v", err)
+	}
+	if err := u.RemoveAccountSafely(ctx, validManifest, rec); !errors.Is(err, accounts.ErrArchiveRequired) {
+		t.Fatalf("RemoveAccountSafely after live home changed = %v, want ErrArchiveRequired", err)
+	}
+	if len(mgr.deleted) != 0 {
+		t.Fatalf("account deleted despite post-archive home modification: %v", mgr.deleted)
+	}
+	_ = os.Remove(afterArchiveFile)
+
+	// AC-2 + AC-5: Succeeds once verified archive matches live home for eligible non-sign-in account.
 	if err := u.RemoveAccountSafely(ctx, validManifest, rec); err != nil {
 		t.Fatalf("RemoveAccountSafely with verified archive: %v", err)
 	}
@@ -521,7 +571,7 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 	}
 
 	// AC-1 & AC-8: On macOS created working account (disabled password), Apply emits
-	// EventNote (never a passwd handover telling operator to set a password right after AC-1 disabled it).
+	// EventOutput stating it cannot sign in with a password (never a passwd handover).
 	evTx := &revertTx{declared: map[string]bool{filepath.Join(stateDir, accounts.ManifestFilename): true}}
 	mgr.failCreate = errors.New("stop after emit")
 	if err := u.Apply(ctx, evTx, plan); err == nil {
@@ -529,7 +579,7 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 	}
 	sawNote := false
 	for _, ev := range evTx.events {
-		if ev.Kind == contract.EventOutput && strings.Contains(ev.Text, "disabled password") && strings.Contains(ev.Text, "login keychain") {
+		if ev.Kind == contract.EventOutput && strings.Contains(ev.Text, "cannot sign in with a password") && strings.Contains(ev.Text, "login keychain") {
 			sawNote = true
 		}
 		if ev.Kind == contract.EventHandover && strings.Contains(ev.Text, "passwd") {
@@ -540,6 +590,109 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 		t.Fatalf("expected EventOutput explaining disabled password + keychain warning, got %+v", evTx.events)
 	}
 	_ = os.Remove(filepath.Join(stateDir, accounts.ManifestFilename))
+
+	// Finding #2: macOS UID collision in Plan selects next free UID and changes plan digest.
+	uidCollisionHost := accounts.NewOSHost(accounts.OSMacOS,
+		accounts.WithStateDir(stateDir),
+		accounts.WithArchiveDir(archiveDir),
+		accounts.WithAccountManager(mgr),
+		accounts.WithMacOSUID(550),
+		accounts.WithUIDLookup(func(_ context.Context, uid int) (bool, error) {
+			return uid == 550, nil
+		}),
+	)
+	uidFreeHost := accounts.NewOSHost(accounts.OSMacOS,
+		accounts.WithStateDir(stateDir),
+		accounts.WithArchiveDir(archiveDir),
+		accounts.WithAccountManager(mgr),
+		accounts.WithMacOSUID(550),
+		accounts.WithUIDLookup(func(_ context.Context, _ int) (bool, error) {
+			return false, nil
+		}),
+	)
+	plan551, err := accounts.New(uidCollisionHost).Plan(ctx, in)
+	if err != nil {
+		t.Fatalf("Plan(uid 550 taken): %v", err)
+	}
+	plan550, err := accounts.New(uidFreeHost).Plan(ctx, in)
+	if err != nil {
+		t.Fatalf("Plan(uid 550 free): %v", err)
+	}
+	if plan551.Digest == plan550.Digest {
+		t.Fatalf("expected plan digest to include chosen macOS UID (both %s)", plan551.Digest)
+	}
+	uidAllTakenHost := accounts.NewOSHost(accounts.OSMacOS,
+		accounts.WithStateDir(stateDir),
+		accounts.WithArchiveDir(archiveDir),
+		accounts.WithAccountManager(mgr),
+		accounts.WithMacOSUID(550),
+		accounts.WithUIDLookup(func(_ context.Context, _ int) (bool, error) {
+			return true, nil
+		}),
+	)
+	planBlockedUID, err := accounts.New(uidAllTakenHost).Plan(ctx, in)
+	if err != nil || len(planBlockedUID.BlockedBy) == 0 {
+		t.Fatalf("Plan(all UIDs taken) = (%+v, %v), want BlockedBy", planBlockedUID.BlockedBy, err)
+	}
+
+	// Nit 2 + Finding #3: Pre-existing account Apply emits NO passwd handover, and
+	// interrupted Linux Revert filters out already-removed groups so gpasswd -d
+	// is NOT re-run for a non-member on retry!
+	existMgr := newFakeAccountManager()
+	existMgr.accts["lab_agent"] = accounts.AccountState{Exists: true, Groups: []string{"users"}}
+	existHost := accounts.NewOSHost(accounts.OSLinux,
+		accounts.WithStateDir(stateDir),
+		accounts.WithArchiveDir(archiveDir),
+		accounts.WithAccountManager(existMgr),
+		accounts.WithActiveSignInUsers([]string{"lab_admin"}),
+	)
+	existUnit := accounts.New(existHost)
+	existPlan, err := existUnit.Plan(ctx, contract.Inputs{
+		Platform: contract.PlatformFacts{OS: accounts.OSLinux},
+		Config: map[contract.ConfigKey]string{
+			accounts.ConfigKeyTopology: string(accounts.TopologySeparate),
+			accounts.ConfigKeyWorking:  "lab_agent",
+			accounts.ConfigKeyAdmin:    "lab_admin",
+			accounts.ConfigKeyGroups:   "staff",
+		},
+	})
+	if err != nil {
+		t.Fatalf("existPlan: %v", err)
+	}
+	existTx := &revertTx{declared: map[string]bool{filepath.Join(stateDir, accounts.ManifestFilename): true}, failRemoveOnce: true}
+	if err := existUnit.Apply(ctx, existTx, existPlan); err != nil {
+		t.Fatalf("existUnit.Apply: %v", err)
+	}
+	for _, ev := range existTx.events {
+		if ev.Kind == contract.EventHandover && strings.Contains(ev.Text, "passwd") {
+			t.Fatalf("pre-existing account Apply must NOT emit passwd handover: %+v", ev)
+		}
+	}
+	existReceipt := contract.Receipt{
+		Unit:    contract.UnitAccounts,
+		Outcome: contract.OutcomeVerified,
+		Changes: []contract.AppliedChange{
+			{Change: existPlan.Changes[0]},
+		},
+	}
+	// First Revert removes "staff" then fails removing manifest.
+	if err := existUnit.Revert(ctx, existTx, existReceipt); err == nil {
+		t.Fatal("expected injected remove interruption on existUnit.Revert")
+	}
+	// Wrap AccountManager so any second RemoveGroups call on a non-member fails (simulating gpasswd -d).
+	strictMgr := &strictRemoveGroupManager{inner: existMgr}
+	strictHost := accounts.NewOSHost(accounts.OSLinux,
+		accounts.WithStateDir(stateDir),
+		accounts.WithArchiveDir(archiveDir),
+		accounts.WithAccountManager(strictMgr),
+		accounts.WithActiveSignInUsers([]string{"lab_admin"}),
+	)
+	if err := accounts.New(strictHost).Revert(ctx, existTx, existReceipt); err != nil {
+		t.Fatalf("retry Revert after group already removed must skip gpasswd -d and succeed: %v", err)
+	}
+	if strictMgr.removeCalls != 0 {
+		t.Fatalf("expected 0 RemoveGroups calls on retry when group already removed, got %d", strictMgr.removeCalls)
+	}
 
 	// AC-8 on Linux: Apply emits EventWarning (login keyring) BEFORE EventHandover (sudo passwd).
 	linuxMgr := newFakeAccountManager()
