@@ -1,0 +1,11 @@
+id = "TSK-1007"
+uid = "694c181f-f002-4c6a-8c7c-df739f799c46"
+kind = "TSK"
+title = "Narrow the pre-push gate for registry-only pushes"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-12T12:14:03Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
