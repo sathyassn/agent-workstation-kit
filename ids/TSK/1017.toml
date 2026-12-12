@@ -1,0 +1,11 @@
+id = "TSK-1017"
+uid = "f8fe97dd-e9cd-4e1a-b0c9-17adb7f3eec4"
+kind = "TSK"
+title = "Move the Go toolchain to 1.26.12"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-12T16:11:48Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
