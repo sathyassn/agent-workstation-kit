@@ -1,0 +1,11 @@
+id = "TSK-1003"
+uid = "eced3250-dba4-4bfd-acf5-e1d732e343c9"
+kind = "TSK"
+title = "Stable serialised SetState check in the contract tests"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-03T22:12:06Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"

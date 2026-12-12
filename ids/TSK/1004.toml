@@ -1,0 +1,11 @@
+id = "TSK-1004"
+uid = "7c6fe057-5a0c-4118-849e-cb43b46ea614"
+kind = "TSK"
+title = "Name the origin as an agent push remote"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-03T22:59:58Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"

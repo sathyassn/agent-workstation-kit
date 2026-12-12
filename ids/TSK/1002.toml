@@ -1,0 +1,11 @@
+id = "TSK-1002"
+uid = "0560a97e-bb98-4bff-87ea-99b602eaec4e"
+kind = "TSK"
+title = "Baseline unit and the remaining live baseline readers"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-03T21:53:31Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"

@@ -1,0 +1,11 @@
+id = "TSK-1005"
+uid = "a3d72780-7bbd-4ea8-bcb5-5843b7ae0172"
+kind = "TSK"
+title = "Upgrade the kit's CodeFlow scaffold to 4.0.0"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-03T23:44:56Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
