@@ -1,0 +1,11 @@
+id = "TSK-1006"
+uid = "1e2684a5-894d-42d4-819e-b1f2018c44bc"
+kind = "TSK"
+title = "Link health check for the sources registry"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-12T11:28:06Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
