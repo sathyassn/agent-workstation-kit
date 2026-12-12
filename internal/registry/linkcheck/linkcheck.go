@@ -1,0 +1,367 @@
+// Package linkcheck reports the health of reference links: whether each one
+// still answers, has moved, is broken, refuses automated clients or is not a
+// valid https URL. It only reads: it sends HEAD, falls back to GET only when
+// HEAD is not allowed, sends a fixed user agent and no cookies or
+// credentials, and refuses to follow a redirect to plain http or to a local,
+// private or otherwise non-public address.
+package linkcheck
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"sync"
+	"time"
+)
+
+// Status is the one verdict a link gets.
+type Status string
+
+// Link verdicts.
+const (
+	// StatusOK means the link answered with a success status.
+	StatusOK Status = "ok"
+	// StatusMoved means the link answers through a permanent redirect; the
+	// result carries the new URL.
+	StatusMoved Status = "moved"
+	// StatusBroken means the link does not answer with a success status, or
+	// leads somewhere the checker will not go.
+	StatusBroken Status = "broken"
+	// StatusRefused means the site refuses automated clients.
+	StatusRefused Status = "refused"
+	// StatusInvalid means the link is not a usable https URL.
+	StatusInvalid Status = "invalid"
+)
+
+// Rule names the safety rule that stopped a redirect or a connection.
+type Rule string
+
+// Safety rules.
+const (
+	// RuleNone means no safety rule applied.
+	RuleNone Rule = ""
+	// RulePlainHTTP refuses a redirect to an http URL.
+	RulePlainHTTP Rule = "plain-http"
+	// RuleLocalhost refuses the name localhost and its subdomains.
+	RuleLocalhost Rule = "localhost"
+	// RuleLoopback refuses loopback addresses.
+	RuleLoopback Rule = "loopback"
+	// RulePrivate refuses private addresses (RFC 1918 and IPv6 unique local).
+	RulePrivate Rule = "private"
+	// RuleLinkLocal refuses link-local addresses.
+	RuleLinkLocal Rule = "link-local"
+	// RuleShared refuses the shared address space (RFC 6598).
+	RuleShared Rule = "shared"
+	// RuleMulticast refuses multicast addresses.
+	RuleMulticast Rule = "multicast"
+	// RuleUnspecified refuses the unspecified address.
+	RuleUnspecified Rule = "unspecified"
+)
+
+// Fixed limits of a run.
+const (
+	// UserAgent is the one user agent every request sends.
+	UserAgent = "wskit-linkcheck/1"
+	// MaxConcurrent is the most requests in flight at once.
+	MaxConcurrent = 4
+	// MaxRedirects is the most redirects followed for one link.
+	MaxRedirects = 5
+	// MaxBodyBytes is the most bytes read from any response body.
+	MaxBodyBytes = 64 << 10
+	// DefaultTimeout bounds each request.
+	DefaultTimeout = 15 * time.Second
+	// DefaultRetryDelay is the wait before the one retry after 429 or 5xx.
+	DefaultRetryDelay = 2 * time.Second
+)
+
+// Link is one reference link to check.
+type Link struct {
+	ID  string
+	URL string
+}
+
+// Result is the verdict for one link.
+type Result struct {
+	ID     string
+	URL    string
+	Status Status
+	// HTTPStatus is the status code of the last response, or 0 when no
+	// response arrived.
+	HTTPStatus int
+	// NewURL is the new location of a moved link.
+	NewURL string
+	// Rule names the safety rule that made the link broken, if any.
+	Rule Rule
+	// Reason says in words why the link got its status.
+	Reason string
+}
+
+// Doer sends one HTTP request. *http.Client satisfies it; the checker
+// expects a doer that does not follow redirects, as NewClient's does not.
+type Doer interface {
+	Do(req *http.Request) (*http.Response, error)
+}
+
+// Checker checks links through a Doer.
+type Checker struct {
+	doer       Doer
+	timeout    time.Duration
+	retryDelay time.Duration
+}
+
+// New returns a checker that sends requests through d.
+func New(d Doer) *Checker {
+	return &Checker{doer: d, timeout: DefaultTimeout, retryDelay: DefaultRetryDelay}
+}
+
+// Check checks every link and returns one result per link, sorted by ID and
+// then URL. At most MaxConcurrent requests are in flight at once. When ctx
+// ends before the run finishes, Check stops and returns ctx's error and no
+// results.
+func (c *Checker) Check(ctx context.Context, links []Link) ([]Result, error) {
+	results := make([]Result, len(links))
+	slots := make(chan struct{}, MaxConcurrent)
+	var wg sync.WaitGroup
+	for i, link := range links {
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			results[i] = c.checkLink(ctx, link)
+		})
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("link check stopped: %w", err)
+	}
+	slices.SortStableFunc(results, func(a, b Result) int {
+		return cmp.Or(cmp.Compare(a.ID, b.ID), cmp.Compare(a.URL, b.URL))
+	})
+	return results, nil
+}
+
+// checkLink follows one link to its verdict.
+func (c *Checker) checkLink(ctx context.Context, link Link) Result {
+	res := Result{ID: link.ID, URL: link.URL}
+	if link.ID == "" {
+		return res.invalid("the link has no ID")
+	}
+	current, reason := parseLink(link.URL)
+	if reason != "" {
+		return res.invalid(reason)
+	}
+	if rule := hostRule(current.Hostname()); rule != RuleNone {
+		return res.unsafe(0, rule, "the link's host is refused")
+	}
+
+	// leading stays true while every response so far was a permanent
+	// redirect: only then has the link itself moved.
+	leading := true
+	firstStatus := 0
+	for hop := 0; ; hop++ {
+		resp, err := c.fetch(ctx, current)
+		if err != nil {
+			return res.failed(err)
+		}
+		res.HTTPStatus = resp.status
+		if firstStatus == 0 {
+			firstStatus = resp.status
+		}
+
+		if !isRedirect(resp.status) {
+			return res.final(resp.status, firstStatus)
+		}
+		if resp.location == "" {
+			return res.broken(fmt.Sprintf("redirect %d without a Location header", resp.status))
+		}
+		next, err := current.Parse(resp.location)
+		if err != nil {
+			return res.broken(fmt.Sprintf("redirect %d to an unparseable location: %v", resp.status, err))
+		}
+		next.Fragment, next.RawFragment = "", ""
+		if next.Scheme != schemeHTTPS {
+			return res.unsafe(resp.status, RulePlainHTTP, fmt.Sprintf("redirect %d to %q, which is not https", resp.status, next.Scheme))
+		}
+		if next.User != nil {
+			return res.broken(fmt.Sprintf("redirect %d to a URL with credentials", resp.status))
+		}
+		if rule := hostRule(next.Hostname()); rule != RuleNone {
+			return res.unsafe(resp.status, rule, fmt.Sprintf("redirect %d to a refused host", resp.status))
+		}
+		if hop == MaxRedirects {
+			return res.broken(fmt.Sprintf("more than %d redirects", MaxRedirects))
+		}
+		if leading && isPermanent(resp.status) {
+			res.NewURL = next.String()
+		} else {
+			leading = false
+		}
+		current = next
+	}
+}
+
+const schemeHTTPS = "https"
+
+// parseLink parses a listed URL and returns a reason when it is not usable.
+func parseLink(raw string) (*url.URL, string) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Sprintf("cannot parse the URL: %v", err)
+	}
+	switch {
+	case u.Scheme != schemeHTTPS:
+		return nil, "not an https URL"
+	case u.User != nil:
+		return nil, "the URL carries credentials"
+	case u.Hostname() == "":
+		return nil, "the URL has no host"
+	}
+	u.Fragment, u.RawFragment = "", ""
+	return u, ""
+}
+
+func isRedirect(status int) bool {
+	switch status {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	}
+	return false
+}
+
+func isPermanent(status int) bool {
+	return status == http.StatusMovedPermanently || status == http.StatusPermanentRedirect
+}
+
+// statusBotRefused is a non-standard status some sites send to automated
+// clients.
+const statusBotRefused = 999
+
+func isRefusal(status int) bool {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, statusBotRefused:
+		return true
+	}
+	return false
+}
+
+func shouldRetry(status int) bool {
+	return status == http.StatusTooManyRequests || status >= http.StatusInternalServerError && status <= 599
+}
+
+func (r Result) invalid(reason string) Result {
+	r.Status, r.Reason = StatusInvalid, reason
+	return r
+}
+
+func (r Result) broken(reason string) Result {
+	r.Status, r.NewURL, r.Reason = StatusBroken, "", reason
+	return r
+}
+
+func (r Result) unsafe(status int, rule Rule, reason string) Result {
+	r = r.broken(fmt.Sprintf("%s (rule: %s)", reason, rule))
+	r.HTTPStatus, r.Rule = status, rule
+	return r
+}
+
+// failed turns a request error into a broken verdict.
+func (r Result) failed(err error) Result {
+	if ue, ok := errors.AsType[*UnsafeAddressError](err); ok {
+		return r.unsafe(0, ue.Rule, "connection refused to "+ue.Addr.String())
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return r.broken("request timed out")
+	}
+	return r.broken(fmt.Sprintf("request failed: %v", err))
+}
+
+// final turns the last, non-redirect status into a verdict.
+func (r Result) final(status, first int) Result {
+	switch {
+	case status >= 200 && status <= 299:
+		if r.NewURL != "" {
+			r.Status = StatusMoved
+			r.Reason = fmt.Sprintf("permanent redirect %d; the new URL answers %d", first, status)
+			return r
+		}
+		r.Status = StatusOK
+		if first != status {
+			r.Reason = fmt.Sprintf("redirect %d; the target answers %d", first, status)
+		} else {
+			r.Reason = fmt.Sprintf("answers %d", status)
+		}
+		return r
+	case isRefusal(status):
+		r.Status, r.NewURL = StatusRefused, ""
+		r.Reason = fmt.Sprintf("answers %d: the site refuses automated clients", status)
+		return r
+	}
+	return r.broken(fmt.Sprintf("answers %d", status))
+}
+
+// response is what the checker keeps of one response.
+type response struct {
+	status   int
+	location string
+}
+
+// fetch sends HEAD, and GET only when HEAD is not allowed, each with one
+// retry after 429 or 5xx.
+func (c *Checker) fetch(ctx context.Context, u *url.URL) (response, error) {
+	resp, err := c.retrying(ctx, http.MethodHead, u)
+	if err != nil || resp.status != http.StatusMethodNotAllowed && resp.status != http.StatusNotImplemented {
+		return resp, err
+	}
+	return c.retrying(ctx, http.MethodGet, u)
+}
+
+func (c *Checker) retrying(ctx context.Context, method string, u *url.URL) (response, error) {
+	resp, err := c.send(ctx, method, u)
+	if err != nil || !shouldRetry(resp.status) {
+		return resp, err
+	}
+	timer := time.NewTimer(c.retryDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return response{}, fmt.Errorf("waiting to retry: %w", ctx.Err())
+	case <-timer.C:
+	}
+	return c.send(ctx, method, u)
+}
+
+// send sends one request with its own timeout and reads at most
+// MaxBodyBytes of the body.
+func (c *Checker) send(ctx context.Context, method string, u *url.URL) (response, error) {
+	if err := ctx.Err(); err != nil {
+		return response{}, fmt.Errorf("before %s: %w", method, err)
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, method, u.String(), http.NoBody)
+	if err != nil {
+		return response{}, fmt.Errorf("build %s request: %w", method, err)
+	}
+	req.Header = http.Header{"User-Agent": {UserAgent}, "Accept": {"*/*"}}
+	resp, err := c.doer.Do(req)
+	if err != nil {
+		return response{}, fmt.Errorf("%s %s: %w", method, u.Redacted(), err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxBodyBytes))
+	return response{status: resp.StatusCode, location: resp.Header.Get("Location")}, nil
+}
