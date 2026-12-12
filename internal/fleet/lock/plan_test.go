@@ -554,3 +554,62 @@ func TestPlanVersionLineLimit(t *testing.T) {
 		}
 	})
 }
+
+// Apply has two failure outcomes. A failure at any step up to and including
+// the rename leaves kit.lock unchanged and does not match ErrNotDurable; a
+// folder sync failure after the rename leaves the new version in kit.lock and
+// matches ErrNotDurable.
+func TestApplyFailureOutcomes(t *testing.T) {
+	const beforeRenameSeam = "before-rename"
+	tests := []struct {
+		step       string
+		notDurable bool
+	}{
+		{step: writeTemp},
+		{step: writeChmodTemp},
+		{step: writeSyncTemp},
+		{step: writeCloseTemp},
+		{step: beforeRenameSeam},
+		{step: writeRename},
+		{step: writeSyncFolder, notDurable: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.step, func(t *testing.T) {
+			f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
+			p, _, _ := newTracedPlanner(nil)
+			plan, err := p.Plan(context.Background(), f.request())
+			if err != nil {
+				t.Fatalf("Plan() = %v", err)
+			}
+			injected := errors.New("injected " + tc.step + " failure")
+			if tc.step == beforeRenameSeam {
+				p.beforeRename = func(string) error { return injected }
+			} else {
+				p.failWrite = func(step string) error {
+					if step == tc.step {
+						return injected
+					}
+					return nil
+				}
+			}
+			before := fleetEntries(t, f.fleet)
+			err = p.Apply(context.Background(), plan)
+			if !errors.Is(err, injected) {
+				t.Fatalf("Apply() = %v, want the injected failure", err)
+			}
+			if got := errors.Is(err, ErrNotDurable); got != tc.notDurable {
+				t.Fatalf("errors.Is(Apply(), ErrNotDurable) = %t, want %t: %v", got, tc.notDurable, err)
+			}
+			want := "1.0.0-alpha.1\n"
+			if tc.notDurable {
+				want = "1.0.0-alpha.2\n"
+			}
+			if got := f.lockContent(t); got != want {
+				t.Fatalf("kit.lock = %q, want %q", got, want)
+			}
+			if after := fleetEntries(t, f.fleet); !slices.Equal(before, after) {
+				t.Fatalf("fleet entries = %v, want %v (no temp file)", after, before)
+			}
+		})
+	}
+}

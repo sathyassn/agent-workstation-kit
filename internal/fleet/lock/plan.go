@@ -29,6 +29,11 @@ type Planner struct {
 	// and synced and before it is renamed into place. Tests use it to inject
 	// a write failure.
 	beforeRename func(tmpPath string) error
+	// failWrite, when set, runs before each step of the kit.lock write, named
+	// by the write* constants, and a non-nil result fails that step in its
+	// place. Tests use it to inject a failure at each step, the folder sync
+	// after the rename included.
+	failWrite func(step string) error
 }
 
 // Request names the move to plan.
@@ -85,6 +90,28 @@ const (
 	stepCheckUnchanged = "check-unchanged"
 	stepWriteLock      = "write-lock"
 )
+
+// Steps of the kit.lock write, in order. Every step before writeSyncFolder
+// leaves kit.lock as it was when it fails.
+const (
+	writeTemp       = "write-temp"
+	writeChmodTemp  = "chmod-temp"
+	writeSyncTemp   = "sync-temp"
+	writeCloseTemp  = "close-temp"
+	writeRename     = "rename"
+	writeSyncFolder = "sync-folder"
+)
+
+// doWrite runs one step of the kit.lock write, unless the failWrite seam
+// fails it first.
+func (p *Planner) doWrite(step string, run func() error) error {
+	if p.failWrite != nil {
+		if err := p.failWrite(step); err != nil {
+			return err
+		}
+	}
+	return run()
+}
 
 func (p *Planner) step(name string) {
 	if p.trace != nil {
@@ -280,16 +307,19 @@ func (p *Planner) writeLock(dir, content string, mode fs.FileMode) error {
 		}
 	}()
 
-	if _, err := tmp.WriteString(content); err != nil {
+	if err := p.doWrite(writeTemp, func() error {
+		_, err := tmp.WriteString(content)
+		return err
+	}); err != nil {
 		return fmt.Errorf("write %s: %w", tmpPath, err)
 	}
-	if err := tmp.Chmod(mode); err != nil {
+	if err := p.doWrite(writeChmodTemp, func() error { return tmp.Chmod(mode) }); err != nil {
 		return fmt.Errorf("set mode on %s: %w", tmpPath, err)
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := p.doWrite(writeSyncTemp, tmp.Sync); err != nil {
 		return fmt.Errorf("sync %s: %w", tmpPath, err)
 	}
-	if err := tmp.Close(); err != nil {
+	if err := p.doWrite(writeCloseTemp, tmp.Close); err != nil {
 		return fmt.Errorf("close %s: %w", tmpPath, err)
 	}
 	if p.beforeRename != nil {
@@ -297,11 +327,13 @@ func (p *Planner) writeLock(dir, content string, mode fs.FileMode) error {
 			return fmt.Errorf("write %s: %w", LockFileName, err)
 		}
 	}
-	if err := os.Rename(tmpPath, filepath.Join(dir, LockFileName)); err != nil {
+	if err := p.doWrite(writeRename, func() error {
+		return os.Rename(tmpPath, filepath.Join(dir, LockFileName))
+	}); err != nil {
 		return fmt.Errorf("replace %s: %w", LockFileName, err)
 	}
 	renamed = true
-	return syncDir(dir)
+	return p.doWrite(writeSyncFolder, func() error { return syncDir(dir) })
 }
 
 // syncDir makes the rename in dir durable.

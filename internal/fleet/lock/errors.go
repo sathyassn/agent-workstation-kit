@@ -36,6 +36,10 @@ var (
 	// ErrChangedSincePlan marks kit.lock, the signer file or a release file
 	// that changed between Plan and Apply.
 	ErrChangedSincePlan = errors.New("input changed since the plan")
+	// ErrNotDurable marks an Apply whose rename succeeded but whose folder
+	// sync failed: kit.lock already holds the new version, and the change may
+	// not survive a crash. No failure before the rename matches it.
+	ErrNotDurable = errors.New("kit.lock now holds the new version, but the change may not survive a crash")
 	// ErrInvalidRequest marks a request or plan the package cannot act on.
 	ErrInvalidRequest = errors.New("invalid lock request")
 	// ErrVerifierUnavailable marks an ssh-keygen that cannot be resolved to
