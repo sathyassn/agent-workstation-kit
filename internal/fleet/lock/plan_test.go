@@ -613,3 +613,52 @@ func TestApplyFailureOutcomes(t *testing.T) {
 		})
 	}
 }
+
+// AC-2: the SHA256SUMS bytes the signature is verified over are the bytes
+// parsed. The file on disk is replaced after the verify and before the parse;
+// the replacement has no effect on the plan.
+func TestPlanParsesTheVerifiedBytes(t *testing.T) {
+	other := sumHex(binaryContent("wskit-linux-amd64", "1.0.0-alpha.2"))
+	tests := []struct {
+		name        string
+		replacement string
+	}{
+		{name: "well-formed, other digest", replacement: other + "  " + testBinary + "\n"},
+		{name: "malformed", replacement: "not a checksum line\n"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
+			sumsPath := filepath.Join(f.release, SumsFileName)
+			original := readFile(t, sumsPath)
+			p, fv, calls := newTracedPlanner(nil)
+			swapped := false
+			p.trace = func(step string) {
+				calls.add(step)
+				if step == stepParseSums {
+					writeFile(t, sumsPath, tc.replacement)
+					swapped = true
+				}
+			}
+			plan, err := p.Plan(context.Background(), f.request())
+			if err != nil {
+				t.Fatalf("Plan() = %v, want the verified bytes parsed, not the replaced file", err)
+			}
+			if !swapped || readFile(t, sumsPath) != tc.replacement {
+				t.Fatal("SHA256SUMS was not replaced between the verify and the parse")
+			}
+			if verify, parse := calls.index(stepFakeVerify), calls.index(stepParseSums); verify < 0 || verify > parse {
+				t.Fatalf("steps = %v, want the verify before the parse", calls.all())
+			}
+			if got := string(fv.requests()[0].Message); got != original {
+				t.Fatalf("verified bytes = %q, want the original SHA256SUMS", got)
+			}
+			if plan.BinarySHA256 != sumHex(binaryContent(testBinary, "1.0.0-alpha.2")) {
+				t.Fatalf("plan.BinarySHA256 = %q, want the digest the verified bytes list", plan.BinarySHA256)
+			}
+			if err := p.Apply(context.Background(), plan); !errors.Is(err, ErrChangedSincePlan) {
+				t.Fatalf("Apply() = %v, want %v for the replaced SHA256SUMS", err, ErrChangedSincePlan)
+			}
+		})
+	}
+}
