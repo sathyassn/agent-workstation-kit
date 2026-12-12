@@ -448,7 +448,9 @@ Two runs cover the criteria above. A third is optional.
 - **M2 is optional:** the licence terms for a macOS VM and the VM's root-stage
   behaviour are both unverified. If M2 does not run, no criterion above depends
   on it; the 0.2.0-rc items it would cover are listed below as proposed for
-  closure.
+  closure. If the owner runs M2, it is also where account create and repeat,
+  secure-token consequences and MDM account verification would be shown, since
+  they belong to the separate topology; the M2 record then has to show them.
 - **Open for the owner:** which hardware is set aside for M1, and whether M2
   runs.
 
@@ -547,7 +549,9 @@ by the run record or by the owner's hardware choice.
 | Physical Ubuntu APT, postinst, masking and firewall failure recovery (part 1 of 3 of one rc.7 item) | Carried | L1: the harness-chosen interrupt, diagnosed and resumed. It tests recovery at one fault point, not every failure the item lists. |
 | Preserving an existing administrator's SSH through that recovery (part 2 of 3) | Carried only if the L1 record shows it; otherwise proposed for closure | The agent-account SSH check in the rc.6 table is a different check and does not cover this. The EPC-030 task 3 criteria do not list it today, so it counts as carried only once the L1 record shows an existing administrator's SSH access after the recovery. |
 | Reboot qualification of the Ubuntu host (part 3 of 3) | Carried when L1 is the spare machine; proposed for closure when L1 is a VM | A VM reboot does not qualify physical hardware. The owner's choice of L1 hardware decides which. |
-| Physical Mac account create and repeat, secure-token consequences, MDM account verification, native Homebrew owner, container runtime and privacy paths | Carried in part | M1: the native Homebrew owner. The rest is proposed for closure: account creation belongs to the separate topology, which on macOS only the optional M2 covers, and neither run names the container runtime or privacy paths in its criteria. Carry the rest to M2 if the owner runs it. |
+| Physical Mac native Homebrew owner (part 1 of 3 of one rc.7 item) | Carried | M1. |
+| Mac account create and repeat, secure-token consequences, MDM account verification (part 2 of 3) | Carried to M2 only if the owner runs M2; otherwise proposed for closure | These belong to the separate topology, which on macOS only M2 would cover, and the M2 note in the run matrix lists them. M1 is the single topology. |
+| Mac container runtime and privacy paths (part 3 of 3) | Proposed for closure | The item tests the Python kit's macOS container and privacy setup. Neither L1 nor M1 is defined to exercise them. The owner can ask for them in M1 instead. |
 | Real project browser and container runs; real SSH or SFTP plus Orca and Screen Sharing reconnect | Carried in part | The browser path: the M1 browser tunnel row. Container runs, file transfer and the reconnects are proposed for closure, for the reasons given in the rc.6 table. |
 
 #### Also unchecked, named by the EPC-030 draft
