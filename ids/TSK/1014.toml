@@ -1,0 +1,11 @@
+id = "TSK-1014"
+uid = "c0fab9ad-c7c8-4dbd-a221-80abfa22d616"
+kind = "TSK"
+title = "Close the inherited descriptor in the one-paste read and bound it below a pipe buffer"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-12T14:21:35Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
