@@ -314,10 +314,12 @@ func (p *Planner) writeLock(dir, content string, mode fs.FileMode) error {
 	}()
 
 	if err := p.doWrite(writeTemp, func() error {
-		_, err := tmp.WriteString(content)
-		return err
+		if _, err := tmp.WriteString(content); err != nil {
+			return fmt.Errorf("write %s: %w", tmpPath, err)
+		}
+		return nil
 	}); err != nil {
-		return fmt.Errorf("write %s: %w", tmpPath, err)
+		return err
 	}
 	if err := p.doWrite(writeChmodTemp, func() error { return tmp.Chmod(mode) }); err != nil {
 		return fmt.Errorf("set mode on %s: %w", tmpPath, err)
