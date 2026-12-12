@@ -19,6 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 POLICY_PATH = ROOT / ".codeflow/policy.json"
 # The branch where `codeflow task new` records id reservations.
 CODEFLOW_REGISTRY_REF = "refs/heads/codeflow/registry"
+# The only paths a registry commit may change to skip the full gate; the same
+# shape as REGISTRY_RECORD_PATH_RE in tests/check_public_release.py.
+REGISTRY_RECORD_PATH = re.compile(r"ids/[A-Z]{2,8}/[0-9]{1,9}\.toml")
 CONVENTIONAL_SUBJECT = re.compile(
     r"^(?P<type>[a-z][a-z0-9-]*)(?:\((?P<scope>[a-z0-9][a-z0-9._/-]*)\))?"
     r"(?P<breaking>!)?: (?P<description>.+)$"
@@ -529,6 +532,64 @@ def _pushed_commits(
     return [item for item in raw.splitlines() if item]
 
 
+def _is_registry_record_commit(sha: str) -> bool:
+    """Return True when a non-merge commit only adds or edits registry record files."""
+    parents = git("rev-list", "--parents", "-n", "1", sha, check=False).split()
+    if len(parents) != 2:
+        # A merge, a root commit or an unreadable commit gets the full gate.
+        return False
+    raw = git(
+        "diff-tree", "-r", "--root", "--no-renames", "--no-commit-id", "--raw", "-z", sha,
+        check=False,
+    )
+    fields = raw.split("\0")
+    if fields and not fields[-1]:
+        fields.pop()
+    if not fields or len(fields) % 2:
+        return False
+    for index in range(0, len(fields), 2):
+        meta, path = fields[index], fields[index + 1]
+        parts = meta.lstrip(":").split()
+        if len(parts) != 5 or parts[4] not in ("A", "M") or parts[1] != "100644":
+            return False
+        if not REGISTRY_RECORD_PATH.fullmatch(path):
+            return False
+    return True
+
+
+def _registry_only_push_skips_gate(
+    updates: list[list[str]],
+    non_delete_updates: list[tuple[str, str, str]],
+    *,
+    remote_name: str | None,
+    remote_location: str | None,
+) -> bool:
+    """Return True when every update fast-forwards the id registry ref with record files only.
+
+    Anything else runs the full gate: a delete, another ref, a new registry
+    branch (no remote object), a range that cannot be read, a merge commit,
+    or any path outside the registry's record files.
+    """
+    if not non_delete_updates or len(non_delete_updates) != len(updates):
+        return False
+    for local_oid, remote_oid, remote_ref in non_delete_updates:
+        if remote_ref != CODEFLOW_REGISTRY_REF or _is_zero_oid(remote_oid):
+            return False
+        try:
+            shas = _pushed_commits(
+                local_oid,
+                remote_oid,
+                remote_name=remote_name,
+                remote_location=remote_location,
+                ref_label=remote_ref,
+            )
+        except DisciplineError:
+            return False
+        if not shas or not all(_is_registry_record_commit(sha) for sha in shas):
+            return False
+    return True
+
+
 def run_pre_push(
     stdin: TextIO,
     policy: Policy,
@@ -561,20 +622,28 @@ def run_pre_push(
         gate_env = os.environ.copy()
         for inherited_git_key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
             gate_env.pop(inherited_git_key, None)
-        try:
-            result = subprocess.run(
-                ["make", "IDENTITY_SOURCE=local", "ci-check"],
-                cwd=ROOT,
-                check=False,
-                timeout=600,
-                env=gate_env,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise DisciplineError(
-                "pre-push repository gate exceeded 10 minutes"
-            ) from exc
-        if result.returncode != 0:
-            raise DisciplineError("pre-push repository gate failed")
+        # A registry-only push of id record files skips the full gate; the
+        # commit-range privacy scan below still runs on those commits.
+        if not _registry_only_push_skips_gate(
+            updates,
+            non_delete_updates,
+            remote_name=remote_name,
+            remote_location=remote_location,
+        ):
+            try:
+                result = subprocess.run(
+                    ["make", "IDENTITY_SOURCE=local", "ci-check"],
+                    cwd=ROOT,
+                    check=False,
+                    timeout=600,
+                    env=gate_env,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise DisciplineError(
+                    "pre-push repository gate exceeded 10 minutes"
+                ) from exc
+            if result.returncode != 0:
+                raise DisciplineError("pre-push repository gate failed")
 
         scanner = ROOT / "tests/check_public_release.py"
         if non_delete_updates and scanner.is_file():
