@@ -68,6 +68,10 @@ step is in [docs/maintenance/releasing.md](docs/maintenance/releasing.md).
 - `validate-host.sh` rejects a MemoryMax below 2 GiB, a MemoryHigh not below MemoryMax, a CPUQuota below 100% and a missing MemorySwapMax or `agent.slice` drop-in weight; the profile migration check no longer ignores `reserve_fixed_gib`, `reserve_cores` and `cpu_weight`.
 - Resource-policy `CPUWeight` now lives in `/etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf` without `ConditionUser=` so it applies to every user's `agent.slice` (backing up any existing drop-in and removing `.d` only if created by apply), new receipts record the formula version and receipts from an earlier version or formula are refused without migration, the verifier parses systemd timespans (`1min`, `2min 4s`, `500ms`, `infinity`) for `CPUQuotaPerSecUSec`, apply/revert verify `/var/lib`, `/var/lib/agent-workstation-kit`, any existing lock file and `/proc/self/fd/9` before locking `/var/lib/agent-workstation-kit/resource-policy.lock` and flush each new state directory and its parent before writing policy files, and `--zram-percent` replaces any active zram size in the swap total rather than ignoring or adding to it.
 
+### Security
+
+- The kit builds with Go 1.26.12, which fixes the standard-library vulnerabilities govulncheck reports as reachable in Go 1.26.1 (in `net/http`, `crypto/tls`, `crypto/x509` and others); the newest is GO-2026-7052 (TSK-1016).
+
 ## [0.2.0-rc.7] - 2026-11-20
 
 ### Added
