@@ -1,0 +1,11 @@
+id = "TSK-1008"
+uid = "41d133b1-af93-46a7-bc56-a065d30b8971"
+kind = "TSK"
+title = "Drop the duplicate plain go test pass from the go-test gate target"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-12T12:19:08Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
