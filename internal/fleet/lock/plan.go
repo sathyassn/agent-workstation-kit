@@ -119,6 +119,9 @@ func (p *Planner) Plan(ctx context.Context, req Request) (*Plan, error) {
 	if err := CheckMove(from, req.Version); err != nil {
 		return nil, err
 	}
+	if _, err := lockLine(req.Version); err != nil {
+		return nil, err
+	}
 	p.step(stepCheckSupport)
 	if p.Supported != nil {
 		if err := p.Supported(req.Version); err != nil {
@@ -253,9 +256,13 @@ func (p *Planner) Apply(ctx context.Context, plan *Plan) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("apply: %w", err)
 	}
+	line, err := lockLine(c.to)
+	if err != nil {
+		return err
+	}
 
 	p.step(stepWriteLock)
-	return p.writeLock(c.fleetRoot, c.to+"\n", plan.lockMode)
+	return p.writeLock(c.fleetRoot, line, plan.lockMode)
 }
 
 // writeLock replaces kit.lock in dir with content atomically.

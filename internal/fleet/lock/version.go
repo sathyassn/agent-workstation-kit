@@ -80,3 +80,15 @@ func CheckMove(from, to string) error {
 		return fmt.Errorf("%w: %s to %s", ErrDowngrade, from, to)
 	}
 }
+
+// lockLine returns the kit.lock content for version: the version and a
+// newline. Plan and Apply both build the line here, so a line Plan accepts is
+// the line Apply writes, and Read can read it back.
+func lockLine(version string) (string, error) {
+	line := version + "\n"
+	if len(line) > maxLockBytes {
+		return "", fmt.Errorf("%w: the line for %q is %d bytes, over the %d-byte limit",
+			ErrVersionTooLong, version, len(line), maxLockBytes)
+	}
+	return line, nil
+}
