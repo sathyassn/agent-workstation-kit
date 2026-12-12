@@ -500,6 +500,60 @@ them there.
   - **Recorded in:** this section, on the release commit.
   - [ ] This section exists and every row in it is checked.
 
+### Unchecked 0.2.0-rc items
+
+The Python and shell line is frozen at `0.2.0-rc.7`, and its follow-up lists
+([rc.6](#release-candidate-020-rc6-follow-up) and
+[rc.7](#release-candidate-020-rc7-automation)) still hold unchecked items. The
+tables below give each one a disposition for 1.0.0:
+
+- **Carried:** 1.0.0 inherits the item. The run that covers it is named, or the
+  release integrity row when no run does. The run's record does not exist yet.
+- **Proposed for closure:** the item is not covered by any run in the matrix,
+  and a reason is given. These dispositions are proposals for the owner's
+  decision. Nothing is closed here, and every item stays unchecked in its own
+  list until the owner decides.
+
+A row marked "in part" splits one item into the pieces that differ.
+
+#### From the rc.6 follow-up
+
+| Item | Disposition | Run or reason |
+|---|---|---|
+| Private feedback tracker reconciled against the pilot observations | Proposed for closure | It reconciles the Python kit's pilot against a private tracker that this repository does not hold. The Go kit's own findings are recorded by the runs and fixed in the owning epic. |
+| Independent review of the readiness, plan and acceptance paths | Proposed for closure | Those are Python-line paths, frozen at `0.2.0-rc.7`. Each Go kit pull request gets its own independent review. |
+| `make ci-check`, strict `make public-check` and the secret scan on the final clean commit | Carried | The "Public-release gates on the final commit" row above; no run is involved. Hosted checks still need an explicitly approved push or pull request. |
+| Fresh install and interruption or resume, on physical hosts | Carried | L1 (Ubuntu) and M1 (macOS). L1 may be a VM; M1 is real hardware. |
+| Repeat-run user-state preservation | Proposed for closure | Convergence on a repeat run belongs to EPC-024. Neither run repeats a completed setup. |
+| Encrypted cold-unlock evidence | Proposed for closure | Neither run reboots into an encrypted unlock: M1 hands disk encryption to the person, and L1 may be a VM. The owner can ask for it in a run instead. |
+| Named-user SSH access (part of the connectivity item) | Carried | L1: the agent account cannot SSH and named people can. |
+| Listener and address, viewer TCP, SFTP file transfer, Orca connect and reconnect, Screen Sharing (the rest of the connectivity item) | Proposed for closure | No run in the matrix connects a remote viewer or a file-transfer client. The SSH and remote desktop unit epics (EPC-015, EPC-017) carry their own criteria. |
+| Provider real runs, project browser preview, container smoke, app restart, host reboot, sleep and wake, independent recovery | Proposed for closure | These exercise the Python workload helper. Neither run covers them, and the workloads and agentctl epic (EPC-019) carries its own criteria. The browser tunnel is a separate row under "Proposed additions to the criteria". |
+| Optional package and app sources, and update and rollback ownership | Carried in part | Package selection and rollback ownership: L1 (APT) and M1 (Homebrew), through the revert report. Update ownership is proposed for closure: the update watch epic (EPC-027) carries it. |
+| Human approves publication and the private fleet's new pin separately | Carried | The "owner tags, signs and publishes" row above. The fleet pin changes afterwards, in a reviewed pull request in the private fleet ([After the release](maintenance/releasing.md#after-the-release)). |
+
+#### From the rc.7 automation
+
+| Item | Disposition | Run or reason |
+|---|---|---|
+| Independent review of the executor, privileged staging checks, SSH-install guard, account helper and live-verification semantics | Proposed for closure | That executor is the frozen Python line. The Go engine's pull requests get their own independent review. |
+| Physical Ubuntu failure recovery and reboot qualification, including preserving an existing administrator's SSH | Carried in part | L1: the harness-chosen interrupt, diagnosed and resumed, and the SSH access check. Reboot qualification on physical hardware is proposed for closure when L1 is a VM. |
+| Physical Mac account create and repeat, secure-token consequences, MDM account verification, native Homebrew owner, container runtime and privacy paths | Carried in part | M1: the native Homebrew owner. The rest is proposed for closure: account creation belongs to the separate topology, which on macOS only the optional M2 covers, and neither run names the container runtime or privacy paths in its criteria. Carry the rest to M2 if the owner runs it. |
+| Real project browser and container runs; real SSH or SFTP plus Orca and Screen Sharing reconnect | Carried in part | The browser path: the M1 browser tunnel row. Container runs, file transfer and the reconnects are proposed for closure, for the reasons given in the rc.6 table. |
+
+#### Also unchecked, named by the EPC-030 draft
+
+These sit in the Engineering section above, not in the two lists. The EPC-030
+draft names the NoMachine identity and four-session load items in the first
+row as inherited, so they are dispositioned here with the two live-host items
+next to them.
+
+| Item | Disposition | Run or reason |
+|---|---|---|
+| Ubuntu pilot hardware record, Secure Boot and MOK, kernel-update test, NoMachine identity behaviour, four-session load | Proposed for closure | They describe one pilot of the Python kit on specific hardware. The Go kit's remote desktop and resources epics (EPC-017, EPC-010) carry their own criteria. If L1 is the spare machine, the owner can carry them to L1 instead. |
+| macOS guidance exercised on selected Apple hardware | Carried | M1 (real hardware). |
+| Preview, repeat-apply, rollback, backup and restore, recovery evidence | Carried in part | Preview and rollback: L1 and M1, through the plan and the revert report (criterion 3). Repeat-apply, backup and restore, and recovery are proposed for closure: EPC-024 and the snapshots epic (EPC-020) carry them. |
+
 ## Release candidate 0.2.0-rc.6 follow-up
 
 Historical checked items above describe the earlier publication. Re-establish
