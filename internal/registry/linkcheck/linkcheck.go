@@ -198,6 +198,9 @@ func (c *Checker) checkLink(ctx context.Context, link Link) Result {
 		if next.User != nil {
 			return res.broken(fmt.Sprintf("redirect %d to a URL with credentials", resp.status))
 		}
+		if next.Hostname() == "" || next.Opaque != "" {
+			return res.broken(fmt.Sprintf("redirect %d to a URL with no host", resp.status))
+		}
 		if rule := hostRule(next.Hostname()); rule != RuleNone {
 			return res.unsafe(resp.status, rule, fmt.Sprintf("redirect %d to a refused host", resp.status))
 		}
