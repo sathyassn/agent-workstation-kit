@@ -1,0 +1,11 @@
+id = "TSK-1015"
+uid = "ade18276-5065-49bf-a0fe-a84a67ca72cc"
+kind = "TSK"
+title = "Allow one kit pin move at a time in a fleet"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-12T14:34:29Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
