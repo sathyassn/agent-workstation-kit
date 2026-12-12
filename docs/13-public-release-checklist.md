@@ -383,33 +383,35 @@ stays unchecked until the owner checks it against the release commit.
 
 ### Criterion 2: one clean setup on each supported OS
 
-- **Closes with:** a run record for each run in the run matrix, each scored
-  PASS: a setup from the interview to the stable point, one deliberate
-  interrupt that the agent diagnoses and resumes, both account topologies, and
-  a `developer` run on a portable Mac.
+- **Closes with:** a run record for each of L1 and M1 (see the run matrix),
+  each scored PASS. Each record shows a setup from the interview to the stable
+  point and one deliberate interrupt that the agent diagnoses and resumes. The
+  two records together cover both account topologies (L1 separate, M1 single)
+  and the `developer` run on a portable Mac (M1).
 - **Produced by:** EPC-030 task 1 (record format and scorer), task 3 (the
   Ubuntu run) and task 4 (the macOS run).
 - **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5, which links each
   record and its scorer output.
-- [ ] Both runs scored PASS.
+- [ ] The L1 and M1 records both scored PASS.
 
 ### Criterion 3: revert to baseline
 
-- **Closes with:** the revert report in each run record shows
+- **Closes with:** the revert report in each of the L1 and M1 records shows
   `revert --to baseline` passing the match digest, with every left-out
   difference listed with its proved origin.
 - **Produced by:** EPC-030 task 3 and task 4.
 - **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5.
-- [ ] The match digest passes on each run.
+- [ ] The match digest passes on L1 and on M1.
 
 ### Criterion 4: doctor green and a docs-only walkthrough
 
-- **Closes with:** a green doctor report at the stable point of each run, and a
-  walkthrough in which an agent conducts the setup from the published docs
+- **Closes with:** a green doctor report at the stable point of each of L1 and
+  M1, and a walkthrough in which an agent conducts the setup from the published docs
   alone.
 - **Produced by:** EPC-030 task 1 (the rehearsal), task 3 and task 4.
 - **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5.
-- [ ] The doctor is green on each run, and the docs-only walkthrough passes.
+- [ ] The doctor is green on L1 and on M1, and the docs-only walkthrough
+      passes.
 
 ### Criterion 5: release checklist complete
 
