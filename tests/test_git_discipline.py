@@ -177,6 +177,32 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
         self._git("commit", "-q", "-m", message)
         return self._git("rev-parse", "HEAD").strip()
 
+    def _commit_exact_path(self, path: str, content: str, message: str) -> str:
+        """Commit one file under exactly this path case, whatever the file system does.
+
+        On a case-insensitive disk, writing ids/tsk/x into a tree that already holds
+        ids/TSK/ lands in the existing folder, and git then records the folder's case.
+        Writing the blob and index entry directly keeps the recorded path as given.
+        """
+        blob = subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"],
+            cwd=self.repo,
+            input=content,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        self._git(
+            "-c",
+            "core.ignorecase=false",
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"100644,{blob},{path}",
+        )
+        self._git("commit", "-q", "-m", message)
+        return self._git("rev-parse", "HEAD").strip()
+
     def test_staged_secret_validation_uses_the_real_index(self) -> None:
         (self.repo / ".env").write_text("TOKEN=not-a-real-secret\n", encoding="utf-8")
         self._git("add", "-f", ".env")
@@ -470,7 +496,9 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
         }
         for name, (path, content) in variants.items():
             self._git("switch", "-q", "-c", f"variant-{name}", reg0)
-            shas[name] = self._commit(path, content, f"issue: variant {name}")
+            # The lowercase kind folder must keep its case on case-insensitive disks.
+            commit = self._commit_exact_path if name == "lowercase_kind" else self._commit
+            shas[name] = commit(path, content, f"issue: variant {name}")
         self._git("switch", "-q", "-c", "variant-mixed", reg0)
         (self.repo / "docs").mkdir(exist_ok=True)
         (self.repo / "docs/extra.md").write_text("# Extra\n", encoding="utf-8")
