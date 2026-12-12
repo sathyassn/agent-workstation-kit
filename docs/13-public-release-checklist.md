@@ -472,7 +472,8 @@ Two runs cover the criteria above. A third is optional.
     secret scan all pass on the exact clean release commit.
   - **Produced by:** EPC-030 task 5 (the release PR).
   - **Recorded in:** the release PR and the 1.0.0 evidence index, EPC-030 task 5.
-  - [ ] Both gates and the secret scan pass on the release commit.
+  - [ ] `make ci-check`, strict `make public-check` and the secret scan pass
+        on the release commit.
 - **The owner tags, signs and publishes.**
   - **Closes with:** the owner creates the tag, signs the checksum file and
     publishes the release, as in [Versions](maintenance/releasing.md#versions).
