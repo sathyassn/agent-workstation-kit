@@ -255,8 +255,14 @@ func (p *Planner) checkRequest(req Request) error {
 // Apply writes plan.To to kit.lock. It first checks that kit.lock, the
 // signer file and every release file the plan read are unchanged, then
 // writes atomically: a temporary file in the fleet root, fsync, rename over
-// kit.lock, and fsync of the folder. Any refusal or failure before the
-// rename leaves kit.lock as it was and removes the temporary file.
+// kit.lock, and fsync of the folder.
+//
+// A non-nil error has one of two outcomes:
+//   - It does not match ErrNotDurable: Apply refused or failed at or before
+//     the rename. kit.lock is as it was and the temporary file is removed.
+//   - It matches ErrNotDurable: the rename succeeded, so kit.lock holds
+//     plan.To, but the folder sync failed and the change may not survive a
+//     crash. Read shows the new version; do not apply the plan again.
 func (p *Planner) Apply(ctx context.Context, plan *Plan) error {
 	if plan == nil || len(plan.inputs) == 0 {
 		return fmt.Errorf("%w: the plan was not made by Plan", ErrInvalidRequest)
@@ -333,7 +339,10 @@ func (p *Planner) writeLock(dir, content string, mode fs.FileMode) error {
 		return fmt.Errorf("replace %s: %w", LockFileName, err)
 	}
 	renamed = true
-	return p.doWrite(writeSyncFolder, func() error { return syncDir(dir) })
+	if err := p.doWrite(writeSyncFolder, func() error { return syncDir(dir) }); err != nil {
+		return fmt.Errorf("%w: %s holds %q: %w", ErrNotDurable, filepath.Join(dir, LockFileName), content, err)
+	}
+	return nil
 }
 
 // syncDir makes the rename in dir durable.
