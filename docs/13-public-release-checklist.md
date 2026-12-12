@@ -364,6 +364,62 @@ Hash-bound binary exceptions live in `tests/public_scan_binary_exceptions.json`:
       names, UUIDs, asset tags, assignments, and retired names across the whole fleet.
 - [ ] Record toolkit revision, reviewer, tests, canary, rollback, and rollout cohort.
 
+## 1.0.0 (Go kit)
+
+Complete this section for the exact commit proposed as `1.0.0`. The five
+criteria below are the ones in
+[Criteria for 1.0.0](maintenance/releasing.md#criteria-for-100) (EPC-030). Each
+row names the evidence that closes it, the EPC-030 task that produces it, and
+where the evidence is recorded. None of that evidence exists yet, so every box
+stays unchecked until the owner checks it against the release commit.
+
+### Criterion 1: roadmap epics merged
+
+- **Closes with:** every epic the [roadmap](plan/roadmap.md) lists for 1.0.0 is
+  merged, and each has its per-PR evidence.
+- **Produced by:** each epic's own tasks; EPC-030 task 5 gathers the links.
+- **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5.
+- [ ] Every roadmap epic for 1.0.0 is merged with its evidence.
+
+### Criterion 2: one clean setup on each supported OS
+
+- **Closes with:** a run record for each run in the run matrix, each scored
+  PASS: a setup from the interview to the stable point, one deliberate
+  interrupt that the agent diagnoses and resumes, both account topologies, and
+  a `developer` run on a portable Mac.
+- **Produced by:** EPC-030 task 1 (record format and scorer), task 3 (the
+  Ubuntu run) and task 4 (the macOS run).
+- **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5, which links each
+  record and its scorer output.
+- [ ] Both runs scored PASS.
+
+### Criterion 3: revert to baseline
+
+- **Closes with:** the revert report in each run record shows
+  `revert --to baseline` passing the match digest, with every left-out
+  difference listed with its proved origin.
+- **Produced by:** EPC-030 task 3 and task 4.
+- **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5.
+- [ ] The match digest passes on each run.
+
+### Criterion 4: doctor green and a docs-only walkthrough
+
+- **Closes with:** a green doctor report at the stable point of each run, and a
+  walkthrough in which an agent conducts the setup from the published docs
+  alone.
+- **Produced by:** EPC-030 task 1 (the rehearsal), task 3 and task 4.
+- **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5.
+- [ ] The doctor is green on each run, and the docs-only walkthrough passes.
+
+### Criterion 5: release checklist complete
+
+- **Closes with:** every row in this section is checked by the owner against
+  the release commit.
+- **Produced by:** EPC-030 task 2 (this section) and the runs and release
+  work in tasks 3 to 5.
+- **Recorded in:** this section, on the release commit.
+- [ ] Every row in this section is checked.
+
 ## Release candidate 0.2.0-rc.6 follow-up
 
 Historical checked items above describe the earlier publication. Re-establish
