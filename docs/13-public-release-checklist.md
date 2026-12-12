@@ -420,6 +420,86 @@ stays unchecked until the owner checks it against the release commit.
 - **Recorded in:** this section, on the release commit.
 - [ ] Every row in this section is checked.
 
+### Run matrix
+
+Two runs cover the criteria above. A third is optional.
+
+| Run | OS | Hardware | Role and tier | Topology | Form factor |
+|---|---|---|---|---|---|
+| L1 | Ubuntu | A disposable VM or a spare machine | `agent-host`, full | separate | fixed |
+| M1 | macOS | A portable Mac set aside for the run (real hardware) | `developer`, standard (the defaults) | single | portable |
+| M2 (optional) | macOS | A disposable VM | `agent-host`, full | separate | fixed |
+
+- **Why two runs:** L1 covers the separate topology and the root-heavy stages.
+  M1 covers the single topology, the portable defaults (no remote-access gate,
+  and the disk-encryption hand-over) and the browser tunnel composed, which is
+  supported only in the single topology. Each topology runs end to end once, as
+  section 2g of the [setup architecture](design/setup-architecture.md) asks.
+- **M1 is real hardware:** the form factor is detected from the model and the
+  battery, and criterion 2 names a portable Mac.
+- **M1 revert:** `revert --to baseline` on a person's own Mac removes what the
+  run added, which should not happen on a machine in daily use. The owner
+  chooses between a portable Mac that is set aside for the run and wiped
+  afterwards, and a fixture that replays M1's ledger. The setup architecture
+  allows the fixture.
+- **M2 is optional:** the licence terms for a macOS VM and the VM's root-stage
+  behaviour are both unverified. If M2 does not run, no criterion above depends
+  on it; the 0.2.0-rc items it would cover are listed below as proposed for
+  closure.
+- **Open for the owner:** which hardware is set aside for M1, and whether M2
+  runs.
+
+### Release integrity
+
+- **Signed checksums for every target.**
+  - **Closes with:** a checksum file that covers every target the signed build
+    produces, signed with the release key.
+  - **Produced by:** TSK-004 (the signed release build); the release PR in
+    EPC-030 task 5 attaches the result.
+  - **Owner's verification:** after the release is published, the owner downloads
+    the assets, verifies the signature on the checksum file with the release
+    public key, then checks each downloaded binary against the signed checksum
+    file with system tools.
+  - **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5.
+  - [ ] The signed checksum file verifies for every target.
+- **Public-release gates on the final commit.**
+  - **Closes with:** `make ci-check`, the strict `make public-check` and the
+    secret scan all pass on the exact clean release commit.
+  - **Produced by:** EPC-030 task 5 (the release PR).
+  - **Recorded in:** the release PR and the 1.0.0 evidence index, EPC-030 task 5.
+  - [ ] Both gates and the secret scan pass on the release commit.
+- **The owner tags, signs and publishes.**
+  - **Closes with:** the owner creates the tag, signs the checksum file and
+    publishes the release, as in [Versions](maintenance/releasing.md#versions).
+    A merged release PR is not publication, and an agent never tags or publishes.
+  - **Produced by:** the owner.
+  - **Recorded in:** the published release, and wherever the owner tracks
+    releases ([After the release](maintenance/releasing.md#after-the-release)).
+  - [ ] The owner has tagged, signed and published.
+
+### Proposed additions to the criteria
+
+The EPC-030 draft proposes two criteria beyond the five in
+[Criteria for 1.0.0](maintenance/releasing.md#criteria-for-100). They are worded
+as rows here for the owner's decision. This section does not change the EPC-030
+record or `releasing.md`; they count toward `1.0.0` only if the owner accepts
+them there.
+
+- **The browser tunnel on the client mode of T2, standalone and composed.**
+  - **Closes with:** the M1 record shows the tunnel running on the client mode
+    of T2, once standalone and once composed, in the single-account run. The L1
+    record shows it `skipped` with its section 2g reason, since it is skipped
+    under the separate topology in 1.0.
+  - **Produced by:** EPC-030 task 4 (M1) and task 3 (L1).
+  - **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5.
+  - [ ] The tunnel runs standalone and composed on M1, and is `skipped` on L1.
+- **The release checklist has a 1.0.0 section and it is complete.**
+  - **Closes with:** this section exists, and every row in it is checked on the
+    release commit (criterion 5 above).
+  - **Produced by:** EPC-030 task 2 (this section).
+  - **Recorded in:** this section, on the release commit.
+  - [ ] This section exists and every row in it is checked.
+
 ## Release candidate 0.2.0-rc.6 follow-up
 
 Historical checked items above describe the earlier publication. Re-establish
