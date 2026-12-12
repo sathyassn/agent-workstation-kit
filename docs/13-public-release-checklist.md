@@ -537,8 +537,11 @@ by the run record or by the owner's hardware choice.
 | Repeat-run user-state preservation | Proposed for closure | Convergence on a repeat run belongs to EPC-024. Neither run repeats a completed setup. |
 | Encrypted cold-unlock evidence | Proposed for closure | Neither run reboots into an encrypted unlock: M1 hands disk encryption to the person, and L1 may be a VM. The owner can ask for it in a run instead. |
 | Named-user SSH access (part of the connectivity item) | Carried | L1: the agent account cannot SSH and named people can. |
-| Listener and address, viewer TCP, SFTP file transfer, Orca connect and reconnect, Screen Sharing (the rest of the connectivity item) | Proposed for closure | No run in the matrix connects a remote viewer or a file-transfer client. The SSH and remote desktop unit epics (EPC-015, EPC-017) carry their own criteria. |
-| Provider real runs, project browser preview, container smoke, app restart, host reboot, sleep and wake, independent recovery | Proposed for closure | These exercise the Python workload helper. Neither run covers them, and the workloads and agentctl epic (EPC-019) carries its own criteria. The browser tunnel is a separate row under "Proposed additions to the criteria". |
+| Viewer TCP and Screen Sharing (part 1 of 2 of the rest of the connectivity item) | Proposed for closure | No run in the matrix connects a remote viewer. The remote desktop unit epic (EPC-017) carries its own criteria. |
+| Listener and address, SFTP file transfer, Orca connect and reconnect (part 2 of 2) | Proposed for closure | No run in the matrix connects a file-transfer client or reconnects Orca. Epic to be confirmed by the owner. |
+| Provider real runs and container smoke (part 1 of 3 of one item) | Proposed for closure | These exercise the Python workload helper. Neither run covers them, and the workloads and agentctl epic (EPC-019) carries its own criteria. |
+| Project browser preview (part 2 of 3) | Proposed for closure | The preview belongs to the Python workload helper. The browser tunnel row under "Proposed additions to the criteria" covers the tunnel only. Epic to be confirmed by the owner. |
+| App restart, sleep and wake, independent recovery, host reboot (part 3 of 3) | Proposed for closure | Neither run is defined to restart an app, sleep or wake the host, or test independent recovery. Host reboot is covered only where the rc.7 Ubuntu reboot row carries it. Epic to be confirmed by the owner. |
 | Optional package and app sources, and update and rollback ownership | Carried in part | Package selection and rollback ownership: L1 (APT) and M1 (Homebrew), through the revert report. Update ownership is proposed for closure: the update watch epic (EPC-027) carries it. |
 | Human approves publication and the private fleet's new pin separately | Carried | The "owner tags, signs and publishes" row above. The fleet pin changes afterwards, in a reviewed pull request in the private fleet ([After the release](maintenance/releasing.md#after-the-release)). |
 
@@ -558,15 +561,19 @@ by the run record or by the owner's hardware choice.
 #### Also unchecked, named by the EPC-030 draft
 
 These sit in the Engineering section above, not in the two lists. The EPC-030
-draft names the NoMachine identity and four-session load items in the first
-row as inherited, so they are dispositioned here with the two live-host items
-next to them.
+draft names NoMachine identity and four-session load as inherited items, so
+they are dispositioned here with the two live-host items next to them.
 
 | Item | Disposition | Run or reason |
 |---|---|---|
-| Ubuntu pilot hardware record, Secure Boot and MOK, kernel-update test, NoMachine identity behaviour, four-session load | Proposed for closure | They describe one pilot of the Python kit on specific hardware. The Go kit's remote desktop and resources epics (EPC-017, EPC-010) carry their own criteria. If L1 is the spare machine, the owner can carry them to L1 instead. |
+| Ubuntu pilot hardware record, Secure Boot and MOK, kernel-update test (part 1 of 3 of one item) | Proposed for closure | They describe one pilot of the Python kit on specific hardware and firmware. Epic to be confirmed by the owner. If L1 is the spare machine, the owner can carry them to L1 instead. |
+| NoMachine identity behaviour (part 2 of 3) | Proposed for closure | One result from a Python kit pilot. The remote desktop unit epic (EPC-017) carries its own criteria. If L1 is the spare machine, the owner can carry it to L1 instead. |
+| Four-session load (part 3 of 3) | Proposed for closure | One result from a Python kit pilot. The resources unit epic (EPC-010) carries its own criteria. If L1 is the spare machine, the owner can carry it to L1 instead. |
 | macOS guidance exercised on selected Apple hardware | Carried | M1 (real hardware). |
-| Preview, repeat-apply, rollback, backup and restore, recovery evidence | Carried in part | Preview and rollback: L1 and M1, through the plan and the revert report (criterion 3). Repeat-apply, backup and restore, and recovery are proposed for closure: EPC-024 and the snapshots epic (EPC-020) carry them. |
+| Preview and rollback (part 1 of 4 of one item) | Carried | L1 and M1, through the plan and the revert report (criterion 3). |
+| Repeat-apply (part 2 of 4) | Proposed for closure | Neither run repeats a completed setup. The convergence epic (EPC-024) carries its own criteria. |
+| Backup and restore (part 3 of 4) | Proposed for closure | Neither run takes or restores a snapshot. The snapshots epic (EPC-020) carries its own criteria. |
+| Recovery evidence (part 4 of 4) | Proposed for closure | Neither run is defined to test recovery beyond the L1 interrupt. Epic to be confirmed by the owner. |
 
 ## Release candidate 0.2.0-rc.6 follow-up
 
