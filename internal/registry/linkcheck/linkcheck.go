@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -47,6 +48,9 @@ const (
 	RuleNone Rule = ""
 	// RulePlainHTTP refuses a redirect to an http URL.
 	RulePlainHTTP Rule = "plain-http"
+	// RuleOtherScheme refuses a redirect to a scheme other than https or
+	// http.
+	RuleOtherScheme Rule = "other-scheme"
 	// RuleLocalhost refuses the name localhost and its subdomains.
 	RuleLocalhost Rule = "localhost"
 	// RuleLoopback refuses loopback addresses.
@@ -87,7 +91,8 @@ type Link struct {
 
 // Result is the verdict for one link.
 type Result struct {
-	ID     string
+	ID string
+	// URL is the listed URL with any user information removed.
 	URL    string
 	Status Status
 	// HTTPStatus is the status code of the last response, or 0 when no
@@ -155,7 +160,7 @@ func (c *Checker) Check(ctx context.Context, links []Link) ([]Result, error) {
 
 // checkLink follows one link to its verdict.
 func (c *Checker) checkLink(ctx context.Context, link Link) Result {
-	res := Result{ID: link.ID, URL: link.URL}
+	res := Result{ID: link.ID, URL: withoutUserinfo(link.URL)}
 	if link.ID == "" {
 		return res.invalid("the link has no ID")
 	}
@@ -187,13 +192,19 @@ func (c *Checker) checkLink(ctx context.Context, link Link) Result {
 		if resp.location == "" {
 			return res.broken(fmt.Sprintf("redirect %d without a Location header", resp.status))
 		}
+		// The parse error is left out of the reason: it quotes the location,
+		// which may carry credentials.
 		next, err := current.Parse(resp.location)
 		if err != nil {
-			return res.broken(fmt.Sprintf("redirect %d to an unparseable location: %v", resp.status, err))
+			return res.broken(fmt.Sprintf("redirect %d to an unparseable location", resp.status))
 		}
 		next.Fragment, next.RawFragment = "", ""
-		if next.Scheme != schemeHTTPS {
-			return res.unsafe(resp.status, RulePlainHTTP, fmt.Sprintf("redirect %d to %q, which is not https", resp.status, next.Scheme))
+		switch next.Scheme {
+		case schemeHTTPS:
+		case schemeHTTP:
+			return res.unsafe(resp.status, RulePlainHTTP, fmt.Sprintf("redirect %d to plain http", resp.status))
+		default:
+			return res.unsafe(resp.status, RuleOtherScheme, fmt.Sprintf("redirect %d to %q, which is not https", resp.status, next.Scheme))
 		}
 		if next.User != nil {
 			return res.broken(fmt.Sprintf("redirect %d to a URL with credentials", resp.status))
@@ -216,13 +227,18 @@ func (c *Checker) checkLink(ctx context.Context, link Link) Result {
 	}
 }
 
-const schemeHTTPS = "https"
+const (
+	schemeHTTPS = "https"
+	schemeHTTP  = "http"
+)
 
 // parseLink parses a listed URL and returns a reason when it is not usable.
+// The parse error is left out of the reason: it quotes the URL, which may
+// carry credentials.
 func parseLink(raw string) (*url.URL, string) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, fmt.Sprintf("cannot parse the URL: %v", err)
+		return nil, "cannot parse the URL"
 	}
 	switch {
 	case u.Scheme != schemeHTTPS:
@@ -234,6 +250,32 @@ func parseLink(raw string) (*url.URL, string) {
 	}
 	u.Fragment, u.RawFragment = "", ""
 	return u, ""
+}
+
+// withoutUserinfo returns raw with any user information removed, so that a
+// result never repeats a credential. A string that does not parse loses
+// everything up to the last "@" of its authority.
+func withoutUserinfo(raw string) string {
+	if u, err := url.Parse(raw); err == nil {
+		if u.User == nil {
+			return raw
+		}
+		u.User = nil
+		return u.String()
+	}
+	scheme, rest, ok := strings.Cut(raw, "//")
+	if !ok {
+		return raw
+	}
+	end := strings.IndexAny(rest, "/?#")
+	if end < 0 {
+		end = len(rest)
+	}
+	at := strings.LastIndex(rest[:end], "@")
+	if at < 0 {
+		return raw
+	}
+	return scheme + "//" + rest[at+1:]
 }
 
 func isRedirect(status int) bool {

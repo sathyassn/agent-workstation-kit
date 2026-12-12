@@ -153,8 +153,10 @@ func TestNewClientSettings(t *testing.T) {
 	}
 }
 
-// The production client refuses to connect to a non-public address, even
-// when the URL names it through a host name.
+// The production client refuses to connect to a loopback address literal,
+// in its plain form and in its IPv4-mapped IPv6 form. The URL names the
+// address itself, so no name is resolved here; TestNewClientRefusesResolved
+// covers a host name that resolves to a refused address.
 func TestNewClientRefusesLoopbackConnection(t *testing.T) {
 	t.Parallel()
 
@@ -163,14 +165,18 @@ func TestNewClientRefusesLoopbackConnection(t *testing.T) {
 		reached.Store(true)
 		w.WriteHeader(http.StatusOK)
 	}), tls.VersionTLS12, 0)
+	listen := netip.MustParseAddrPort(srv.Listener.Addr().String())
+	mapped := netip.AddrPortFrom(netip.AddrFrom16(listen.Addr().As16()), listen.Port())
 
-	_, err := get(t, NewClient(), srv.URL)
-	if !errors.Is(err, ErrUnsafeAddress) {
-		t.Fatalf("err = %v, want ErrUnsafeAddress", err)
-	}
-	var ue *UnsafeAddressError
-	if !errors.As(err, &ue) || ue.Rule != RuleLoopback {
-		t.Errorf("err = %v, want rule loopback", err)
+	for _, u := range []string{srv.URL, "https://" + mapped.String()} {
+		_, err := get(t, NewClient(), u)
+		if !errors.Is(err, ErrUnsafeAddress) {
+			t.Fatalf("%s: err = %v, want ErrUnsafeAddress", u, err)
+		}
+		var ue *UnsafeAddressError
+		if !errors.As(err, &ue) || ue.Rule != RuleLoopback {
+			t.Errorf("%s: err = %v, want rule loopback", u, err)
+		}
 	}
 	if reached.Load() {
 		t.Error("the request reached the server")
@@ -193,8 +199,17 @@ func TestDialControl(t *testing.T) {
 		{ip4(100, 100, 100, 100) + ":443", RuleShared},
 		{ip4(239, 1, 1, 1) + ":443", RuleMulticast},
 		{ip6(0xfd, 0x12) + ":443", RulePrivate},
+		{"[::ffff:" + ip4(10, 0, 0, 1) + "]:443", RulePrivate},
+		{"[::ffff:" + ip4(169, 254, 169, 254) + "]:80", RuleLinkLocal},
 		{ip4(192, 0, 2, 1) + ":443", RuleNone},
 		{"[2001:db8::1]:443", RuleNone},
+		{bracket(publicNAT64) + ":443", RuleNone},
+	}
+	for _, e := range embeddedCases {
+		cases = append(cases, struct {
+			addr string
+			rule Rule
+		}{bracket(e.addr) + ":443", e.rule})
 	}
 	for _, tc := range cases {
 		err := dialControl("tcp", tc.addr, nil)

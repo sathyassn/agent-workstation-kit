@@ -15,6 +15,9 @@ func FuzzRedirectTarget(f *testing.F) {
 		"https://localhost./x", "https://[::1]/x", "https://0.0.0.0/x",
 		"//docs.example.com/x", "https:x", "https://%6Cocalhost/", " https://docs.example.com",
 		"https://" + ip4(10, 0, 0, 1) + "/x", "https://[::ffff:" + ip4(169, 254, 1, 1) + "]/",
+		"https://" + bracket(embed(pfxNAT64, at96, [4]byte{169, 254, 169, 254})) + "/",
+		"https://" + bracket(embed(pfx6to4, at6to4, [4]byte{10, 0, 0, 1})) + "/",
+		"file:///etc/passwd",
 	} {
 		f.Add(seed)
 	}

@@ -21,11 +21,17 @@ const (
 
 // clientConfig holds the test seams of newClient: a test trusts its own
 // server's certificate, may dial that server whatever host the URL names,
-// and may turn off the connection guard to reach a loopback server.
+// may turn off the connection guard to reach a loopback server, may resolve
+// names through its own resolver, and may see (and stop) every connection
+// the guard lets through.
 type clientConfig struct {
 	rootCAs   *x509.CertPool
 	dialTo    string
 	unguarded bool
+	resolver  *net.Resolver
+	// passed runs after the guard allows an address and before the
+	// connection is made; an error stops the connection.
+	passed func(address string) error
 }
 
 // NewClient returns the HTTP client for link checks. It follows no
@@ -38,9 +44,17 @@ func NewClient() *http.Client {
 }
 
 func newClient(cfg clientConfig) *http.Client {
-	dialer := &net.Dialer{Timeout: dialTimeout}
+	dialer := &net.Dialer{Timeout: dialTimeout, Resolver: cfg.resolver}
 	if !cfg.unguarded {
 		dialer.Control = dialControl
+		if cfg.passed != nil {
+			dialer.Control = func(network, address string, c syscall.RawConn) error {
+				if err := dialControl(network, address, c); err != nil {
+					return err
+				}
+				return cfg.passed(address)
+			}
+		}
 	}
 	dial := dialer.DialContext
 	if cfg.dialTo != "" {

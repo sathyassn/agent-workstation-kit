@@ -13,8 +13,9 @@ import (
 // rest as ok. The links go through the real client to a local TLS server;
 // the test client dials that server for every host name and has the
 // connection guard off, because the server is on loopback. Name resolution
-// and the connection guard are therefore not exercised here; TestDialControl
-// and TestNewClientRefusesLoopbackConnection cover the guard.
+// and the connection guard are therefore not exercised here; TestDialControl,
+// TestNewClientRefusesLoopbackConnection and TestNewClientRefusesResolved
+// cover the guard.
 func TestJourneySevenLinks(t *testing.T) {
 	t.Parallel()
 

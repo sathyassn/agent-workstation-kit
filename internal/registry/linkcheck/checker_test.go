@@ -122,6 +122,67 @@ func ip6(hi, lo byte) string {
 	return "[" + netip.AddrFrom16(b).String() + "]"
 }
 
+// embed gives the IPv6 address that starts with prefix and carries v4 at the
+// byte offsets at.
+func embed(prefix []byte, at [4]int, v4 [4]byte) netip.Addr {
+	var b [16]byte
+	copy(b[:], prefix)
+	for i, o := range at {
+		b[o] = v4[i]
+	}
+	return netip.AddrFrom16(b)
+}
+
+// bracket gives the URL host of an address.
+func bracket(a netip.Addr) string { return "[" + a.String() + "]" }
+
+// Prefixes and IPv4 offsets of the IPv6 forms that carry an IPv4 address.
+var (
+	pfxNAT64      = []byte{0x00, 0x64, 0xff, 0x9b}
+	pfxNAT64Local = []byte{0x00, 0x64, 0xff, 0x9b, 0x00, 0x01}
+	pfx6to4       = []byte{0x20, 0x02}
+	// pfxTeredo names a documentation-range server, 192.0.2.1.
+	pfxTeredo     = []byte{0x20, 0x01, 0x00, 0x00, 192, 0, 2, 1}
+	pfxTranslated = []byte{8: 0xff, 9: 0xff}
+	at96          = [4]int{12, 13, 14, 15}
+	at48          = [4]int{6, 7, 9, 10}
+	at56          = [4]int{7, 9, 10, 11}
+	at64          = [4]int{9, 10, 11, 12}
+	at6to4        = [4]int{2, 3, 4, 5}
+	atTeredo      = [4]int{4, 5, 6, 7}
+)
+
+// inverted gives an IPv4 address with every bit flipped, as Teredo stores
+// its client address.
+func inverted(v4 [4]byte) [4]byte { return [4]byte{^v4[0], ^v4[1], ^v4[2], ^v4[3]} }
+
+// embeddedCases are IPv6 addresses that carry a refused IPv4 address, each
+// with the rule that refuses it.
+var embeddedCases = []struct {
+	name string
+	addr netip.Addr
+	rule Rule
+}{
+	{"NAT64 carrying link-local", embed(pfxNAT64, at96, [4]byte{169, 254, 169, 254}), RuleLinkLocal},
+	{"NAT64 carrying loopback", embed(pfxNAT64, at96, [4]byte{127, 0, 0, 1}), RuleLoopback},
+	{"NAT64 carrying private", embed(pfxNAT64, at96, [4]byte{10, 0, 0, 1}), RulePrivate},
+	{"NAT64 carrying shared", embed(pfxNAT64, at96, [4]byte{100, 64, 0, 1}), RuleShared},
+	{"local NAT64 /48 carrying link-local", embed(pfxNAT64Local, at48, [4]byte{169, 254, 169, 254}), RuleLinkLocal},
+	{"local NAT64 /56 carrying private", embed(pfxNAT64Local, at56, [4]byte{192, 168, 1, 1}), RulePrivate},
+	{"local NAT64 /64 carrying loopback", embed(pfxNAT64Local, at64, [4]byte{127, 0, 0, 1}), RuleLoopback},
+	{"local NAT64 /96 carrying shared", embed(pfxNAT64Local, at96, [4]byte{100, 100, 0, 1}), RuleShared},
+	{"6to4 carrying link-local", embed(pfx6to4, at6to4, [4]byte{169, 254, 169, 254}), RuleLinkLocal},
+	{"6to4 carrying private", embed(pfx6to4, at6to4, [4]byte{172, 16, 0, 1}), RulePrivate},
+	{"Teredo server private", embed(pfxTeredo[:4], atTeredo, [4]byte{10, 1, 1, 1}), RulePrivate},
+	{"Teredo client loopback", embed(pfxTeredo, at96, inverted([4]byte{127, 0, 0, 1})), RuleLoopback},
+	{"IPv4-translated carrying link-local", embed(pfxTranslated, at96, [4]byte{169, 254, 169, 254}), RuleLinkLocal},
+	{"IPv4-compatible carrying private", embed(nil, at96, [4]byte{10, 0, 0, 1}), RulePrivate},
+}
+
+// publicNAT64 carries a documentation-range address, 192.0.2.10; it stays
+// allowed so that an IPv6-only host can still check a public site.
+var publicNAT64 = embed(pfxNAT64, at96, [4]byte{192, 0, 2, 10})
+
 const base = "https://docs.example.com"
 
 // withUser is a URL that carries user information, built so that the source
@@ -281,8 +342,13 @@ func TestCheckVerdicts(t *testing.T) {
 			t.Parallel()
 
 			got := checkOne(t, testChecker(newFake(tc.script)), tc.url)
-			if got.ID != "link" || got.URL != tc.url {
-				t.Errorf("identity = %q %q, want link %q", got.ID, got.URL, tc.url)
+			wantURL := tc.url
+			if tc.url == withUser {
+				// The result drops the user information.
+				wantURL = base + "/x"
+			}
+			if got.ID != "link" || got.URL != wantURL {
+				t.Errorf("identity = %q %q, want link %q", got.ID, got.URL, wantURL)
 			}
 			if got.Status != tc.status {
 				t.Errorf("status = %q, want %q (reason %q)", got.Status, tc.status, got.Reason)
@@ -421,6 +487,11 @@ func TestCheckRefusesUnsafeRedirects(t *testing.T) {
 		rule   Rule
 	}{
 		{"plain http", "http://docs.example.com/x", RulePlainHTTP},
+		{"plain http upper case", "HTTP://docs.example.com/x", RulePlainHTTP},
+		{"file scheme", "file:///etc/passwd", RuleOtherScheme},
+		{"ftp scheme", "ftp://docs.example.com/x", RuleOtherScheme},
+		{"gopher scheme", "gopher://docs.example.com/x", RuleOtherScheme},
+		{"javascript scheme", "javascript:alert(1)", RuleOtherScheme},
 		{"localhost", "https://localhost/x", RuleLocalhost},
 		{"localhost with port", "https://localhost:8443/x", RuleLocalhost},
 		{"localhost upper case with dot", "https://LOCALHOST./x", RuleLocalhost},
@@ -466,17 +537,141 @@ func TestCheckRefusesUnsafeRedirects(t *testing.T) {
 	}
 }
 
-// A public address and a public name are followed.
+// A redirect to an IPv6 address that carries a refused IPv4 address is
+// broken and names the rule of the address it carries; so is such a listed
+// link.
+func TestCheckRefusesEmbeddedIPv4(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range embeddedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			target := "https://" + bracket(tc.addr) + "/latest/meta-data/"
+			fake := newFake(map[string][]reply{"HEAD " + base + "/r": {{status: 302, location: target}}})
+			got := checkOne(t, testChecker(fake), base+"/r")
+			if got.Status != StatusBroken || got.Rule != tc.rule {
+				t.Fatalf("redirect to %s: got %q rule %q, want broken rule %q (reason %q)", tc.addr, got.Status, got.Rule, tc.rule, got.Reason)
+			}
+			if n := len(fake.requests()); n != 1 {
+				t.Errorf("redirect to %s: sent %d requests, want 1", tc.addr, n)
+			}
+
+			listed := newFake(nil)
+			got = checkOne(t, testChecker(listed), target)
+			if got.Status != StatusBroken || got.Rule != tc.rule {
+				t.Fatalf("listed %s: got %q rule %q, want broken rule %q", tc.addr, got.Status, got.Rule, tc.rule)
+			}
+			if n := len(listed.requests()); n != 0 {
+				t.Errorf("listed %s: sent %d requests, want none", tc.addr, n)
+			}
+		})
+	}
+}
+
+// A public address, a public name and a NAT64 address that carries a public
+// IPv4 address are followed.
 func TestCheckFollowsPublicRedirects(t *testing.T) {
 	t.Parallel()
 
-	public := "https://" + ip4(192, 0, 2, 10) + "/x"
-	fake := newFake(map[string][]reply{
-		"HEAD " + base + "/r": {{status: 302, location: public}},
-		"HEAD " + public:      {{status: 200}},
+	for _, public := range []string{
+		"https://" + ip4(192, 0, 2, 10) + "/x",
+		"https://" + bracket(publicNAT64) + "/x",
+		"https://docs.example.org/x",
+	} {
+		fake := newFake(map[string][]reply{
+			"HEAD " + base + "/r": {{status: 302, location: public}},
+			"HEAD " + public:      {{status: 200}},
+		})
+		if got := checkOne(t, testChecker(fake), base+"/r"); got.Status != StatusOK {
+			t.Errorf("%s: status = %q, want ok (reason %q)", public, got.Status, got.Reason)
+		}
+	}
+}
+
+// credentialURL is an https URL with a user name and password, built so that
+// the source holds nothing that reads as an email address.
+func credentialURL(path string) string {
+	u := url.URL{Scheme: "https", User: url.UserPassword("token", "hunter2"), Host: "docs.example.com"}
+	return u.String() + path
+}
+
+// No result repeats a credential: not in the reason of a parse failure, and
+// not in the URL of a listed link that carries one.
+func TestCheckNeverEchoesCredentials(t *testing.T) {
+	t.Parallel()
+
+	leaks := func(t *testing.T, got Result) {
+		t.Helper()
+		for _, field := range []string{got.URL, got.Reason, got.NewURL} {
+			if strings.Contains(field, "token") || strings.Contains(field, "hunter2") {
+				t.Errorf("result %+v repeats the credential", got)
+			}
+		}
+	}
+
+	t.Run("unparseable location", func(t *testing.T) {
+		t.Parallel()
+
+		fake := newFake(map[string][]reply{"HEAD " + base + "/r": {{status: 302, location: credentialURL("/%zz")}}})
+		got := checkOne(t, testChecker(fake), base+"/r")
+		if got.Status != StatusBroken || !strings.Contains(got.Reason, "unparseable") {
+			t.Errorf("got %q reason %q, want broken and unparseable", got.Status, got.Reason)
+		}
+		leaks(t, got)
 	})
-	if got := checkOne(t, testChecker(fake), base+"/r"); got.Status != StatusOK {
-		t.Fatalf("status = %q, want ok (reason %q)", got.Status, got.Reason)
+	t.Run("unparseable listed URL", func(t *testing.T) {
+		t.Parallel()
+
+		got := checkOne(t, testChecker(newFake(nil)), credentialURL("/%zz"))
+		if got.Status != StatusInvalid || !strings.Contains(got.Reason, "parse") {
+			t.Errorf("got %q reason %q, want invalid and parse", got.Status, got.Reason)
+		}
+		if got.URL != base+"/%zz" {
+			t.Errorf("URL = %q, want %q", got.URL, base+"/%zz")
+		}
+		leaks(t, got)
+	})
+	t.Run("listed URL with credentials", func(t *testing.T) {
+		t.Parallel()
+
+		fake := newFake(nil)
+		got := checkOne(t, testChecker(fake), credentialURL("/x"))
+		if got.Status != StatusInvalid || got.URL != base+"/x" {
+			t.Errorf("got %q URL %q, want invalid and %q", got.Status, got.URL, base+"/x")
+		}
+		if n := len(fake.requests()); n != 0 {
+			t.Errorf("sent %d requests, want none", n)
+		}
+		leaks(t, got)
+	})
+	t.Run("location with credentials", func(t *testing.T) {
+		t.Parallel()
+
+		fake := newFake(map[string][]reply{"HEAD " + base + "/r": {{status: 302, location: credentialURL("/x")}}})
+		got := checkOne(t, testChecker(fake), base+"/r")
+		if got.Status != StatusBroken {
+			t.Errorf("got %q, want broken", got.Status)
+		}
+		leaks(t, got)
+	})
+}
+
+func TestWithoutUserinfo(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct{ in, want string }{
+		{base + "/x", base + "/x"},
+		{credentialURL("/x"), base + "/x"},
+		{credentialURL("/%zz"), base + "/%zz"},
+		{credentialURL("?q=%zz"), base + "?q=%zz"},
+		{"https://docs.example.com/%zz@x", "https://docs.example.com/%zz@x"},
+		{"no scheme %zz", "no scheme %zz"},
+	}
+	for _, tc := range cases {
+		if got := withoutUserinfo(tc.in); got != tc.want {
+			t.Errorf("withoutUserinfo(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }
 
