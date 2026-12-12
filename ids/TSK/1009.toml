@@ -1,0 +1,11 @@
+id = "TSK-1009"
+uid = "89b59931-c397-4161-8fd4-6353799e6b8a"
+kind = "TSK"
+title = "Refuse local-use NAT64 addresses the link checker cannot read one way"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-12T13:46:27Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
