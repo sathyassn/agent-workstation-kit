@@ -163,11 +163,11 @@ func TestSSHKeygenVerifierReal(t *testing.T) {
 	askedNamespace.Namespace = "wskit-release-v1.0.0-alpha.3"
 
 	for name, req := range map[string]VerifyRequest{
-		"signed under another namespace": wrongNamespace,
+		"signed under another namespace":   wrongNamespace,
 		"verified under another namespace": askedNamespace,
-		"signed by another key":          otherKey,
-		"fleet pins another key":         otherSigner,
-		"changed SHA256SUMS":             changed,
+		"signed by another key":            otherKey,
+		"fleet pins another key":           otherSigner,
+		"changed SHA256SUMS":               changed,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := v.Verify(context.Background(), req); !errors.Is(err, ErrSignature) {

@@ -56,10 +56,10 @@ func (l *callLog) index(step string) int {
 }
 
 // fakeVerifier stands in for ssh-keygen. It records each call in the shared
-// log and returns err.
+// call log and returns err.
 type fakeVerifier struct {
-	log *callLog
-	err error
+	calls *callLog
+	err   error
 
 	mu  sync.Mutex
 	got []VerifyRequest
@@ -68,7 +68,7 @@ type fakeVerifier struct {
 const stepFakeVerify = "fake-verify"
 
 func (f *fakeVerifier) Verify(_ context.Context, req VerifyRequest) error {
-	f.log.add(stepFakeVerify)
+	f.calls.add(stepFakeVerify)
 	f.mu.Lock()
 	f.got = append(f.got, req)
 	f.mu.Unlock()
@@ -82,13 +82,13 @@ func (f *fakeVerifier) requests() []VerifyRequest {
 }
 
 // newTracedPlanner returns a planner whose steps and verifier calls go to one
-// log.
+// call log.
 func newTracedPlanner(verifyErr error) (*Planner, *fakeVerifier, *callLog) {
-	log := &callLog{}
-	fv := &fakeVerifier{log: log, err: verifyErr}
+	calls := &callLog{}
+	fv := &fakeVerifier{calls: calls, err: verifyErr}
 	p := &Planner{Verifier: fv}
-	p.trace = log.add
-	return p, fv, log
+	p.trace = calls.add
+	return p, fv, calls
 }
 
 // fixture is a fleet root and a release folder on t.TempDir().
@@ -100,10 +100,10 @@ type fixture struct {
 
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }

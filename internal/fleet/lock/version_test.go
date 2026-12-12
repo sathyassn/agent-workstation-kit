@@ -74,7 +74,7 @@ func TestReadKitLockRefusesLinkAndMissing(t *testing.T) {
 	})
 	t.Run("directory", func(t *testing.T) {
 		dir := t.TempDir()
-		if err := os.Mkdir(filepath.Join(dir, LockFileName), 0o755); err != nil {
+		if err := os.Mkdir(filepath.Join(dir, LockFileName), 0o750); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := Read(dir); !errors.Is(err, ErrNotRegular) {
@@ -163,13 +163,13 @@ func TestPlanRefusesVersionMoves(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, tc.from, tc.to)
-			p, _, log := newTracedPlanner(nil)
+			p, _, calls := newTracedPlanner(nil)
 			plan, err := p.Plan(context.Background(), f.request())
 			if !errors.Is(err, tc.wantErr) || plan != nil {
 				t.Fatalf("Plan() = %v, %v, want nil, %v", plan, err, tc.wantErr)
 			}
-			if log.has(stepFakeVerify) {
-				t.Fatalf("verifier ran after a version refusal: %v", log.all())
+			if calls.has(stepFakeVerify) {
+				t.Fatalf("verifier ran after a version refusal: %v", calls.all())
 			}
 		})
 	}
@@ -187,7 +187,7 @@ func TestPlanPlatformSupport(t *testing.T) {
 	})
 	t.Run("refusal honoured", func(t *testing.T) {
 		f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
-		p, _, log := newTracedPlanner(nil)
+		p, _, calls := newTracedPlanner(nil)
 		var asked string
 		reason := errors.New("darwin-arm64 is not supported by this release")
 		p.Supported = func(version string) error {
@@ -201,8 +201,8 @@ func TestPlanPlatformSupport(t *testing.T) {
 		if asked != "1.0.0-alpha.2" {
 			t.Fatalf("support check asked about %q, want %q", asked, "1.0.0-alpha.2")
 		}
-		if log.has(stepFakeVerify) {
-			t.Fatalf("verifier ran after a platform refusal: %v", log.all())
+		if calls.has(stepFakeVerify) {
+			t.Fatalf("verifier ran after a platform refusal: %v", calls.all())
 		}
 		if got := f.lockContent(t); got != "1.0.0-alpha.1\n" {
 			t.Fatalf("kit.lock = %q after a refusal", got)

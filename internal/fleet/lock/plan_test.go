@@ -13,7 +13,7 @@ import (
 
 func TestPlanHappyPathRecordsOrder(t *testing.T) {
 	f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
-	p, fv, log := newTracedPlanner(nil)
+	p, fv, calls := newTracedPlanner(nil)
 	plan, err := p.Plan(context.Background(), f.request())
 	if err != nil {
 		t.Fatalf("Plan() = %v", err)
@@ -24,9 +24,9 @@ func TestPlanHappyPathRecordsOrder(t *testing.T) {
 	if plan.BinarySHA256 != sumHex(binaryContent(testBinary, "1.0.0-alpha.2")) {
 		t.Fatalf("plan.BinarySHA256 = %q", plan.BinarySHA256)
 	}
-	verify, parse, hash := log.index(stepFakeVerify), log.index(stepParseSums), log.index(stepHashBinary)
-	if verify < 0 || parse < 0 || hash < 0 || !(verify < parse && parse < hash) {
-		t.Fatalf("steps = %v, want verify, then parse, then hash", log.all())
+	verify, parse, hash := calls.index(stepFakeVerify), calls.index(stepParseSums), calls.index(stepHashBinary)
+	if verify < 0 || parse < 0 || hash < 0 || verify >= parse || parse >= hash {
+		t.Fatalf("steps = %v, want verify, then parse, then hash", calls.all())
 	}
 	reqs := fv.requests()
 	if len(reqs) != 1 {
@@ -67,7 +67,7 @@ func TestPlanRefusesBadSignatureBeforeChecksums(t *testing.T) {
 				writeFile(t, filepath.Join(f.release, SumsFileName), tc.sums)
 			}
 			bad := errors.New("signature rejected")
-			p, _, log := newTracedPlanner(bad)
+			p, _, calls := newTracedPlanner(bad)
 			plan, err := p.Plan(context.Background(), f.request())
 			if !errors.Is(err, ErrSignature) || !errors.Is(err, bad) || plan != nil {
 				t.Fatalf("Plan() = %v, %v, want nil and %v", plan, err, ErrSignature)
@@ -75,8 +75,8 @@ func TestPlanRefusesBadSignatureBeforeChecksums(t *testing.T) {
 			if errors.Is(err, ErrChecksums) {
 				t.Fatalf("Plan() = %v: SHA256SUMS was judged before the signature", err)
 			}
-			if log.has(stepParseSums) || log.has(stepHashBinary) {
-				t.Fatalf("steps after a bad signature = %v, want no parse and no hash", log.all())
+			if calls.has(stepParseSums) || calls.has(stepHashBinary) {
+				t.Fatalf("steps after a bad signature = %v, want no parse and no hash", calls.all())
 			}
 			if f.lockContent(t) != "1.0.0-alpha.1\n" {
 				t.Fatal("kit.lock changed after a refusal")
@@ -114,13 +114,13 @@ func TestPlanRefusesBadChecksums(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
 			writeFile(t, filepath.Join(f.release, SumsFileName), tc.sums)
-			p, _, log := newTracedPlanner(nil)
+			p, _, calls := newTracedPlanner(nil)
 			plan, err := p.Plan(context.Background(), f.request())
 			if !errors.Is(err, tc.wantErr) || plan != nil {
 				t.Fatalf("Plan() = %v, %v, want nil and %v", plan, err, tc.wantErr)
 			}
-			if log.index(stepFakeVerify) < 0 || log.index(stepFakeVerify) > log.index(stepParseSums) {
-				t.Fatalf("steps = %v, want the signature verified before SHA256SUMS is parsed", log.all())
+			if calls.index(stepFakeVerify) < 0 || calls.index(stepFakeVerify) > calls.index(stepParseSums) {
+				t.Fatalf("steps = %v, want the signature verified before SHA256SUMS is parsed", calls.all())
 			}
 		})
 	}
@@ -210,7 +210,7 @@ func TestPlanSignerFile(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
 			writeFile(t, filepath.Join(f.fleet, SignersPath), tc.content)
-			p, fv, log := newTracedPlanner(nil)
+			p, fv, calls := newTracedPlanner(nil)
 			plan, err := p.Plan(context.Background(), f.request())
 			if tc.wantErr == nil {
 				if err != nil {
@@ -224,8 +224,8 @@ func TestPlanSignerFile(t *testing.T) {
 			if !errors.Is(err, tc.wantErr) || plan != nil {
 				t.Fatalf("Plan() = %v, %v, want nil and %v", plan, err, tc.wantErr)
 			}
-			if log.has(stepFakeVerify) {
-				t.Fatalf("verifier ran with a bad signer file: %v", log.all())
+			if calls.has(stepFakeVerify) {
+				t.Fatalf("verifier ran with a bad signer file: %v", calls.all())
 			}
 		})
 	}
@@ -237,12 +237,12 @@ func TestPlanSignerFileMissingOrLinked(t *testing.T) {
 		if err := os.Remove(filepath.Join(f.fleet, SignersPath)); err != nil {
 			t.Fatal(err)
 		}
-		p, _, log := newTracedPlanner(nil)
+		p, _, calls := newTracedPlanner(nil)
 		_, err := p.Plan(context.Background(), f.request())
 		if !errors.Is(err, ErrSignerFile) || !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("Plan() = %v, want %v and %v", err, ErrSignerFile, fs.ErrNotExist)
 		}
-		if log.has(stepFakeVerify) {
+		if calls.has(stepFakeVerify) {
 			t.Fatal("verifier ran without a signer file")
 		}
 	})
@@ -257,12 +257,12 @@ func TestPlanSignerFileMissingOrLinked(t *testing.T) {
 		if err := os.Symlink(target, path); err != nil {
 			t.Fatal(err)
 		}
-		p, _, log := newTracedPlanner(nil)
+		p, _, calls := newTracedPlanner(nil)
 		_, err := p.Plan(context.Background(), f.request())
 		if !errors.Is(err, ErrSignerFile) || !errors.Is(err, ErrNotRegular) {
 			t.Fatalf("Plan() = %v, want %v and %v", err, ErrSignerFile, ErrNotRegular)
 		}
-		if log.has(stepFakeVerify) {
+		if calls.has(stepFakeVerify) {
 			t.Fatal("verifier ran with a linked signer file")
 		}
 	})
@@ -287,7 +287,7 @@ func TestPlanIgnoresReleaseShippedSigner(t *testing.T) {
 // AC-5: Apply writes exactly the new version line and leaves no temp file.
 func TestApplyWritesNewVersion(t *testing.T) {
 	f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
-	if err := os.Chmod(filepath.Join(f.fleet, LockFileName), 0o640); err != nil {
+	if err := os.Chmod(filepath.Join(f.fleet, LockFileName), 0o400); err != nil {
 		t.Fatal(err)
 	}
 	before := fleetEntries(t, f.fleet)
@@ -309,8 +309,8 @@ func TestApplyWritesNewVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o640 {
-		t.Fatalf("kit.lock mode = %v, want a regular file with mode 0640", info.Mode())
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o400 {
+		t.Fatalf("kit.lock mode = %v, want a regular file with mode 0400", info.Mode())
 	}
 	if got, err := Read(f.fleet); err != nil || got != "1.0.0-alpha.2" {
 		t.Fatalf("Read() after apply = %q, %v", got, err)
@@ -438,10 +438,10 @@ func TestApplyReadOnlyFleetWritesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Plan() = %v", err)
 	}
-	if err := os.Chmod(f.fleet, 0o500); err != nil {
+	if err := os.Chmod(f.fleet, 0o500); err != nil { // #nosec G302 -- a read-only test folder, made writable again at cleanup
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(f.fleet, 0o755) })
+	t.Cleanup(func() { _ = os.Chmod(f.fleet, 0o700) }) // #nosec G302 -- restores the test folder for cleanup
 	before := fleetEntries(t, f.fleet)
 	if err := p.Apply(context.Background(), plan); err == nil {
 		t.Fatal("Apply() into a read-only fleet root succeeded")
@@ -468,6 +468,11 @@ func TestApplyRefusesForeignPlanAndCancel(t *testing.T) {
 	plan, err := p.Plan(context.Background(), f.request())
 	if err != nil {
 		t.Fatalf("Plan() = %v", err)
+	}
+	edited := *plan
+	edited.To = "9.9.9"
+	if err := p.Apply(context.Background(), &edited); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("Apply(edited plan) = %v, want %v", err, ErrInvalidRequest)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
