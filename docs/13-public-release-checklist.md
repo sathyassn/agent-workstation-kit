@@ -514,7 +514,9 @@ tables below give each one a disposition for 1.0.0:
   decision. Nothing is closed here, and every item stays unchecked in its own
   list until the owner decides.
 
-A row marked "in part" splits one item into the pieces that differ.
+A row marked "in part", or marked "part N of M", splits one item into the
+pieces that differ. A condition in a disposition ("only if", "when") is decided
+by the run record or by the owner's hardware choice.
 
 #### From the rc.6 follow-up
 
@@ -537,7 +539,9 @@ A row marked "in part" splits one item into the pieces that differ.
 | Item | Disposition | Run or reason |
 |---|---|---|
 | Independent review of the executor, privileged staging checks, SSH-install guard, account helper and live-verification semantics | Proposed for closure | That executor is the frozen Python line. The Go engine's pull requests get their own independent review. |
-| Physical Ubuntu failure recovery and reboot qualification, including preserving an existing administrator's SSH | Carried in part | L1: the harness-chosen interrupt, diagnosed and resumed, and the SSH access check. Reboot qualification on physical hardware is proposed for closure when L1 is a VM. |
+| Physical Ubuntu APT, postinst, masking and firewall failure recovery (part 1 of 3 of one rc.7 item) | Carried | L1: the harness-chosen interrupt, diagnosed and resumed. It tests recovery at one fault point, not every failure the item lists. |
+| Preserving an existing administrator's SSH through that recovery (part 2 of 3) | Carried only if the L1 record shows it; otherwise proposed for closure | The agent-account SSH check in the rc.6 table is a different check and does not cover this. The EPC-030 task 3 criteria do not list it today, so it counts as carried only once the L1 record shows an existing administrator's SSH access after the recovery. |
+| Reboot qualification of the Ubuntu host (part 3 of 3) | Carried when L1 is the spare machine; proposed for closure when L1 is a VM | A VM reboot does not qualify physical hardware. The owner's choice of L1 hardware decides which. |
 | Physical Mac account create and repeat, secure-token consequences, MDM account verification, native Homebrew owner, container runtime and privacy paths | Carried in part | M1: the native Homebrew owner. The rest is proposed for closure: account creation belongs to the separate topology, which on macOS only the optional M2 covers, and neither run names the container runtime or privacy paths in its criteria. Carry the rest to M2 if the owner runs it. |
 | Real project browser and container runs; real SSH or SFTP plus Orca and Screen Sharing reconnect | Carried in part | The browser path: the M1 browser tunnel row. Container runs, file transfer and the reconnects are proposed for closure, for the reasons given in the rc.6 table. |
 
