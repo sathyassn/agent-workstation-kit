@@ -415,12 +415,13 @@ stays unchecked until the owner checks it against the release commit.
 
 ### Criterion 5: release checklist complete
 
-- **Closes with:** every row in this section is checked by the owner against
-  the release commit.
+- **Closes with:** the owner checks every required row in this section against
+  the release commit: the five criteria rows and the release integrity rows.
+  A proposed addition counts only if the owner has accepted it.
 - **Produced by:** EPC-030 task 2 (this section) and the runs and release
   work in tasks 3 to 5.
 - **Recorded in:** this section, on the release commit.
-- [ ] Every row in this section is checked.
+- [ ] Every required row, and every accepted proposed addition, is checked.
 
 ### Run matrix
 
@@ -484,8 +485,8 @@ Two runs cover the criteria above. A third is optional.
 The EPC-030 draft proposes two criteria beyond the five in
 [Criteria for 1.0.0](maintenance/releasing.md#criteria-for-100). They are worded
 as rows here for the owner's decision. This section does not change the EPC-030
-record or `releasing.md`; they count toward `1.0.0` only if the owner accepts
-them there.
+record or `releasing.md`; they count toward `1.0.0`, and toward criterion 5,
+only if the owner accepts them there.
 
 - **The browser tunnel on the client mode of T2, standalone and composed.**
   - **Closes with:** the M1 record shows the tunnel running on the client mode
@@ -496,11 +497,13 @@ them there.
   - **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5.
   - [ ] The tunnel runs standalone and composed on M1, and is `skipped` on L1.
 - **The release checklist has a 1.0.0 section and it is complete.**
-  - **Closes with:** this section exists, and every row in it is checked on the
-    release commit (criterion 5 above).
+  - **Closes with:** this section exists, and every required row in it, plus any
+    proposed addition the owner has accepted, is checked on the release commit
+    (criterion 5 above).
   - **Produced by:** EPC-030 task 2 (this section).
   - **Recorded in:** this section, on the release commit.
-  - [ ] This section exists and every row in it is checked.
+  - [ ] This section exists, and every required row and accepted addition is
+        checked.
 
 ### Unchecked 0.2.0-rc items
 
