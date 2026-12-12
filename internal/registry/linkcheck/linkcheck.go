@@ -253,29 +253,44 @@ func parseLink(raw string) (*url.URL, string) {
 }
 
 // withoutUserinfo returns raw with any user information removed, so that a
-// result never repeats a credential. A string that does not parse loses
-// everything up to the last "@" of its authority.
+// result never repeats a credential. That covers the authority form
+// (scheme://userinfo@host) and the opaque form (scheme:userinfo@host), which
+// parses with the credential in its opaque part. A string that does not
+// parse loses everything up to the last "@" of its authority, or of its
+// opaque part before any query or fragment.
 func withoutUserinfo(raw string) string {
 	if u, err := url.Parse(raw); err == nil {
-		if u.User == nil {
-			return raw
+		switch {
+		case u.User != nil:
+			u.User = nil
+			return u.String()
+		case strings.Contains(u.Opaque, "@"):
+			u.Opaque = afterLastAt(u.Opaque, "")
+			return u.String()
 		}
-		u.User = nil
-		return u.String()
-	}
-	scheme, rest, ok := strings.Cut(raw, "//")
-	if !ok {
 		return raw
 	}
-	end := strings.IndexAny(rest, "/?#")
+	colon := strings.Index(raw, ":")
+	slashes := strings.Index(raw, "//")
+	if slashes >= 0 && (colon < 0 || slashes <= colon+1) {
+		head, rest := raw[:slashes+2], raw[slashes+2:]
+		return head + afterLastAt(rest, "/?#")
+	}
+	if colon < 0 {
+		return raw
+	}
+	head, rest := raw[:colon+1], raw[colon+1:]
+	return head + afterLastAt(rest, "?#")
+}
+
+// afterLastAt returns s without everything up to and including its last "@"
+// before the first of stops, or s unchanged when that part has no "@".
+func afterLastAt(s, stops string) string {
+	end := strings.IndexAny(s, stops)
 	if end < 0 {
-		end = len(rest)
+		end = len(s)
 	}
-	at := strings.LastIndex(rest[:end], "@")
-	if at < 0 {
-		return raw
-	}
-	return scheme + "//" + rest[at+1:]
+	return s[strings.LastIndex(s[:end], "@")+1:]
 }
 
 func isRedirect(status int) bool {

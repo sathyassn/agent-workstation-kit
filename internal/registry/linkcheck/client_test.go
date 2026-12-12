@@ -204,6 +204,7 @@ func TestDialControl(t *testing.T) {
 		{ip4(192, 0, 2, 1) + ":443", RuleNone},
 		{"[2001:db8::1]:443", RuleNone},
 		{bracket(publicNAT64) + ":443", RuleNone},
+		{bracket(publicLocalNAT64) + ":443", RuleNone},
 	}
 	for _, e := range embeddedCases {
 		cases = append(cases, struct {

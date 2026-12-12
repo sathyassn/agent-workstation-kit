@@ -170,6 +170,8 @@ var embeddedCases = []struct {
 	{"local NAT64 /48 carrying link-local", embed(pfxNAT64Local, at48, [4]byte{169, 254, 169, 254}), RuleLinkLocal},
 	{"local NAT64 /56 carrying private", embed(pfxNAT64Local, at56, [4]byte{192, 168, 1, 1}), RulePrivate},
 	{"local NAT64 /64 carrying loopback", embed(pfxNAT64Local, at64, [4]byte{127, 0, 0, 1}), RuleLoopback},
+	{"local NAT64 /64 carrying link-local", embed(pfxNAT64Local, at64, [4]byte{169, 254, 169, 254}), RuleLinkLocal},
+	{"local NAT64 /96 carrying link-local", embed(pfxNAT64Local, at96, [4]byte{169, 254, 169, 254}), RuleLinkLocal},
 	{"local NAT64 /96 carrying shared", embed(pfxNAT64Local, at96, [4]byte{100, 100, 0, 1}), RuleShared},
 	{"6to4 carrying link-local", embed(pfx6to4, at6to4, [4]byte{169, 254, 169, 254}), RuleLinkLocal},
 	{"6to4 carrying private", embed(pfx6to4, at6to4, [4]byte{172, 16, 0, 1}), RulePrivate},
@@ -182,6 +184,12 @@ var embeddedCases = []struct {
 // publicNAT64 carries a documentation-range address, 192.0.2.10; it stays
 // allowed so that an IPv6-only host can still check a public site.
 var publicNAT64 = embed(pfxNAT64, at96, [4]byte{192, 0, 2, 10})
+
+// publicLocalNAT64 carries the documentation-range address 198.51.100.100
+// in the local-use /48 layout. The longer layouts would read prefix and
+// address bytes as shared space; they are not valid encodings of it, so it
+// stays allowed.
+var publicLocalNAT64 = embed(pfxNAT64Local, at48, [4]byte{198, 51, 100, 100})
 
 const base = "https://docs.example.com"
 
@@ -577,6 +585,7 @@ func TestCheckFollowsPublicRedirects(t *testing.T) {
 	for _, public := range []string{
 		"https://" + ip4(192, 0, 2, 10) + "/x",
 		"https://" + bracket(publicNAT64) + "/x",
+		"https://" + bracket(publicLocalNAT64) + "/x",
 		"https://docs.example.org/x",
 	} {
 		fake := newFake(map[string][]reply{
@@ -594,6 +603,12 @@ func TestCheckFollowsPublicRedirects(t *testing.T) {
 func credentialURL(path string) string {
 	u := url.URL{Scheme: "https", User: url.UserPassword("token", "hunter2"), Host: "docs.example.com"}
 	return u.String() + path
+}
+
+// opaqueCredentialURL is credentialURL in the opaque form: the scheme, a
+// colon and the user information, with no "//" before it.
+func opaqueCredentialURL(path string) string {
+	return "https:" + strings.TrimPrefix(credentialURL(path), "https://")
 }
 
 // No result repeats a credential: not in the reason of a parse failure, and
@@ -645,6 +660,24 @@ func TestCheckNeverEchoesCredentials(t *testing.T) {
 		}
 		leaks(t, got)
 	})
+	for _, tc := range []struct{ name, in, want string }{
+		{"listed opaque URL with credentials", opaqueCredentialURL("/x"), "https:docs.example.com/x"},
+		{"unparseable listed opaque URL", opaqueCredentialURL("/x#%zz"), "https:docs.example.com/x#%zz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fake := newFake(nil)
+			got := checkOne(t, testChecker(fake), tc.in)
+			if got.Status != StatusInvalid || got.URL != tc.want {
+				t.Errorf("got %q URL %q, want invalid and %q (reason %q)", got.Status, got.URL, tc.want, got.Reason)
+			}
+			if n := len(fake.requests()); n != 0 {
+				t.Errorf("sent %d requests, want none", n)
+			}
+			leaks(t, got)
+		})
+	}
 	t.Run("location with credentials", func(t *testing.T) {
 		t.Parallel()
 
@@ -667,6 +700,10 @@ func TestWithoutUserinfo(t *testing.T) {
 		{credentialURL("?q=%zz"), base + "?q=%zz"},
 		{"https://docs.example.com/%zz@x", "https://docs.example.com/%zz@x"},
 		{"no scheme %zz", "no scheme %zz"},
+		{opaqueCredentialURL("/x"), "https:docs.example.com/x"},
+		{opaqueCredentialURL("/x#%zz"), "https:docs.example.com/x#%zz"},
+		{opaqueCredentialURL("/x?q=1#%zz"), "https:docs.example.com/x?q=1#%zz"},
+		{"//" + strings.TrimPrefix(credentialURL("/%zz"), "https://"), "//docs.example.com/%zz"},
 	}
 	for _, tc := range cases {
 		if got := withoutUserinfo(tc.in); got != tc.want {
