@@ -9,6 +9,9 @@ var (
 	// ErrInvalidVersion marks a value that is not a canonical semantic
 	// version without a v prefix or build metadata.
 	ErrInvalidVersion = errors.New("not a valid version")
+	// ErrVersionTooLong marks a target version whose kit.lock line would be
+	// longer than Read accepts.
+	ErrVersionTooLong = errors.New("version is too long for kit.lock")
 	// ErrNotRegular marks a file that is a link or not a regular file.
 	ErrNotRegular = errors.New("not a regular file")
 	// ErrSignerFile marks a fleet signer file that is missing or does not

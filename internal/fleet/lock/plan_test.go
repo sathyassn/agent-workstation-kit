@@ -500,3 +500,57 @@ func TestPlanRefusalsWriteNothing(t *testing.T) {
 		t.Fatalf("fleet entries = %v, want %v", after, before)
 	}
 }
+
+// longVersion returns a valid version whose kit.lock line, with its newline,
+// is exactly lineBytes long.
+func longVersion(t *testing.T, lineBytes int) string {
+	t.Helper()
+	const prefix = "1.0.0-"
+	v := prefix + strings.Repeat("b", lineBytes-1-len(prefix))
+	if err := validVersion(v); err != nil {
+		t.Fatalf("longVersion(%d) = %q is not valid: %v", lineBytes, v, err)
+	}
+	return v
+}
+
+// A target whose kit.lock line is at the limit plans, applies and reads back;
+// one byte over is refused at Plan, before anything is read or written.
+func TestPlanVersionLineLimit(t *testing.T) {
+	t.Run("exactly the limit", func(t *testing.T) {
+		v := longVersion(t, maxLockBytes)
+		f := newFixture(t, "1.0.0-alpha.1", v)
+		p, _, _ := newTracedPlanner(nil)
+		plan, err := p.Plan(context.Background(), f.request())
+		if err != nil {
+			t.Fatalf("Plan() = %v", err)
+		}
+		if err := p.Apply(context.Background(), plan); err != nil {
+			t.Fatalf("Apply() = %v", err)
+		}
+		if got := f.lockContent(t); got != v+"\n" || len(got) != maxLockBytes {
+			t.Fatalf("kit.lock = %d bytes, want the %d-byte line", len(got), maxLockBytes)
+		}
+		if got, err := Read(f.fleet); err != nil || got != v {
+			t.Fatalf("Read() after apply = %q, %v, want the longest allowed version", got, err)
+		}
+	})
+	t.Run("one byte over", func(t *testing.T) {
+		v := longVersion(t, maxLockBytes+1)
+		f := newFixture(t, "1.0.0-alpha.1", v)
+		before := fleetEntries(t, f.fleet)
+		p, _, calls := newTracedPlanner(nil)
+		plan, err := p.Plan(context.Background(), f.request())
+		if !errors.Is(err, ErrVersionTooLong) || plan != nil {
+			t.Fatalf("Plan() returned a plan: %t, error %v; want no plan and %v", plan != nil, err, ErrVersionTooLong)
+		}
+		if calls.has(stepReadSigner) || calls.has(stepFakeVerify) {
+			t.Fatalf("steps after a too-long version = %v, want none past the move check", calls.all())
+		}
+		if got := f.lockContent(t); got != "1.0.0-alpha.1\n" {
+			t.Fatalf("kit.lock = %q after a refusal", got)
+		}
+		if after := fleetEntries(t, f.fleet); !slices.Equal(before, after) {
+			t.Fatalf("fleet entries = %v, want %v", after, before)
+		}
+	})
+}
