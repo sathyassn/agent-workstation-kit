@@ -1,0 +1,11 @@
+id = "TSK-1013"
+uid = "32e15931-cd41-4604-bc9b-e46aecf4cc2a"
+kind = "TSK"
+title = "Make the agent-session test prove which process it read"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-12T14:16:55Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
