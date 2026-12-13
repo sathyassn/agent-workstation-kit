@@ -1,0 +1,11 @@
+id = "TSK-1018"
+uid = "63dcb23f-2d39-485f-b75c-f1e8035d5a85"
+kind = "TSK"
+title = "Tailscale key rule for short synthetic keys"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-13T01:28:31Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
