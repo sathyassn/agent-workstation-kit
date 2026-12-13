@@ -1,0 +1,1930 @@
+#!/usr/bin/env python3
+"""Cross-platform 4-dimension active runaway watchdog (Linux + macOS).
+
+Monitors Memory/RSS, Swap, CPU & Fork storms, and Disk runaway writers on a
+3-second polling loop (standard-library Python 3, `python3 -I` compatible,
+zero root required).
+
+Safety invariants:
+- Previews by default (`--dry-run`); only explicit `--enforce` sends signals.
+- Strictly enforces a protected-process allowlist and target-UID boundary.
+- Only eligible non-protected build/test/tool worker processes may be signaled.
+- Never signals a process group (`killpg`) that contains any protected process.
+- Never auto-deletes files on disk-writer breaches; logs redacted paths only.
+- Writes append-only SF7/SF8-redacted incident records to `kills.jsonl`.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import fnmatch
+import json
+import os
+from pathlib import Path
+import platform as platform_mod
+import re
+import signal
+import subprocess
+import sys
+import time
+from typing import Callable, Iterable, Sequence
+
+
+SCHEMA_VERSION = "agent-runaway-watchdog/1"
+MIB = 1024 * 1024
+GIB = 1024 * 1024 * 1024
+
+# Protected process name patterns (fnmatch against comm / executable basename).
+# Processes matching these patterns are NEVER signaled under any condition.
+LINUX_PROTECTED_PATTERNS: tuple[str, ...] = (
+    "systemd",
+    "systemd-*",
+    "orca-ide",
+    "orca-agent",
+    "orca-daemon",
+    "claude",
+    "codex",
+    "grok",
+    "agy",
+    "tmux*",
+    "sshd",
+    "Xorg",
+    "gnome-shell",
+    "mutter",
+    "gnome-session*",
+    "dbus-daemon",
+    "pipewire*",
+    "wireplumber",
+    "dockerd*",
+    "containerd*",
+    "bitwarden*",
+    "ssh-agent",
+    "gpg-agent",
+    "agent-runaway-watchdog",
+    "agent-runaway-watchdog.py",
+)
+
+DARWIN_PROTECTED_PATTERNS: tuple[str, ...] = (
+    "launchd",
+    "WindowServer",
+    "kernel_task",
+    "Finder",
+    "Dock",
+    "loginwindow",
+    "mds*",
+    "cfprefsd",
+    "Orca*",
+    "orca*",
+    "claude",
+    "codex",
+    "grok",
+    "agy",
+    "tmux*",
+    "sshd",
+    "Xorg",
+    "ssh-agent",
+    "agent-runaway-watchdog",
+    "agent-runaway-watchdog.py",
+)
+
+# Positive allowlist of eligible build/test/tool worker process names.
+# Only non-protected processes matching this list (or child bash/sh subtrees)
+# may be targeted for automated termination.
+ELIGIBLE_WORKER_PATTERNS: tuple[str, ...] = (
+    "node",
+    "vitest",
+    "tsx",
+    "python3",
+    "python",
+    "python3.*",
+    "pytest",
+    "cargo",
+    "rustc",
+    "cc1*",
+    "clang*",
+    "ld",
+    "lld",
+    "esbuild",
+    "vite",
+    "chromium*",
+    "chrome-headless-shell",
+    "playwright",
+    "java",
+    "gradle",
+    "go",
+    "git",
+)
+
+ELIGIBLE_SHELL_PATTERNS: tuple[str, ...] = (
+    "bash",
+    "sh",
+)
+
+NODE_TEST_RUNNER_TOKENS: tuple[str, ...] = (
+    "--test",
+    "vitest",
+    "jest",
+    "mocha",
+    "ava",
+    "tsx",
+    "playwright",
+    ".test.",
+    ".spec.",
+)
+
+# Redaction patterns for SF7/SF8 hygiene in kills.jsonl.
+# Home roots are assembled from parts so static repository path checks do not
+# match the redaction patterns themselves.
+_HOME_LINUX_ROOT = "/" + "home"
+_HOME_MAC_ROOT = "/" + "Users"
+_HOME_LINUX_RE = re.compile(re.escape(_HOME_LINUX_ROOT) + r"/[^/\s\"']+")
+_HOME_MAC_RE = re.compile(re.escape(_HOME_MAC_ROOT) + r"/[^/\s\"']+")
+_SECRET_TOKEN_RE = re.compile(
+    r"(?i)(bearer\s+[A-Za-z0-9._~+/=-]+|"
+    r"gh[pousr]_[A-Za-z0-9_]{10,}|"
+    r"glpat-[A-Za-z0-9_-]{10,}|"
+    r"sk-[A-Za-z0-9_-]{16,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{10,}|"
+    r"AKIA[0-9A-Z]{16}|"
+    r"(?:password|passwd|token|secret|api_key|apikey)=[^\s&\"']+)"
+)
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_TAILNET_RE = re.compile(r"\b[A-Za-z0-9-]+\.[A-Za-z0-9-]+\.ts\.net\b")
+
+
+def redact_text(value: str) -> str:
+    """Redact user homes, tokens, emails, and tailnet hostnames."""
+    if not value:
+        return ""
+    out = _HOME_LINUX_RE.sub(f"{_HOME_LINUX_ROOT}/<redacted>", value)
+    out = _HOME_MAC_RE.sub(f"{_HOME_MAC_ROOT}/<redacted>", out)
+    out = _SECRET_TOKEN_RE.sub("<redacted-secret>", out)
+    out = _EMAIL_RE.sub("<redacted-email>", out)
+    out = _TAILNET_RE.sub("<redacted-host>", out)
+    return out
+
+
+def redact_comm(comm: str) -> str:
+    """Return a sanitized short command basename (never raw argv)."""
+    base = os.path.basename(comm.strip())
+    cleaned = re.sub(r"[^A-Za-z0-9._+-]", "_", base)
+    return cleaned[:64] or "unknown"
+
+
+def redact_path(path: str) -> str:
+    """Redact personal home segments and query/secret fragments from a path."""
+    cleaned = path.split("?", 1)[0].strip()
+    return redact_text(cleaned)[:240]
+
+
+@dataclass(frozen=True)
+class ProcessInfo:
+    pid: int
+    ppid: int
+    pgid: int
+    uid: int
+    comm: str
+    cmdline: str = ""
+    rss_bytes: int = 0
+    swap_bytes: int = 0
+    cpu_pct: float = 0.0
+    cpu_time_sec: float = 0.0
+    threads: int = 1
+    write_bytes: int = 0
+    start_time: int = 0
+    state: str = ""
+
+
+@dataclass(frozen=True)
+class HostMetrics:
+    platform: str
+    timestamp: float
+    mem_total_bytes: int = 0
+    mem_available_bytes: int = 0
+    slice_mem_current_bytes: int | None = None
+    slice_mem_max_bytes: int | None = None
+    psi_mem_full_avg10: float = 0.0
+    swap_out_pages: int = 0
+    swap_in_pages: int = 0
+    swap_used_bytes: int = 0
+    macos_memory_pressure: str = "NORMAL"
+    disk_free_bytes: dict[str, int] = field(default_factory=dict)
+    active_full_gate: bool = False
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    host: HostMetrics
+    processes: list[ProcessInfo]
+
+
+@dataclass(frozen=True)
+class WatchdogConfig:
+    platform: str
+    target_uid: int
+    own_pid: int
+    own_ppid: int = 0
+    role: str = "worker"
+    enforce: bool = False
+    interval_sec: float = 3.0
+    grace_sec: float = 3.0
+    log_file: Path | None = None
+    watch_paths: tuple[str, ...] = ()
+    active_gate_file: Path | None = None
+
+    # Dimension 1: Memory / RSS
+    rss_cap_gib: float = 6.0
+    node_rss_cap_gib: float = 4.0
+    rss_sustained_ticks: int = 2
+    linux_mem_available_floor_gib: float = 12.0
+    linux_slice_pct_threshold: float = 85.0
+    macos_free_ram_floor_gib: float = 4.0
+    host_pressure_cooldown_sec: float = 30.0
+    host_pressure_min_rss_gib: float = 1.0
+
+    # Dimension 2: Swap
+    linux_swapout_pages_per_sec: float = 500.0
+    linux_psi_full_avg10: float = 15.0
+    swap_sustained_ticks: int = 2
+    linux_min_vmswap_mib: float = 512.0
+    macos_swap_rise_gib: float = 1.0
+    macos_swap_rise_window_sec: float = 30.0
+    macos_swap_total_gib: float = 8.0
+
+    # Dimension 3: CPU & Fork storms
+    fork_max_tasks: int = 256
+    cpu_runaway_pct: float = 380.0
+    cpu_runaway_seconds: float = 1200.0
+
+    # Dimension 4: Disk runaway writers
+    disk_write_gib_per_60s: float = 10.0
+    disk_write_mib_per_sec: float = 500.0
+    disk_write_sustained_sec: float = 15.0
+    disk_drop_gib_per_min: float = 5.0
+    disk_drop_free_ceiling_gib: float = 40.0
+    disk_free_floor_gib: float = 20.0
+    disk_emergency_min_write_mib: float = 256.0
+    disk_emergency_cooldown_sec: float = 30.0
+
+
+@dataclass(frozen=True)
+class PlannedAction:
+    dimension: str
+    pid: int
+    pgid: int
+    comm: str
+    target_scope: str  # "pgid" or "pid"
+    use_sigstop: bool
+    reason: str
+    metrics: dict[str, float | int | str]
+    start_time: int = 0
+    expected_comm: str = ""
+
+
+def normalize_platform(raw: str) -> str:
+    val = raw.lower().strip()
+    if val in ("auto", ""):
+        sys_name = platform_mod.system().lower()
+        return "darwin" if sys_name == "darwin" else "linux"
+    if val in ("darwin", "macos", "osx"):
+        return "darwin"
+    return "linux"
+
+
+def _matches_any(name: str, patterns: Sequence[str]) -> bool:
+    for pat in patterns:
+        if fnmatch.fnmatch(name, pat):
+            return True
+    return False
+
+
+def _cmdline_names(cmdline: str) -> list[str]:
+    if not cmdline:
+        return []
+    parts = [p for p in cmdline.replace("\x00", " ").split() if p]
+    names: list[str] = []
+    for part in parts[:4]:
+        if not part.startswith("-"):
+            names.append(os.path.basename(part))
+    return names
+
+
+def is_protected_process(proc: ProcessInfo, config: WatchdogConfig) -> bool:
+    """Return True if proc must NEVER be signaled."""
+    if proc.pid <= 1 or proc.pid == config.own_pid:
+        return True
+    if config.own_ppid > 1 and proc.pid == config.own_ppid:
+        return True
+    if proc.uid != config.target_uid:
+        return True
+
+    patterns = (
+        DARWIN_PROTECTED_PATTERNS
+        if config.platform == "darwin"
+        else LINUX_PROTECTED_PATTERNS
+    )
+    comm_base = os.path.basename(proc.comm.strip())
+    if _matches_any(comm_base, patterns):
+        return True
+
+    # Also protect the watchdog script itself when invoked via python3.
+    for token in _cmdline_names(proc.cmdline):
+        if "agent-runaway-watchdog" in token:
+            return True
+        if _matches_any(token, patterns):
+            # Only treat cmdline[0] matching a protected binary as protected
+            # so e.g. a pytest argument mentioning "orca" is not misclassified.
+            if token == _cmdline_names(proc.cmdline)[0]:
+                return True
+    return False
+
+
+def is_eligible_worker(
+    proc: ProcessInfo,
+    config: WatchdogConfig,
+    by_pid: dict[int, ProcessInfo] | None = None,
+) -> bool:
+    """Return True iff proc is non-protected and matches the worker allowlist."""
+    if proc.state in ("Z", "X", "x"):
+        return False
+    if is_protected_process(proc, config):
+        return False
+
+    comm_base = os.path.basename(proc.comm.strip())
+    # Reject login shells such as "-bash" or "-sh".
+    if comm_base.startswith("-"):
+        return False
+
+    if _matches_any(comm_base, ELIGIBLE_WORKER_PATTERNS):
+        return True
+
+    if _matches_any(comm_base, ELIGIBLE_SHELL_PATTERNS):
+        # Shells are only eligible when running as non-init child subtrees.
+        if proc.ppid <= 1:
+            return False
+        if by_pid is not None and proc.ppid in by_pid:
+            parent = by_pid[proc.ppid]
+            parent_base = os.path.basename(parent.comm.strip())
+            # Do not target an interactive top-level shell spawned by login/sshd.
+            if parent_base in ("login", "sshd", "loginwindow", "systemd", "launchd"):
+                return False
+        return True
+
+    return False
+
+
+def is_node_test_runner(proc: ProcessInfo) -> bool:
+    comm_base = os.path.basename(proc.comm.strip()).lower()
+    if comm_base in ("vitest", "tsx", "playwright"):
+        return True
+    if comm_base != "node":
+        return False
+    lower_cmd = proc.cmdline.lower()
+    return any(tok in lower_cmd for tok in NODE_TEST_RUNNER_TOKENS)
+
+
+def resolve_target_scope(
+    proc: ProcessInfo,
+    all_procs: Sequence[ProcessInfo],
+    config: WatchdogConfig,
+    by_pid: dict[int, ProcessInfo] | None = None,
+) -> str:
+    """Use 'pgid' ONLY if every member of the PGID in all_procs is eligible; else 'pid'."""
+    if proc.pgid <= 1:
+        return "pid"
+    lookup = by_pid if by_pid is not None else {p.pid: p for p in all_procs}
+    found_member = False
+    for other in all_procs:
+        if other.pgid == proc.pgid:
+            found_member = True
+            if not is_eligible_worker(other, config, lookup):
+                return "pid"
+    return "pgid" if found_member else "pid"
+
+
+class WatchdogEngine:
+    """Stateful 4-dimension evaluator across polling ticks."""
+
+    def __init__(self, config: WatchdogConfig) -> None:
+        self.config = config
+        self._rss_breach_ticks: dict[int, int] = {}
+        self._host_mem_pressure_ticks: int = 0
+        self._last_host_mem_action_ts: float | None = None
+        self._swap_breach_ticks: int = 0
+        self._prev_host: HostMetrics | None = None
+        self._prev_proc_rss: dict[int, int] = {}
+        self._prev_proc_cpu_time: dict[int, tuple[float, float]] = {}
+        self._cpu_high_since: dict[int, float] = {}
+        self._write_history: dict[int, list[tuple[float, int]]] = {}
+        self._write_rate_high_since: dict[int, float] = {}
+        self._last_disk_emergency_action_ts: float | None = None
+        self._swap_used_history: list[tuple[float, int]] = []
+        self._disk_free_history: dict[str, list[tuple[float, int]]] = {}
+
+    def _prune_dead_pids(self, live_pids: set[int]) -> None:
+        for table in (
+            self._rss_breach_ticks,
+            self._prev_proc_rss,
+            self._prev_proc_cpu_time,
+            self._cpu_high_since,
+            self._write_history,
+            self._write_rate_high_since,
+        ):
+            dead = [pid for pid in table if pid not in live_pids]
+            for pid in dead:
+                del table[pid]
+
+    def evaluate(self, snapshot: Snapshot) -> list[PlannedAction]:
+        """Evaluate all 4 dimensions against one snapshot and return actions."""
+        host = snapshot.host
+        procs = snapshot.processes
+        by_pid = {p.pid: p for p in procs}
+        live_pids = set(by_pid)
+        self._prune_dead_pids(live_pids)
+
+        eligible = [p for p in procs if is_eligible_worker(p, self.config, by_pid)]
+        actions: list[PlannedAction] = []
+        targeted_pids: set[int] = set()
+
+        def add_action(action: PlannedAction) -> None:
+            if action.pid in targeted_pids:
+                return
+            targeted_pids.add(action.pid)
+            actions.append(action)
+
+        # 1. Memory / RSS
+        for action in self._eval_memory(host, procs, eligible, by_pid):
+            add_action(action)
+
+        # 2. Swap
+        for action in self._eval_swap(host, procs, eligible, by_pid):
+            add_action(action)
+
+        # 3. CPU & Fork storms
+        for action in self._eval_cpu_and_fork(host, procs, eligible, by_pid):
+            add_action(action)
+
+        # 4. Disk runaway writers
+        for action in self._eval_disk(host, procs, eligible, by_pid):
+            add_action(action)
+
+        # Update history for next tick
+        self._prev_host = host
+        self._prev_proc_rss = {p.pid: p.rss_bytes for p in procs}
+        self._prev_proc_cpu_time = {
+            p.pid: (host.timestamp, p.cpu_time_sec) for p in procs
+        }
+        return actions
+
+    def _eval_memory(
+        self,
+        host: HostMetrics,
+        all_procs: Sequence[ProcessInfo],
+        eligible: Sequence[ProcessInfo],
+        by_pid: dict[int, ProcessInfo],
+    ) -> list[PlannedAction]:
+        out: list[PlannedAction] = []
+        cfg = self.config
+
+        # Single-PID RSS cap sustained N ticks
+        for proc in eligible:
+            cap_gib = (
+                cfg.node_rss_cap_gib
+                if (cfg.platform == "linux" and is_node_test_runner(proc))
+                else cfg.rss_cap_gib
+            )
+            cap_bytes = int(cap_gib * GIB)
+            if proc.rss_bytes > cap_bytes:
+                ticks = self._rss_breach_ticks.get(proc.pid, 0) + 1
+                self._rss_breach_ticks[proc.pid] = ticks
+                if ticks >= cfg.rss_sustained_ticks:
+                    scope = resolve_target_scope(proc, all_procs, cfg, by_pid)
+                    out.append(
+                        PlannedAction(
+                            dimension="memory",
+                            pid=proc.pid,
+                            pgid=proc.pgid,
+                            comm=redact_comm(proc.comm),
+                            target_scope=scope,
+                            use_sigstop=False,
+                            reason=(
+                                f"single_pid_rss_cap_exceeded "
+                                f"({proc.rss_bytes / GIB:.2f}GiB > {cap_gib:.2f}GiB "
+                                f"for {ticks} ticks)"
+                            ),
+                            metrics={
+                                "rss_mib": round(proc.rss_bytes / MIB, 1),
+                                "cap_gib": cap_gib,
+                                "sustained_ticks": ticks,
+                            },
+                            start_time=proc.start_time,
+                            expected_comm=proc.comm,
+                        )
+                    )
+            else:
+                self._rss_breach_ticks.pop(proc.pid, None)
+
+        # Host / slice memory pressure: require sustained ticks, cooldown, and minimum RSS
+        host_pressure_reason = ""
+        if cfg.platform == "linux":
+            if (
+                host.slice_mem_current_bytes is not None
+                and host.slice_mem_max_bytes is not None
+                and host.slice_mem_max_bytes > 0
+            ):
+                pct = (host.slice_mem_current_bytes / host.slice_mem_max_bytes) * 100.0
+                if pct >= cfg.linux_slice_pct_threshold:
+                    host_pressure_reason = (
+                        f"linux_slice_memory_pressure ({pct:.1f}% >= "
+                        f"{cfg.linux_slice_pct_threshold:.1f}%)"
+                    )
+            if (
+                not host_pressure_reason
+                and host.mem_total_bytes > 0
+                and host.mem_available_bytes < int(cfg.linux_mem_available_floor_gib * GIB)
+            ):
+                host_pressure_reason = (
+                    f"linux_mem_available_low "
+                    f"({host.mem_available_bytes / GIB:.2f}GiB < "
+                    f"{cfg.linux_mem_available_floor_gib:.2f}GiB)"
+                )
+        else:
+            if host.macos_memory_pressure.upper() == "CRITICAL":
+                host_pressure_reason = "macos_memory_pressure_critical"
+            elif (
+                host.mem_total_bytes > 0
+                and host.mem_available_bytes < int(cfg.macos_free_ram_floor_gib * GIB)
+            ):
+                host_pressure_reason = (
+                    f"macos_free_ram_low "
+                    f"({host.mem_available_bytes / GIB:.2f}GiB < "
+                    f"{cfg.macos_free_ram_floor_gib:.2f}GiB)"
+                )
+
+        if host_pressure_reason:
+            self._host_mem_pressure_ticks += 1
+        else:
+            self._host_mem_pressure_ticks = 0
+
+        cooldown_ok = (
+            self._last_host_mem_action_ts is None
+            or (host.timestamp - self._last_host_mem_action_ts) >= cfg.host_pressure_cooldown_sec
+        )
+        min_rss_bytes = int(cfg.host_pressure_min_rss_gib * GIB)
+        if (
+            host_pressure_reason
+            and self._host_mem_pressure_ticks >= cfg.rss_sustained_ticks
+            and cooldown_ok
+            and eligible
+        ):
+            top = max(eligible, key=lambda p: p.rss_bytes)
+            if top.rss_bytes >= min_rss_bytes:
+                scope = resolve_target_scope(top, all_procs, cfg, by_pid)
+                self._last_host_mem_action_ts = host.timestamp
+                out.append(
+                    PlannedAction(
+                        dimension="memory",
+                        pid=top.pid,
+                        pgid=top.pgid,
+                        comm=redact_comm(top.comm),
+                        target_scope=scope,
+                        use_sigstop=False,
+                        reason=f"{host_pressure_reason} sustained {self._host_mem_pressure_ticks} ticks",
+                        metrics={
+                            "rss_mib": round(top.rss_bytes / MIB, 1),
+                            "mem_available_gib": round(host.mem_available_bytes / GIB, 2),
+                            "sustained_ticks": self._host_mem_pressure_ticks,
+                        },
+                        start_time=top.start_time,
+                        expected_comm=top.comm,
+                    )
+                )
+
+        return out
+
+    def _eval_swap(
+        self,
+        host: HostMetrics,
+        all_procs: Sequence[ProcessInfo],
+        eligible: Sequence[ProcessInfo],
+        by_pid: dict[int, ProcessInfo],
+    ) -> list[PlannedAction]:
+        cfg = self.config
+        breach_reason = ""
+        swapout_rate = 0.0
+
+        if cfg.platform == "linux":
+            if self._prev_host is not None:
+                dt = max(host.timestamp - self._prev_host.timestamp, 0.1)
+                delta_pages = max(0, host.swap_out_pages - self._prev_host.swap_out_pages)
+                swapout_rate = delta_pages / dt
+            if swapout_rate > cfg.linux_swapout_pages_per_sec:
+                breach_reason = (
+                    f"linux_swapout_rate ({swapout_rate:.1f} pages/s > "
+                    f"{cfg.linux_swapout_pages_per_sec:.1f})"
+                )
+            elif host.psi_mem_full_avg10 > cfg.linux_psi_full_avg10:
+                breach_reason = (
+                    f"linux_memory_psi_full ({host.psi_mem_full_avg10:.1f}% > "
+                    f"{cfg.linux_psi_full_avg10:.1f}%)"
+                )
+
+            if breach_reason:
+                self._swap_breach_ticks += 1
+            else:
+                self._swap_breach_ticks = 0
+
+            if self._swap_breach_ticks < cfg.swap_sustained_ticks or not eligible:
+                return []
+
+            min_swap_bytes = int(cfg.linux_min_vmswap_mib * MIB)
+            swap_offenders = [p for p in eligible if p.swap_bytes > min_swap_bytes]
+            if swap_offenders:
+                target = max(swap_offenders, key=lambda p: p.swap_bytes)
+            else:
+                # Fall back to top RSS grower among eligible processes.
+                target = max(
+                    eligible,
+                    key=lambda p: (
+                        p.rss_bytes - self._prev_proc_rss.get(p.pid, p.rss_bytes),
+                        p.rss_bytes,
+                    ),
+                )
+            scope = resolve_target_scope(target, all_procs, cfg, by_pid)
+            return [
+                PlannedAction(
+                    dimension="swap",
+                    pid=target.pid,
+                    pgid=target.pgid,
+                    comm=redact_comm(target.comm),
+                    target_scope=scope,
+                    use_sigstop=False,
+                    reason=f"{breach_reason} sustained {self._swap_breach_ticks} ticks",
+                    metrics={
+                        "swap_mib": round(target.swap_bytes / MIB, 1),
+                        "rss_mib": round(target.rss_bytes / MIB, 1),
+                        "swapout_pages_per_sec": round(swapout_rate, 1),
+                        "psi_mem_full_avg10": round(host.psi_mem_full_avg10, 2),
+                    },
+                    start_time=target.start_time,
+                    expected_comm=target.comm,
+                )
+            ]
+
+        # macOS swap evaluation
+        self._swap_used_history.append((host.timestamp, host.swap_used_bytes))
+        cutoff = host.timestamp - cfg.macos_swap_rise_window_sec
+        self._swap_used_history = [
+            item for item in self._swap_used_history if item[0] >= cutoff
+        ]
+        oldest_swap = self._swap_used_history[0][1] if self._swap_used_history else host.swap_used_bytes
+        swap_rise_bytes = max(0, host.swap_used_bytes - oldest_swap)
+        pressure = host.macos_memory_pressure.upper()
+
+        if swap_rise_bytes > int(cfg.macos_swap_rise_gib * GIB):
+            breach_reason = (
+                f"macos_swap_rapid_rise ({swap_rise_bytes / GIB:.2f}GiB > "
+                f"{cfg.macos_swap_rise_gib:.2f}GiB in {cfg.macos_swap_rise_window_sec:.0f}s)"
+            )
+        elif (
+            host.swap_used_bytes > int(cfg.macos_swap_total_gib * GIB)
+            and pressure in ("WARN", "CRITICAL")
+        ):
+            breach_reason = (
+                f"macos_swap_total_high ({host.swap_used_bytes / GIB:.2f}GiB > "
+                f"{cfg.macos_swap_total_gib:.2f}GiB under pressure={pressure})"
+            )
+
+        if not breach_reason or not eligible:
+            return []
+
+        target = max(
+            eligible,
+            key=lambda p: (
+                p.rss_bytes - self._prev_proc_rss.get(p.pid, p.rss_bytes),
+                p.rss_bytes,
+            ),
+        )
+        scope = resolve_target_scope(target, all_procs, cfg, by_pid)
+        return [
+            PlannedAction(
+                dimension="swap",
+                pid=target.pid,
+                pgid=target.pgid,
+                comm=redact_comm(target.comm),
+                target_scope=scope,
+                use_sigstop=False,
+                reason=breach_reason,
+                metrics={
+                    "swap_used_gib": round(host.swap_used_bytes / GIB, 2),
+                    "swap_rise_gib": round(swap_rise_bytes / GIB, 2),
+                    "rss_mib": round(target.rss_bytes / MIB, 1),
+                    "memory_pressure": pressure,
+                },
+                start_time=target.start_time,
+                expected_comm=target.comm,
+            )
+        ]
+
+    def _eval_cpu_and_fork(
+        self,
+        host: HostMetrics,
+        all_procs: Sequence[ProcessInfo],
+        eligible: Sequence[ProcessInfo],
+        by_pid: dict[int, ProcessInfo],
+    ) -> list[PlannedAction]:
+        cfg = self.config
+        out: list[PlannedAction] = []
+
+        # Fork storm detection: count distinct eligible processes (PIDs) per PGID
+        # rather than threads so multi-threaded browsers/runners do not false-positive.
+        pgid_members: dict[int, list[ProcessInfo]] = {}
+        for proc in eligible:
+            pgid_members.setdefault(proc.pgid, []).append(proc)
+
+        for pgid, members in pgid_members.items():
+            total_pids = len(members)
+            if total_pids > cfg.fork_max_tasks:
+                leader = min(members, key=lambda m: m.pid)
+                scope = resolve_target_scope(leader, all_procs, cfg, by_pid)
+                out.append(
+                    PlannedAction(
+                        dimension="cpu_fork",
+                        pid=leader.pid,
+                        pgid=pgid,
+                        comm=redact_comm(leader.comm),
+                        target_scope=scope,
+                        use_sigstop=False,
+                        reason=(
+                            f"fork_storm_detected ({total_pids} processes > "
+                            f"{cfg.fork_max_tasks} in pgid)"
+                        ),
+                        metrics={
+                            "group_pids": total_pids,
+                            "group_threads": sum(max(1, m.threads) for m in members),
+                            "limit": cfg.fork_max_tasks,
+                        },
+                        start_time=leader.start_time,
+                        expected_comm=leader.comm,
+                    )
+                )
+
+        # Sustained runaway CPU loop (skipped while an active full gate is running)
+        if host.active_full_gate:
+            self._cpu_high_since.clear()
+            return out
+
+        for proc in eligible:
+            cpu_pct = proc.cpu_pct
+            if cpu_pct <= 0.0 and proc.pid in self._prev_proc_cpu_time:
+                prev_ts, prev_cpu = self._prev_proc_cpu_time[proc.pid]
+                dt = host.timestamp - prev_ts
+                if dt > 0.05 and proc.cpu_time_sec >= prev_cpu:
+                    cpu_pct = ((proc.cpu_time_sec - prev_cpu) / dt) * 100.0
+
+            if cpu_pct > cfg.cpu_runaway_pct:
+                start_ts = self._cpu_high_since.setdefault(proc.pid, host.timestamp)
+                elapsed = host.timestamp - start_ts
+                if elapsed >= cfg.cpu_runaway_seconds:
+                    scope = resolve_target_scope(proc, all_procs, cfg, by_pid)
+                    out.append(
+                        PlannedAction(
+                            dimension="cpu_fork",
+                            pid=proc.pid,
+                            pgid=proc.pgid,
+                            comm=redact_comm(proc.comm),
+                            target_scope=scope,
+                            use_sigstop=False,
+                            reason=(
+                                f"runaway_cpu_loop ({cpu_pct:.1f}% > "
+                                f"{cfg.cpu_runaway_pct:.1f}% for {elapsed:.0f}s)"
+                            ),
+                            metrics={
+                                "cpu_pct": round(cpu_pct, 1),
+                                "sustained_sec": round(elapsed, 1),
+                            },
+                            start_time=proc.start_time,
+                            expected_comm=proc.comm,
+                        )
+                    )
+            else:
+                self._cpu_high_since.pop(proc.pid, None)
+
+        return out
+
+    def _eval_disk(
+        self,
+        host: HostMetrics,
+        all_procs: Sequence[ProcessInfo],
+        eligible: Sequence[ProcessInfo],
+        by_pid: dict[int, ProcessInfo],
+    ) -> list[PlannedAction]:
+        cfg = self.config
+        out: list[PlannedAction] = []
+        now = host.timestamp
+
+        # Track per-PID write history over a 60-second sliding window
+        per_pid_60s_bytes: dict[int, int] = {}
+        for proc in eligible:
+            hist = self._write_history.setdefault(proc.pid, [])
+            prev_ts, prev_bytes = hist[-1] if hist else (now, proc.write_bytes)
+            hist.append((now, proc.write_bytes))
+            hist[:] = [item for item in hist if item[0] >= now - 60.0]
+
+            window_delta = max(0, proc.write_bytes - hist[0][1])
+            per_pid_60s_bytes[proc.pid] = window_delta
+
+            # Check 60s cumulative write threshold (> 10 GiB in 60s)
+            if window_delta > int(cfg.disk_write_gib_per_60s * GIB):
+                scope = resolve_target_scope(proc, all_procs, cfg, by_pid)
+                out.append(
+                    PlannedAction(
+                        dimension="disk",
+                        pid=proc.pid,
+                        pgid=proc.pgid,
+                        comm=redact_comm(proc.comm),
+                        target_scope=scope,
+                        use_sigstop=True,
+                        reason=(
+                            f"disk_write_60s_exceeded ({window_delta / GIB:.2f}GiB > "
+                            f"{cfg.disk_write_gib_per_60s:.2f}GiB in 60s)"
+                        ),
+                        metrics={
+                            "write_gib_60s": round(window_delta / GIB, 2),
+                            "threshold_gib_60s": cfg.disk_write_gib_per_60s,
+                        },
+                        start_time=proc.start_time,
+                        expected_comm=proc.comm,
+                    )
+                )
+                continue
+
+            # Check sustained high write rate (> 500 MiB/s for >= 15s)
+            dt = now - prev_ts
+            if dt > 0.05:
+                rate_mib_s = max(0, proc.write_bytes - prev_bytes) / dt / MIB
+                if rate_mib_s > cfg.disk_write_mib_per_sec:
+                    since = self._write_rate_high_since.setdefault(proc.pid, now)
+                    if (now - since) >= cfg.disk_write_sustained_sec:
+                        scope = resolve_target_scope(proc, all_procs, cfg, by_pid)
+                        out.append(
+                            PlannedAction(
+                                dimension="disk",
+                                pid=proc.pid,
+                                pgid=proc.pgid,
+                                comm=redact_comm(proc.comm),
+                                target_scope=scope,
+                                use_sigstop=True,
+                                reason=(
+                                    f"disk_write_rate_sustained ({rate_mib_s:.1f}MiB/s > "
+                                    f"{cfg.disk_write_mib_per_sec:.1f}MiB/s for "
+                                    f"{now - since:.0f}s)"
+                                ),
+                                metrics={
+                                    "write_mib_per_sec": round(rate_mib_s, 1),
+                                    "sustained_sec": round(now - since, 1),
+                                },
+                                start_time=proc.start_time,
+                                expected_comm=proc.comm,
+                            )
+                        )
+                else:
+                    self._write_rate_high_since.pop(proc.pid, None)
+
+        # Check filesystem free-space floor and rapid drop
+        disk_emergency_reason = ""
+        emergency_free_gib = 0.0
+        for mount_path, free_bytes in host.disk_free_bytes.items():
+            dhist = self._disk_free_history.setdefault(mount_path, [])
+            dhist.append((now, free_bytes))
+            dhist[:] = [item for item in dhist if item[0] >= now - 60.0]
+
+            free_gib = free_bytes / GIB
+            if free_bytes < int(cfg.disk_free_floor_gib * GIB):
+                disk_emergency_reason = (
+                    f"disk_free_space_critical ({redact_path(mount_path)}: "
+                    f"{free_gib:.2f}GiB < {cfg.disk_free_floor_gib:.2f}GiB)"
+                )
+                emergency_free_gib = free_gib
+                break
+
+            if free_bytes < int(cfg.disk_drop_free_ceiling_gib * GIB) and len(dhist) >= 2:
+                drop_bytes = max(0, dhist[0][1] - free_bytes)
+                if drop_bytes > int(cfg.disk_drop_gib_per_min * GIB):
+                    disk_emergency_reason = (
+                        f"disk_free_space_rapid_drop ({redact_path(mount_path)}: "
+                        f"-{drop_bytes / GIB:.2f}GiB/min, free={free_gib:.2f}GiB)"
+                    )
+                    emergency_free_gib = free_gib
+                    break
+
+        disk_cooldown_ok = (
+            self._last_disk_emergency_action_ts is None
+            or (now - self._last_disk_emergency_action_ts) >= cfg.disk_emergency_cooldown_sec
+        )
+        if disk_emergency_reason and disk_cooldown_ok and eligible:
+            # Rank strictly by active 60s write delta (never lifetime write_bytes)
+            # and require exceeding the active-writer threshold so idle processes
+            # are never killed on a low-disk host.
+            top_writer = max(
+                eligible,
+                key=lambda p: per_pid_60s_bytes.get(p.pid, 0),
+            )
+            delta_60s = per_pid_60s_bytes.get(top_writer.pid, 0)
+            min_write_bytes = int(cfg.disk_emergency_min_write_mib * MIB)
+            if delta_60s >= min_write_bytes:
+                scope = resolve_target_scope(top_writer, all_procs, cfg, by_pid)
+                self._last_disk_emergency_action_ts = now
+                out.append(
+                    PlannedAction(
+                        dimension="disk",
+                        pid=top_writer.pid,
+                        pgid=top_writer.pgid,
+                        comm=redact_comm(top_writer.comm),
+                        target_scope=scope,
+                        use_sigstop=True,
+                        reason=disk_emergency_reason,
+                        metrics={
+                            "write_gib_60s": round(delta_60s / GIB, 2),
+                            "write_mib_60s": round(delta_60s / MIB, 1),
+                            "free_gib": round(emergency_free_gib, 2),
+                        },
+                        start_time=top_writer.start_time,
+                        expected_comm=top_writer.comm,
+                    )
+                )
+
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Open write FD inspection (read-only; never deletes files)
+# ---------------------------------------------------------------------------
+
+def collect_open_write_fds_linux(pid: int, proc_root: Path = Path("/proc"), limit: int = 20) -> list[str]:
+    fd_dir = proc_root / str(pid) / "fd"
+    fdinfo_dir = proc_root / str(pid) / "fdinfo"
+    paths: list[str] = []
+    try:
+        entries = sorted(os.listdir(fd_dir))
+    except OSError:
+        return paths
+
+    for fd_name in entries:
+        if len(paths) >= limit:
+            break
+        is_write = False
+        try:
+            info_text = (fdinfo_dir / fd_name).read_text(encoding="utf-8", errors="replace")
+            for line in info_text.splitlines():
+                if line.startswith("flags:"):
+                    flags_val = int(line.split(":", 1)[1].strip(), 8)
+                    # O_WRONLY = 1, O_RDWR = 2
+                    if (flags_val & 3) in (1, 2):
+                        is_write = True
+                    break
+        except (OSError, ValueError):
+            continue
+        if not is_write:
+            continue
+        try:
+            target = os.readlink(fd_dir / fd_name)
+        except OSError:
+            continue
+        if target.startswith(("pipe:", "socket:", "anon_inode:", "/dev/null")):
+            continue
+        paths.append(redact_path(target))
+    return paths
+
+
+def collect_open_write_fds_darwin(pid: int, limit: int = 20) -> list[str]:
+    try:
+        res = subprocess.run(
+            ["lsof", "-nP", "-F", "fn", "-p", str(pid)],
+            check=False,
+            text=True,
+            capture_output=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    paths: list[str] = []
+    cur_write = False
+    for line in res.stdout.splitlines():
+        if not line:
+            continue
+        prefix, value = line[0], line[1:]
+        if prefix == "f":
+            cur_write = value.endswith(("w", "u"))
+        elif prefix == "n" and cur_write:
+            if value.startswith("/") and not value.startswith("/dev/"):
+                paths.append(redact_path(value))
+                if len(paths) >= limit:
+                    break
+    return paths
+
+
+# ---------------------------------------------------------------------------
+# Signal escalation and redacted kills.jsonl logging
+# ---------------------------------------------------------------------------
+
+def _parse_proc_stat_full(text: str, clk_tck: int = 100) -> tuple[str, str, int, int, float]:
+    """Return (comm, state, pgid, start_time, cpu_time_sec) from /proc/<pid>/stat."""
+    lparen = text.find("(")
+    rparen = text.rfind(")")
+    if lparen == -1 or rparen == -1 or rparen <= lparen:
+        return ("", "", 0, 0, 0.0)
+    comm = text[lparen + 1 : rparen]
+    rest = text[rparen + 2 :].split()
+    if len(rest) < 15:
+        return (comm, "", 0, 0, 0.0)
+    try:
+        state = rest[0]
+        pgid = int(rest[2])
+        utime = int(rest[11])
+        stime = int(rest[12])
+        start_time = int(rest[19]) if len(rest) > 19 else 0
+        return (comm, state, pgid, start_time, (utime + stime) / max(1, clk_tck))
+    except (ValueError, IndexError):
+        return (comm, "", 0, 0, 0.0)
+
+
+def read_proc_stat_identity(
+    pid: int,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> tuple[str, str, int, int] | None:
+    """Read (comm, state, pgid, start_time) from /proc/<pid>/stat, or None if unreadable."""
+    try:
+        text = (proc_root / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    comm, state, pgid, start_time, _cpu = _parse_proc_stat_full(text)
+    if not state:
+        return None
+    return (comm, state, pgid, start_time)
+
+
+def verify_target_identity(
+    action: PlannedAction,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> bool:
+    """Re-validate /proc/<pid>/stat before signaling to prevent TOCTOU/PID-reuse kills.
+
+    Returns False if the process has exited, is a zombie/dead state (Z/X/x),
+    or its start time, pgid, or comm no longer match the PlannedAction snapshot.
+    """
+    ident = read_proc_stat_identity(action.pid, proc_root=proc_root)
+    if ident is None:
+        return False
+    comm, state, pgid, start_time = ident
+    if state in ("Z", "X", "x"):
+        return False
+    if action.start_time > 0 and start_time != action.start_time:
+        return False
+    if action.pgid > 0 and pgid != action.pgid:
+        return False
+    expected = action.expected_comm or action.comm
+    if expected:
+        expected_base = os.path.basename(expected.strip())
+        if (
+            comm != expected_base
+            and comm != expected_base[:15]
+            and redact_comm(comm) != redact_comm(expected_base)
+        ):
+            return False
+    return True
+
+
+def _default_pid_alive(pid: int, *, proc_root: Path = Path("/proc")) -> bool:
+    stat_path = proc_root / str(pid) / "stat"
+    if stat_path.is_file():
+        ident = read_proc_stat_identity(pid, proc_root=proc_root)
+        if ident is None or ident[1] in ("Z", "X", "x"):
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def append_incident_log(log_file: Path, record: dict[str, object]) -> None:
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(log_file.parent, 0o700)
+    except OSError:
+        pass
+    line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    fd = os.open(str(log_file), flags, 0o600)
+    try:
+        os.write(fd, line.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def execute_action(
+    action: PlannedAction,
+    config: WatchdogConfig,
+    *,
+    send_signal: Callable[[int, int, str], None] | None = None,
+    pid_alive: Callable[[int], bool] | None = None,
+    inspect_write_fds: Callable[[int], list[str]] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    verify_identity: Callable[[PlannedAction], bool] | None = None,
+    proc_root: Path | None = None,
+) -> dict[str, object]:
+    """Execute or preview a PlannedAction and append a redacted incident record."""
+    using_real_send = send_signal is None
+    if send_signal is None:
+        def _real_send(target_id: int, sig: int, scope: str) -> None:
+            try:
+                if scope == "pgid":
+                    os.killpg(target_id, sig)
+                else:
+                    os.kill(target_id, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        send_signal = _real_send
+
+    if verify_identity is None:
+        if proc_root is not None:
+            effective_proc_root = proc_root
+            verify_identity = lambda act: verify_target_identity(act, proc_root=effective_proc_root)
+        elif using_real_send and config.platform == "linux":
+            verify_identity = lambda act: verify_target_identity(act, proc_root=Path("/proc"))
+        else:
+            verify_identity = lambda _act: True
+
+    if pid_alive is None:
+        if proc_root is not None:
+            effective_proc_root = proc_root
+            pid_alive = lambda pid: (
+                verify_target_identity(action, proc_root=effective_proc_root)
+                if pid == action.pid
+                else _default_pid_alive(pid, proc_root=effective_proc_root)
+            )
+        elif config.platform == "linux":
+            pid_alive = lambda pid: _default_pid_alive(pid) and (
+                verify_identity(action) if pid == action.pid else True
+            )
+        else:
+            pid_alive = _default_pid_alive
+
+    if inspect_write_fds is None:
+        inspect_write_fds = (
+            collect_open_write_fds_darwin
+            if config.platform == "darwin"
+            else collect_open_write_fds_linux
+        )
+
+    target_id = action.pgid if action.target_scope == "pgid" else action.pid
+    signals_sent: list[str] = []
+    open_write_fds: list[str] = []
+    identity_aborted = False
+
+    if not config.enforce:
+        planned_sigs = (
+            ["SIGSTOP", "SIGTERM", "SIGKILL"]
+            if action.use_sigstop
+            else ["SIGTERM", "SIGKILL"]
+        )
+        record: dict[str, object] = {
+            "schema": SCHEMA_VERSION,
+            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "mode": "dry_run",
+            "platform": config.platform,
+            "dimension": action.dimension,
+            "pid": action.pid,
+            "pgid": action.pgid,
+            "comm": redact_comm(action.comm),
+            "target_scope": action.target_scope,
+            "signals": planned_sigs,
+            "metrics": action.metrics,
+            "reason": redact_text(action.reason),
+        }
+        if config.log_file is not None:
+            append_incident_log(config.log_file, record)
+        return record
+
+    def _safe_verified_send(sig_num: int, record_name: str | None) -> bool:
+        nonlocal identity_aborted
+        if not verify_identity(action):
+            identity_aborted = True
+            return False
+        try:
+            send_signal(target_id, sig_num, action.target_scope)
+        except (ProcessLookupError, PermissionError):
+            return False
+        if record_name is not None:
+            signals_sent.append(record_name)
+        return True
+
+    # Enforce mode: re-verify process identity immediately before every signal.
+    proceed = True
+    if action.use_sigstop:
+        if _safe_verified_send(signal.SIGSTOP, "SIGSTOP"):
+            open_write_fds = [redact_path(p) for p in inspect_write_fds(action.pid)]
+        else:
+            proceed = False
+
+    if proceed and _safe_verified_send(signal.SIGTERM, "SIGTERM"):
+        if action.use_sigstop:
+            # Allow a stopped process to process SIGTERM during the grace window.
+            _safe_verified_send(signal.SIGCONT, None)
+
+        deadline = time.monotonic() + max(0.0, config.grace_sec)
+        while pid_alive(action.pid) and verify_identity(action) and time.monotonic() < deadline:
+            step = min(0.2, max(0.0, deadline - time.monotonic()))
+            if step > 0:
+                sleep_fn(step)
+
+        if pid_alive(action.pid):
+            _safe_verified_send(signal.SIGKILL, "SIGKILL")
+
+    record = {
+        "schema": SCHEMA_VERSION,
+        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "mode": "enforce",
+        "platform": config.platform,
+        "dimension": action.dimension,
+        "pid": action.pid,
+        "pgid": action.pgid,
+        "comm": redact_comm(action.comm),
+        "target_scope": action.target_scope,
+        "signals": signals_sent,
+        "metrics": action.metrics,
+        "reason": redact_text(action.reason),
+    }
+    if action.use_sigstop:
+        record["open_write_fds"] = open_write_fds
+    if identity_aborted:
+        record["identity_check"] = "skipped_changed_or_dead"
+
+    if config.log_file is not None:
+        append_incident_log(config.log_file, record)
+    return record
+
+
+# ---------------------------------------------------------------------------
+# Linux collector (/proc + cgroup v2 + statvfs)
+# ---------------------------------------------------------------------------
+
+def _parse_proc_status(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _parse_kib_field(raw: str) -> int:
+    parts = raw.split()
+    if not parts:
+        return 0
+    try:
+        return int(parts[0]) * 1024
+    except ValueError:
+        return 0
+
+
+def _parse_proc_stat(text: str, clk_tck: int) -> tuple[int, float]:
+    """Return (pgid, cpu_time_sec) from /proc/<pid>/stat."""
+    _comm, _state, pgid, _start_time, cpu_time_sec = _parse_proc_stat_full(text, clk_tck)
+    return (pgid, cpu_time_sec)
+
+
+def _read_linux_psi_full_avg10(proc_root: Path) -> float:
+    try:
+        text = (proc_root / "pressure" / "memory").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0.0
+    for line in text.splitlines():
+        if line.startswith("full "):
+            m = re.search(r"avg10=([0-9.]+)", line)
+            if m:
+                try:
+                    return float(m.group(1))
+                except ValueError:
+                    return 0.0
+    return 0.0
+
+
+def _read_linux_slice_memory(uid: int, cgroup_root: Path = Path("/sys/fs/cgroup")) -> tuple[int | None, int | None]:
+    slice_dir = cgroup_root / "user.slice" / f"user-{uid}.slice"
+    cur_file = slice_dir / "memory.current"
+    max_file = slice_dir / "memory.max"
+    try:
+        cur_val = int(cur_file.read_text(encoding="utf-8").strip())
+        max_raw = max_file.read_text(encoding="utf-8").strip()
+        if max_raw == "max":
+            return (cur_val, None)
+        return (cur_val, int(max_raw))
+    except (OSError, ValueError):
+        return (None, None)
+
+
+def collect_linux_snapshot(
+    config: WatchdogConfig,
+    *,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> Snapshot:
+    now = time.monotonic()
+    mem_total = 0
+    mem_avail = 0
+    swap_total = 0
+    swap_free = 0
+    try:
+        for line in (proc_root / "meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("MemTotal:"):
+                mem_total = _parse_kib_field(line.split(":", 1)[1])
+            elif line.startswith("MemAvailable:"):
+                mem_avail = _parse_kib_field(line.split(":", 1)[1])
+            elif line.startswith("SwapTotal:"):
+                swap_total = _parse_kib_field(line.split(":", 1)[1])
+            elif line.startswith("SwapFree:"):
+                swap_free = _parse_kib_field(line.split(":", 1)[1])
+    except OSError:
+        pass
+
+    pswpout = 0
+    pswpin = 0
+    try:
+        for line in (proc_root / "vmstat").read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                if parts[0] == "pswpout":
+                    pswpout = int(parts[1])
+                elif parts[0] == "pswpin":
+                    pswpin = int(parts[1])
+    except (OSError, ValueError):
+        pass
+
+    psi_full = _read_linux_psi_full_avg10(proc_root)
+    slice_cur, slice_max = _read_linux_slice_memory(config.target_uid, cgroup_root)
+
+    disk_free: dict[str, int] = {}
+    watch_paths = config.watch_paths or ("/", "/srv", "/tmp")
+    for p in watch_paths:
+        if os.path.exists(p):
+            try:
+                st = os.statvfs(p)
+                disk_free[p] = st.f_bavail * st.f_frsize
+            except OSError:
+                pass
+
+    clk_tck = 100
+    try:
+        clk_tck = int(os.sysconf("SC_CLK_TCK"))
+    except (OSError, ValueError, AttributeError):
+        pass
+
+    processes: list[ProcessInfo] = []
+    try:
+        pid_names = os.listdir(proc_root)
+    except OSError:
+        pid_names = []
+
+    for entry in pid_names:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        pdir = proc_root / entry
+        try:
+            status = _parse_proc_status(
+                (pdir / "status").read_text(encoding="utf-8", errors="replace")
+            )
+            uid_tokens = status.get("Uid", "").split()
+            uid = int(uid_tokens[0]) if uid_tokens else -1
+            ppid = int(status.get("PPid", "0"))
+            comm = status.get("Name", "")
+            rss_bytes = _parse_kib_field(status.get("VmRSS", "0"))
+            swap_bytes = _parse_kib_field(status.get("VmSwap", "0"))
+            threads = int(status.get("Threads", "1"))
+        except (OSError, ValueError):
+            continue
+
+        pgid = 0
+        cpu_time_sec = 0.0
+        start_time = 0
+        state = ""
+        try:
+            _stat_comm, state, pgid, start_time, cpu_time_sec = _parse_proc_stat_full(
+                (pdir / "stat").read_text(encoding="utf-8", errors="replace"),
+                clk_tck,
+            )
+        except OSError:
+            pass
+
+        cmdline = ""
+        try:
+            cmdline = (pdir / "cmdline").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+
+        write_bytes = 0
+        try:
+            for line in (pdir / "io").read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("write_bytes:"):
+                    write_bytes = int(line.split(":", 1)[1].strip())
+                    break
+        except (OSError, ValueError):
+            pass
+
+        processes.append(
+            ProcessInfo(
+                pid=pid,
+                ppid=ppid,
+                pgid=pgid,
+                uid=uid,
+                comm=comm,
+                cmdline=cmdline,
+                rss_bytes=rss_bytes,
+                swap_bytes=swap_bytes,
+                cpu_time_sec=cpu_time_sec,
+                threads=threads,
+                write_bytes=write_bytes,
+                start_time=start_time,
+                state=state,
+            )
+        )
+
+    active_gate = bool(config.active_gate_file and config.active_gate_file.exists())
+    host = HostMetrics(
+        platform="linux",
+        timestamp=now,
+        mem_total_bytes=mem_total,
+        mem_available_bytes=mem_avail,
+        slice_mem_current_bytes=slice_cur,
+        slice_mem_max_bytes=slice_max,
+        psi_mem_full_avg10=psi_full,
+        swap_out_pages=pswpout,
+        swap_in_pages=pswpin,
+        swap_used_bytes=max(0, swap_total - swap_free),
+        disk_free_bytes=disk_free,
+        active_full_gate=active_gate,
+    )
+    return Snapshot(host=host, processes=processes)
+
+
+# ---------------------------------------------------------------------------
+# macOS collector (ps + memory_pressure + sysctl + vm_stat + df + libproc)
+# ---------------------------------------------------------------------------
+
+def _run_short_cmd(argv: Sequence[str], timeout: float = 4.0) -> str:
+    try:
+        res = subprocess.run(
+            list(argv),
+            check=False,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            env={**os.environ, "LC_ALL": "C", "LANG": "C"},
+        )
+        return res.stdout if res.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def parse_macos_memory_pressure(output: str) -> str:
+    upper = output.upper()
+    if "CRITICAL" in upper:
+        return "CRITICAL"
+    if "WARN" in upper:
+        return "WARN"
+    m = re.search(r"FREE PERCENTAGE:\s*(\d+)%", upper)
+    if m:
+        pct = int(m.group(1))
+        if pct <= 10:
+            return "CRITICAL"
+        if pct <= 25:
+            return "WARN"
+    return "NORMAL"
+
+
+def parse_macos_swapusage(output: str) -> int:
+    """Parse `sysctl -n vm.swapusage` used bytes."""
+    m = re.search(r"used\s*=\s*([0-9.]+)\s*([KMGT])", output, re.IGNORECASE)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2).upper()
+    mult = {"K": 1024, "M": MIB, "G": GIB, "T": GIB * 1024}.get(unit, 1)
+    return int(val * mult)
+
+
+def parse_macos_vm_stat(output: str) -> tuple[int, int, int]:
+    """Return (available_bytes, pageins, pageouts) from `vm_stat`."""
+    page_size = 4096
+    m = re.search(r"page size of (\d+) bytes", output)
+    if m:
+        page_size = int(m.group(1))
+
+    counts: dict[str, int] = {}
+    for line in output.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        digits = re.sub(r"[^0-9]", "", v)
+        if digits:
+            counts[k.strip()] = int(digits)
+
+    free_pages = counts.get("Pages free", 0) + counts.get("Pages inactive", 0)
+    pageins = counts.get("Pageins", 0)
+    pageouts = counts.get("Pageouts", 0)
+    return (free_pages * page_size, pageins, pageouts)
+
+
+def parse_macos_df_k(output: str, watch_paths: Sequence[str]) -> dict[str, int]:
+    """Parse `df -k` output into {mount_or_path: avail_bytes}."""
+    result: dict[str, int] = {}
+    lines = [ln for ln in output.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return result
+    rows = lines[1:]
+    for idx, row in enumerate(rows):
+        parts = row.split()
+        if len(parts) < 6:
+            continue
+        try:
+            avail_kib = int(parts[3])
+        except ValueError:
+            continue
+        key = watch_paths[idx] if idx < len(watch_paths) else parts[-1]
+        result[key] = avail_kib * 1024
+    return result
+
+
+class _RUsageInfoV2(ctypes.Structure):
+    _fields_ = [
+        ("ri_uuid", ctypes.c_uint8 * 16),
+        ("ri_user_time", ctypes.c_uint64),
+        ("ri_system_time", ctypes.c_uint64),
+        ("ri_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_interrupt_wkups", ctypes.c_uint64),
+        ("ri_pageins", ctypes.c_uint64),
+        ("ri_wired_size", ctypes.c_uint64),
+        ("ri_resident_size", ctypes.c_uint64),
+        ("ri_phys_footprint", ctypes.c_uint64),
+        ("ri_proc_start_abstime", ctypes.c_uint64),
+        ("ri_proc_exit_abstime", ctypes.c_uint64),
+        ("ri_child_user_time", ctypes.c_uint64),
+        ("ri_child_system_time", ctypes.c_uint64),
+        ("ri_child_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_child_interrupt_wkups", ctypes.c_uint64),
+        ("ri_child_pageins", ctypes.c_uint64),
+        ("ri_child_elapsed_abstime", ctypes.c_uint64),
+        ("ri_diskio_bytesread", ctypes.c_uint64),
+        ("ri_diskio_byteswritten", ctypes.c_uint64),
+    ]
+
+
+def _darwin_pid_write_bytes(libproc: ctypes.CDLL | None, pid: int) -> int:
+    if libproc is None:
+        return 0
+    info = _RUsageInfoV2()
+    # RUSAGE_INFO_V2 == 2
+    try:
+        rc = libproc.proc_pid_rusage(ctypes.c_int(pid), ctypes.c_int(2), ctypes.byref(info))
+        if rc == 0:
+            return int(info.ri_diskio_byteswritten)
+    except Exception:
+        return 0
+    return 0
+
+
+def parse_darwin_ps_output(
+    ps_comm_out: str,
+    ps_args_out: str = "",
+    *,
+    target_uid: int | None = None,
+    write_bytes_fn: Callable[[int], int] | None = None,
+) -> list[ProcessInfo]:
+    """Parse macOS `ps -axo pid=,ppid=,pgid=,uid=,rss=,pcpu=,comm=` + `ps -axo pid=,args=`.
+
+    Joining `comm=` (full executable path, preserving spaces in .app bundles)
+    with `args=` (full argv) ensures both basename protection matching (e.g.
+    `Orca Helper`) and argv-based matching (`agent-runaway-watchdog.py`,
+    `is_node_test_runner`) work reliably on macOS.
+    """
+    args_by_pid: dict[int, str] = {}
+    for line in ps_args_out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            args_by_pid[int(parts[0])] = parts[1].strip()
+
+    processes: list[ProcessInfo] = []
+    for line in ps_comm_out.splitlines():
+        parts = line.strip().split(None, 6)
+        if len(parts) < 7:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            pgid = int(parts[2])
+            uid = int(parts[3])
+            rss_bytes = int(parts[4]) * 1024
+            cpu_pct = float(parts[5])
+            comm = parts[6].strip()
+        except ValueError:
+            continue
+        cmdline = args_by_pid.get(pid, comm)
+        write_bytes = (
+            write_bytes_fn(pid)
+            if (write_bytes_fn is not None and (target_uid is None or uid == target_uid))
+            else 0
+        )
+        processes.append(
+            ProcessInfo(
+                pid=pid,
+                ppid=ppid,
+                pgid=pgid,
+                uid=uid,
+                comm=comm,
+                cmdline=cmdline,
+                rss_bytes=rss_bytes,
+                cpu_pct=cpu_pct,
+                threads=1,
+                write_bytes=write_bytes,
+            )
+        )
+    return processes
+
+
+def collect_darwin_snapshot(config: WatchdogConfig) -> Snapshot:
+    """Collect a macOS host and process snapshot.
+
+    macOS-only behavioral differences relative to Linux:
+    - Process identity combines `ps -axo ... comm=` (full executable path,
+      matched by basename) with `ps -axo pid=,args=` (full argv for script and
+      test-runner detection).
+    - Per-process swap (VmSwap) is unavailable; swap pressure relies on
+      `sysctl -n vm.swapusage` and `memory_pressure -Q`, targeting the top RSS
+      grower.
+    - Per-process thread counts default to 1 from `ps`; fork-storm detection
+      counts distinct processes (PIDs) per PGID, matching Linux.
+    - Single-PID Node test runner 4 GiB cap is Linux-specific; macOS uses the
+      role cap (4 GiB desktop / 6 GiB worker).
+    - Pre-signal `/proc/<pid>/stat` TOCTOU re-validation is Linux-only; macOS
+      uses `kill(pid, 0)` liveness polling.
+    """
+    now = time.monotonic()
+    mem_total = 0
+    mem_raw = _run_short_cmd(["sysctl", "-n", "hw.memsize"]).strip()
+    if mem_raw.isdigit():
+        mem_total = int(mem_raw)
+
+    pressure = parse_macos_memory_pressure(_run_short_cmd(["memory_pressure", "-Q"]))
+    swap_used = parse_macos_swapusage(_run_short_cmd(["sysctl", "-n", "vm.swapusage"]))
+    mem_avail, pageins, pageouts = parse_macos_vm_stat(_run_short_cmd(["vm_stat"]))
+
+    watch_paths = config.watch_paths or ("/", "/System/Volumes/Data")
+    existing_paths = [p for p in watch_paths if os.path.exists(p)]
+    disk_free: dict[str, int] = {}
+    if existing_paths:
+        df_out = _run_short_cmd(["df", "-k", *existing_paths])
+        disk_free = parse_macos_df_k(df_out, existing_paths)
+        if not disk_free:
+            for p in existing_paths:
+                try:
+                    st = os.statvfs(p)
+                    disk_free[p] = st.f_bavail * st.f_frsize
+                except OSError:
+                    pass
+
+    libproc: ctypes.CDLL | None = None
+    try:
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    except OSError:
+        libproc = None
+
+    ps_comm_out = _run_short_cmd(["ps", "-axo", "pid=,ppid=,pgid=,uid=,rss=,pcpu=,comm="])
+    ps_args_out = _run_short_cmd(["ps", "-axo", "pid=,args="])
+    processes = parse_darwin_ps_output(
+        ps_comm_out,
+        ps_args_out,
+        target_uid=config.target_uid,
+        write_bytes_fn=lambda pid: _darwin_pid_write_bytes(libproc, pid),
+    )
+
+    active_gate = bool(config.active_gate_file and config.active_gate_file.exists())
+    host = HostMetrics(
+        platform="darwin",
+        timestamp=now,
+        mem_total_bytes=mem_total,
+        mem_available_bytes=mem_avail,
+        swap_out_pages=pageouts,
+        swap_in_pages=pageins,
+        swap_used_bytes=swap_used,
+        macos_memory_pressure=pressure,
+        disk_free_bytes=disk_free,
+        active_full_gate=active_gate,
+    )
+    return Snapshot(host=host, processes=processes)
+
+
+# ---------------------------------------------------------------------------
+# CLI & main loop
+# ---------------------------------------------------------------------------
+
+def default_log_file(plat: str) -> Path:
+    home = Path.home()
+    if plat == "darwin":
+        return home / "Library" / "Logs" / "agent-workstation-kit" / "kills.jsonl"
+    state_home = os.environ.get("XDG_STATE_HOME")
+    base = Path(state_home) if state_home else (home / ".local" / "state")
+    return base / "agent-workstation-kit" / "watchdog" / "kills.jsonl"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Cross-platform 4-dimension active runaway watchdog (Linux + macOS). "
+            "Runs in --dry-run preview mode by default; pass --enforce to send signals."
+        )
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Preview planned actions without sending signals (default).",
+    )
+    mode_group.add_argument(
+        "--enforce",
+        action="store_true",
+        default=False,
+        help="Actively signal runaway non-protected worker processes.",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        default=False,
+        help="Evaluate a single polling tick and exit (for deterministic testing).",
+    )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=3.0,
+        help="Polling interval in seconds (default: 3.0).",
+    )
+    parser.add_argument(
+        "--grace-seconds",
+        type=float,
+        default=3.0,
+        help="Grace period in seconds between SIGTERM and SIGKILL (default: 3.0).",
+    )
+    parser.add_argument(
+        "--platform",
+        choices=("auto", "linux", "darwin"),
+        default="auto",
+        help="Target platform collector/policy (default: auto).",
+    )
+    parser.add_argument(
+        "--role",
+        choices=("worker", "desktop"),
+        default="worker",
+        help="Host role for default caps: worker (6 GiB RSS) or desktop (4 GiB RSS on macOS).",
+    )
+    parser.add_argument(
+        "--uid",
+        type=int,
+        default=None,
+        help="Target UID to police (default: current user UID). Other UIDs are never signaled.",
+    )
+    parser.add_argument(
+        "--log-file",
+        type=Path,
+        default=None,
+        help="Append-only redacted kills.jsonl path.",
+    )
+    parser.add_argument(
+        "--rss-cap-gib",
+        type=float,
+        default=None,
+        help="Single-PID RSS cap in GiB (default: 6.0 worker / 4.0 macOS desktop).",
+    )
+    parser.add_argument(
+        "--node-rss-cap-gib",
+        type=float,
+        default=4.0,
+        help="Single-PID RSS cap in GiB for Node test runners on Linux (default: 4.0).",
+    )
+    parser.add_argument(
+        "--disk-free-floor-gib",
+        type=float,
+        default=None,
+        help="Critical free-space floor in GiB (default: 20.0 Linux / 25.0 macOS).",
+    )
+    parser.add_argument(
+        "--watch-path",
+        action="append",
+        dest="watch_paths",
+        default=[],
+        help="Filesystem path to monitor for free space (repeatable).",
+    )
+    parser.add_argument(
+        "--active-gate-file",
+        type=Path,
+        default=None,
+        help="Optional marker file indicating an active full-gate run (suppresses CPU loop kills).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit JSON tick summary to stdout.",
+    )
+    return parser
+
+
+def config_from_args(args: argparse.Namespace) -> WatchdogConfig:
+    plat = normalize_platform(args.platform)
+    uid = os.getuid() if args.uid is None else args.uid
+    rss_cap = args.rss_cap_gib
+    if rss_cap is None:
+        rss_cap = 4.0 if (plat == "darwin" and args.role == "desktop") else 6.0
+    disk_floor = args.disk_free_floor_gib
+    if disk_floor is None:
+        disk_floor = 25.0 if plat == "darwin" else 20.0
+    log_file = args.log_file if args.log_file is not None else default_log_file(plat)
+    watch_paths = tuple(args.watch_paths) if args.watch_paths else (
+        ("/", "/System/Volumes/Data") if plat == "darwin" else ("/", "/srv", "/tmp")
+    )
+    return WatchdogConfig(
+        platform=plat,
+        target_uid=uid,
+        own_pid=os.getpid(),
+        own_ppid=os.getppid(),
+        role=args.role,
+        enforce=bool(args.enforce and not args.dry_run),
+        interval_sec=max(0.2, args.interval),
+        grace_sec=max(0.0, args.grace_seconds),
+        log_file=log_file,
+        watch_paths=watch_paths,
+        active_gate_file=args.active_gate_file,
+        rss_cap_gib=rss_cap,
+        node_rss_cap_gib=args.node_rss_cap_gib,
+        disk_free_floor_gib=disk_floor,
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    config = config_from_args(args)
+    engine = WatchdogEngine(config)
+    collector = (
+        collect_darwin_snapshot if config.platform == "darwin" else collect_linux_snapshot
+    )
+
+    stop_requested = False
+
+    def _handle_stop(_signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+
+    while not stop_requested:
+        snapshot = collector(config)
+        actions = engine.evaluate(snapshot)
+        records = [execute_action(action, config) for action in actions]
+
+        if args.json:
+            summary = {
+                "schema": SCHEMA_VERSION,
+                "mode": "enforce" if config.enforce else "dry_run",
+                "platform": config.platform,
+                "processes_scanned": len(snapshot.processes),
+                "actions": records,
+            }
+            print(json.dumps(summary, sort_keys=True))
+            sys.stdout.flush()
+        else:
+            for rec in records:
+                print(
+                    f"[{rec['mode']}] {rec['dimension']} pid={rec['pid']} "
+                    f"comm={rec['comm']} scope={rec['target_scope']} "
+                    f"signals={','.join(rec['signals'])} reason={rec['reason']}"
+                )
+                sys.stdout.flush()
+
+        if args.once:
+            break
+        time.sleep(config.interval_sec)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

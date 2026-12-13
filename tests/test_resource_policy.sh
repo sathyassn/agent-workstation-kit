@@ -165,6 +165,10 @@ if [ -d "$2" ] && [ ! -L "$2" ]; then echo "mv: $2 is a directory" >&2; exit 1; 
 exec /bin/mv -f -- "$1" "$2"
 EOF
 fi
+cat >"$stubs/oomctl" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
 chmod 0755 "$stubs"/*
 # sync FILE: a flush cannot be observed in a fixture; skip the host-wide sync.
 ln -s /usr/bin/true "$stubs/sync"
@@ -310,14 +314,35 @@ verify_receipt_matches_verifier() {
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from phase_verification import agent_parent_slice_text, agent_slice_text, read_resource_receipt, receipt_resource_values, user_slice_path, user_slice_text
+from phase_verification import (
+    agent_parent_slice_text,
+    agent_slice_text,
+    agent_work_dropin_text,
+    oomd_conf_text,
+    orca_slice_text,
+    read_resource_receipt,
+    receipt_resource_values,
+    user_desktop_protect_text,
+    user_root_slice_text,
+    user_service_dropin_path,
+    user_service_dropin_text,
+    user_slice_path,
+    user_slice_text,
+)
 root = Path(sys.argv[2])
 command = ["apply-resource-policy-linux.sh", "--agent", "agent-01", *sys.argv[3:]]
 receipt = read_resource_receipt(root / "var/lib/agent-workstation-kit/resource-policy/receipt.tsv")
 values = receipt_resource_values(receipt, {"resources": {}}, command, "agent-01")
 for name, expected in (("etc/systemd/user/agent-work.slice", agent_slice_text("agent-01", values, True)),
+                       ("etc/systemd/user/agent-work.slice.d/50-agent-workstation.conf", agent_work_dropin_text(values, True)),
                        ("etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf", agent_parent_slice_text(values)),
-                       (str(user_slice_path(1001)).lstrip("/"), user_slice_text("agent-01", values))):
+                       ("etc/systemd/user/orca_agents.slice.d/50-agent-workstation.conf", orca_slice_text(values, True)),
+                       ("etc/systemd/user/session.slice.d/50-agent-workstation.conf", user_desktop_protect_text()),
+                       ("etc/systemd/user/agent-desktop.slice.d/50-agent-workstation.conf", user_desktop_protect_text()),
+                       ("etc/systemd/oomd.conf.d/50-agent-workstation.conf", oomd_conf_text()),
+                       ("etc/systemd/system/user.slice.d/50-agent-workstation.conf", user_root_slice_text()),
+                       (str(user_slice_path(1001)).lstrip("/"), user_slice_text("agent-01", values)),
+                       (str(user_service_dropin_path(1001)).lstrip("/"), user_service_dropin_text())):
     actual = (root / name).read_text()
     if actual != expected:
         sys.stderr.write("EXPECTED:\n" + expected + "\nACTUAL:\n" + actual)
@@ -338,21 +363,30 @@ for expected in \
   'Host memory:        60.0 GiB' \
   'Host CPUs:          32' \
   'Host role:          desktop (graphical.target active)' \
-  'MemoryMax:          50.8 GiB = 60.0 GiB RAM - 9.2 GiB reserve (8 GiB desktop default + 2% of RAM)' \
-  'MemoryHigh:         45.7 GiB = 50.8 GiB MemoryMax - 5.1 GiB (min(10% of MemoryMax, 8 GiB))' \
-  'MemorySwapMax:      4.0 GiB = min(25% of 16.0 GiB swap, 8 GiB)' \
-  'Outside the slice:  9.2 GiB (reserve 9.2 GiB: 8 GiB desktop default + 2% of RAM)' \
+  'MemoryMax:          42.8 GiB = 60.0 GiB RAM - 17.2 GiB reserve (16 GiB desktop default + 2% of RAM)' \
+  'MemoryHigh:         38.5 GiB = 42.8 GiB MemoryMax - 4.3 GiB (min(10% of MemoryMax, 8 GiB))' \
+  'MemorySwapMax:      1.0 GiB = min(10% of 16.0 GiB disk swap, 1 GiB)' \
+  'Ordered ceilings:   orca_agents.slice (28.9 GiB / 32.1 GiB) < agent-work.slice (32.7 GiB / 36.4 GiB) < user-1001.slice (38.5 GiB / 42.8 GiB)' \
+  'Outside the slice:  17.2 GiB (reserve 17.2 GiB: 16 GiB desktop default + 2% of RAM)' \
+  'User desktop shield: session.slice and agent-desktop.slice (MemoryLow=2G, ManagedOOMPreference=omit)' \
   'CPUWeight:          50 on agent.slice (default: 50; app.slice and session.slice keep 100)' \
   'CPUQuota:           3000% = (32 cores - 2 reserved) x 100% (formula: clamp(ceil(32 x 0.05), 2, 4))' \
   "Would create /etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf (backup first; applies CPUWeight=50 to every user's agent.slice)" \
+  'Would create /etc/systemd/user/agent-work.slice.d/50-agent-workstation.conf' \
+  'Would create /etc/systemd/user/orca_agents.slice.d/50-agent-workstation.conf' \
+  'Would create /etc/systemd/user/session.slice.d/50-agent-workstation.conf' \
+  'Would create /etc/systemd/user/agent-desktop.slice.d/50-agent-workstation.conf' \
   'Would create /etc/systemd/user/agent-work.slice' \
+  'Would create /etc/systemd/oomd.conf.d/50-agent-workstation.conf' \
   'Would replace /etc/sysctl.d/60-agent-workstation-swap.conf' \
+  'Would create /etc/systemd/system/user.slice.d/50-agent-workstation.conf' \
   'Would replace /etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf' \
+  'Would create /etc/systemd/system/user@1001.service.d/50-agent-workstation.conf' \
   'Would mask tmp.mount' 'Would set vm.swappiness from 60 to 10' \
   'Would run loginctl enable-linger agent-01' 'Would run systemctl enable --now systemd-oomd.service' \
   'Would create /etc/systemd/system/user@.service.d/10-oomd-user-service-defaults.conf' \
   'Would create /etc/systemd/system/-.slice.d/10-oomd-root-slice-defaults.conf' \
-  'oomd scope:         agent-work.slice only; overrides 2 vendor default drop-in(s)' \
+  'oomd scope:         agent-work.slice and orca_agents.slice (user workload slices only; user-1001.slice excluded); overrides 2 vendor default drop-in(s)' \
   'ManagedOOMMemoryPressureLimit=50%' '(oomctl unavailable or systemd-oomd not running)' \
   'Preview only'; do
   grep -Fq "$expected" <<<"$preview" || fail "preview is missing: $expected"
@@ -388,23 +422,24 @@ check_formula_case() {
     "MemoryMax=${exp_max}K" \
     "MemorySwapMax=${exp_swap}K" \
     'ManagedOOMMemoryPressure=kill' \
-    'ManagedOOMMemoryPressureLimit=60%'; do
+    'ManagedOOMMemoryPressureLimit=50%' \
+    'ManagedOOMSwap=kill'; do
     grep -Fxq "$line" "$slice" || fail "matrix $label slice missing: $line (got: $(cat "$slice"))"
   done
   verify_slice_matches_verifier "$slice" $((mem_gib * 1048576)) $((swap_gib * 1048576)) "$cores" "$desktop"
   verify_receipt_matches_verifier "$root"
 }
 
-# 16 GiB desktop: reserve = 8 GiB + 2%(16 GiB) = 8724152 K; max = 8053064 K; high = 7247758 K; swap = 2 GiB; 16 cores -> 1400%
-check_formula_case desktop-16 16 8 16 1 8053064 7247758 2097152 1400 4096
-# 60 GiB desktop: reserve = 8 GiB + 2%(60 GiB) = 9646899 K; max = 53267661 K; high = 47940895 K; swap = 4 GiB; 32 cores -> 3000%
-check_formula_case desktop-60 60 16 32 1 53267661 47940895 4194304 3000 7680
-# 128 GiB desktop: reserve = 8 GiB + 2%(128 GiB) = 11072962 K; max = 123144766 K; high = max - 8 GiB = 114756158 K; swap capped at 8 GiB; 64 cores -> 6000%
-check_formula_case desktop-128 128 64 64 1 123144766 114756158 8388608 6000 16384
-# 512 GiB desktop: reserve = 8 GiB + 2%(512 GiB) = 19126026 K; max = 517744886 K; high = max - 8 GiB = 509356278 K; swap capped at 8 GiB; 128 cores -> 12400%
-check_formula_case desktop-512 512 64 128 1 517744886 509356278 8388608 12400 16384
-# 16 GiB headless: reserve = 2 GiB + 2%(16 GiB) = 2432696 K; max = 14344520 K; high = 12910068 K; swap = 2 GiB; 8 cores -> 600%
-check_formula_case headless-16 16 8 8 0 14344520 12910068 2097152 600 4096
+# 16 GiB desktop (<32 GiB): user max = 8053064 K -> agent-work max = 6845104 K, high = 6160594 K; disk swap = 10%(8 GiB) = 838860 K; 16 cores -> 1400%
+check_formula_case desktop-16 16 8 16 1 6845104 6160594 838860 1400 4096
+# 60 GiB desktop (>=32 GiB): user max = 44879053 K -> agent-work max = 38147195 K, high = 34332476 K; disk swap capped at 1 GiB (1048576 K); 32 cores -> 3000%
+check_formula_case desktop-60 60 16 32 1 38147195 34332476 1048576 3000 7680
+# 128 GiB desktop: user max = 114756158 K -> agent-work max = 97542734 K, high = max - 8 GiB = 89154126 K; disk swap capped at 1 GiB; 64 cores -> 6000%
+check_formula_case desktop-128 128 64 64 1 97542734 89154126 1048576 6000 16384
+# 512 GiB desktop: user max = 509356278 K -> agent-work max = 432952836 K, high = max - 8 GiB = 424564228 K; disk swap capped at 1 GiB; 128 cores -> 12400%
+check_formula_case desktop-512 512 64 128 1 432952836 424564228 1048576 12400 16384
+# 16 GiB headless: user max = 14344520 K -> agent-work max = 12192842 K, high = 10973558 K; disk swap = 10%(8 GiB) = 838860 K; 8 cores -> 600%
+check_formula_case headless-16 16 8 8 0 12192842 10973558 838860 600 4096
 
 # Display manager active without graphical.target counts as desktop (8 GiB default).
 host=$(new_host dm-desktop 16 8 16)
@@ -434,20 +469,20 @@ printf '%d\n' $((3 << 30)) >"$host$cg/system.slice/memory.current"
 printf '%d\n' $((22 << 30)) >"$host$cg/user.slice/memory.current"
 printf '%d\n' $((20 << 30)) >"$host$cg/$manager/agent.slice/memory.current"
 measured_preview=$(policy "$host" --measure --apply)
-grep -Fq 'Measured baseline:  6.0 GiB in use outside agent work x 1.5 = 9.0 GiB (informational, not applied; role default: 8 GiB desktop)' <<<"$measured_preview" ||
+grep -Fq 'Measured baseline:  6.0 GiB in use outside agent work x 1.5 = 9.0 GiB (informational, not applied; role default: 16 GiB desktop)' <<<"$measured_preview" ||
   fail "measured baseline line missing: $measured_preview"
-grep -Fq '8 GiB desktop default + 2% of RAM' <<<"$measured_preview" || fail 'a larger measured value changed the reserve derivation'
-# 60 GiB desktop default: 62914560 - (8388608 + 1258291) = 53267661 K, as without --measure.
-grep -Fxq 'MemoryMax=53267661K' "$host/etc/systemd/user/agent-work.slice" || fail 'a larger measured value changed MemoryMax'
+grep -Fq '16 GiB desktop default + 2% of RAM' <<<"$measured_preview" || fail 'a larger measured value changed the reserve derivation'
+# 60 GiB desktop default: user max = 44879053 K, agent-work max = 38147195 K, as without --measure.
+grep -Fxq 'MemoryMax=38147195K' "$host/etc/systemd/user/agent-work.slice" || fail 'a larger measured value changed MemoryMax'
 verify_receipt_matches_verifier "$host" --measure
 
 host=$(new_host measure-small 60 8 16)
 mkdir -p "$host$cg/system.slice"
 printf '%d\n' $((2 << 30)) >"$host$cg/system.slice/memory.current"
 measured_small=$(policy "$host" --measure --apply)
-grep -Fq 'Measured baseline:  2.0 GiB in use outside agent work x 1.5 = 3.0 GiB (informational, not applied; role default: 8 GiB desktop)' <<<"$measured_small" ||
+grep -Fq 'Measured baseline:  2.0 GiB in use outside agent work x 1.5 = 3.0 GiB (informational, not applied; role default: 16 GiB desktop)' <<<"$measured_small" ||
   fail 'small measured baseline line missing'
-grep -Fxq 'MemoryMax=53267661K' "$host/etc/systemd/user/agent-work.slice" || fail 'a smaller measured value changed MemoryMax'
+grep -Fxq 'MemoryMax=38147195K' "$host/etc/systemd/user/agent-work.slice" || fail 'a smaller measured value changed MemoryMax'
 
 # 4. No swap gives MemorySwapMax=0K.
 host=$(new_host no-swap 64 0 16)
@@ -504,17 +539,42 @@ before=$(snapshot "$host")
 policy "$host" --apply >/dev/null
 [[ -L "$host/etc/systemd/system/tmp.mount" && $(readlink "$host/etc/systemd/system/tmp.mount") == /dev/null ]] ||
   fail 'tmp.mount was not masked'
-# K3: the same ceiling caps the agent's whole user slice, replacing any old drop-in.
+# K3: ordered ceilings (orca_agents.slice < agent-work.slice < user-<uid>.slice)
+# and user desktop protection (session.slice, agent-desktop.slice + ancestor MemoryLow=2G).
 user_slice="$host/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf"
-grep -Fxq "$(grep -E '^MemoryMax=' "$host/etc/systemd/user/agent-work.slice")" "$user_slice" ||
-  fail 'user slice does not carry the agent-work MemoryMax'
-for key in CPUQuota TasksMax MemoryHigh MemorySwapMax; do
+work_dropin="$host/etc/systemd/user/agent-work.slice.d/50-agent-workstation.conf"
+orca_slice="$host/etc/systemd/user/orca_agents.slice.d/50-agent-workstation.conf"
+for key in CPUQuota TasksMax MemorySwapMax; do
   grep -Fxq "$(grep -E "^$key=" "$host/etc/systemd/user/agent-work.slice")" "$user_slice" ||
     fail "user slice does not carry the agent-work $key"
 done
-if grep -Fxq 'MemoryHigh=1K' "$user_slice" || grep -q '^ManagedOOM' "$user_slice"; then
-  fail 'user slice kept the old value or took the oomd setting'
+for key in ManagedOOMMemoryPressure ManagedOOMMemoryPressureLimit ManagedOOMSwap; do
+  if grep -Eq "^$key=" "$user_slice"; then
+    fail "user slice must not set $key across the system/user boundary"
+  fi
+done
+grep -Fxq 'MemoryLow=2G' "$user_slice" || fail 'user slice missing MemoryLow=2G'
+grep -Fxq 'MemoryLow=2G' "$host/etc/systemd/system/user.slice.d/50-agent-workstation.conf" || fail 'user.slice drop-in missing MemoryLow=2G'
+grep -Fxq 'MemoryLow=2G' "$host/etc/systemd/system/user@1001.service.d/50-agent-workstation.conf" || fail 'user@1001.service drop-in missing MemoryLow=2G'
+if grep -Fxq 'MemoryHigh=1K' "$user_slice"; then
+  fail 'user slice kept the old value'
 fi
+for key in MemoryHigh MemoryMax MemorySwapMax ManagedOOMMemoryPressure ManagedOOMMemoryPressureLimit ManagedOOMSwap; do
+  grep -Fxq "$(grep -E "^$key=" "$host/etc/systemd/user/agent-work.slice")" "$work_dropin" ||
+    fail "agent-work.slice drop-in does not match agent-work.slice $key"
+done
+for line in 'CPUWeight=50' 'TasksMax=4096' 'ManagedOOMMemoryPressure=kill' 'ManagedOOMMemoryPressureLimit=50%' 'ManagedOOMSwap=kill'; do
+  grep -Fxq "$line" "$orca_slice" || fail "orca_agents.slice drop-in missing: $line"
+done
+for prot in "$host/etc/systemd/user/session.slice.d/50-agent-workstation.conf" "$host/etc/systemd/user/agent-desktop.slice.d/50-agent-workstation.conf"; do
+  for line in '[Slice]' 'MemoryLow=2G' 'ManagedOOMPreference=omit'; do
+    grep -Fxq "$line" "$prot" || fail "$prot missing: $line"
+  done
+done
+oomd_conf="$host/etc/systemd/oomd.conf.d/50-agent-workstation.conf"
+for line in '[OOM]' 'DefaultMemoryPressureDurationSec=10s' 'SwapUsedLimit=50%'; do
+  grep -Fxq "$line" "$oomd_conf" || fail "oomd.conf.d drop-in missing: $line"
+done
 for override in 'user@.service.d/10-oomd-user-service-defaults.conf' '-.slice.d/10-oomd-root-slice-defaults.conf'; do
   grep -Fxq 'ManagedOOMMemoryPressure=auto' "$host/etc/systemd/system/$override" || fail "oomd default not overridden: $override"
   grep -Fxq 'ManagedOOMSwap=auto' "$host/etc/systemd/system/$override" || fail "oomd swap default not overridden: $override"
@@ -532,10 +592,10 @@ grep -Fq $'dir\t/etc/systemd/user/agent.slice.d\tcreated' "$receipt" || fail 're
 grep -Fq $'file\t/etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf\tcreated' "$receipt" || fail 'receipt lacks agent.slice drop-in'
 grep -Fq $'sysctl\tvm.swappiness\t60\t10' "$receipt" || fail 'receipt lacks the swappiness change'
 # The receipt keeps the formula version, approved inputs, readings and written values.
-for line in $'formula\t2' $'input\tcpu_weight\t-' $'input\tmemory_max_percent\t-' $'input\tzram_percent\t0' \
+for line in $'formula\t3' $'input\tcpu_weight\t-' $'input\tmemory_max_percent\t-' $'input\tzram_percent\t0' \
   $'reading\tram_kib\t67108864' $'reading\tswap_kib\t8388608' $'reading\tzram_kib\t0' $'reading\tzram_planned_kib\t0' \
-  $'reading\tcpu_cores\t16' $'reading\trole\tdesktop' $'value\tmemory_max_kib\t57378079' \
-  $'value\tcpu_weight\t50' $'value\tcpu_quota_percent\t1400' $'value\tswap_max_kib\t2097152' \
+  $'reading\tcpu_cores\t16' $'reading\trole\tdesktop' $'value\tmemory_max_kib\t48989471' \
+  $'value\tcpu_weight\t50' $'value\tcpu_quota_percent\t1400' $'value\tswap_max_kib\t838860' \
   $'value\tswappiness\t10' $'state\tcomplete'; do
   grep -Fxq "$line" "$receipt" || fail "receipt lacks: ${line//$'\t'/ }"
 done
@@ -646,7 +706,7 @@ done
 # (version 1) are also refused without changing anything.
 host=$(new_host old-formula-1 64 8 16)
 policy "$host" --apply >/dev/null
-sed 's/^formula	2$/formula	1/' "$(receipt_of "$host")" >"$work/rc-f1"
+sed 's/^formula	3$/formula	1/' "$(receipt_of "$host")" >"$work/rc-f1"
 mv "$work/rc-f1" "$(receipt_of "$host")"
 before=$(snapshot "$host")
 if output=$(policy "$host" --apply 2>&1); then
@@ -699,8 +759,10 @@ add_zram_generator "$host"
 out=$(policy "$host" --memory-high-percent 60 --memory-max-percent 75 --swap-max-percent 0 \
   --cpu-weight 75 --reserve-cores 4 --zram-percent 25 --tmp keep --apply)
 total=$((128 * 1024 * 1024))
-grep -Fxq "MemoryHigh=$((total * 60 / 100))K" "$host/etc/systemd/user/agent-work.slice" || fail 'flag share not used for MemoryHigh'
-grep -Fxq "MemoryMax=$((total * 75 / 100))K" "$host/etc/systemd/user/agent-work.slice" || fail 'flag share not used for MemoryMax'
+grep -Fxq "MemoryHigh=$((total * 60 / 100))K" "$host/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf" || fail 'flag share not used for user-slice MemoryHigh'
+grep -Fxq "MemoryMax=$((total * 75 / 100))K" "$host/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf" || fail 'flag share not used for user-slice MemoryMax'
+grep -Fxq "MemoryHigh=$(( (total * 60 / 100) * 85 / 100 ))K" "$host/etc/systemd/user/agent-work.slice" || fail 'flag share not scaled for agent-work MemoryHigh'
+grep -Fxq "MemoryMax=$(( (total * 75 / 100) * 85 / 100 ))K" "$host/etc/systemd/user/agent-work.slice" || fail 'flag share not scaled for agent-work MemoryMax'
 grep -Fxq 'MemorySwapMax=0K' "$host/etc/systemd/user/agent-work.slice" || fail 'flag share not used for MemorySwapMax'
 grep -Fxq 'CPUWeight=75' "$host/etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf" || fail '--cpu-weight override not written to agent.slice drop-in'
 grep -Fxq 'CPUQuota=1200%' "$host/etc/systemd/user/agent-work.slice" || fail '--reserve-cores override not written'
@@ -726,39 +788,130 @@ host=$(new_host override-fixed 60 8 16)
 out=$(policy "$host" --reserve-fixed-gib 6.50 --apply)
 grep -Fq '6.5 GiB override (--reserve-fixed-gib) + 2% of RAM' <<<"$out" || fail 'fixed reserve override not labelled'
 grep -Fxq $'input\treserve_fixed_gib\t6.5' "$(receipt_of "$host")" || fail '--reserve-fixed-gib 6.50 was not normalised to 6.5'
-# 60 GiB - (6.5 GiB + 2% of 60 GiB) = 62914560 - (6815744 + 1258291) = 54840525 K
-grep -Fxq 'MemoryMax=54840525K' "$host/etc/systemd/user/agent-work.slice" || fail '--reserve-fixed-gib not applied'
+# 60 GiB - (6.5 GiB + 2% of 60 GiB) = 62914560 - (6815744 + 1258291) = 54840525 K (user slice), 85% = 46614446 K (agent-work.slice)
+grep -Fxq 'MemoryMax=54840525K' "$host/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf" || fail '--reserve-fixed-gib not applied to user slice'
+grep -Fxq 'MemoryMax=46614446K' "$host/etc/systemd/user/agent-work.slice" || fail '--reserve-fixed-gib not scaled to agent-work.slice'
 verify_slice_matches_verifier "$host/etc/systemd/user/agent-work.slice" $((60 * 1048576)) $((8 * 1048576)) 16 1 \
   --reserve-fixed-gib 6.5
 verify_receipt_matches_verifier "$host" --reserve-fixed-gib 6.50
 
 # Partial override: --memory-max-percent alone wins for MemoryMax while MemoryHigh stays on formula.
 host=$(new_host override-partial 60 8 41)
-out=$(policy "$host" --memory-max-percent 75 --apply)
+out=$(policy "$host" --memory-max-percent 70 --apply)
 grep -Fq '(override: --memory-max-percent)' <<<"$out" || fail 'partial MemoryMax override not labelled'
 grep -Fq '(min(10% of MemoryMax, 8 GiB))' <<<"$out" || fail 'MemoryHigh did not stay on formula'
 # 41 cores -> ceil(41 * 0.05) = 3 reserved -> 3800%
 grep -Fxq 'CPUQuota=3800%' "$host/etc/systemd/user/agent-work.slice" || fail '41-core CPUQuota formula mismatch'
 verify_slice_matches_verifier "$host/etc/systemd/user/agent-work.slice" $((60 * 1048576)) $((8 * 1048576)) 41 1 \
-  --memory-max-percent 75
+  --memory-max-percent 70
 
 host=$(new_host override-res-pct 60 8 16)
 out=$(policy "$host" --memory-reserve-percent 15 --apply)
 grep -Fq '15% of RAM (override: --memory-reserve-percent)' <<<"$out" || fail '--memory-reserve-percent override not labelled'
-# 60 GiB - 15% of 60 GiB = 62914560 - 9437184 = 53477376 K
-grep -Fxq 'MemoryMax=53477376K' "$host/etc/systemd/user/agent-work.slice" || fail '--memory-reserve-percent not applied'
+# 60 GiB - 15% of 60 GiB = 62914560 - 9437184 = 53477376 K (user slice), 85% = 45455769 K (agent-work.slice)
+grep -Fxq 'MemoryMax=53477376K' "$host/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf" || fail '--memory-reserve-percent not applied to user slice'
+grep -Fxq 'MemoryMax=45455769K' "$host/etc/systemd/user/agent-work.slice" || fail '--memory-reserve-percent not scaled to agent-work.slice'
 verify_slice_matches_verifier "$host/etc/systemd/user/agent-work.slice" $((60 * 1048576)) $((8 * 1048576)) 16 1 \
   --memory-reserve-percent 15
 
 # A --memory-max-percent that leaves less than the reserve applies only with
 # --allow-small-reserve, and the preview says so. 64 GiB desktop at 90%
-# leaves 6.4 GiB, below the 9.3 GiB reserve: MemoryMax = 60397977 K.
+# leaves 6.4 GiB, below the 17.3 GiB reserve: user MemoryMax = 60397977 K, agent-work = 51338280 K.
 host=$(new_host small-reserve-allowed 64 8 16)
 out=$(policy "$host" --memory-max-percent 90 --allow-small-reserve --apply)
-grep -Fxq 'MemoryMax=60397977K' "$host/etc/systemd/user/agent-work.slice" || fail '--allow-small-reserve did not apply the ceiling'
-grep -Fq 'Outside the slice:  6.4 GiB (reserve overridden by --memory-max-percent; the reserve would be 9.3 GiB: 8 GiB desktop default + 2% of RAM; less than the reserve, accepted with --allow-small-reserve)' <<<"$out" ||
+grep -Fxq 'MemoryMax=60397977K' "$host/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf" || fail '--allow-small-reserve did not apply the user ceiling'
+grep -Fxq 'MemoryMax=51338280K' "$host/etc/systemd/user/agent-work.slice" || fail '--allow-small-reserve did not scale the agent-work ceiling'
+grep -Fq 'Outside the slice:  6.4 GiB (reserve overridden by --memory-max-percent; the reserve would be 17.3 GiB: 16 GiB desktop default + 2% of RAM; less than the reserve, accepted with --allow-small-reserve)' <<<"$out" ||
   fail "small reserve not labelled: $(grep 'Outside the slice' <<<"$out")"
 verify_receipt_matches_verifier "$host" --memory-max-percent 90 --allow-small-reserve
+
+# Optional --protect-desktop-uid creates user-<desktop-uid>.slice.d/50-desktop-protect.conf
+# and --revert --apply restores the host byte-identically.
+host=$(new_host desktop-protect 60 48 32)
+before=$(snapshot "$host")
+out=$(policy "$host" --protect-desktop-uid 1002 --apply)
+grep -Fq 'Desktop protection: user-1002.slice (MemoryMin=4G, MemoryLow=8G, ManagedOOMPreference=omit, CPUWeight=200)' <<<"$out" ||
+  fail 'desktop protection summary missing from output'
+dp_conf="$host/etc/systemd/system/user-1002.slice.d/50-desktop-protect.conf"
+for line in '[Slice]' 'MemoryMin=4G' 'MemoryLow=8G' 'ManagedOOMPreference=omit' 'CPUWeight=200'; do
+  grep -Fxq "$line" "$dp_conf" || fail "desktop protect drop-in missing: $line"
+done
+# 48 GiB disk-only swap is capped at 1 GiB (1048576K) across user, agent-work, and orca_agents slices.
+for swap_target in \
+  "$host/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/agent-work.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/orca_agents.slice.d/50-agent-workstation.conf"; do
+  grep -Fxq 'MemorySwapMax=1048576K' "$swap_target" || fail "disk-only swap was not capped at 1 GiB in $swap_target"
+done
+# Validate resource_guardrail_problems passes on the applied fixture, and fails on misplaced/unordered configs.
+guardrail_out=$(bash -c 'source "$1"; resource_guardrail_problems "$2" "$3" "$4" "$5" "$6" "$7" true "$8"' _ \
+  "$repo_dir/scripts/lib/common.sh" \
+  "$host/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/agent-work.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/orca_agents.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/session.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/agent-desktop.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/oomd.conf.d/50-agent-workstation.conf" \
+  "$dp_conf")
+[[ -z "$guardrail_out" ]] || fail "resource_guardrail_problems reported unexpected issues: $guardrail_out"
+# Misplaced PID-1 orca_agents.slice drop-in must be rejected.
+bad_orca_out=$(bash -c 'source "$1"; resource_guardrail_problems "$2" "$3" "$4" "$5" "$6" "$7" true "$8"' _ \
+  "$repo_dir/scripts/lib/common.sh" \
+  "$host/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/agent-work.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/system/orca_agents.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/session.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/agent-desktop.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/oomd.conf.d/50-agent-workstation.conf" \
+  "$dp_conf")
+grep -Fq 'must live under /etc/systemd/user/orca_agents.slice.d/' <<<"$bad_orca_out" ||
+  fail "resource_guardrail_problems did not reject system-level orca_agents.slice drop-in: $bad_orca_out"
+# System-level user-<uid>.slice drop-in must be rejected if ManagedOOMMemoryPressure or ManagedOOMSwap is set.
+bad_user_oom="$work/bad-user-oom.conf"
+cp "$host/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf" "$bad_user_oom"
+printf 'ManagedOOMMemoryPressure=kill\nManagedOOMMemoryPressureLimit=50%%\nManagedOOMSwap=kill\n' >>"$bad_user_oom"
+bad_user_oom_out=$(bash -c 'source "$1"; resource_guardrail_problems "$2" "$3" "$4" "$5" "$6" "$7" true "$8"' _ \
+  "$repo_dir/scripts/lib/common.sh" \
+  "$bad_user_oom" \
+  "$host/etc/systemd/user/agent-work.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/orca_agents.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/session.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/agent-desktop.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/oomd.conf.d/50-agent-workstation.conf" \
+  "$dp_conf")
+for expected in \
+  'user slice drop-in must not set ManagedOOMMemoryPressure' \
+  'user slice drop-in must not set ManagedOOMMemoryPressureLimit' \
+  'user slice drop-in must not set ManagedOOMSwap'; do
+  grep -Fq "$expected" <<<"$bad_user_oom_out" ||
+    fail "resource_guardrail_problems did not reject user-slice oomd key ($expected): $bad_user_oom_out"
+done
+# User workload slices must still be rejected if ManagedOOM* is missing.
+bad_work_oom_dir="$work/bad-work-oom/etc/systemd/user/agent-work.slice.d"
+mkdir -p "$bad_work_oom_dir"
+grep -Ev '^ManagedOOM' "$host/etc/systemd/user/agent-work.slice.d/50-agent-workstation.conf" >"$bad_work_oom_dir/50-agent-workstation.conf"
+bad_work_oom_out=$(bash -c 'source "$1"; resource_guardrail_problems "$2" "$3" "$4" "$5" "$6" "$7" true "$8"' _ \
+  "$repo_dir/scripts/lib/common.sh" \
+  "$host/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf" \
+  "$bad_work_oom_dir/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/orca_agents.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/session.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/agent-desktop.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/oomd.conf.d/50-agent-workstation.conf" \
+  "$dp_conf")
+grep -Fq 'agent-work.slice drop-in lacks ManagedOOMMemoryPressure=kill' <<<"$bad_work_oom_out" ||
+  fail "resource_guardrail_problems did not require ManagedOOMMemoryPressure on agent-work.slice.d: $bad_work_oom_out"
+grep -Fq 'agent-work.slice drop-in lacks ManagedOOMSwap=kill' <<<"$bad_work_oom_out" ||
+  fail "resource_guardrail_problems did not require ManagedOOMSwap on agent-work.slice.d: $bad_work_oom_out"
+policy "$host" --revert --apply >/dev/null
+assert_reverted "$host" "$before" 'desktop-protect revert'
+
+# Refusing --protect-desktop-uid matching the agent UID.
+host=$(new_host desktop-protect-same 60 16 16)
+if output=$(policy "$host" --protect-desktop-uid 1001 --apply 2>&1); then
+  fail 'expected --protect-desktop-uid matching agent UID to be refused'
+fi
+grep -Fq 'must not match the agent account UID' <<<"$output" || fail "same desktop UID printed: $output"
 
 # Without oomd, the slice carries no ManagedOOM keys and the preview says why.
 host=$(new_host no-oomd 64)
@@ -786,7 +939,7 @@ REFUSE_GIB=4 REFUSE_DESKTOP=0 refuses tiny-headless 'below 2.0 GiB'
 refuses reserve-conflict 'Cannot combine --reserve-fixed-gib with --memory-reserve-percent' --reserve-fixed-gib 8 --memory-reserve-percent 10
 refuses reserve-pct 'less than the reserve (6.4 GiB: 10% of RAM' --memory-max-percent 95 --memory-reserve-percent 10
 # Override safety: the ceiling may not eat the formula reserve or the last 2 GiB.
-refuses max-over-reserve 'A 90% ceiling leaves 6.4 GiB outside agent work, less than the reserve (9.3 GiB' --memory-max-percent 90
+refuses max-over-reserve 'A 90% ceiling leaves 6.4 GiB outside agent work, less than the reserve (17.3 GiB' --memory-max-percent 90
 REFUSE_GIB=16 REFUSE_DESKTOP=0 refuses max-over-2gib 'A 95% ceiling leaves 0.8 GiB outside agent work' --memory-max-percent 95
 refuses reserve-gib 'replaced by --reserve-fixed-gib' --memory-reserve-gib 8
 refuses high-over-max 'must be greater than' --memory-high-percent 80 --memory-max-percent 80
@@ -1194,5 +1347,11 @@ printf '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done; shift; exec "$@"\n' >
 out=$(PATH="$wrap_dir/bin:$PATH" AGENT_WORK_SLICE_FILE="$wrap_dir/agent-work.slice" AGENT_WORK_CGROUP_FILE="$wrap_dir/cgroup" \
   SHELL=/bin/echo "$repo_dir/scripts/agent-work-shell" hello 2>"$wrap_dir/err") || fail 'agent-work-shell failed with a working scope'
 [[ "$out" == '-l hello' && ! -s "$wrap_dir/err" ]] || fail "agent-work-shell did not run in the scope: $out"
+
+# 12. Explicit --swap-max-percent above 1 GiB on disk-only swap emits a warning.
+host=$(new_host swap-override-warn 64 16 16)
+swap_warn_out=$(policy "$host" --swap-max-percent 10 --apply 2>&1)
+grep -Fq 'above the 1 GiB disk-only swap guardrail' <<<"$swap_warn_out" ||
+  fail "expected disk-only swap > 1 GiB warning, got: $swap_warn_out"
 
 printf 'Resource policy tests passed.\n'

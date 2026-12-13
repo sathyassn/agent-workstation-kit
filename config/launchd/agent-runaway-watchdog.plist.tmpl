@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>__LAUNCHD_LABEL__</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__PYTHON_BIN__</string>
+    <string>-I</string>
+    <string>__WATCHDOG_SCRIPT__</string>
+    <string>--platform</string>
+    <string>darwin</string>
+    <string>--role</string>
+    <string>__WATCHDOG_ROLE__</string>
+    <string>--uid</string>
+    <string>__TARGET_UID__</string>
+    <string>--enforce</string>
+    <string>--interval</string>
+    <string>3</string>
+    <string>--log-file</string>
+    <string>__LOG_DIR__/kills.jsonl</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+
+  <key>ProcessType</key>
+  <string>Standard</string>
+
+  <key>Nice</key>
+  <integer>5</integer>
+
+  <key>LowPriorityIO</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>__LOG_DIR__/agent-runaway-watchdog.stdout.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>__LOG_DIR__/agent-runaway-watchdog.stderr.log</string>
+
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>256</integer>
+  </dict>
+</dict>
+</plist>

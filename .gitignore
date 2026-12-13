@@ -16,6 +16,7 @@ credentials.*.local.json
 .pytest_cache/
 artifacts/
 reports/
+.dev/
 .fleetctl-identity.lock
 
 # CodeFlow gate artefacts

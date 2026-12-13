@@ -167,7 +167,13 @@ if [[ $(uname -s) == Linux ]]; then
 
       uid=$(id -u "$agent_account")
       resource_slice=/etc/systemd/user/agent-work.slice
+      resource_work_dropin=/etc/systemd/user/agent-work.slice.d/50-agent-workstation.conf
       resource_parent=/etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf
+      resource_orca=/etc/systemd/user/orca_agents.slice.d/50-agent-workstation.conf
+      resource_session_dropin=/etc/systemd/user/session.slice.d/50-agent-workstation.conf
+      resource_agent_desktop_dropin=/etc/systemd/user/agent-desktop.slice.d/50-agent-workstation.conf
+      resource_user_dropin=/etc/systemd/system/user-$uid.slice.d/50-agent-workstation.conf
+      resource_oomd_conf=/etc/systemd/oomd.conf.d/50-agent-workstation.conf
       # Both slices, with the values read as text: MemoryMax of at least 2 GiB,
       # MemoryHigh strictly below it, MemorySwapMax set, CPUQuota of at least
       # 100%, TasksMax in range, and CPUWeight on the parent agent.slice drop-in.
@@ -179,19 +185,81 @@ if [[ $(uname -s) == Linux ]]; then
           fail "$problem"
         done <<<"$slice_problems"
       fi
+      # Guard against misplaced PID-1 drop-ins for user slices.
+      for misplaced_dir in /etc/systemd/system/orca_agents.slice.d /etc/systemd/system/agent-work.slice.d; do
+        if [[ -e "$misplaced_dir" || -L "$misplaced_dir" ]]; then
+          fail "misplaced system-level user-slice drop-in directory exists: $misplaced_dir (must live under /etc/systemd/user/)"
+        fi
+      done
+      disk_only_swap=false
+      if [[ -r /proc/swaps ]] && awk 'NR > 1 && $1 !~ /^\/dev\/zram/ { d++ } NR > 1 && $1 ~ /^\/dev\/zram/ { z++ } END { exit !(d > 0 && z == 0) }' /proc/swaps; then
+        disk_only_swap=true
+      fi
+      desktop_protect_dropin=''
+      for candidate_dropin in /etc/systemd/system/user-*.slice.d/50-desktop-protect.conf; do
+        if [[ -f "$candidate_dropin" || -L "$candidate_dropin" ]]; then
+          desktop_protect_dropin=$candidate_dropin
+          break
+        fi
+      done
+      guardrail_problems=$(resource_guardrail_problems \
+        "$resource_user_dropin" "$resource_work_dropin" "$resource_orca" \
+        "$resource_session_dropin" "$resource_agent_desktop_dropin" \
+        "$resource_oomd_conf" "$disk_only_swap" "$desktop_protect_dropin")
+      if [[ -z "$guardrail_problems" ]]; then
+        pass "extended resource guardrails active (user-$uid.slice, agent-work.slice.d, orca_agents.slice.d, session.slice.d, agent-desktop.slice.d, oomd.conf.d)"
+      else
+        while IFS= read -r problem; do
+          fail "$problem"
+        done <<<"$guardrail_problems"
+      fi
       # The agent's own user configuration, including `systemctl --user
       # set-property`, outranks /etc/systemd/user and could lift the ceiling.
       agent_home=$(getent passwd "$agent_account" | cut -d: -f6)
       if [[ -n "$agent_home" ]] && { compgen -G "$agent_home/.config/systemd/user/agent-work.slice*" ||
            compgen -G "$agent_home/.config/systemd/user.control/agent-work.slice*" ||
            compgen -G "$agent_home/.config/systemd/user/agent.slice*" ||
-           compgen -G "$agent_home/.config/systemd/user.control/agent.slice*"; } >/dev/null; then
-        fail "$agent_account has a user-level agent-work.slice or agent.slice override that can lift the ceiling"
+           compgen -G "$agent_home/.config/systemd/user.control/agent.slice*" ||
+           compgen -G "$agent_home/.config/systemd/user/orca_agents.slice*" ||
+           compgen -G "$agent_home/.config/systemd/user.control/orca_agents.slice*"; } >/dev/null; then
+        fail "$agent_account has a user-level agent-work.slice, agent.slice, or orca_agents.slice override that can lift the ceiling"
       else
-        pass "$agent_account has no user-level agent-work.slice or agent.slice override"
+        pass "$agent_account has no user-level agent-work.slice, agent.slice, or orca_agents.slice override"
       fi
       if systemctl is-active --quiet systemd-oomd.service; then
         pass 'systemd-oomd is active'
+        sys_user_props=$(systemctl show "user-$uid.slice" \
+          --property=ManagedOOMMemoryPressure,ManagedOOMSwap 2>/dev/null || true)
+        sys_user_oom_press=$(awk -F= '$1 == "ManagedOOMMemoryPressure" {print $2}' <<<"$sys_user_props")
+        sys_user_oom_swap=$(awk -F= '$1 == "ManagedOOMSwap" {print $2}' <<<"$sys_user_props")
+        if [[ "$sys_user_oom_press" != kill && "$sys_user_oom_swap" != kill ]]; then
+          pass "system-level user-$uid.slice does not enable ManagedOOMMemoryPressure=kill or ManagedOOMSwap=kill"
+        else
+          fail "system-level user-$uid.slice enables oomd kill across the system/user boundary (ManagedOOMMemoryPressure=${sys_user_oom_press:-unset}, ManagedOOMSwap=${sys_user_oom_swap:-unset})"
+        fi
+        if systemctl is-active --quiet "user@$uid.service"; then
+          for user_slice in agent-work.slice orca_agents.slice; do
+            live_props=$(systemctl --user --machine="$agent_account@" show "$user_slice" \
+              --property=MemoryMax,ManagedOOMMemoryPressure,ManagedOOMSwap 2>/dev/null || true)
+            live_max=$(awk -F= '$1 == "MemoryMax" {print $2}' <<<"$live_props")
+            live_oom=$(awk -F= '$1 == "ManagedOOMMemoryPressure" {print $2}' <<<"$live_props")
+            live_oom_swap=$(awk -F= '$1 == "ManagedOOMSwap" {print $2}' <<<"$live_props")
+            if [[ -n "$live_max" && "$live_max" != infinity && "$live_oom" == kill && "$live_oom_swap" == kill ]]; then
+              pass "live user manager $user_slice enforces MemoryMax=$live_max, ManagedOOMMemoryPressure=kill, and ManagedOOMSwap=kill"
+            else
+              fail "live user manager $user_slice is not enforcing MemoryMax/ManagedOOM (MemoryMax=${live_max:-unset}, ManagedOOMMemoryPressure=${live_oom:-unset}, ManagedOOMSwap=${live_oom_swap:-unset})"
+            fi
+          done
+          if command -v oomctl >/dev/null 2>&1; then
+            oom_dump=$(oomctl dump 2>/dev/null || true)
+            if grep -Fq "/user.slice/user-$uid.slice/user@$uid.service/agent.slice/agent-work.slice" <<<"$oom_dump" ||
+               grep -Fq "/user.slice/user-$uid.slice/user@$uid.service/orca_agents.slice" <<<"$oom_dump"; then
+              pass "oomctl monitors user-$uid.slice user-manager agent slices"
+            else
+              warn "oomctl dump does not yet list active user-$uid.slice agent slices (slices appear once started)"
+            fi
+          fi
+        fi
       else
         warn 'systemd-oomd is not active; only MemoryHigh and MemoryMax bound agent work'
       fi

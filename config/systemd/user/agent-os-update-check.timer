@@ -1,0 +1,12 @@
+[Unit]
+Description=Twice-daily read-only Linux OS and snap update check
+
+[Timer]
+OnCalendar=*-*-* 07:30:00
+OnCalendar=*-*-* 19:30:00
+Persistent=true
+RandomizedDelaySec=10m
+Unit=agent-os-update-check.service
+
+[Install]
+WantedBy=timers.target
