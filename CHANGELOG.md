@@ -42,6 +42,7 @@ step is in [docs/maintenance/releasing.md](docs/maintenance/releasing.md).
 - Versions: the Python `0.2.0-rc` line is frozen and never released as a final 0.2.0; the Go `wskit` releases as `1.0.0-alpha.N`, `-beta.N`, `-rc.N`, then `1.0.0` (`docs/maintenance/releasing.md`).
 - `.codeflow/policy.json` sets `git.security_review` and `git.dep_audit` to `warn`, as CodeFlow 3.1.1 writes them for the full tier, so the CI security review stops failing closed on a missing key.
 - The branch policy allows the `codeflow/` prefix, so CodeFlow can publish its ID registry branch (`codeflow/registry`).
+- The pre-push hook skips the full `make ci-check` gate for a push that only fast-forwards `codeflow/registry` with commits that add or edit `ids/<KIND>/<n>.toml` files; any other ref, delete, new branch, merge commit or other path still runs the gate, and the commit-range privacy scan still runs on those commits.
 - The repository scan allows two exact sandbox wildcards only inside CodeFlow's own folders, and skips link checks there. CodeFlow's model-evaluation skill is left out until its eval case IDs stop matching CodeFlow's own secret scan.
 
 ### Fixed
