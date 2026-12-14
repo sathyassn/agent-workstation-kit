@@ -435,8 +435,12 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
         self._git("update-ref", "refs/remotes/origin/main", on_main)
         # A destination tip this repository never fetched is ignored, not an error.
         empty_tree = self._git("--git-dir", url, "mktree").strip()
+        # The bare repository has no identity of its own; name one so the
+        # test does not depend on a global git config.
         foreign = self._git(
-            "--git-dir", url, "commit-tree", empty_tree, "-m", "chore: foreign tip"
+            "-c", "user.name=Test Operator",
+            "-c", "user.email=operator@example.invalid",
+            "--git-dir", url, "commit-tree", empty_tree, "-m", "chore: foreign tip",
         ).strip()
         self._git("--git-dir", url, "update-ref", "refs/heads/foreign", foreign)
         self._git("switch", "-q", "docs/merge-main")
