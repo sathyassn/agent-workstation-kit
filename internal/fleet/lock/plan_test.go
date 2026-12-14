@@ -393,6 +393,39 @@ func TestApplyRefusesChangesSincePlan(t *testing.T) {
 	}
 }
 
+// AC-5: Apply refuses when only kit.lock's permissions changed after Plan,
+// and leaves the new permissions and the content as they are.
+func TestApplyRefusesLockModeChangeSincePlan(t *testing.T) {
+	f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
+	lockPath := filepath.Join(f.fleet, LockFileName)
+	p, _, _ := newTracedPlanner(nil)
+	plan, err := p.Plan(context.Background(), f.request())
+	if err != nil {
+		t.Fatalf("Plan() = %v", err)
+	}
+	if err := os.Chmod(lockPath, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	before := f.lockContent(t)
+	entries := fleetEntries(t, f.fleet)
+	if err := p.Apply(context.Background(), plan); !errors.Is(err, ErrChangedSincePlan) {
+		t.Fatalf("Apply() = %v, want %v", err, ErrChangedSincePlan)
+	}
+	if after := f.lockContent(t); after != before {
+		t.Fatalf("kit.lock = %q after a refused apply, want %q", after, before)
+	}
+	info, err := os.Lstat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o400 {
+		t.Fatalf("kit.lock mode = %v after a refused apply, want 0400", info.Mode().Perm())
+	}
+	if got := fleetEntries(t, f.fleet); !slices.Equal(got, entries) {
+		t.Fatalf("fleet entries = %v, want %v", got, entries)
+	}
+}
+
 // AC-5: a failed write leaves kit.lock unchanged and no temp file.
 func TestApplyWriteFailureWritesNothing(t *testing.T) {
 	f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")

@@ -67,18 +67,19 @@ func readRegular(path string, limit int64) ([]byte, os.FileInfo, error) {
 	return data, info, nil
 }
 
-// hashRegular returns the sha256 of a regular, unlinked file.
-func hashRegular(path string) ([sha256.Size]byte, error) {
+// hashRegular returns the sha256 of a regular, unlinked file, and the details
+// of the file it opened.
+func hashRegular(path string) ([sha256.Size]byte, os.FileInfo, error) {
 	var sum [sha256.Size]byte
-	f, _, err := openRegular(path)
+	f, info, err := openRegular(path)
 	if err != nil {
-		return sum, err
+		return sum, nil, err
 	}
 	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		return sum, fmt.Errorf("read %s: %w", path, err)
+		return sum, nil, fmt.Errorf("read %s: %w", path, err)
 	}
 	copy(sum[:], h.Sum(nil))
-	return sum, nil
+	return sum, info, nil
 }

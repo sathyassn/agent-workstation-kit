@@ -203,7 +203,7 @@ func (p *Planner) Plan(ctx context.Context, req Request) (*Plan, error) {
 
 	p.step(stepHashBinary)
 	binPath := filepath.Join(req.ReleaseDir, req.Binary)
-	got, err := hashRegular(binPath)
+	got, _, err := hashRegular(binPath)
 	if err != nil {
 		return nil, fmt.Errorf("release binary: %w", err)
 	}
@@ -252,8 +252,9 @@ func (p *Planner) checkRequest(req Request) error {
 	return nil
 }
 
-// Apply writes plan.To to kit.lock. It first checks that kit.lock, the
-// signer file and every release file the plan read are unchanged, then
+// Apply writes plan.To to kit.lock. It first checks that kit.lock (its
+// content and its permissions), the signer file and every release file the
+// plan read are unchanged, then
 // writes atomically: a temporary file in the fleet root, fsync, rename over
 // kit.lock, and fsync of the folder.
 //
@@ -277,13 +278,19 @@ func (p *Planner) Apply(ctx context.Context, plan *Plan) error {
 	}
 
 	p.step(stepCheckUnchanged)
+	lockPath := filepath.Join(c.fleetRoot, LockFileName)
 	for _, in := range plan.inputs {
-		sum, err := hashRegular(in.path)
+		sum, info, err := hashRegular(in.path)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrChangedSincePlan, err)
 		}
 		if sum != in.sum {
 			return fmt.Errorf("%w: %s", ErrChangedSincePlan, in.path)
+		}
+		// The write gives the new kit.lock the mode Plan saw, so a mode
+		// change since then would be undone without notice.
+		if in.path == lockPath && info.Mode().Perm() != plan.lockMode {
+			return fmt.Errorf("%w: %s mode is %v, was %v", ErrChangedSincePlan, in.path, info.Mode().Perm(), plan.lockMode)
 		}
 	}
 	if err := ctx.Err(); err != nil {

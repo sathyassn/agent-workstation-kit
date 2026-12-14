@@ -34,7 +34,8 @@ var (
 	// ErrUnsupported marks a version the platform-support check refused.
 	ErrUnsupported = errors.New("version is not supported on this platform")
 	// ErrChangedSincePlan marks kit.lock, the signer file or a release file
-	// that changed between Plan and Apply.
+	// that changed between Plan and Apply, including a change to kit.lock's
+	// permissions alone.
 	ErrChangedSincePlan = errors.New("input changed since the plan")
 	// ErrNotDurable marks an Apply whose rename succeeded but whose folder
 	// sync failed, including a failure to open the fleet folder for the sync:
