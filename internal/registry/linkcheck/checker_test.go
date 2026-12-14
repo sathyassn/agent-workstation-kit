@@ -475,8 +475,8 @@ func TestCheckBoundsBodyRead(t *testing.T) {
 		t.Fatalf("status = %q, want ok (reason %q)", got.Status, got.Reason)
 	}
 	for name, b := range map[string]*countingBody{"HEAD": headBody, "GET": getBody} {
-		if n := b.read.Load(); n > MaxBodyBytes+32<<10 {
-			t.Errorf("%s body: read %d bytes, want at most about %d", name, n, MaxBodyBytes)
+		if n := b.read.Load(); n > MaxBodyBytes {
+			t.Errorf("%s body: read %d bytes, want at most %d", name, n, MaxBodyBytes)
 		}
 		if !b.closed.Load() {
 			t.Errorf("%s body: not closed", name)
@@ -804,6 +804,143 @@ func TestCheckRetriesGETFallback(t *testing.T) {
 	}
 	if n := fake.count("GET", base+"/x"); n != 2 {
 		t.Errorf("GET sent %d times, want 2", n)
+	}
+}
+
+// AC-1: a request that fails after a response arrived keeps that response's
+// status: a failed retry after 503 or 429, or a failed GET after 405.
+func TestCheckKeepsLastStatusOnFailure(t *testing.T) {
+	t.Parallel()
+
+	reset := errors.New("connection reset")
+	unsafeAddr := &UnsafeAddressError{Addr: netip.AddrFrom4([4]byte{10, 0, 0, 1}), Rule: RulePrivate}
+	cases := []struct {
+		name       string
+		script     map[string][]reply
+		httpStatus int
+		rule       Rule
+	}{
+		{
+			name:       "transport failure on the retry after 503",
+			script:     map[string][]reply{"HEAD " + base + "/x": {{status: 503}, {err: reset}}},
+			httpStatus: 503,
+		},
+		{
+			name:       "transport failure on the retry after 429",
+			script:     map[string][]reply{"HEAD " + base + "/x": {{status: 429}, {err: reset}}},
+			httpStatus: 429,
+		},
+		{
+			name:       "failed GET after HEAD 405",
+			script:     map[string][]reply{"HEAD " + base + "/x": {{status: 405}}, "GET " + base + "/x": {{err: reset}}},
+			httpStatus: 405,
+		},
+		{
+			name:       "failed GET retry after HEAD 405 and GET 502",
+			script:     map[string][]reply{"HEAD " + base + "/x": {{status: 405}}, "GET " + base + "/x": {{status: 502}, {err: reset}}},
+			httpStatus: 502,
+		},
+		{
+			name:       "refused address on the retry after 503",
+			script:     map[string][]reply{"HEAD " + base + "/x": {{status: 503}, {err: unsafeAddr}}},
+			httpStatus: 503,
+			rule:       RulePrivate,
+		},
+		{
+			name: "transport failure after a redirect",
+			script: map[string][]reply{
+				"HEAD " + base + "/x": {{status: 302, location: base + "/y"}},
+				"HEAD " + base + "/y": {{err: reset}},
+			},
+			httpStatus: 302,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := checkOne(t, testChecker(newFake(tc.script)), base+"/x")
+			if got.Status != StatusBroken {
+				t.Errorf("status = %q, want broken (reason %q)", got.Status, got.Reason)
+			}
+			if got.HTTPStatus != tc.httpStatus {
+				t.Errorf("HTTP status = %d, want %d (reason %q)", got.HTTPStatus, tc.httpStatus, got.Reason)
+			}
+			if got.Rule != tc.rule {
+				t.Errorf("rule = %q, want %q", got.Rule, tc.rule)
+			}
+		})
+	}
+}
+
+// AC-1, AC-3: a moved link's new URL keeps the fragment of the redirect's
+// location, or inherits the listed fragment when the location names none;
+// no request carries a fragment.
+func TestCheckMovedKeepsFragment(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		url    string
+		script map[string][]reply
+		newURL string
+	}{
+		{
+			name: "fragment of the location",
+			url:  base + "/old",
+			script: map[string][]reply{
+				"HEAD " + base + "/old":   {{status: 301, location: "/guide#installation"}},
+				"HEAD " + base + "/guide": {{status: 200}},
+			},
+			newURL: base + "/guide#installation",
+		},
+		{
+			name: "listed fragment inherited",
+			url:  base + "/old#setup",
+			script: map[string][]reply{
+				"HEAD " + base + "/old": {{status: 308, location: base + "/new"}},
+				"HEAD " + base + "/new": {{status: 200}},
+			},
+			newURL: base + "/new#setup",
+		},
+		{
+			name: "location fragment replaces the listed one",
+			url:  base + "/old#setup",
+			script: map[string][]reply{
+				"HEAD " + base + "/old":   {{status: 301, location: "/guide#installation"}},
+				"HEAD " + base + "/guide": {{status: 200}},
+			},
+			newURL: base + "/guide#installation",
+		},
+		{
+			name: "fragment carried through a second permanent redirect",
+			url:  base + "/a",
+			script: map[string][]reply{
+				"HEAD " + base + "/a": {{status: 301, location: "/b#part"}},
+				"HEAD " + base + "/b": {{status: 308, location: "/c"}},
+				"HEAD " + base + "/c": {{status: 200}},
+			},
+			newURL: base + "/c#part",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fake := newFake(tc.script)
+			got := checkOne(t, testChecker(fake), tc.url)
+			if got.Status != StatusMoved || got.NewURL != tc.newURL {
+				t.Errorf("got %q new URL %q, want moved %q (reason %q)", got.Status, got.NewURL, tc.newURL, got.Reason)
+			}
+			if got.URL != tc.url {
+				t.Errorf("URL = %q, want %q", got.URL, tc.url)
+			}
+			for _, req := range fake.requests() {
+				if req.URL.Fragment != "" || strings.Contains(req.URL.String(), "#") {
+					t.Errorf("%s %s: request carries a fragment", req.Method, req.URL)
+				}
+			}
+		})
 	}
 }
 

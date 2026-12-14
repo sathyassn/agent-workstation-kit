@@ -172,6 +172,12 @@ func (c *Checker) checkLink(ctx context.Context, link Link) Result {
 		return res.unsafe(0, rule, "the link's host is refused")
 	}
 
+	// Requests never carry a fragment. The fragment is kept apart and passed
+	// on through each redirect that names none (RFC 9110, section 10.2.2), so
+	// that a moved link's new URL keeps the reference it points at.
+	fragment := url.URL{Fragment: current.Fragment, RawFragment: current.RawFragment}
+	current.Fragment, current.RawFragment = "", ""
+
 	// leading stays true while every response so far was a permanent
 	// redirect: only then has the link itself moved.
 	leading := true
@@ -179,6 +185,11 @@ func (c *Checker) checkLink(ctx context.Context, link Link) Result {
 	for hop := 0; ; hop++ {
 		resp, err := c.fetch(ctx, current)
 		if err != nil {
+			// A response that came before the failure, such as a 503 before
+			// a failed retry, is still the last one received.
+			if resp.status != 0 {
+				res.HTTPStatus = resp.status
+			}
 			return res.failed(err)
 		}
 		res.HTTPStatus = resp.status
@@ -197,6 +208,9 @@ func (c *Checker) checkLink(ctx context.Context, link Link) Result {
 		next, err := current.Parse(resp.location)
 		if err != nil {
 			return res.broken(fmt.Sprintf("redirect %d to an unparseable location", resp.status))
+		}
+		if next.Fragment != "" {
+			fragment = url.URL{Fragment: next.Fragment, RawFragment: next.RawFragment}
 		}
 		next.Fragment, next.RawFragment = "", ""
 		switch next.Scheme {
@@ -219,7 +233,9 @@ func (c *Checker) checkLink(ctx context.Context, link Link) Result {
 			return res.broken(fmt.Sprintf("more than %d redirects", MaxRedirects))
 		}
 		if leading && isPermanent(resp.status) {
-			res.NewURL = next.String()
+			moved := *next
+			moved.Fragment, moved.RawFragment = fragment.Fragment, fragment.RawFragment
+			res.NewURL = moved.String()
 		} else {
 			leading = false
 		}
@@ -248,7 +264,6 @@ func parseLink(raw string) (*url.URL, string) {
 	case u.Hostname() == "":
 		return nil, "the URL has no host"
 	}
-	u.Fragment, u.RawFragment = "", ""
 	return u, ""
 }
 
@@ -338,10 +353,11 @@ func (r Result) unsafe(status int, rule Rule, reason string) Result {
 	return r
 }
 
-// failed turns a request error into a broken verdict.
+// failed turns a request error into a broken verdict. It keeps the status of
+// the last response received, if any.
 func (r Result) failed(err error) Result {
 	if ue, ok := errors.AsType[*UnsafeAddressError](err); ok {
-		return r.unsafe(0, ue.Rule, "connection refused to "+ue.Addr.String())
+		return r.unsafe(r.HTTPStatus, ue.Rule, "connection refused to "+ue.Addr.String())
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return r.broken("request timed out")
@@ -380,28 +396,40 @@ type response struct {
 }
 
 // fetch sends HEAD, and GET only when HEAD is not allowed, each with one
-// retry after 429 or 5xx.
+// retry after 429 or 5xx. With an error it returns the status of the last
+// response received, or 0 when none arrived.
 func (c *Checker) fetch(ctx context.Context, u *url.URL) (response, error) {
-	resp, err := c.retrying(ctx, http.MethodHead, u)
-	if err != nil || resp.status != http.StatusMethodNotAllowed && resp.status != http.StatusNotImplemented {
-		return resp, err
+	head, err := c.retrying(ctx, http.MethodHead, u)
+	if err != nil || head.status != http.StatusMethodNotAllowed && head.status != http.StatusNotImplemented {
+		return head, err
 	}
-	return c.retrying(ctx, http.MethodGet, u)
+	get, err := c.retrying(ctx, http.MethodGet, u)
+	if err != nil && get.status == 0 {
+		get.status = head.status
+	}
+	return get, err
 }
 
+// retrying sends one request and, after 429 or 5xx, one retry. With an error
+// it returns the status of the last response received, or 0 when none
+// arrived.
 func (c *Checker) retrying(ctx context.Context, method string, u *url.URL) (response, error) {
-	resp, err := c.send(ctx, method, u)
-	if err != nil || !shouldRetry(resp.status) {
-		return resp, err
+	first, err := c.send(ctx, method, u)
+	if err != nil || !shouldRetry(first.status) {
+		return first, err
 	}
 	timer := time.NewTimer(c.retryDelay)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return response{}, fmt.Errorf("waiting to retry: %w", ctx.Err())
+		return response{status: first.status}, fmt.Errorf("waiting to retry: %w", ctx.Err())
 	case <-timer.C:
 	}
-	return c.send(ctx, method, u)
+	second, err := c.send(ctx, method, u)
+	if err != nil {
+		return response{status: first.status}, err
+	}
+	return second, nil
 }
 
 // send sends one request with its own timeout and reads at most
