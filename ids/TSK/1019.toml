@@ -1,0 +1,11 @@
+id = "TSK-1019"
+uid = "1c36786b-48c6-4261-98a9-c9bb0556e553"
+kind = "TSK"
+title = "Bound pre-push privacy scan to commits absent from live destination tips"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-14T15:24:09Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
