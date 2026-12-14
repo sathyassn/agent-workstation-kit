@@ -520,15 +520,22 @@ def _pushed_commits(
     remote_location: str | None = None,
     ref_label: str = "ref",
 ) -> list[str]:
-    """Return every new commit being pushed to the destination remote."""
+    """Return every new commit being pushed to the destination remote.
+
+    A commit the destination already holds is not new. When the local
+    remote-tracking refs represent the destination, commits reachable from
+    any of them are left out, for an existing remote branch as well as a new
+    one: a branch that merges the remote's main must not rescan main's
+    history. Without trustworthy tracking refs only the remote branch's old
+    tip bounds the range.
+    """
     commit_oid = _peel_commit(local_oid, ref_label)
+    args = ["rev-list", "--reverse", commit_oid]
     if not _is_zero_oid(remote_oid):
-        remote_commit = _peel_commit(remote_oid, ref_label)
-        raw = git("rev-list", "--reverse", f"{remote_commit}..{commit_oid}")
-    elif _destination_has_tracking_refs(remote_name, remote_location):
-        raw = git("rev-list", "--reverse", commit_oid, "--not", f"--remotes={remote_name}")
-    else:
-        raw = git("rev-list", "--reverse", commit_oid)
+        args.append(f"^{_peel_commit(remote_oid, ref_label)}")
+    if _destination_has_tracking_refs(remote_name, remote_location):
+        args.extend(["--not", f"--remotes={remote_name}"])
+    raw = git(*args)
     return [item for item in raw.splitlines() if item]
 
 

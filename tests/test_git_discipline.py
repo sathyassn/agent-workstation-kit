@@ -393,7 +393,13 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
         self.assertNotIn("GIT_INDEX_FILE", gate_env)
         self.assertEqual(gate_env["PRESERVE_ME"], "yes")
 
-    def _scan_commands(self, update: str) -> list[list[str]]:
+    def _scan_commands(
+        self,
+        update: str,
+        *,
+        remote_name: str | None = None,
+        remote_location: str | None = None,
+    ) -> list[list[str]]:
         (self.repo / "tests").mkdir(exist_ok=True)
         (self.repo / "tests/check_public_release.py").write_text("", encoding="utf-8")
         real_run = subprocess.run
@@ -407,8 +413,42 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0)
 
         with mock.patch.object(discipline.subprocess, "run", side_effect=fake_run):
-            discipline.run_pre_push(io.StringIO(update), self.policy)
+            discipline.run_pre_push(
+                io.StringIO(update),
+                self.policy,
+                remote_name=remote_name,
+                remote_location=remote_location,
+            )
         return captured
+
+    def test_pre_push_skips_commits_the_destination_already_holds(self) -> None:
+        url = str(self.repo / "origin.git")
+        self._git("remote", "add", "origin", url)
+        self._git("switch", "-q", "-c", "docs/merge-main")
+        pushed = self._commit("docs/a.md", "# A\n", "docs: add a")
+        self._git("update-ref", "refs/remotes/origin/docs/merge-main", pushed)
+        self._git("switch", "-q", "main")
+        on_main = self._commit("docs/main.md", "# Main\n", "fix: land on main")
+        self._git("update-ref", "refs/remotes/origin/main", on_main)
+        self._git("switch", "-q", "docs/merge-main")
+        self._git("merge", "-q", "--no-ff", "-m", "chore: merge main", "main")
+        merge = self._git("rev-parse", "HEAD").strip()
+        new = self._commit("docs/b.md", "# B\n", "docs: add b")
+        update = (
+            f"refs/heads/docs/merge-main {new} refs/heads/docs/merge-main {pushed}\n"
+        )
+
+        # The existing remote branch merged origin/main: main's commit is not new.
+        [cmd] = self._scan_commands(update, remote_name="origin", remote_location=url)
+        self.assertEqual([merge, new], cmd[cmd.index("--commits") + 1 :])
+
+        # Tracking refs that do not describe the push target bound nothing extra.
+        [cmd] = self._scan_commands(
+            update, remote_name="origin", remote_location=str(self.repo / "other.git")
+        )
+        self.assertEqual([on_main, merge, new], cmd[cmd.index("--commits") + 1 :])
+        [cmd] = self._scan_commands(update)
+        self.assertEqual([on_main, merge, new], cmd[cmd.index("--commits") + 1 :])
 
     def test_pre_push_marks_only_registry_ref_commits_for_the_issuer_allowance(self) -> None:
         zero = "0" * 40

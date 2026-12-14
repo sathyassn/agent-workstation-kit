@@ -1928,5 +1928,63 @@ class Round5ReviewRegressionTests(unittest.TestCase):
                 )
 
 
+class PrePushMergedDefaultBranchTests(unittest.TestCase):
+    """A branch that merges the remote's main is scanned only for its own new commits."""
+
+    def test_merge_of_main_skips_main_history_but_new_commits_are_scanned(self) -> None:
+        noreply = join("268676908+fixture-user", "@", "users.noreply.github", ".com")
+        leak_email = join("jdoe", "@", "acme-corp", ".com")
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            repo, public_remote = Round2ReviewRegressionTests()._make_pre_push_repo(base)
+
+            # The branch already exists on the remote.
+            git(repo, "checkout", "-q", "-b", "fix/merge-main")
+            (repo / "branch.txt").write_text("branch work\n", encoding="utf-8")
+            git(repo, "add", "branch.txt")
+            git(repo, "commit", "-q", "-m", "fix: branch work")
+            git(repo, "push", "-q", "origin", "fix/merge-main")
+
+            # main gains a squash commit whose message carries a GitHub
+            # Co-authored-by trailer, as a pull request merge leaves it.
+            git(repo, "checkout", "-q", "main")
+            (repo / "main.txt").write_text("landed\n", encoding="utf-8")
+            git(repo, "add", "main.txt")
+            git(
+                repo, "commit", "-q", "-m", "fix: land on main (#1)",
+                "-m", f"Co-authored-by: fixture-user <{noreply}>",
+            )
+            on_main = git(repo, "rev-parse", "HEAD").stdout.strip()
+            git(repo, "push", "-q", "origin", "main")
+
+            git(repo, "checkout", "-q", "fix/merge-main")
+            git(repo, "merge", "-q", "--no-ff", "-m", "chore: merge main", "main")
+            git(repo, "config", "core.hooksPath", ".codeflow/git-hooks")
+            hook_env = _install_fake_identity_bin(base)
+            res = git(repo, "push", "origin", "fix/merge-main", check=False, extra_env=hook_env)
+            combined = res.stdout + res.stderr
+            self.assertEqual(0, res.returncode, combined)
+            self.assertNotIn(f"commit:{on_main[:12]}", combined)
+            merged = git(repo, "rev-parse", "HEAD").stdout.strip()
+            self.assertEqual(
+                merged,
+                git(public_remote, "rev-parse", "refs/heads/fix/merge-main").stdout.strip(),
+            )
+
+            # A new commit on the branch that carries an address is still refused.
+            (repo / "more.txt").write_text("more\n", encoding="utf-8")
+            git(repo, "add", "more.txt")
+            git(repo, "commit", "-q", "-m", "fix: more work", "-m", f"- ask {leak_email}")
+            res = git(repo, "push", "origin", "fix/merge-main", check=False, extra_env=hook_env)
+            combined = res.stdout + res.stderr
+            self.assertNotEqual(0, res.returncode, combined)
+            self.assertIn("matched rule 'email'", combined)
+            self.assertNotIn(leak_email, combined)
+            self.assertEqual(
+                merged,
+                git(public_remote, "rev-parse", "refs/heads/fix/merge-main").stdout.strip(),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
