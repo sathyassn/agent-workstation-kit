@@ -423,13 +423,22 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
 
     def test_pre_push_skips_commits_the_destination_already_holds(self) -> None:
         url = str(self.repo / "origin.git")
+        self._git("init", "-q", "--bare", url)
         self._git("remote", "add", "origin", url)
         self._git("switch", "-q", "-c", "docs/merge-main")
         pushed = self._commit("docs/a.md", "# A\n", "docs: add a")
+        self._git("push", "-q", url, f"{pushed}:refs/heads/docs/merge-main")
         self._git("update-ref", "refs/remotes/origin/docs/merge-main", pushed)
         self._git("switch", "-q", "main")
         on_main = self._commit("docs/main.md", "# Main\n", "fix: land on main")
+        self._git("push", "-q", url, f"{on_main}:refs/heads/main")
         self._git("update-ref", "refs/remotes/origin/main", on_main)
+        # A destination tip this repository never fetched is ignored, not an error.
+        empty_tree = self._git("--git-dir", url, "mktree").strip()
+        foreign = self._git(
+            "--git-dir", url, "commit-tree", empty_tree, "-m", "chore: foreign tip"
+        ).strip()
+        self._git("--git-dir", url, "update-ref", "refs/heads/foreign", foreign)
         self._git("switch", "-q", "docs/merge-main")
         self._git("merge", "-q", "--no-ff", "-m", "chore: merge main", "main")
         merge = self._git("rev-parse", "HEAD").strip()
@@ -438,17 +447,59 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
             f"refs/heads/docs/merge-main {new} refs/heads/docs/merge-main {pushed}\n"
         )
 
-        # The existing remote branch merged origin/main: main's commit is not new.
+        # The existing remote branch merged the destination's live main: main's
+        # commit is not new.
         [cmd] = self._scan_commands(update, remote_name="origin", remote_location=url)
         self.assertEqual([merge, new], cmd[cmd.index("--commits") + 1 :])
 
-        # Tracking refs that do not describe the push target bound nothing extra.
+        # A destination that cannot be listed, or no destination, bounds nothing
+        # extra, whatever the local tracking refs say.
         [cmd] = self._scan_commands(
             update, remote_name="origin", remote_location=str(self.repo / "other.git")
         )
         self.assertEqual([on_main, merge, new], cmd[cmd.index("--commits") + 1 :])
+        [cmd] = self._scan_commands(update, remote_name="origin")
+        self.assertEqual([on_main, merge, new], cmd[cmd.index("--commits") + 1 :])
         [cmd] = self._scan_commands(update)
         self.assertEqual([on_main, merge, new], cmd[cmd.index("--commits") + 1 :])
+
+        # The destination rewinds main; refs/remotes/origin/main is now stale and
+        # still points at on_main, which the destination no longer holds.
+        self._git("--git-dir", url, "update-ref", "refs/heads/main", self.base)
+        self.assertEqual(on_main, self._git("rev-parse", "refs/remotes/origin/main").strip())
+        [cmd] = self._scan_commands(update, remote_name="origin", remote_location=url)
+        self.assertEqual([on_main, merge, new], cmd[cmd.index("--commits") + 1 :])
+
+    def test_pre_push_lists_the_destination_without_prompting_and_fails_closed(self) -> None:
+        url = str(self.repo / "origin.git")
+        self._git("init", "-q", "--bare", url)
+        self._git("push", "-q", url, f"{self.base}:refs/heads/main")
+        real_run = subprocess.run
+        calls: list[tuple[list[str], dict]] = []
+
+        def recording_run(cmd, *args, **kwargs):
+            calls.append((list(cmd), kwargs))
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(discipline.subprocess, "run", side_effect=recording_run):
+            self.assertEqual([self.base], discipline._destination_commits(url))
+        [(cmd, kwargs)] = [call for call in calls if "ls-remote" in call[0]]
+        self.assertEqual(["git", "ls-remote", "--heads", "--tags", url], cmd)
+        self.assertEqual("0", kwargs["env"]["GIT_TERMINAL_PROMPT"])
+        self.assertEqual(discipline.LS_REMOTE_TIMEOUT_SECONDS, kwargs["timeout"])
+
+        def timing_out_run(cmd, *args, **kwargs):
+            if "ls-remote" in cmd:
+                raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 0))
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(discipline.subprocess, "run", side_effect=timing_out_run):
+            self.assertEqual([], discipline._destination_commits(url))
+        for location in (None, "", "--upload-pack=false", str(self.repo / "missing.git")):
+            self.assertEqual([], discipline._destination_commits(location))
+        empty = str(self.repo / "empty.git")
+        self._git("init", "-q", "--bare", empty)
+        self.assertEqual([], discipline._destination_commits(empty))
 
     def test_pre_push_marks_only_registry_ref_commits_for_the_issuer_allowance(self) -> None:
         zero = "0" * 40

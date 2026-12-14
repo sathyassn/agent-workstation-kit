@@ -1985,6 +1985,74 @@ class PrePushMergedDefaultBranchTests(unittest.TestCase):
                 git(public_remote, "rev-parse", "refs/heads/fix/merge-main").stdout.strip(),
             )
 
+    def test_stale_tracking_refs_never_hide_a_commit_the_destination_lost(self) -> None:
+        leak_email = join("jdoe", "@", "acme-corp", ".com")
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            repo, public_remote = Round2ReviewRegressionTests()._make_pre_push_repo(base)
+            clean_main = git(repo, "rev-parse", "main").stdout.strip()
+
+            # A branch with a leaking commit and a clean tip reaches the remote
+            # (hooks off), then is deleted there. The local tracking ref is
+            # not fetched again, so refs/remotes/origin/feat/stale still holds it.
+            git(repo, "checkout", "-q", "-b", "feat/stale")
+            (repo / "notes.txt").write_text(leak_email + "\n", encoding="utf-8")
+            git(repo, "add", "notes.txt")
+            git(repo, "commit", "-q", "-m", "docs: leak on a deleted branch")
+            (repo / "notes.txt").write_text("alice@example.com\n", encoding="utf-8")
+            git(repo, "add", "notes.txt")
+            git(repo, "commit", "-q", "-m", "docs: clean tip")
+            stale_tip = git(repo, "rev-parse", "HEAD").stdout.strip()
+            git(repo, "push", "-q", "origin", "feat/stale")
+            git(public_remote, "update-ref", "-d", "refs/heads/feat/stale")
+
+            # main gains a commit whose message holds an address (hooks off),
+            # then the remote's main is rewound. refs/remotes/origin/main stays
+            # on the leaking commit.
+            git(repo, "checkout", "-q", "main")
+            (repo / "main.txt").write_text("rewound\n", encoding="utf-8")
+            git(repo, "add", "main.txt")
+            git(repo, "commit", "-q", "-m", "fix: leak on main", "-m", f"- ask {leak_email}")
+            stale_main = git(repo, "rev-parse", "HEAD").stdout.strip()
+            git(repo, "push", "-q", "origin", "main")
+            git(public_remote, "update-ref", "refs/heads/main", clean_main)
+            git(repo, "checkout", "-q", "-b", "fix/after-rewind")
+            (repo / "after.txt").write_text("after\n", encoding="utf-8")
+            git(repo, "add", "after.txt")
+            git(repo, "commit", "-q", "-m", "fix: work after the rewind")
+
+            self.assertEqual(
+                stale_tip,
+                git(repo, "rev-parse", "refs/remotes/origin/feat/stale").stdout.strip(),
+            )
+            self.assertEqual(
+                stale_main, git(repo, "rev-parse", "refs/remotes/origin/main").stdout.strip()
+            )
+            git(repo, "config", "core.hooksPath", ".codeflow/git-hooks")
+            hook_env = _install_fake_identity_bin(base)
+
+            # The deleted branch is pushed again: its leaking file is scanned.
+            res = git(repo, "push", "origin", "feat/stale", check=False, extra_env=hook_env)
+            combined = res.stdout + res.stderr
+            self.assertNotEqual(0, res.returncode, combined)
+            self.assertIn("notes.txt:1: matched rule 'email'", combined)
+            self.assertNotIn(leak_email, combined)
+            self.assertEqual(
+                "", git(public_remote, "for-each-ref", "refs/heads/feat/stale").stdout.strip()
+            )
+
+            # A branch built on the rewound main: the lost main commit is scanned.
+            res = git(repo, "push", "origin", "fix/after-rewind", check=False, extra_env=hook_env)
+            combined = res.stdout + res.stderr
+            self.assertNotEqual(0, res.returncode, combined)
+            self.assertIn(f"commit:{stale_main[:12]}", combined)
+            self.assertIn("matched rule 'email'", combined)
+            self.assertNotIn(leak_email, combined)
+            self.assertEqual(
+                "",
+                git(public_remote, "for-each-ref", "refs/heads/fix/after-rewind").stdout.strip(),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

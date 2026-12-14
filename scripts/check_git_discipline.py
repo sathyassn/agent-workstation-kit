@@ -22,6 +22,11 @@ CODEFLOW_REGISTRY_REF = "refs/heads/codeflow/registry"
 # The only paths a registry commit may change to skip the full gate; the same
 # shape as REGISTRY_RECORD_PATH_RE in tests/check_public_release.py.
 REGISTRY_RECORD_PATH = re.compile(r"ids/[A-Z]{2,8}/[0-9]{1,9}\.toml")
+# A full SHA-1 or SHA-256 object id, as ls-remote and cat-file print them.
+OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# How long pre-push waits to list the destination's live tips before it
+# gives up and leaves them out of the range bound.
+LS_REMOTE_TIMEOUT_SECONDS = 60
 CONVENTIONAL_SUBJECT = re.compile(
     r"^(?P<type>[a-z][a-z0-9-]*)(?:\((?P<scope>[a-z0-9][a-z0-9._/-]*)\))?"
     r"(?P<breaking>!)?: (?P<description>.+)$"
@@ -73,7 +78,7 @@ class Policy:
     breaking_watch_paths: tuple[str, ...]
 
 
-def git(*args: str, check: bool = True) -> str:
+def git(*args: str, check: bool = True, input_text: str | None = None) -> str:
     """Run Git in the repository and return stdout."""
     result = subprocess.run(
         ["git", *args],
@@ -81,6 +86,7 @@ def git(*args: str, check: bool = True) -> str:
         check=False,
         capture_output=True,
         text=True,
+        input=input_text,
     )
     if check and result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip() or "Git command failed"
@@ -478,64 +484,92 @@ def _collect_tag_objects(oid: str, *, max_depth: int = 16) -> list[str]:
     return tags
 
 
-def _destination_has_tracking_refs(
-    remote_name: str | None,
-    remote_location: str | None = None,
-) -> bool:
-    """Return True only when local refs/remotes/<remote_name>/ represents the push target.
+def _destination_commits(remote_location: str | None) -> list[str]:
+    """Return local commits that the push destination holds now, from its live tips.
 
-    If a remote has multiple fetch URLs, or remote.<name>.pushurl or the
-    destination URL passed to pre-push differs from the single remote.<name>.url
-    (or the fetch URL is unknown), local remote-tracking refs describe a
-    different repo, so we must NOT exclude them.
+    Local refs/remotes/<remote>/* can be stale: a branch deleted or rewound on
+    the destination still shows there until the next fetch, and a commit it
+    hid would never be scanned. So the destination's branch and tag tips are
+    read live with ls-remote at the exact location pre-push was given, and
+    only tips that exist here as commits are returned. A missing location, a
+    failed, timed-out or empty listing, or an unreadable tip adds nothing.
     """
-    if not remote_name or "/" in remote_name or ":" in remote_name or "\\" in remote_name:
-        return False
-    fetch_urls = [
-        line.strip()
-        for line in git("config", "--get-all", f"remote.{remote_name}.url", check=False).splitlines()
-        if line.strip()
-    ]
-    if len(fetch_urls) != 1:
-        return False
-    fetch_url = fetch_urls[0]
-    push_urls = [
-        line.strip()
-        for line in git("config", "--get-all", f"remote.{remote_name}.pushurl", check=False).splitlines()
-        if line.strip()
-    ]
-    if push_urls and any(url != fetch_url for url in push_urls):
-        return False
-    if remote_location and remote_location.strip() != fetch_url:
-        return False
-    refs = git("for-each-ref", "--format=%(refname)", f"refs/remotes/{remote_name}/", check=False)
-    return bool(refs.strip())
+    location = (remote_location or "").strip()
+    if not location or location.startswith("-"):
+        return []
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        listing = subprocess.run(
+            ["git", "ls-remote", "--heads", "--tags", location],
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=LS_REMOTE_TIMEOUT_SECONDS,
+            env=env,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return []
+    if listing.returncode != 0:
+        return []
+    tips: list[str] = []
+    seen: set[str] = set()
+    for line in listing.stdout.splitlines():
+        oid, _, refname = line.partition("\t")
+        if not refname or not OBJECT_ID.fullmatch(oid) or _is_zero_oid(oid) or oid in seen:
+            continue
+        seen.add(oid)
+        tips.append(oid)
+    if not tips:
+        return []
+    # A tip this repository does not hold, or one that is not a commit or a
+    # tag of one, prints "missing" or another type and is left out.
+    checked = git(
+        "cat-file",
+        "--batch-check=%(objectname) %(objecttype)",
+        check=False,
+        input_text="".join(f"{oid}^{{commit}}\n" for oid in tips),
+    )
+    commits: list[str] = []
+    kept: set[str] = set()
+    for line in checked.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[1] == "commit" and OBJECT_ID.fullmatch(fields[0]):
+            if fields[0] not in kept:
+                kept.add(fields[0])
+                commits.append(fields[0])
+    return commits
 
 
 def _pushed_commits(
     local_oid: str,
     remote_oid: str,
     *,
-    remote_name: str | None = None,
-    remote_location: str | None = None,
+    destination_commits: list[str] | None = None,
     ref_label: str = "ref",
 ) -> list[str]:
     """Return every new commit being pushed to the destination remote.
 
-    A commit the destination already holds is not new. When the local
-    remote-tracking refs represent the destination, commits reachable from
-    any of them are left out, for an existing remote branch as well as a new
-    one: a branch that merges the remote's main must not rescan main's
-    history. Without trustworthy tracking refs only the remote branch's old
-    tip bounds the range.
+    A commit the destination already holds is not new. Commits reachable from
+    the destination's verified live tips (see _destination_commits) are left
+    out, for an existing remote branch as well as a new one: a branch that
+    merges the remote's main must not rescan main's history. Local
+    remote-tracking refs are never used. Without verified tips only the remote
+    branch's old tip bounds the range.
     """
     commit_oid = _peel_commit(local_oid, ref_label)
-    args = ["rev-list", "--reverse", commit_oid]
+    exclusions: list[str] = []
     if not _is_zero_oid(remote_oid):
-        args.append(f"^{_peel_commit(remote_oid, ref_label)}")
-    if _destination_has_tracking_refs(remote_name, remote_location):
-        args.extend(["--not", f"--remotes={remote_name}"])
-    raw = git(*args)
+        exclusions.append(f"^{_peel_commit(remote_oid, ref_label)}")
+    exclusions.extend(f"^{oid}" for oid in destination_commits or ())
+    raw = git(
+        "rev-list",
+        "--reverse",
+        "--stdin",
+        commit_oid,
+        input_text="".join(f"{item}\n" for item in exclusions),
+    )
     return [item for item in raw.splitlines() if item]
 
 
@@ -568,8 +602,7 @@ def _registry_only_push_skips_gate(
     updates: list[list[str]],
     non_delete_updates: list[tuple[str, str, str]],
     *,
-    remote_name: str | None,
-    remote_location: str | None,
+    destination_commits: list[str],
 ) -> bool:
     """Return True when every update fast-forwards the id registry ref with record files only.
 
@@ -586,8 +619,7 @@ def _registry_only_push_skips_gate(
             shas = _pushed_commits(
                 local_oid,
                 remote_oid,
-                remote_name=remote_name,
-                remote_location=remote_location,
+                destination_commits=destination_commits,
                 ref_label=remote_ref,
             )
         except DisciplineError:
@@ -629,13 +661,17 @@ def run_pre_push(
         gate_env = os.environ.copy()
         for inherited_git_key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
             gate_env.pop(inherited_git_key, None)
+        # Only the destination's live tips bound the pushed range; remote_name
+        # is not used, because its tracking refs can be stale.
+        destination_commits = (
+            _destination_commits(remote_location) if non_delete_updates else []
+        )
         # A registry-only push of id record files skips the full gate; the
         # commit-range privacy scan below still runs on those commits.
         if not _registry_only_push_skips_gate(
             updates,
             non_delete_updates,
-            remote_name=remote_name,
-            remote_location=remote_location,
+            destination_commits=destination_commits,
         ):
             try:
                 result = subprocess.run(
@@ -670,8 +706,7 @@ def run_pre_push(
                 for sha in _pushed_commits(
                     local_oid,
                     remote_oid,
-                    remote_name=remote_name,
-                    remote_location=remote_location,
+                    destination_commits=destination_commits,
                     ref_label=remote_ref,
                 ):
                     registry_only[sha] = registry_only.get(sha, True) and to_registry
