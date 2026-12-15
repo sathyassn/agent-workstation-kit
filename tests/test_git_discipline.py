@@ -177,6 +177,32 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
         self._git("commit", "-q", "-m", message)
         return self._git("rev-parse", "HEAD").strip()
 
+    def _commit_exact_path(self, path: str, content: str, message: str) -> str:
+        """Commit one file under exactly this path case, whatever the file system does.
+
+        On a case-insensitive disk, writing ids/tsk/x into a tree that already holds
+        ids/TSK/ lands in the existing folder, and git then records the folder's case.
+        Writing the blob and index entry directly keeps the recorded path as given.
+        """
+        blob = subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"],
+            cwd=self.repo,
+            input=content,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        self._git(
+            "-c",
+            "core.ignorecase=false",
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"100644,{blob},{path}",
+        )
+        self._git("commit", "-q", "-m", message)
+        return self._git("rev-parse", "HEAD").strip()
+
     def test_staged_secret_validation_uses_the_real_index(self) -> None:
         (self.repo / ".env").write_text("TOKEN=not-a-real-secret\n", encoding="utf-8")
         self._git("add", "-f", ".env")
@@ -367,7 +393,13 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
         self.assertNotIn("GIT_INDEX_FILE", gate_env)
         self.assertEqual(gate_env["PRESERVE_ME"], "yes")
 
-    def _scan_commands(self, update: str) -> list[list[str]]:
+    def _scan_commands(
+        self,
+        update: str,
+        *,
+        remote_name: str | None = None,
+        remote_location: str | None = None,
+    ) -> list[list[str]]:
         (self.repo / "tests").mkdir(exist_ok=True)
         (self.repo / "tests/check_public_release.py").write_text("", encoding="utf-8")
         real_run = subprocess.run
@@ -381,8 +413,97 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0)
 
         with mock.patch.object(discipline.subprocess, "run", side_effect=fake_run):
-            discipline.run_pre_push(io.StringIO(update), self.policy)
+            discipline.run_pre_push(
+                io.StringIO(update),
+                self.policy,
+                remote_name=remote_name,
+                remote_location=remote_location,
+            )
         return captured
+
+    def test_pre_push_skips_commits_the_destination_already_holds(self) -> None:
+        url = str(self.repo / "origin.git")
+        self._git("init", "-q", "--bare", url)
+        self._git("remote", "add", "origin", url)
+        self._git("switch", "-q", "-c", "docs/merge-main")
+        pushed = self._commit("docs/a.md", "# A\n", "docs: add a")
+        self._git("push", "-q", url, f"{pushed}:refs/heads/docs/merge-main")
+        self._git("update-ref", "refs/remotes/origin/docs/merge-main", pushed)
+        self._git("switch", "-q", "main")
+        on_main = self._commit("docs/main.md", "# Main\n", "fix: land on main")
+        self._git("push", "-q", url, f"{on_main}:refs/heads/main")
+        self._git("update-ref", "refs/remotes/origin/main", on_main)
+        # A destination tip this repository never fetched is ignored, not an error.
+        empty_tree = self._git("--git-dir", url, "mktree").strip()
+        # The bare repository has no identity of its own; name one so the
+        # test does not depend on a global git config.
+        foreign = self._git(
+            "-c", "user.name=Test Operator",
+            "-c", "user.email=operator@example.invalid",
+            "--git-dir", url, "commit-tree", empty_tree, "-m", "chore: foreign tip",
+        ).strip()
+        self._git("--git-dir", url, "update-ref", "refs/heads/foreign", foreign)
+        self._git("switch", "-q", "docs/merge-main")
+        self._git("merge", "-q", "--no-ff", "-m", "chore: merge main", "main")
+        merge = self._git("rev-parse", "HEAD").strip()
+        new = self._commit("docs/b.md", "# B\n", "docs: add b")
+        update = (
+            f"refs/heads/docs/merge-main {new} refs/heads/docs/merge-main {pushed}\n"
+        )
+
+        # The existing remote branch merged the destination's live main: main's
+        # commit is not new.
+        [cmd] = self._scan_commands(update, remote_name="origin", remote_location=url)
+        self.assertEqual([merge, new], cmd[cmd.index("--commits") + 1 :])
+
+        # A destination that cannot be listed, or no destination, bounds nothing
+        # extra, whatever the local tracking refs say.
+        [cmd] = self._scan_commands(
+            update, remote_name="origin", remote_location=str(self.repo / "other.git")
+        )
+        self.assertEqual([on_main, merge, new], cmd[cmd.index("--commits") + 1 :])
+        [cmd] = self._scan_commands(update, remote_name="origin")
+        self.assertEqual([on_main, merge, new], cmd[cmd.index("--commits") + 1 :])
+        [cmd] = self._scan_commands(update)
+        self.assertEqual([on_main, merge, new], cmd[cmd.index("--commits") + 1 :])
+
+        # The destination rewinds main; refs/remotes/origin/main is now stale and
+        # still points at on_main, which the destination no longer holds.
+        self._git("--git-dir", url, "update-ref", "refs/heads/main", self.base)
+        self.assertEqual(on_main, self._git("rev-parse", "refs/remotes/origin/main").strip())
+        [cmd] = self._scan_commands(update, remote_name="origin", remote_location=url)
+        self.assertEqual([on_main, merge, new], cmd[cmd.index("--commits") + 1 :])
+
+    def test_pre_push_lists_the_destination_without_prompting_and_fails_closed(self) -> None:
+        url = str(self.repo / "origin.git")
+        self._git("init", "-q", "--bare", url)
+        self._git("push", "-q", url, f"{self.base}:refs/heads/main")
+        real_run = subprocess.run
+        calls: list[tuple[list[str], dict]] = []
+
+        def recording_run(cmd, *args, **kwargs):
+            calls.append((list(cmd), kwargs))
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(discipline.subprocess, "run", side_effect=recording_run):
+            self.assertEqual([self.base], discipline._destination_commits(url))
+        [(cmd, kwargs)] = [call for call in calls if "ls-remote" in call[0]]
+        self.assertEqual(["git", "ls-remote", "--heads", "--tags", url], cmd)
+        self.assertEqual("0", kwargs["env"]["GIT_TERMINAL_PROMPT"])
+        self.assertEqual(discipline.LS_REMOTE_TIMEOUT_SECONDS, kwargs["timeout"])
+
+        def timing_out_run(cmd, *args, **kwargs):
+            if "ls-remote" in cmd:
+                raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 0))
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(discipline.subprocess, "run", side_effect=timing_out_run):
+            self.assertEqual([], discipline._destination_commits(url))
+        for location in (None, "", "--upload-pack=false", str(self.repo / "missing.git")):
+            self.assertEqual([], discipline._destination_commits(location))
+        empty = str(self.repo / "empty.git")
+        self._git("init", "-q", "--bare", empty)
+        self.assertEqual([], discipline._destination_commits(empty))
 
     def test_pre_push_marks_only_registry_ref_commits_for_the_issuer_allowance(self) -> None:
         zero = "0" * 40
@@ -451,6 +572,188 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
         self.assertNotIn("--registry-commits", cmd)
         self.assertIn(other, cmd)
         self.assertNotIn(registry_next, cmd)
+
+    ZERO = "0" * 40
+    REGISTRY = "refs/heads/codeflow/registry"
+
+    def _registry_fixture(self) -> dict[str, str]:
+        """Build registry history: reg0, reg1 (one record each) and variants off reg0."""
+        self._git("switch", "-q", "--orphan", "codeflow/registry")
+        reg0 = self._commit("ids/TSK/001.toml", 'id = "TSK-001"\n', "issue: TSK-001")
+        reg1 = self._commit("ids/TSK/002.toml", 'id = "TSK-002"\n', "issue: TSK-002")
+        shas = {"reg0": reg0, "reg1": reg1}
+        # Each variant is one commit on top of reg0 that also changes something else.
+        variants = {
+            "docs_file": ("docs/notes.md", "# Notes\n"),
+            "other_ids_file": ("ids/TSK/notes.txt", "note\n"),
+            "lowercase_kind": ("ids/tsk/003.toml", 'id = "TSK-003"\n'),
+            "nested": ("ids/TSK/sub/003.toml", 'id = "TSK-003"\n'),
+        }
+        for name, (path, content) in variants.items():
+            self._git("switch", "-q", "-c", f"variant-{name}", reg0)
+            # The lowercase kind folder must keep its case on case-insensitive disks.
+            commit = self._commit_exact_path if name == "lowercase_kind" else self._commit
+            shas[name] = commit(path, content, f"issue: variant {name}")
+        self._git("switch", "-q", "-c", "variant-mixed", reg0)
+        (self.repo / "docs").mkdir(exist_ok=True)
+        (self.repo / "docs/extra.md").write_text("# Extra\n", encoding="utf-8")
+        (self.repo / "ids/TSK").mkdir(parents=True, exist_ok=True)
+        (self.repo / "ids/TSK/003.toml").write_text('id = "TSK-003"\n', encoding="utf-8")
+        self._git("add", "docs/extra.md", "ids/TSK/003.toml")
+        self._git("commit", "-q", "-m", "issue: record plus extra file")
+        shas["mixed"] = self._git("rev-parse", "HEAD").strip()
+        self._git("switch", "-q", "-c", "variant-symlink", reg0)
+        (self.repo / "ids/TSK").mkdir(parents=True, exist_ok=True)
+        (self.repo / "ids/TSK/004.toml").symlink_to("001.toml")
+        self._git("add", "ids/TSK/004.toml")
+        self._git("commit", "-q", "-m", "issue: record as symlink")
+        shas["symlink"] = self._git("rev-parse", "HEAD").strip()
+        # A merge commit whose side parent is a clean record commit.
+        self._git("switch", "-q", "-c", "variant-side", reg0)
+        side = self._commit("ids/TSK/005.toml", 'id = "TSK-005"\n', "issue: TSK-005")
+        self._git("switch", "-q", "-c", "variant-merge", reg1)
+        self._git("merge", "-q", "--no-ff", "-m", "chore: merge side", side)
+        shas["merge"] = self._git("rev-parse", "HEAD").strip()
+        # A range whose first commit is clean and whose tip is not.
+        self._git("switch", "-q", "-c", "variant-tip-bad", reg1)
+        shas["tip_bad"] = self._commit("docs/tip.md", "# Tip\n", "docs: tip")
+        self._git("switch", "-q", "main")
+        return shas
+
+    def _run_push(
+        self, update: str, *, gate_rc: int = 0, scan_rc: int = 0
+    ) -> tuple[bool, list[list[str]]]:
+        """Run the hook with fakes; return whether the full gate ran and the scan commands."""
+        (self.repo / "tests").mkdir(exist_ok=True)
+        (self.repo / "tests/check_public_release.py").write_text("", encoding="utf-8")
+        real_run = subprocess.run
+        gates: list[list[str]] = []
+        scans: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd and cmd[0] == "git":
+                return real_run(cmd, *args, **kwargs)
+            if cmd and cmd[0] == "make":
+                gates.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, gate_rc)
+            scans.append([str(arg) for arg in cmd])
+            return subprocess.CompletedProcess(cmd, scan_rc)
+
+        with mock.patch.object(discipline.subprocess, "run", side_effect=fake_run):
+            try:
+                discipline.run_pre_push(io.StringIO(update), self.policy)
+            finally:
+                self.last_gate_ran = bool(gates)
+                self.last_scans = scans
+        return bool(gates), scans
+
+    def test_registry_only_record_push_skips_the_gate_but_still_scans(self) -> None:
+        shas = self._registry_fixture()
+        gate_ran, scans = self._run_push(
+            f"{self.REGISTRY} {shas['reg1']} {self.REGISTRY} {shas['reg0']}\n"
+        )
+        self.assertFalse(gate_ran)
+        [cmd] = scans
+        self.assertEqual(
+            [shas["reg1"]], cmd[cmd.index("--commits") + 1 : cmd.index("--registry-commits")]
+        )
+        self.assertEqual([shas["reg1"]], cmd[cmd.index("--registry-commits") + 1 :])
+        # The privacy scan still decides: when it fails the push is refused.
+        with self.assertRaisesRegex(discipline.DisciplineError, "privacy scan failed"):
+            self._run_push(
+                f"{self.REGISTRY} {shas['reg1']} {self.REGISTRY} {shas['reg0']}\n",
+                scan_rc=1,
+            )
+        self.assertFalse(self.last_gate_ran)
+
+    def test_registry_push_with_any_other_path_runs_the_gate(self) -> None:
+        shas = self._registry_fixture()
+        for name in (
+            "docs_file",
+            "other_ids_file",
+            "lowercase_kind",
+            "nested",
+            "mixed",
+            "symlink",
+            "merge",
+            "tip_bad",
+        ):
+            with self.subTest(name):
+                update = f"{self.REGISTRY} {shas[name]} {self.REGISTRY} {shas['reg0']}\n"
+                if name in ("merge", "tip_bad"):
+                    update = f"{self.REGISTRY} {shas[name]} {self.REGISTRY} {shas['reg1']}\n"
+                gate_ran, _scans = self._run_push(update)
+                self.assertTrue(gate_ran)
+                # The gate still refuses what it refused before.
+                with self.assertRaisesRegex(discipline.DisciplineError, "repository gate failed"):
+                    self._run_push(update, gate_rc=1)
+                with self.assertRaisesRegex(discipline.DisciplineError, "privacy scan failed"):
+                    self._run_push(update, scan_rc=1)
+
+    def test_new_registry_branch_runs_the_gate(self) -> None:
+        shas = self._registry_fixture()
+        gate_ran, _scans = self._run_push(
+            f"{self.REGISTRY} {shas['reg1']} {self.REGISTRY} {self.ZERO}\n"
+        )
+        self.assertTrue(gate_ran)
+
+    def test_push_to_another_branch_runs_the_gate(self) -> None:
+        shas = self._registry_fixture()
+        for remote_ref in ("refs/heads/docs/registry-copy", "refs/heads/codeflow/registry-copy"):
+            with self.subTest(remote_ref):
+                gate_ran, scans = self._run_push(f"{self.REGISTRY} {shas['reg1']} {remote_ref} {self.ZERO}\n")
+                self.assertTrue(gate_ran)
+                [cmd] = scans
+                self.assertNotIn("--registry-commits", cmd)
+
+    def test_mixed_registry_and_other_ref_push_runs_the_gate(self) -> None:
+        shas = self._registry_fixture()
+        self._git("switch", "-q", "-c", "docs/other", self.base)
+        other = self._commit("docs/other.md", "# Other\n", "docs: add other")
+        gate_ran, scans = self._run_push(
+            f"{self.REGISTRY} {shas['reg1']} {self.REGISTRY} {shas['reg0']}\n"
+            f"refs/heads/docs/other {other} refs/heads/docs/other {self.ZERO}\n"
+        )
+        self.assertTrue(gate_ran)
+        [cmd] = scans
+        self.assertEqual([shas["reg1"]], cmd[cmd.index("--registry-commits") + 1 :])
+
+    def test_registry_delete_keeps_todays_behavior(self) -> None:
+        shas = self._registry_fixture()
+        update = f"(delete) {self.ZERO} {self.REGISTRY} {shas['reg1']}\n"
+        gate_ran, scans = self._run_push(update)
+        self.assertTrue(gate_ran)
+        self.assertEqual([], scans)
+        with self.assertRaisesRegex(discipline.DisciplineError, "repository gate failed"):
+            self._run_push(update, gate_rc=1)
+
+    def test_registry_push_with_a_deleted_ref_keeps_todays_behavior(self) -> None:
+        shas = self._registry_fixture()
+        update = (
+            f"{self.REGISTRY} {shas['reg1']} {self.REGISTRY} {shas['reg0']}\n"
+            f"(delete) {self.ZERO} refs/heads/docs/gone {shas['reg0']}\n"
+        )
+        gate_ran, scans = self._run_push(update)
+        self.assertTrue(gate_ran)
+        [cmd] = scans
+        self.assertEqual([shas["reg1"]], cmd[cmd.index("--registry-commits") + 1 :])
+        with self.assertRaisesRegex(discipline.DisciplineError, "repository gate failed"):
+            self._run_push(update, gate_rc=1)
+        # A protected branch delete is still refused before any gate runs.
+        with self.assertRaisesRegex(discipline.DisciplineError, "protected branch"):
+            self._run_push(
+                f"{self.REGISTRY} {shas['reg1']} {self.REGISTRY} {shas['reg0']}\n"
+                f"(delete) {self.ZERO} refs/heads/main {self.base}\n"
+            )
+        self.assertFalse(self.last_gate_ran)
+
+    def test_registry_force_push_is_still_refused(self) -> None:
+        shas = self._registry_fixture()
+        with self.assertRaisesRegex(discipline.DisciplineError, "force push"):
+            self._run_push(
+                f"{self.REGISTRY} {shas['reg0']} {self.REGISTRY} {shas['reg1']}\n"
+            )
+        self.assertFalse(self.last_gate_ran)
 
     def test_protected_ref_allows_only_exact_upstream_sync(self) -> None:
         head = self._commit(
