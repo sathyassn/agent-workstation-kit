@@ -343,7 +343,9 @@ Hash-bound binary exceptions live in `tests/public_scan_binary_exceptions.json`:
   exceptions, scan workflows, and `.github/CODEOWNERS` itself) depends on the
   repository protection setup in `TSK-040`.
 - Locally, the `pre-push` hook runs `make IDENTITY_SOURCE=local ci-check`
-  (worktree check with strict local workstation identity) and scans
+  (worktree check with strict local workstation identity; skipped only for a
+  fast-forward push of `codeflow/registry` whose commits change nothing but
+  `ids/<KIND>/<n>.toml` files) and scans
   every new commit (tree and commit message) and annotated tag message pushed to
   the destination remote across all pushed refs (branches and tags alike,
   excluding commits via `--remotes=<remote>` only when the destination push URL
