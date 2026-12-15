@@ -1,0 +1,11 @@
+id = "TSK-1021"
+uid = "75d9b31e-9ca8-4d3d-9d0e-e5dd71dab2b9"
+kind = "TSK"
+title = "Add runaway watchdog, OOM/slice guardrails, update, and cleanup"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-15T22:04:45Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
