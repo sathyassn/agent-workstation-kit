@@ -209,7 +209,10 @@ func (c *Checker) checkLink(ctx context.Context, link Link) Result {
 		if err != nil {
 			return res.broken(fmt.Sprintf("redirect %d to an unparseable location", resp.status))
 		}
-		if next.Fragment != "" {
+		// Any "#" in the Location header names a fragment (including an empty
+		// one, which clears any inherited fragment; RFC 9110, sections 10.2.2
+		// and 17.11).
+		if strings.Contains(resp.location, "#") {
 			fragment = url.URL{Fragment: next.Fragment, RawFragment: next.RawFragment}
 		}
 		next.Fragment, next.RawFragment = "", ""

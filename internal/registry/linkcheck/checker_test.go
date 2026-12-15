@@ -922,6 +922,25 @@ func TestCheckMovedKeepsFragment(t *testing.T) {
 			},
 			newURL: base + "/c#part",
 		},
+		{
+			name: "explicit empty location fragment clears the listed one",
+			url:  base + "/old#setup",
+			script: map[string][]reply{
+				"HEAD " + base + "/old":   {{status: 301, location: "/guide#"}},
+				"HEAD " + base + "/guide": {{status: 200}},
+			},
+			newURL: base + "/guide",
+		},
+		{
+			name: "explicit empty location fragment stays cleared across redirects",
+			url:  base + "/old#setup",
+			script: map[string][]reply{
+				"HEAD " + base + "/old":   {{status: 301, location: "/mid#"}},
+				"HEAD " + base + "/mid":   {{status: 301, location: "/final"}},
+				"HEAD " + base + "/final": {{status: 200}},
+			},
+			newURL: base + "/final",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
