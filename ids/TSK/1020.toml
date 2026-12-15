@@ -1,0 +1,11 @@
+id = "TSK-1020"
+uid = "b306f3bd-16c7-414d-bbac-3a5b204e5147"
+kind = "TSK"
+title = "Add strict argv-validating orca-seat-cli wrapper and sandbox exclusion"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-15T22:04:34Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
