@@ -1,0 +1,11 @@
+id = "TSK-1031"
+uid = "6a726df7-8fe2-4507-878a-5be9346eaf7a"
+kind = "TSK"
+title = "Install a narrow agentctl sudoers policy"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:27:24Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
