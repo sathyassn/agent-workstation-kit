@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sathyassn/agent-workstation-kit/internal/schema/v4"
+	v4 "github.com/sathyassn/agent-workstation-kit/internal/schema/v4"
 )
 
 func TestExplainLayersDerivedDefaultsAndSecurityValidation(t *testing.T) {
