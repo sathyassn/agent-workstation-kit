@@ -1,0 +1,11 @@
+id = "TSK-1038"
+uid = "a2c87692-e581-4a29-a99d-5001fe73cdc0"
+kind = "TSK"
+title = "Apply and restore effective SSH service policy"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:28:12Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
