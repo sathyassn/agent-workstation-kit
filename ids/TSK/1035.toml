@@ -1,0 +1,11 @@
+id = "TSK-1035"
+uid = "e6d088cc-9a5a-4edc-80c9-66d6cccd143e"
+kind = "TSK"
+title = "Manage agent settings across configured homes"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:27:52Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
