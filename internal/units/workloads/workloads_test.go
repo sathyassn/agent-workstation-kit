@@ -201,10 +201,24 @@ func TestConfigSecurityGuardsOSHostResolutionAndBinaryTrust(t *testing.T) {
 	// Real OSHost binary resolution tests:
 	// - Linux ScopeRoot rejects non-root binary.
 	// - macOS ScopeUser accepts current-user non-writable binary (e.g. Homebrew) and rejects group/world-writable binary.
-	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	// Use the home directory so a shared temp directory is never an ancestor.
+	home, err := os.UserHomeDir()
 	if err != nil {
-		t.Fatalf("EvalSymlinks: %v", err)
+		t.Fatalf("UserHomeDir: %v", err)
 	}
+	home, err = filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatalf("resolve home directory: %v", err)
+	}
+	realTmp, err := os.MkdirTemp(home, ".wskit-workloads-test-*")
+	if err != nil {
+		t.Fatalf("create workloads test directory: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(realTmp); err != nil {
+			t.Errorf("remove workloads test directory: %v", err)
+		}
+	})
 	userBinDir := filepath.Join(realTmp, "bin")
 	if err := os.MkdirAll(userBinDir, 0o755); err != nil { //nolint:gosec // test bin dir
 		t.Fatalf("mkdir userBinDir: %v", err)
