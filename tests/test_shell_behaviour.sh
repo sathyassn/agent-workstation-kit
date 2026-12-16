@@ -17,6 +17,13 @@ preview=$(PATH="$fixture_dir:$PATH" "$repo_dir/scripts/setup-accounts-linux.sh" 
   --agent agent-01 --human alice --admin admin-01 --operator alice)
 grep -Fq 'usermod --append --groups agent-01-operators alice' <<<"$preview"
 grep -Fq 'this script never creates, changes, or locks passwords' <<<"$preview"
+# K4: every interactive home is private to its owner.
+for account in agent-01 alice admin-01; do
+  grep -Fq "chmod 0700 /home/$account" <<<"$preview"
+done
+# K1: the polkit deny rule for agent-* accounts is installed root-owned.
+grep -Fq 'install -o root -g root -m 0644' <<<"$preview"
+grep -Fq '/etc/polkit-1/rules.d/10-agent-workstation-deny.rules' <<<"$preview"
 
 # An inherited variable must never bypass the explicit --apply boundary.
 hostile_preview=$(APPLY_CHANGES=true PATH="$fixture_dir:$PATH" \
@@ -96,6 +103,42 @@ grep -Fq '"$observer" "$action" "$@"' "$repo_dir/agentctl/agentctl"
 grep -Fq 'tmux attach-session -t "=$session"' "$repo_dir/agentctl/agentctl-session"
 # With the resource policy installed, agent sessions start inside its slice.
 grep -Fq 'launcher=(systemd-run --user --scope --quiet --collect --slice=agent-work.slice --)' "$repo_dir/agentctl/agentctl-session"
+# K3: agentctl shell also starts under the agent's user manager, in the slice.
+grep -Fq 'exec "${launcher[@]}" /bin/zsh -l' "$repo_dir/agentctl/agentctl-session"
+if grep -Fxq '    exec /bin/zsh -l' "$repo_dir/agentctl/agentctl-session"; then
+  printf 'agentctl shell must not start outside the user manager.\n' >&2
+  exit 1
+fi
+# K5: delegated processes find the agent's D-Bus session (and so its keyring),
+# and the unlock password is read hidden and passed only on stdin.
+grep -Fq 'DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"' "$repo_dir/agentctl/agentctl-session"
+grep -Fq 'IFS= read -rs password' "$repo_dir/agentctl/agentctl-session"
+grep -Fq "printf '%s' \"\$password\" |" "$repo_dir/agentctl/agentctl-session"
+grep -Fq 'gnome-keyring-daemon --unlock --control-directory="$GNOME_KEYRING_CONTROL"' "$repo_dir/agentctl/agentctl-session"
+grep -Fq 'GNOME_KEYRING_CONTROL="$XDG_RUNTIME_DIR/keyring"' "$repo_dir/agentctl/agentctl-session"
+if grep -E 'gnome-keyring-daemon[^|]*\$password' "$repo_dir/agentctl/agentctl-session"; then
+  printf 'The keyring password must never be a command argument.\n' >&2
+  exit 1
+fi
+
+# K2: agentctl sessions get their own pty, and the original sudo also drops
+# display and Kerberos variables. sudo-rs has no env_delete, so it gets none.
+printf '%s\n' '#!/bin/sh' 'echo "sudo-rs 0.2.13-0ubuntu1"' >"$fixture_dir/sudo"
+chmod 0755 "$fixture_dir/sudo"
+rs_preview=$(PATH="$fixture_dir:$PATH" "$repo_dir/scripts/install-agentctl-linux.sh" \
+  --agent agent-alice --target ac-ws-001)
+grep -Fq 'Defaults>agent-alice use_pty' <<<"$rs_preview"
+grep -Fq '%agent-alice-operators ALL=(agent-alice) NOPASSWD: /usr/local/libexec/agentctl-session *' <<<"$rs_preview"
+if grep -Fq 'env_delete' <<<"$rs_preview"; then
+  printf 'sudo-rs has no env_delete; the drop-in must not write it.\n' >&2
+  exit 1
+fi
+printf '%s\n' '#!/bin/sh' 'echo "Sudo version 1.9.15p5"' >"$fixture_dir/sudo"
+classic_preview=$(PATH="$fixture_dir:$PATH" "$repo_dir/scripts/install-agentctl-linux.sh" \
+  --agent agent-alice --target ac-ws-001)
+grep -Fq 'Defaults>agent-alice use_pty' <<<"$classic_preview"
+grep -Fq 'Defaults>agent-alice env_delete+="DISPLAY XAUTHORITY KRB5CCNAME"' <<<"$classic_preview"
+rm "$fixture_dir/sudo"
 
 # A documented helper must also resolve its repository when invoked by a bare
 # filename from scripts/, not only through a path containing a slash.
