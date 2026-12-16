@@ -1,0 +1,11 @@
+id = "TSK-1024"
+uid = "b6b0f59b-32fe-4a50-827c-1f5b984a1f5c"
+kind = "TSK"
+title = "Install pinned packages with early service masks"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:26:34Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
