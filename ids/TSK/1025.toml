@@ -1,0 +1,11 @@
+id = "TSK-1025"
+uid = "482e9888-fbbf-486b-b4f4-5e133b755127"
+kind = "TSK"
+title = "Manage zsh configuration and interactive startup"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:26:42Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
