@@ -1,0 +1,11 @@
+id = "TSK-1037"
+uid = "d0e68428-df53-491c-8b8a-d3deb021c047"
+kind = "TSK"
+title = "Resolve Schema 4 configuration and interview values"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:28:05Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
