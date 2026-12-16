@@ -1,0 +1,11 @@
+id = "TSK-1039"
+uid = "ad7102b1-be43-4dbe-a5e1-54af7693e931"
+kind = "TSK"
+title = "Gate remote desktop release and configure NoMachine"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:28:19Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
