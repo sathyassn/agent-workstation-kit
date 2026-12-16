@@ -1,0 +1,11 @@
+id = "TSK-1040"
+uid = "698953a5-b158-4546-8313-ba764d8dc185"
+kind = "TSK"
+title = "Manage firewall and multicast DNS policy"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:28:27Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
