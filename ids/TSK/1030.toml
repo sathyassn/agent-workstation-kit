@@ -1,0 +1,11 @@
+id = "TSK-1030"
+uid = "40ca5b5e-95f8-4342-bd93-89d18b827b5c"
+kind = "TSK"
+title = "Manage the mesh VPN client and sign-in hand-over"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:27:17Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
