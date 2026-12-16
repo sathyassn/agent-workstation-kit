@@ -1,0 +1,11 @@
+id = "TSK-1042"
+uid = "f9763444-4dd1-4473-8b42-e7ad9c9c5713"
+kind = "TSK"
+title = "Manage account topologies and verify home archives"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:28:41Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
