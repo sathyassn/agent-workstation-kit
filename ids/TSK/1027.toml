@@ -1,0 +1,11 @@
+id = "TSK-1027"
+uid = "61fc74dd-565d-4285-bc3b-dc5144e32f2c"
+kind = "TSK"
+title = "Manage machine names and loopback host entries"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:26:56Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
