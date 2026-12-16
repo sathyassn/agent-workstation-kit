@@ -1,0 +1,11 @@
+id = "TSK-1041"
+uid = "47e48496-985d-471c-a48e-006dfe12eab4"
+kind = "TSK"
+title = "Provide the loopback browser tunnel unit"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:28:34Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
