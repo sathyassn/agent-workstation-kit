@@ -163,6 +163,30 @@ func (r *revertTx) Run(context.Context, contract.Command) (contract.CommandResul
 	return contract.CommandResult{}, errors.New("not implemented")
 }
 
+// auditFixtureDir creates a private directory outside shared temporary paths,
+// whose writable ancestors would cause the real export guard to reject it.
+func auditFixtureDir(t *testing.T) string {
+	t.Helper()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+	home, err = filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatalf("resolve home directory: %v", err)
+	}
+	dir, err := os.MkdirTemp(home, ".wskit-audit-agent-test-*")
+	if err != nil {
+		t.Fatalf("create audit test directory: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("remove audit test directory: %v", err)
+		}
+	})
+	return dir
+}
+
 func TestConfigValidationAccountGuardPathTrustDefaultFailClosedAndRedaction(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -192,10 +216,7 @@ func TestConfigValidationAccountGuardPathTrustDefaultFailClosedAndRedaction(t *t
 		t.Fatalf("RedactDetail leaked token: %q", redacted)
 	}
 
-	realTmp, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatalf("EvalSymlinks: %v", err)
-	}
+	realTmp := auditFixtureDir(t)
 	exportPath := filepath.Join(realTmp, "latest.json")
 	osHost, err := auditagent.NewOSHost(auditagent.WithOS("linux"), auditagent.WithDefaultExportPath(exportPath))
 	if err != nil {
@@ -234,11 +255,16 @@ func TestConfigValidationAccountGuardPathTrustDefaultFailClosedAndRedaction(t *t
 	}
 
 	// Group/world-writable export directory MUST fail closed with ErrUntrustedPath.
+	if err := osHost.VerifyPathTrust(ctx, exportPath); err != nil {
+		t.Fatalf("VerifyPathTrust(private fixture) = %v, want nil", err)
+	}
 	writableDir := filepath.Join(realTmp, "writable")
-	if err := os.MkdirAll(writableDir, 0o777); err != nil { //nolint:gosec // intentionally writable test dir
+	if err := os.Mkdir(writableDir, 0o700); err != nil {
 		t.Fatalf("mkdir writableDir: %v", err)
 	}
-	_ = os.Chmod(writableDir, 0o777) //nolint:gosec // intentionally writable test dir
+	if err := os.Chmod(writableDir, 0o777); err != nil { //nolint:gosec // intentionally writable test dir
+		t.Fatalf("chmod writableDir: %v", err)
+	}
 	if err := osHost.VerifyPathTrust(ctx, filepath.Join(writableDir, "latest.json")); !errors.Is(err, auditagent.ErrUntrustedPath) {
 		t.Fatalf("VerifyPathTrust(0777 dir) = %v, want ErrUntrustedPath", err)
 	}
@@ -247,10 +273,7 @@ func TestConfigValidationAccountGuardPathTrustDefaultFailClosedAndRedaction(t *t
 func TestMissingExportDirBlockerRollbackAndInterruptedRevertThroughRealEngine(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	realTmp, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatalf("EvalSymlinks: %v", err)
-	}
+	realTmp := auditFixtureDir(t)
 	exportDir := filepath.Join(realTmp, "export")
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
