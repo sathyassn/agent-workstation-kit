@@ -105,6 +105,7 @@ restating changing product choices, field definitions, or operating rules.
 | Accept Minisforum MS-S1 Max hardware | [MS-S1 Max acceptance](hardware/minisforum-ms-s1-max.md) |
 | Create a draft PR or MR as the agent identity | [Draft change](runbooks/create-draft-change.md) |
 | Move a Linux host's agents to one named agent account | [Agent account switch](runbooks/agent-account-switch-linux.md) |
+| Let sandboxed agent seats run a few Orca CLI calls | [orca-seat-cli](runbooks/orca-seat-cli.md) |
 | Migrate legacy profiles | [Pre-v2 migration](runbooks/migrate-v1-to-v2.md) or [schema 2 to 3](runbooks/migrate-v2-to-v3.md) |
 
 ## Maintaining the kit
