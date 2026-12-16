@@ -1,0 +1,11 @@
+id = "TSK-1043"
+uid = "044458f5-3eac-4dfa-be37-1e19fa3d1d94"
+kind = "TSK"
+title = "Document existing-host convergence and fleet migration"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:28:48Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
