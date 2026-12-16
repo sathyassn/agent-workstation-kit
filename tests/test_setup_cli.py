@@ -219,11 +219,33 @@ class NoWritesWithoutApplyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             kit = Path(directory) / "kit"
             shutil.copytree(ROOT, kit, ignore=shutil.ignore_patterns(".git", "__pycache__", ".worktrees"))
+            # An empty HOME keeps the doctor's forge checks off the developer's
+            # own sign-ins: gh and glab find no login and make no request.
+            env = {key: value for key, value in os.environ.items()
+                   if key not in {"GH_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN", "GH_CONFIG_DIR",
+                                  "GLAB_CONFIG_DIR", "XDG_CONFIG_HOME"}}
+            env["HOME"] = directory
             for action in ("help", "doctor"):
                 result = subprocess.run(["bash", str(kit / "scripts/setup-workstation.sh"), action],
-                                        capture_output=True, text=True, timeout=60)
+                                        capture_output=True, text=True, timeout=60, env=env)
                 self.assertEqual(0, result.returncode, action + ": " + result.stderr)
             self.assertEqual([], [str(path) for path in kit.rglob("__pycache__")])
+
+    def test_doctor_fails_on_a_plain_file_token_without_printing_it(self):
+        fake = "y" * 8
+        with tempfile.TemporaryDirectory() as home:
+            hosts = Path(home, ".config/gh/hosts.yml")
+            hosts.parent.mkdir(parents=True)
+            hosts.write_text("github.com:\n    oauth_token: " + fake + "\n")
+            ui = mock.Mock()
+            with mock.patch.dict(os.environ, {"HOME": home}, clear=False), \
+                    mock.patch.object(setup_cli.forge_tokens, "expiry_rows", return_value=[]):
+                for key in ("GH_CONFIG_DIR", "XDG_CONFIG_HOME"):
+                    os.environ.pop(key, None)
+                self.assertEqual(1, setup_cli.doctor(ui))
+            rows = ui.table.call_args[0][1]
+            self.assertIn(("Forge token", "FAIL: token in a plain file: " + str(hosts) + "; sign in again with the keyring"), rows)
+            self.assertNotIn(fake, repr(ui.mock_calls))
 
     def test_root_paths_use_isolated_python_without_bytecode(self):
         # Root cannot run in tests; -I alone ignores PYTHONDONTWRITEBYTECODE, so -B is required.
