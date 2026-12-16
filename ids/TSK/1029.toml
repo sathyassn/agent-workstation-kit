@@ -1,0 +1,11 @@
+id = "TSK-1029"
+uid = "6a259b14-d506-48e8-a0af-739a5b57bd31"
+kind = "TSK"
+title = "Manage the user workspace and declared repositories"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:27:10Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
