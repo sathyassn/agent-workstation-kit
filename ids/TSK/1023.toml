@@ -1,0 +1,11 @@
+id = "TSK-1023"
+uid = "b6e50f51-e89a-4e8f-b3ca-2dccce7fa692"
+kind = "TSK"
+title = "Manage exact-pinned mise runtimes"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:26:07Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
