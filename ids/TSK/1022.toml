@@ -1,0 +1,11 @@
+id = "TSK-1022"
+uid = "3ab9a09e-cfd9-4620-ac8b-169fb5a487c0"
+kind = "TSK"
+title = "Read-only lockout oracle (internal/lockout)"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T00:05:36Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
