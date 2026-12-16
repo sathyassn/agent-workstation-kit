@@ -85,6 +85,8 @@ def account_problems(profile):
         home = Path(entry.pw_dir)
         if not home.is_dir() or home.stat().st_uid != entry.pw_uid:
             problems.append(name + " does not own an existing home directory")
+        elif profile["machine"]["platform"] == "linux" and (home.is_symlink() or stat.S_IMODE(home.stat().st_mode) != 0o700):
+            problems.append(name + " home is not a mode 0700 directory")
         if name == accounts["agent"] and not entry.pw_shell.endswith("zsh"):
             problems.append(name + " (agent) does not use zsh")
         memberships = probe(["id", "-nG", name])
@@ -136,6 +138,27 @@ def sudo_grant_problems(names, run=None):
         elif "is not allowed to run sudo" not in output:
             problems.append("cannot prove that " + name + " has no sudoers command grant")
     return problems
+
+
+POLKIT_RULE = "config/polkit/10-agent-workstation-deny.rules"
+
+
+def polkit_rule_problems(root, rules_dir=Path("/etc/polkit-1/rules.d")):
+    """Prove the agent-* polkit deny rule is installed as the kit ships it.
+
+    With no polkit rules directory there is no polkit action to refuse.
+    """
+    if not rules_dir.is_dir():
+        return []
+    target = rules_dir / Path(POLKIT_RULE).name
+    if not target.is_file() or target.is_symlink():
+        return ["polkit rule " + str(target) + " is missing or a symlink"]
+    info = target.stat()
+    if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o644:
+        return ["polkit rule " + str(target) + " is not root-owned mode 0644"]
+    if not same_file(root / POLKIT_RULE, target):
+        return ["polkit rule " + str(target) + " differs from the kit copy"]
+    return []
 
 
 def accounts_match(profile):
@@ -774,6 +797,18 @@ def agent_slice_text(agent, values, oomd):
     return "\n".join(lines) + "\n"
 
 
+def user_slice_path(uid):
+    return Path("/etc/systemd/system/user-" + str(uid) + ".slice.d/50-agent-workstation.conf")
+
+
+def user_slice_text(agent, values):
+    """Render the user-<uid>.slice cap exactly as apply-resource-policy-linux.sh writes it."""
+    lines = ["# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.",
+             "# The whole account of " + agent + ", not only agent-work.slice.", "[Slice]"]
+    lines += [key + "=" + values[key] for key in ("CPUQuota", "TasksMax", "MemoryHigh", "MemoryMax", "MemorySwapMax")]
+    return "\n".join(lines) + "\n"
+
+
 def agent_parent_slice_text(values):
     """Render the agent.slice drop-in that holds CPUWeight for every user's agent.slice."""
     lines = ["# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.", "[Slice]", "CPUWeight=" + values["CPUWeight"]]
@@ -797,6 +832,11 @@ def verify_phase(plan, name, root):
             ok = identity_matches(profile)
         elif name == "accounts":
             ok = accounts_match(profile)
+            if platform == "linux":
+                problems = polkit_rule_problems(root)
+                for problem in problems:
+                    print("REASON accounts: " + problem)
+                ok = ok and not problems
         elif name == "shell":
             home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
             ref = profile["tooling"]["antidote_ref"]
@@ -858,7 +898,8 @@ def verify_phase(plan, name, root):
             uid = pwd.getpwnam(agent).pw_uid
             oomd = any(item.exists() for item in OOMD_BINARIES)
             problems = []
-            for path, expected in ((AGENT_SLICE, agent_slice_text(agent, values, oomd)), (AGENT_PARENT_SLICE, agent_parent_slice_text(values))):
+            for path, expected in ((AGENT_SLICE, agent_slice_text(agent, values, oomd)), (AGENT_PARENT_SLICE, agent_parent_slice_text(values)),
+                                   (user_slice_path(uid), user_slice_text(agent, values))):
                 if path.parent.is_symlink() or path.is_symlink() or not path.is_file() or path.stat().st_uid != 0 or stat.S_IMODE(path.stat().st_mode) != 0o644 or path.read_text() != expected:
                     problems.append(str(path) + " is missing, not root-owned 0644, or differs from the receipt")
             problems += effective_resource_problems(agent, uid, values)
