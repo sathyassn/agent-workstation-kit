@@ -1,0 +1,11 @@
+id = "TSK-1032"
+uid = "82d1cc99-0618-4bbc-b686-55c4169d23c3"
+kind = "TSK"
+title = "Prepare rootless workloads on Linux and macOS"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:27:31Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
