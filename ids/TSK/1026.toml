@@ -1,0 +1,11 @@
+id = "TSK-1026"
+uid = "c82d86a0-df6c-409e-90b2-5b638dc7302d"
+kind = "TSK"
+title = "Validate and render the curated sources registry"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:26:49Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
