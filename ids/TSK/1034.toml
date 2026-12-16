@@ -1,0 +1,11 @@
+id = "TSK-1034"
+uid = "69bc4a6b-7a92-486c-833a-341900860538"
+kind = "TSK"
+title = "Report host health and drift through the root doctor"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:27:45Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
