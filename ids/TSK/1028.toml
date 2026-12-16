@@ -1,0 +1,11 @@
+id = "TSK-1028"
+uid = "35f9dfcd-1cec-41a1-a846-19fad3459440"
+kind = "TSK"
+title = "Manage pinned MCP servers across configured homes"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-16T22:27:03Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
