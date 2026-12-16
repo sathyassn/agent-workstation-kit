@@ -1,4 +1,4 @@
-package schema
+package v4
 
 import (
 	"fmt"
@@ -172,7 +172,7 @@ func RenderReferenceMarkdown() string {
 	var b strings.Builder
 	b.WriteString("# Configuration schema reference (Schema 4)\n\n")
 	b.WriteString("[Documentation home](../README.md)\n\n")
-	b.WriteString("Generated from `internal/schema` (`EPC-025`, schema library scope; CLI wiring for `wskit config explain` and `interview` follows under `EPC-003`). Do not edit by hand; update `internal/schema/schema.go` and regenerate.\n\n")
+	b.WriteString("Generated from `internal/schema/v4` (`EPC-025`, schema library scope; CLI wiring for `wskit config explain` and `interview` follows under `EPC-003`). Do not edit by hand; update `internal/schema/v4/schema.go` and regenerate.\n\n")
 	b.WriteString("## Precedence layers\n\n")
 	b.WriteString("1. `default` (built-in schema default)\n")
 	b.WriteString("2. `derived` (computed from purpose, tier, topology, or host OS)\n")

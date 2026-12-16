@@ -2,7 +2,7 @@
 
 [Documentation home](../README.md)
 
-Generated from `internal/schema` (`EPC-025`, schema library scope; CLI wiring for `wskit config explain` and `interview` follows under `EPC-003`). Do not edit by hand; update `internal/schema/schema.go` and regenerate.
+Generated from `internal/schema/v4` (`EPC-025`, schema library scope; CLI wiring for `wskit config explain` and `interview` follows under `EPC-003`). Do not edit by hand; update `internal/schema/v4/schema.go` and regenerate.
 
 ## Precedence layers
 

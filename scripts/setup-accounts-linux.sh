@@ -115,6 +115,28 @@ for account in "${services[@]}"; do ensure_user "$account" service; done
 for account in "${admins[@]}"; do
   run usermod --append --groups sudo "$account"
 done
+# Interactive homes are private to their owner (mode 0700), so one account
+# cannot read another's files, tokens or sign-ins. A home that is missing or a
+# symlink is refused instead of followed.
+for account in "$agent_account" "${humans[@]}" "${admins[@]}"; do
+  home=$(getent passwd "$account" 2>/dev/null | cut -d: -f6) || home=''
+  [[ -n "$home" ]] || home="/home/$account"
+  if [[ "$APPLY_CHANGES" == true ]]; then
+    [[ -d "$home" && ! -L "$home" ]] || die "Home of $account is missing or a symlink: $home"
+  fi
+  run chmod 0700 "$home"
+done
+# polkit refuses system actions (network, DNS, system units, packages, users,
+# disks, power, time) to every agent-* account; other accounts keep the
+# distribution defaults. Without polkit there is no such action to refuse.
+polkit_rule="$script_dir/../config/polkit/10-agent-workstation-deny.rules"
+polkit_target=/etc/polkit-1/rules.d/10-agent-workstation-deny.rules
+[[ -f "$polkit_rule" && ! -L "$polkit_rule" ]] || die "Missing polkit rule: $polkit_rule"
+if [[ -d /etc/polkit-1/rules.d || "$APPLY_CHANGES" != true ]]; then
+  run install -o root -g root -m 0644 "$polkit_rule" "$polkit_target"
+else
+  warn 'polkit is not installed (no /etc/polkit-1/rules.d); no agent rule was written.'
+fi
 for account in "${operators[@]}"; do
   if [[ "$APPLY_CHANGES" == true ]]; then
     id "$account" >/dev/null 2>&1 || die "Operator does not exist: $account"

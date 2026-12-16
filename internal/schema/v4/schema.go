@@ -1,4 +1,4 @@
-package schema
+package v4
 
 import (
 	"crypto/sha256"

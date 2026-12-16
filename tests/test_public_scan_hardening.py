@@ -14,6 +14,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,8 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+import scan_deadline
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +43,10 @@ def ip(*octets: str) -> str:
 
 def join(*parts: str) -> str:
     return "".join(parts)
+
+
+# Reaches PHONE_KEY_RE (u3 proves it) and is long enough for the s3 deadline check.
+PHONE_LONG_IDENTIFIER = "hotel_x" * (scan_deadline.LARGE_INPUT // 7) + " = 1234567890"
 
 
 _TEST_IDENTITY_STUB = (
@@ -795,12 +802,50 @@ class TimingSelfScanAndJourneyTests(unittest.TestCase):
             head = git(root, "rev-parse", "HEAD").stdout.strip()
 
             clean_env = {k: v for k, v in os.environ.items() if "SECRET" not in k and "HMAC" not in k}
-            t0 = time.perf_counter()
-            with mock.patch.dict(os.environ, clean_env, clear=True):
-                code, out, err = run_main(["--root", str(root), "--tree", head])
-            elapsed = time.perf_counter() - t0
-            self.assertEqual(0, code, out + err)
-            self.assertLess(elapsed, 0.8, f"typical diff scan took {elapsed:.3f}s (expected well under 1s)")
+
+            def best_of_five() -> None:
+                # The fastest run is the cost without host load; a slower scanner slows every run.
+                times: list[float] = []
+                for _ in range(5):
+                    t0 = time.perf_counter()
+                    with mock.patch.dict(os.environ, clean_env, clear=True):
+                        code, out, err = run_main(["--root", str(root), "--tree", head])
+                    times.append(time.perf_counter() - t0)
+                    self.assertEqual(0, code, out + err)
+                self.assertLess(min(times), 0.8, f"typical diff scan took {min(times):.3f}s at best")
+
+            scan_deadline.assert_finishes(self, "typical diff scans", best_of_five, seconds=60.0)
+
+    def test_deadline_check_fails_on_stalls_quadratic_work_and_errors(self) -> None:
+        scan_deadline.assert_finishes(self, "linear", lambda: re.search(r"x", " " * scan_deadline.LARGE_INPUT))
+
+        def stall() -> None:
+            while True:
+                pass
+
+        def quadratic() -> None:
+            re.search(r"\s+$", " " * scan_deadline.LARGE_INPUT + "x")
+
+        for label, run in (("stall", stall), ("quadratic", quadratic)):
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(AssertionError, "did not finish within"):
+                    scan_deadline.assert_finishes(self, label, run, seconds=0.5)
+
+        def broken() -> None:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), 2)
+            raise ValueError("probe error")
+
+        with self.assertRaisesRegex(AssertionError, "failed in the child"):
+            scan_deadline.assert_finishes(self, "broken", broken)
+
+    def test_phone_regression_at_a_guarded_call_fails_the_deadline(self) -> None:
+        # A quadratic key pattern planted in the real detector is caught by the s3 probe.
+        slow = re.compile(r"[a-z_]+\d", re.IGNORECASE)
+        with mock.patch.object(scan, "PHONE_KEY_RE", slow):
+            with self.assertRaisesRegex(AssertionError, "did not finish within"):
+                scan_deadline.assert_finishes(
+                    self, "planted", lambda: scan.detect_phone(PHONE_LONG_IDENTIFIER), seconds=2.0
+                )
 
     def test_self_scan_scans_tests_and_real_exemption_records_cleanly(self) -> None:
         # Scanner and both test suites must pass self-scan with zero exemptions.
@@ -1597,12 +1642,12 @@ class Round3ReviewRegressionTests(unittest.TestCase):
             with self.subTest(clean=clean_line[:22]):
                 self.assertEqual([], scan_line(clean_line).failures)
 
-        # ReDoS guard: 50,000-character identifier with separator reaches PHONE_KEY_RE and finishes under 50ms.
-        long_ident = ("hotel_x" * 7200) + " = 1234567890"
-        t0 = time.perf_counter()
-        self.assertEqual([], scan.detect_phone(long_ident))
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        self.assertLess(elapsed_ms, 50.0, f"detect_phone took {elapsed_ms:.1f}ms on long identifier")
+        # ReDoS guard: a long identifier with a separator reaches PHONE_KEY_RE and stays linear.
+        scan_deadline.assert_finishes(
+            self,
+            "detect_phone(long identifier)",
+            lambda: self.assertEqual([], scan.detect_phone(PHONE_LONG_IDENTIFIER)),
+        )
 
     def test_s5_commit_messages_and_annotated_tag_messages_are_scanned_and_redacted(self) -> None:
         leak_email = join("jdoe", "@", "acme-corp", ".com")
@@ -1718,16 +1763,9 @@ class Round4ReviewRegressionTests(unittest.TestCase):
             with self.subTest(clean=clean_line[:24]):
                 self.assertEqual([], scan_line(clean_line).failures)
 
-    def test_u3_phone_timing_guard_reaches_regex_and_stays_fast(self) -> None:
-        # Verify the timing test input in test_s3 actually enters PHONE_KEY_RE.finditer
-        # (does not short-circuit at the separator/context gate) and runs in < 50 ms.
-        import inspect
-        s3_source = inspect.getsource(
-            Round3ReviewRegressionTests.test_s3_phone_labels_syntax_redos_and_non_hits
-        )
-        self.assertIn('("hotel_x" * 7200) + " = 1234567890"', s3_source)
-
-        long_ident = ("hotel_x" * 7200) + " = 1234567890"
+    def test_u3_phone_timing_input_reaches_regex(self) -> None:
+        # The input timed in test_s3 actually enters PHONE_KEY_RE.finditer
+        # (it does not short-circuit at the separator/context gate).
         calls = 0
         real_re = scan.PHONE_KEY_RE
 
@@ -1737,12 +1775,12 @@ class Round4ReviewRegressionTests(unittest.TestCase):
                 calls += 1
                 return real_re.finditer(text, *args)
 
-        with mock.patch.object(scan, "PHONE_KEY_RE", CountingPattern()):
-            t0 = time.perf_counter()
-            self.assertEqual([], scan.detect_phone(long_ident))
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        self.assertEqual(1, calls, "timing input must actually reach PHONE_KEY_RE.finditer")
-        self.assertLess(elapsed_ms, 50.0, f"detect_phone took {elapsed_ms:.1f}ms on long identifier")
+        def reaches_regex_once() -> None:
+            with mock.patch.object(scan, "PHONE_KEY_RE", CountingPattern()):
+                self.assertEqual([], scan.detect_phone(PHONE_LONG_IDENTIFIER))
+            self.assertEqual(1, calls, "timing input must actually reach PHONE_KEY_RE.finditer")
+
+        scan_deadline.assert_finishes(self, "detect_phone(reachability)", reaches_regex_once)
 
     def test_u4_multiple_fetch_urls_scan_full_history(self) -> None:
         leak_email = join("jdoe", "@", "acme-corp", ".com")
@@ -1876,21 +1914,144 @@ class Round5ReviewRegressionTests(unittest.TestCase):
         )
 
     def test_detect_phone_whitespace_padding_is_linear_time(self) -> None:
-        # Test N=2000 before N=20000 so any regression fails fast on N=2000.
-        for n in (2000, 20000):
-            for label, payload in (
-                (f"padded_colon_N{n}", "phone" + (" " * n) + ":" + (" " * n) + "1"),
-                (f"padded_list_N{n}", "phone list 1:" + (" " * n)),
-            ):
-                t0 = time.perf_counter()
-                hits = scan.detect_phone(payload)
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                self.assertEqual([], hits, label)
-                self.assertLess(
-                    elapsed_ms,
-                    50.0,
-                    f"detect_phone({label}) took {elapsed_ms:.1f}ms (expected < 50ms)",
+        spaces = " " * scan_deadline.LARGE_INPUT
+        cases = (
+            ("padded_colon", "phone" + spaces + ":" + spaces + "1"),
+            ("padded_list", "phone list 1:" + spaces),
+        )
+        for label, payload in cases:
+            with self.subTest(case=label):
+                scan_deadline.assert_finishes(
+                    self,
+                    f"detect_phone({label})",
+                    lambda p=payload: self.assertEqual([], scan.detect_phone(p)),
                 )
+
+
+class PrePushMergedDefaultBranchTests(unittest.TestCase):
+    """A branch that merges the remote's main is scanned only for its own new commits."""
+
+    def test_merge_of_main_skips_main_history_but_new_commits_are_scanned(self) -> None:
+        noreply = join("268676908+fixture-user", "@", "users.noreply.github", ".com")
+        leak_email = join("jdoe", "@", "acme-corp", ".com")
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            repo, public_remote = Round2ReviewRegressionTests()._make_pre_push_repo(base)
+
+            # The branch already exists on the remote.
+            git(repo, "checkout", "-q", "-b", "fix/merge-main")
+            (repo / "branch.txt").write_text("branch work\n", encoding="utf-8")
+            git(repo, "add", "branch.txt")
+            git(repo, "commit", "-q", "-m", "fix: branch work")
+            git(repo, "push", "-q", "origin", "fix/merge-main")
+
+            # main gains a squash commit whose message carries a GitHub
+            # Co-authored-by trailer, as a pull request merge leaves it.
+            git(repo, "checkout", "-q", "main")
+            (repo / "main.txt").write_text("landed\n", encoding="utf-8")
+            git(repo, "add", "main.txt")
+            git(
+                repo, "commit", "-q", "-m", "fix: land on main (#1)",
+                "-m", f"Co-authored-by: fixture-user <{noreply}>",
+            )
+            on_main = git(repo, "rev-parse", "HEAD").stdout.strip()
+            git(repo, "push", "-q", "origin", "main")
+
+            git(repo, "checkout", "-q", "fix/merge-main")
+            git(repo, "merge", "-q", "--no-ff", "-m", "chore: merge main", "main")
+            git(repo, "config", "core.hooksPath", ".codeflow/git-hooks")
+            hook_env = _install_fake_identity_bin(base)
+            res = git(repo, "push", "origin", "fix/merge-main", check=False, extra_env=hook_env)
+            combined = res.stdout + res.stderr
+            self.assertEqual(0, res.returncode, combined)
+            self.assertNotIn(f"commit:{on_main[:12]}", combined)
+            merged = git(repo, "rev-parse", "HEAD").stdout.strip()
+            self.assertEqual(
+                merged,
+                git(public_remote, "rev-parse", "refs/heads/fix/merge-main").stdout.strip(),
+            )
+
+            # A new commit on the branch that carries an address is still refused.
+            (repo / "more.txt").write_text("more\n", encoding="utf-8")
+            git(repo, "add", "more.txt")
+            git(repo, "commit", "-q", "-m", "fix: more work", "-m", f"- ask {leak_email}")
+            res = git(repo, "push", "origin", "fix/merge-main", check=False, extra_env=hook_env)
+            combined = res.stdout + res.stderr
+            self.assertNotEqual(0, res.returncode, combined)
+            self.assertIn("matched rule 'email'", combined)
+            self.assertNotIn(leak_email, combined)
+            self.assertEqual(
+                merged,
+                git(public_remote, "rev-parse", "refs/heads/fix/merge-main").stdout.strip(),
+            )
+
+    def test_stale_tracking_refs_never_hide_a_commit_the_destination_lost(self) -> None:
+        leak_email = join("jdoe", "@", "acme-corp", ".com")
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            repo, public_remote = Round2ReviewRegressionTests()._make_pre_push_repo(base)
+            clean_main = git(repo, "rev-parse", "main").stdout.strip()
+
+            # A branch with a leaking commit and a clean tip reaches the remote
+            # (hooks off), then is deleted there. The local tracking ref is
+            # not fetched again, so refs/remotes/origin/feat/stale still holds it.
+            git(repo, "checkout", "-q", "-b", "feat/stale")
+            (repo / "notes.txt").write_text(leak_email + "\n", encoding="utf-8")
+            git(repo, "add", "notes.txt")
+            git(repo, "commit", "-q", "-m", "docs: leak on a deleted branch")
+            (repo / "notes.txt").write_text("alice@example.com\n", encoding="utf-8")
+            git(repo, "add", "notes.txt")
+            git(repo, "commit", "-q", "-m", "docs: clean tip")
+            stale_tip = git(repo, "rev-parse", "HEAD").stdout.strip()
+            git(repo, "push", "-q", "origin", "feat/stale")
+            git(public_remote, "update-ref", "-d", "refs/heads/feat/stale")
+
+            # main gains a commit whose message holds an address (hooks off),
+            # then the remote's main is rewound. refs/remotes/origin/main stays
+            # on the leaking commit.
+            git(repo, "checkout", "-q", "main")
+            (repo / "main.txt").write_text("rewound\n", encoding="utf-8")
+            git(repo, "add", "main.txt")
+            git(repo, "commit", "-q", "-m", "fix: leak on main", "-m", f"- ask {leak_email}")
+            stale_main = git(repo, "rev-parse", "HEAD").stdout.strip()
+            git(repo, "push", "-q", "origin", "main")
+            git(public_remote, "update-ref", "refs/heads/main", clean_main)
+            git(repo, "checkout", "-q", "-b", "fix/after-rewind")
+            (repo / "after.txt").write_text("after\n", encoding="utf-8")
+            git(repo, "add", "after.txt")
+            git(repo, "commit", "-q", "-m", "fix: work after the rewind")
+
+            self.assertEqual(
+                stale_tip,
+                git(repo, "rev-parse", "refs/remotes/origin/feat/stale").stdout.strip(),
+            )
+            self.assertEqual(
+                stale_main, git(repo, "rev-parse", "refs/remotes/origin/main").stdout.strip()
+            )
+            git(repo, "config", "core.hooksPath", ".codeflow/git-hooks")
+            hook_env = _install_fake_identity_bin(base)
+
+            # The deleted branch is pushed again: its leaking file is scanned.
+            res = git(repo, "push", "origin", "feat/stale", check=False, extra_env=hook_env)
+            combined = res.stdout + res.stderr
+            self.assertNotEqual(0, res.returncode, combined)
+            self.assertIn("notes.txt:1: matched rule 'email'", combined)
+            self.assertNotIn(leak_email, combined)
+            self.assertEqual(
+                "", git(public_remote, "for-each-ref", "refs/heads/feat/stale").stdout.strip()
+            )
+
+            # A branch built on the rewound main: the lost main commit is scanned.
+            res = git(repo, "push", "origin", "fix/after-rewind", check=False, extra_env=hook_env)
+            combined = res.stdout + res.stderr
+            self.assertNotEqual(0, res.returncode, combined)
+            self.assertIn(f"commit:{stale_main[:12]}", combined)
+            self.assertIn("matched rule 'email'", combined)
+            self.assertNotIn(leak_email, combined)
+            self.assertEqual(
+                "",
+                git(public_remote, "for-each-ref", "refs/heads/fix/after-rewind").stdout.strip(),
+            )
 
 
 if __name__ == "__main__":
