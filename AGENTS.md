@@ -181,7 +181,10 @@ Planned: issue #5, step 2. These steps become `setup-workstation.sh admin`,
 - Stop: for each `FAIL`, either rerun the phase that owns it (preview first) or
   hand it over. Report each `WARN` without acting on it.
 
-`doctor --fix` and the update and expiry checks are planned: issue #5, step 3.
+Run as the agent account (in `agentctl shell`), the doctor also fails when
+`gh` or `glab` keeps a token in a plain config file, and warns 14 days before
+a GitHub or GitLab token expires. `doctor --fix` and the update checks are
+planned: issue #5, step 3.
 
 ### Add or remove an optional tool for one machine
 
