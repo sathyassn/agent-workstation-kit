@@ -486,8 +486,8 @@ func TestMultiHomeApplyHandoversVerifyAndEveryBoundaryRevertThroughRealEngine(t 
 	origClaude2 := []byte("{\"mcpServers\": null}\n")
 	origSettings1 := []byte("{\"theme\": \"dark\"}\n")
 	origSettings2 := []byte("{}\n")
-	origCodex1 := []byte("model = \"o3\"\n")
-	origCodex2 := []byte("model = \"o4-mini\"\n")
+	origCodex1 := []byte("model = \"example-model-a\"\n")
+	origCodex2 := []byte("model = \"example-model-b\"\n")
 	const origMode fs.FileMode = 0o640
 
 	for path, data := range map[string][]byte{
