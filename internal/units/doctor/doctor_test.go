@@ -297,7 +297,7 @@ func TestConfigTrustProviderFailClosedAndDiagnosticEvaluators(t *testing.T) {
 
 	// AC-12: coordinated reboot plan.
 	rp := doctor.BuildRebootPlan("linux", []doctor.AgentSession{
-		{Name: "codex-1", ResumeCommand: "codex resume abc"},
+		{Name: "session-a", ResumeCommand: "example-agent resume session-a"},
 	}, nil)
 	if !strings.Contains(rp.RebootCommand, "systemctl reboot -i") || len(rp.PauseSteps) == 0 || len(rp.ResumeSessions) != 1 {
 		t.Fatalf("BuildRebootPlan(linux) = %+v", rp)
