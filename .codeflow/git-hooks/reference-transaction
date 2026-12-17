@@ -1,4 +1,28 @@
 #!/bin/sh
 set -eu
 root=$(git rev-parse --show-toplevel)
-exec python3 "$root/scripts/check_git_discipline.py" reference-transaction "$@"
+cd "$root"
+# A merge can leave conflict markers in the working-tree checker. Keep the
+# transaction input on stdin while loading the committed checker from Git.
+exec python3 -c '
+import subprocess
+import sys
+
+__file__ = "scripts/check_git_discipline.py"
+try:
+    source = subprocess.check_output(
+        ["git", "cat-file", "blob", "HEAD:" + __file__],
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+except subprocess.CalledProcessError:
+    sys.exit(f"Refusing ref update: cannot read HEAD:{__file__} while the checker is conflicted")
+
+try:
+    checker = compile(source, __file__, "exec")
+except SyntaxError:
+    sys.exit(f"Refusing ref update: HEAD:{__file__} contains invalid Python")
+
+sys.argv[0] = __file__
+exec(checker)
+' reference-transaction "$@"

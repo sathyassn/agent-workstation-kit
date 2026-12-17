@@ -755,6 +755,56 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
             )
         self.assertFalse(self.last_gate_ran)
 
+    def _run_reference_hook(self, ref: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(ROOT / ".codeflow/git-hooks/reference-transaction"), "prepared"],
+            cwd=self.repo,
+            input=f"{'0' * 40} {self.base} {ref}\n",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_reference_hook_uses_head_checker_during_worktree_conflict(self) -> None:
+        checker_path = "scripts/check_git_discipline.py"
+        self._commit(
+            checker_path, SCRIPT.read_text(encoding="utf-8"), "test: install checker"
+        )
+        (self.repo / checker_path).write_text("<<<<<<< HEAD\n", encoding="utf-8")
+        (self.repo / ".codeflow").mkdir()
+        shutil.copyfile(ROOT / ".codeflow/policy.json", self.repo / ".codeflow/policy.json")
+
+        allowed = self._run_reference_hook("refs/heads/fix/fixture")
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        blocked = self._run_reference_hook("refs/heads/main")
+        self.assertEqual(blocked.returncode, 1, blocked.stderr)
+        self.assertIn("protected branch has no configured upstream", blocked.stderr)
+
+    def test_reference_hook_refuses_missing_head_checker(self) -> None:
+        checker = self.repo / "scripts/check_git_discipline.py"
+        checker.parent.mkdir()
+        checker.write_text("raise SystemExit(0)\n", encoding="utf-8")
+
+        result = self._run_reference_hook("refs/heads/fix/fixture")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(
+            result.stderr,
+            "Refusing ref update: cannot read HEAD:scripts/check_git_discipline.py"
+            " while the checker is conflicted\n",
+        )
+
+    def test_reference_hook_refuses_invalid_head_checker(self) -> None:
+        self._commit(
+            "scripts/check_git_discipline.py", "<<<<<<< HEAD\n", "test: add invalid checker"
+        )
+
+        result = self._run_reference_hook("refs/heads/fix/fixture")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(
+            result.stderr,
+            "Refusing ref update: HEAD:scripts/check_git_discipline.py contains invalid Python\n",
+        )
+
     def test_protected_ref_allows_only_exact_upstream_sync(self) -> None:
         head = self._commit(
             "README.md", "# Updated fixture\n", "docs: update fixture"
