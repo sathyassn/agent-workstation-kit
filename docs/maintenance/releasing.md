@@ -105,13 +105,18 @@ gh release create v0.3.0-rc.1 --verify-tag --prerelease \
 The final `1.0.0` is cut only when all of these hold (EPC-030):
 
 - [ ] The epics for 1.0.0 in the roadmap are merged, each with its evidence.
+      Checklist row: [criterion 1](../13-public-release-checklist.md#criterion-1-roadmap-epics-merged).
 - [ ] An agent conducts one clean setup on a supported Linux machine and one
       on a supported macOS machine, from the interview to the stable point,
       with one deliberate interrupt it diagnoses and resumes, covering both
       account topologies and a `developer` run on a portable Mac.
+      Checklist row: [criterion 2](../13-public-release-checklist.md#criterion-2-one-clean-setup-on-each-supported-os).
 - [ ] `revert --to baseline` passes the match digest on each.
+      Checklist row: [criterion 3](../13-public-release-checklist.md#criterion-3-revert-to-baseline).
 - [ ] The doctor is green, and a docs-only walkthrough passes.
+      Checklist row: [criterion 4](../13-public-release-checklist.md#criterion-4-doctor-green-and-a-docs-only-walkthrough).
 - [ ] The [release checklist](../13-public-release-checklist.md) is complete.
+      Checklist row: [criterion 5](../13-public-release-checklist.md#criterion-5-release-checklist-complete).
 
 ## After the release
 

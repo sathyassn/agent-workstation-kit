@@ -601,6 +601,8 @@ CODEOWNERS_REQUIRED_PATHS = (
     ".github/workflows/public-scan.yml",
     ".github/workflows/ci.yml",
     ".github/CODEOWNERS",
+    "registry/sources.toml",
+    "registry/tools.toml",
 )
 # Every tracked file under these folders needs an owner, not just one of them.
 CODEOWNERS_REQUIRED_DIRS = ("tests/release/",)
