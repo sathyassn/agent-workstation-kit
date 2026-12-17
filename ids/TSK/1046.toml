@@ -1,0 +1,11 @@
+id = "TSK-1046"
+uid = "a03988aa-5743-4447-a526-3ae4b1b1b2a4"
+kind = "TSK"
+title = "Load the reference-transaction checker from HEAD"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-17T07:43:54Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
