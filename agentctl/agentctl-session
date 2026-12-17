@@ -45,6 +45,30 @@ log_action() {
   logger -t agentctl "operator=$operator account=$AGENTCTL_ACCOUNT action=$action detail=${1:-none}"
 }
 
+# sudo resets the environment, so a delegated process cannot find the agent's
+# user manager (systemd --user, D-Bus, the keyring) on its own. Point it at the
+# agent's lingering manager. Returns non-zero when that manager is not running.
+use_agent_user_manager() {
+  XDG_RUNTIME_DIR="/run/user/$(id -u)"
+  DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+  export XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
+  [[ -S "$XDG_RUNTIME_DIR/bus" ]]
+}
+
+# With the resource policy installed, every agent process starts inside
+# agent-work.slice so its memory ceiling holds. sudo keeps it in the
+# operator's login session otherwise.
+slice_launcher() {
+  launcher=()
+  if [[ -f /etc/systemd/user/agent-work.slice ]]; then
+    use_agent_user_manager ||
+      die 'the agent user manager is not running; apply the resources phase, which enables lingering.'
+    launcher=(systemd-run --user --scope --quiet --collect --slice=agent-work.slice --)
+  else
+    use_agent_user_manager || true
+  fi
+}
+
 target=${2:-}
 if [[ "$action" != help && "$action" != list ]]; then
   [[ "$target" == "$AGENTCTL_TARGET" ]] || die "expected target '$AGENTCTL_TARGET'."
@@ -64,6 +88,7 @@ Usage:
   agentctl list
   agentctl status $AGENTCTL_TARGET
   agentctl shell $AGENTCTL_TARGET
+  agentctl keyring-unlock $AGENTCTL_TARGET   # once after each boot
   agentctl attach $AGENTCTL_TARGET SESSION
   agentctl observe $AGENTCTL_TARGET SESSION
   agentctl start $AGENTCTL_TARGET SESSION {shell|codex|claude|grok}
@@ -88,7 +113,35 @@ EOF
     printf 'Agent workspace: %s\nHuman operator:  %s\nReturn with:     exit or Ctrl-D\n\n' \
       "$AGENTCTL_ACCOUNT" "$operator"
     export AGENT_OPERATOR="$operator"
-    exec /bin/zsh -l
+    slice_launcher
+    exec "${launcher[@]}" /bin/zsh -l
+    ;;
+  keyring-unlock)
+    require_operator
+    log_action keyring-unlock
+    use_agent_user_manager ||
+      die 'the agent user manager is not running; apply the resources phase, which enables lingering.'
+    command -v gnome-keyring-daemon >/dev/null || die 'gnome-keyring is not installed for the agent.'
+    [[ -t 0 ]] || die 'keyring-unlock reads the password from a terminal only.'
+    systemctl --user start gnome-keyring-daemon.socket ||
+      die 'cannot start the agent keyring service.'
+    printf 'Agent keyring password (not shown): ' >&2
+    IFS= read -rs password
+    printf '\n' >&2
+    [[ -n "$password" ]] || die 'empty password; nothing unlocked.'
+    # The password goes to the daemon on stdin, never as an argument. The first
+    # unlock creates the login keyring with this password. The control
+    # directory points it at the socket-activated daemon of the agent's user
+    # manager, so no second daemon starts in the operator's session.
+    GNOME_KEYRING_CONTROL="$XDG_RUNTIME_DIR/keyring"
+    export GNOME_KEYRING_CONTROL
+    printf '%s' "$password" |
+      gnome-keyring-daemon --unlock --control-directory="$GNOME_KEYRING_CONTROL" >/dev/null ||
+      { unset password; die 'the keyring did not unlock.'; }
+    unset password
+    systemctl --user is-active --quiet gnome-keyring-daemon.service ||
+      die 'the agent keyring service is not running after the unlock.'
+    printf 'Agent keyring unlocked until the agent user manager stops.\n'
     ;;
   attach|observe)
     require_viewer
@@ -120,21 +173,13 @@ EOF
         ;;
       *) die 'tool must be shell, codex, claude, or grok.' ;;
     esac
-    # With the resource policy installed, sessions must start inside the
-    # agent's agent-work.slice so its memory ceiling holds. sudo keeps them in
-    # the operator's login session otherwise. The tmux server runs every
-    # session, so it must itself run in the slice.
-    launcher=()
-    if [[ -f /etc/systemd/user/agent-work.slice ]]; then
-      XDG_RUNTIME_DIR="/run/user/$(id -u)"
-      export XDG_RUNTIME_DIR
-      [[ -S "$XDG_RUNTIME_DIR/bus" ]] ||
-        die 'the agent user manager is not running; apply the resources phase, which enables lingering.'
+    # The tmux server runs every session, so it must itself run in the slice.
+    slice_launcher
+    if ((${#launcher[@]})); then
       if server_pid=$(tmux list-sessions -F '#{pid}' 2>/dev/null | sed -n 1p) && [[ -n "$server_pid" ]]; then
         grep -Fq '/agent-work.slice/' "/proc/$server_pid/cgroup" ||
           die 'the tmux server started outside agent-work.slice; stop all sessions once so it restarts inside the memory ceiling.'
       fi
-      launcher=(systemd-run --user --scope --quiet --collect --slice=agent-work.slice --)
     fi
     log_action "$session:$tool"
     export AGENT_OPERATOR="$operator"
