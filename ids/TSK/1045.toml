@@ -1,0 +1,11 @@
+id = "TSK-1045"
+uid = "990f67c4-6753-40cc-bd59-98fe093a534c"
+kind = "TSK"
+title = "Add release staging and safe prune"
+issuer = "maintenance@example.invalid"
+created = "2026-12-17T07:19:05Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
