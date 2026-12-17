@@ -184,10 +184,10 @@ func TestConfigTrustTrustSyncPlaceholdersAndProjectOverrideDetection(t *testing.
 	if err != nil {
 		t.Fatalf("ParseConfig(nil): %v", err)
 	}
-	codexRendered := string(agentsettings.RenderCodexConfig([]byte("approval_policy = \"on-request\"\nmodel = \"o3\"\n\n[projects.\"/work/acme\"]\ntrust_level = \"trusted\"\n"), defCfg))
+	codexRendered := string(agentsettings.RenderCodexConfig([]byte("approval_policy = \"on-request\"\nmodel = \"example-model\"\n\n[projects.\"/work/acme\"]\ntrust_level = \"trusted\"\n"), defCfg))
 	idxApproval := strings.Index(codexRendered, "approval_policy = \"never\"")
 	idxTable := strings.Index(codexRendered, "[projects.\"/work/acme\"]")
-	if idxApproval < 0 || idxTable < 0 || idxApproval > idxTable || strings.Count(codexRendered, "approval_policy") != 1 || !strings.Contains(codexRendered, "model = \"o3\"") {
+	if idxApproval < 0 || idxTable < 0 || idxApproval > idxTable || strings.Count(codexRendered, "approval_policy") != 1 || !strings.Contains(codexRendered, "model = \"example-model\"") {
 		t.Fatalf("RenderCodexConfig duplicated or misplaced top-level key:\n%s", codexRendered)
 	}
 	grokRendered := string(agentsettings.RenderGrokConfig([]byte("[ui] # user ui settings\ntheme = \"dark\"\npermission_mode = \"manual\"\n"), defCfg))
@@ -284,10 +284,10 @@ func TestMultiHomeApplyAgyEffectiveModeVerifyMissingDirBlockerAndInterruptedReve
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
 
-	claude1 := filepath.Join(realTmp, "claude-1")
-	claude2 := filepath.Join(realTmp, "claude-2")
-	codex1 := filepath.Join(realTmp, "codex-1")
-	grok1 := filepath.Join(realTmp, "grok-1")
+	claude1 := filepath.Join(realTmp, "profile-a")
+	claude2 := filepath.Join(realTmp, "profile-b")
+	codex1 := filepath.Join(realTmp, "profile-c")
+	grok1 := filepath.Join(realTmp, "profile-d")
 	agy1 := filepath.Join(realTmp, "agy-1")
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
