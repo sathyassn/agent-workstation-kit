@@ -143,7 +143,7 @@ func TestInterviewOrderAndCLIMutationDigestParity(t *testing.T) {
 	// --config retain LayerFile (not LayerCLI) in Explain!
 	osDef := v4.OSDefaults{Timezone: "UTC", Locale: "en_US.UTF-8"}
 	fileVals := map[string]string{
-		v4.KeyTools: "claude,codex",
+		v4.KeyTools: "example-tool-a,example-tool-b",
 		v4.KeyMCP:   "github",
 	}
 	gitEmail := "dev" + "@example.invalid"
@@ -154,7 +154,7 @@ func TestInterviewOrderAndCLIMutationDigestParity(t *testing.T) {
 			v4.KeyPurpose:  "developer",
 			v4.KeyTier:     "standard",
 			v4.KeyTopology: "single",
-			v4.KeyTools:    "codex,grok",
+			v4.KeyTools:    "example-tool-b,example-tool-c",
 			v4.KeyGitName:  "Lab Dev",
 			v4.KeyGitEmail: gitEmail,
 		},
@@ -167,8 +167,8 @@ func TestInterviewOrderAndCLIMutationDigestParity(t *testing.T) {
 		{Op: v4.OpSet, Key: v4.KeyPurpose, Value: "developer"},
 		{Op: v4.OpSet, Key: v4.KeyTier, Value: "standard"},
 		{Op: v4.OpSet, Key: v4.KeyTopology, Value: "single"},
-		{Op: v4.OpRemove, Key: v4.KeyTools, Value: "claude"},
-		{Op: v4.OpAdd, Key: v4.KeyTools, Value: "grok"},
+		{Op: v4.OpRemove, Key: v4.KeyTools, Value: "example-tool-a"},
+		{Op: v4.OpAdd, Key: v4.KeyTools, Value: "example-tool-c"},
 		{Op: v4.OpSet, Key: v4.KeyGitName, Value: "Lab Dev"},
 		{Op: v4.OpSet, Key: v4.KeyGitEmail, Value: gitEmail},
 	})
@@ -179,8 +179,9 @@ func TestInterviewOrderAndCLIMutationDigestParity(t *testing.T) {
 	if fromInterview.Digest() != fromCLI.Digest() {
 		t.Fatalf("digest mismatch: interview=%s cli=%s\ninterview=%+v\ncli=%+v", fromInterview.Digest(), fromCLI.Digest(), fromInterview.Values, fromCLI.Values)
 	}
-	if !slices.Equal(fromCLI.Lists[v4.KeyTools], []string{"codex", "grok"}) {
-		t.Fatalf("tools list = %v, want [codex grok]", fromCLI.Lists[v4.KeyTools])
+	wantTools := []string{"example-tool-b", "example-tool-c"}
+	if !slices.Equal(fromCLI.Lists[v4.KeyTools], wantTools) {
+		t.Fatalf("tools list = %v, want %v", fromCLI.Lists[v4.KeyTools], wantTools)
 	}
 	// Untouched mcp.enabled from --config MUST keep LayerFile!
 	for _, row := range fromCLI.Explain {
