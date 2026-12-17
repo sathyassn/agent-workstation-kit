@@ -223,13 +223,13 @@ func Stage(ctx context.Context, baseDir string, bundle Bundle, owner OwnerPolicy
 
 	releaseDir := filepath.Join(releasesDir, bundle.Version)
 
-	// 4. Reuse existing release ONLY if exact manifest matches (no extra files,
-	// no symlinks, exact modes and hashes); otherwise stage into a fresh temp dir.
+	// 4. Reuse an existing release only if it is root-owned and matches the
+	// manifest exactly. If the release is absent, stage it in a fresh temp dir.
 	if info, err := os.Lstat(releaseDir); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return "", fmt.Errorf("%w: %s is not a real directory", ErrReleaseConflict, releaseDir)
 		}
-		if err := verifyExactReleaseManifest(releaseDir, verified); err != nil {
+		if err := verifyExactReleaseManifest(ctx, releaseDir, verified, owner); err != nil {
 			return "", err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -299,8 +299,9 @@ func stageNewReleaseDir(ctx context.Context, releasesDir, releaseDir, version st
 
 // verifyExactReleaseManifest walks releaseDir without following symlinks and
 // proves the on-disk tree matches verified exactly: no symlinks, no extra
-// files, no group/other write bits, exact file modes, and exact SHA-256 sums.
-func verifyExactReleaseManifest(releaseDir string, verified []verifiedFile) error {
+// files, UID 0 ownership, no group/other write bits, exact file modes, and
+// exact SHA-256 sums.
+func verifyExactReleaseManifest(ctx context.Context, releaseDir string, verified []verifiedFile, owner OwnerPolicy) error {
 	wantByRel := make(map[string]verifiedFile, len(verified))
 	for _, vf := range verified {
 		wantByRel[vf.rel] = vf
@@ -325,6 +326,9 @@ func verifyExactReleaseManifest(releaseDir string, verified []verifiedFile) erro
 		}
 		if info.Mode().Perm()&0o022 != 0 {
 			return fmt.Errorf("%w: %s has group/other write mode %#o", ErrReleaseConflict, path, info.Mode().Perm())
+		}
+		if err := owner.EnsureRootOwned(ctx, path); err != nil {
+			return fmt.Errorf("check root ownership of %s: %w", path, err)
 		}
 		if path == releaseDir {
 			return nil

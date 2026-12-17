@@ -15,12 +15,18 @@ import (
 )
 
 type fakeOwnerPolicy struct {
-	ensureErr   error
+	ensureCheck func(path string) error
 	verifyErr   error
 	verifyCheck func(path string) error
 }
 
-func (f fakeOwnerPolicy) EnsureRootOwned(context.Context, string) error { return f.ensureErr }
+func (f fakeOwnerPolicy) EnsureRootOwned(_ context.Context, path string) error {
+	if f.ensureCheck != nil {
+		return f.ensureCheck(path)
+	}
+	return nil
+}
+
 func (f fakeOwnerPolicy) VerifyChain(_ context.Context, path string) error {
 	if f.verifyCheck != nil {
 		return f.verifyCheck(path)
@@ -153,6 +159,53 @@ func TestStageCandidateChainBeforeSwapAndExactManifestReuse(t *testing.T) {
 	cur, _ = staging.CurrentRelease(baseDir)
 	if cur != "1.0.0-alpha.1" {
 		t.Fatalf("current was mutated to %q despite failed candidate chain check; want 1.0.0-alpha.1", cur)
+	}
+}
+
+func TestStageRejectsReusedReleaseWithNonRootOwnedEntry(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "file", path: staging.BinaryRelPath},
+		{name: "subdirectory", path: filepath.Dir(staging.BinaryRelPath)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tmp, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatalf("eval symlinks: %v", err)
+			}
+			baseDir := filepath.Join(tmp, "opt-kit")
+			source, sum := writeSource(t, tmp, "wskit", []byte("staged binary"))
+			bundle := staging.Bundle{
+				Version: "1.0.0",
+				Files:   []staging.FileSpec{{RelPath: staging.BinaryRelPath, SourcePath: source, SHA256: sum, Mode: 0o755}},
+			}
+			releaseDir, err := staging.Stage(ctx, baseDir, bundle, fakeOwnerPolicy{})
+			if err != nil {
+				t.Fatalf("stage reusable release: %v", err)
+			}
+			current := bundle
+			current.Version = "1.0.1"
+			if _, err := staging.Stage(ctx, baseDir, current, fakeOwnerPolicy{}); err != nil {
+				t.Fatalf("stage current release: %v", err)
+			}
+			rejectedPath := filepath.Join(releaseDir, tc.path)
+			owner := fakeOwnerPolicy{ensureCheck: func(path string) error {
+				if path == rejectedPath {
+					return staging.ErrOwnershipInvalid
+				}
+				return nil
+			}}
+			if _, err := staging.Stage(ctx, baseDir, bundle, owner); !errors.Is(err, staging.ErrOwnershipInvalid) {
+				t.Errorf("reuse with non-root-owned %s = %v, want ErrOwnershipInvalid", tc.name, err)
+			}
+			if got, err := staging.CurrentRelease(baseDir); err != nil || got != current.Version {
+				t.Errorf("current release = %q, err = %v, want %q", got, err, current.Version)
+			}
+		})
 	}
 }
 
