@@ -1,0 +1,11 @@
+id = "TSK-1044"
+uid = "179cdbc6-5552-419e-b437-c480c35de8e1"
+kind = "TSK"
+title = "Add the five-stage pin-bump workflow"
+issuer = "maintenance@example.invalid"
+created = "2026-12-17T07:18:55Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
