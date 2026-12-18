@@ -18,7 +18,61 @@ result = subprocess.run(
     capture_output=True,
     check=False,
 )
-if result.returncode != 0:
+source_bytes = None
+source_label = f"HEAD:{checker_rel}"
+
+if result.returncode == 0:
+    source_bytes = result.stdout
+else:
+    head_check = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "HEAD"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+    )
+    if head_check.returncode != 0:
+        sym_check = subprocess.run(
+            ["git", "symbolic-ref", "--quiet", "HEAD"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+        )
+        allow_fallback = sym_check.returncode == 0
+    else:
+        tree_check = subprocess.run(
+            ["git", "ls-tree", "-z", "HEAD", "--", checker_rel],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+        )
+        allow_fallback = tree_check.returncode == 0 and not tree_check.stdout
+
+    if allow_fallback:
+        unmerged = subprocess.run(
+            ["git", "ls-files", "-u", "-z", "--", checker_rel],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+        )
+        if unmerged.returncode == 0 and not unmerged.stdout:
+            index_res = subprocess.run(
+                ["git", "show", f":0:{checker_rel}"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=False,
+            )
+            if index_res.returncode == 0:
+                source_bytes = index_res.stdout
+                source_label = f":0:{checker_rel}"
+            elif os.path.isfile(checker_path) and not os.path.islink(checker_path):
+                try:
+                    with open(checker_path, "rb") as fh:
+                        source_bytes = fh.read()
+                    source_label = checker_rel
+                except OSError:
+                    source_bytes = None
+
+if source_bytes is None:
     detail = result.stderr.decode("utf-8", errors="replace").strip()
     print(
         f"Git discipline blocked the operation: unable to load HEAD:{checker_rel}: {detail}",
@@ -27,11 +81,11 @@ if result.returncode != 0:
     sys.exit(1)
 
 try:
-    source = result.stdout.decode("utf-8")
+    source = source_bytes.decode("utf-8")
     code = compile(source, checker_path, "exec")
 except (UnicodeDecodeError, SyntaxError, ValueError) as exc:
     print(
-        f"Git discipline blocked the operation: invalid Python in HEAD:{checker_rel}: {exc}",
+        f"Git discipline blocked the operation: invalid Python in {source_label}: {exc}",
         file=sys.stderr,
     )
     sys.exit(1)

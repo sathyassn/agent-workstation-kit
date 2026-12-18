@@ -947,6 +947,103 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
         )
         self.assertNotEqual(0, check_ref.returncode)
 
+    def test_reference_hook_allows_orphan_roundtrip_and_keeps_protected_blocked(self) -> None:
+        feature_head = self._install_reference_hook_fixture("feat/orphan-roundtrip")
+        main_before = self._git("rev-parse", "refs/heads/main").strip()
+        self._git("config", "core.hooksPath", ".codeflow/git-hooks")
+
+        to_orphan = subprocess.run(
+            ["git", "switch", "--orphan", "orphan/checkerless"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, to_orphan.returncode, to_orphan.stderr)
+
+        orphan_commit = subprocess.run(
+            ["git", "commit", "--allow-empty", "-m", "chore: orphan baseline"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, orphan_commit.returncode, orphan_commit.stderr)
+
+        back_to_feature = subprocess.run(
+            ["git", "switch", "feat/orphan-roundtrip"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, back_to_feature.returncode, back_to_feature.stderr)
+        self.assertEqual(
+            "feat/orphan-roundtrip",
+            self._git("symbolic-ref", "--short", "HEAD").strip(),
+        )
+
+        # Protected ref updates stay blocked after returning to the feature branch.
+        blocked_on_feature = subprocess.run(
+            ["git", "update-ref", "refs/heads/main", feature_head],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(0, blocked_on_feature.returncode)
+        self.assertIn("Git discipline blocked the operation", blocked_on_feature.stderr)
+        self.assertEqual(main_before, self._git("rev-parse", "refs/heads/main").strip())
+
+        # On a checker-less HEAD with a conflict-free fallback staged, allowed
+        # updates succeed and protected updates remain blocked.
+        self._git("switch", "-q", "orphan/checkerless")
+        self._git(
+            "checkout",
+            "feat/orphan-roundtrip",
+            "--",
+            ".codeflow",
+            "scripts/check_git_discipline.py",
+        )
+        allowed_fallback = subprocess.run(
+            ["git", "update-ref", "refs/heads/feat/orphan-fallback-ok", feature_head],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, allowed_fallback.returncode, allowed_fallback.stderr)
+        self.assertEqual(
+            feature_head,
+            self._git("rev-parse", "refs/heads/feat/orphan-fallback-ok").strip(),
+        )
+
+        blocked_fallback = subprocess.run(
+            ["git", "update-ref", "refs/heads/main", feature_head],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(0, blocked_fallback.returncode)
+        self.assertIn("Git discipline blocked the operation", blocked_fallback.stderr)
+        self.assertEqual(main_before, self._git("rev-parse", "refs/heads/main").strip())
+
+        # An invalid fallback checker still fails closed.
+        (self.repo / "scripts/check_git_discipline.py").write_text(
+            "def broken(:\n", encoding="utf-8"
+        )
+        self._git("add", "scripts/check_git_discipline.py")
+        invalid_fallback = subprocess.run(
+            ["git", "update-ref", "refs/heads/feat/invalid-fallback", feature_head],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(0, invalid_fallback.returncode)
+        self.assertIn("invalid Python", invalid_fallback.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
