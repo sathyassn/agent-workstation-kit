@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
@@ -24,6 +25,16 @@ type fakeInspector struct{ id platform.ProcessIdentity }
 func (f fakeInspector) Self(context.Context) (platform.ProcessIdentity, error) { return f.id, nil }
 func (f fakeInspector) Alive(context.Context, platform.ProcessIdentity) (bool, error) {
 	return true, nil
+}
+
+type staticInspector struct {
+	self  platform.ProcessIdentity
+	alive map[platform.ProcessIdentity]bool
+}
+
+func (s staticInspector) Self(context.Context) (platform.ProcessIdentity, error) { return s.self, nil }
+func (s staticInspector) Alive(_ context.Context, id platform.ProcessIdentity) (bool, error) {
+	return s.alive[id], nil
 }
 
 type revertTx struct {
@@ -130,6 +141,14 @@ type faultHost struct {
 	failCloneName  string
 	failRemovePath string
 	failedOnce     map[string]bool
+	onOwner        func(context.Context)
+}
+
+func (f *faultHost) Owner(ctx context.Context) (contract.Owner, error) {
+	if f.onOwner != nil {
+		f.onOwner(ctx)
+	}
+	return f.OSHost.Owner(ctx)
 }
 
 func (f *faultHost) CloneRepo(ctx context.Context, spec workspace.RepoSpec, destPath string) error {
@@ -800,5 +819,210 @@ func TestReplaceReceiptDeltaRevertTombstoneSweepAndNonEmptyDirPreservation(t *te
 	}
 	if gotMan, _ := os.ReadFile(manifestPath); !bytes.Equal(gotMan, manifestAfter1) { //nolint:gosec // temp file
 		t.Fatalf("manifest not restored to Apply 1 state")
+	}
+}
+
+func TestFreshProviderResumeRestoresInterruptedApply(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	wskitDir := filepath.Join(realTmp, "wskit")
+	remotesDir := filepath.Join(realTmp, "remotes")
+	journalDir := filepath.Join(realTmp, "journal")
+	lockPath := filepath.Join(realTmp, "host.lock")
+	wsRoot := filepath.Join(realTmp, "workspace")
+	for _, d := range []string{wskitDir, remotesDir, journalDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	urlA := mustInitBareRepo(t, remotesDir, "main")
+	manifestPath := filepath.Join(wskitDir, "workspace.toml")
+	reposJSON, err := json.Marshal([]workspace.RepoSpec{
+		{Name: "repo-a", URL: urlA, Branch: "main", Path: "repo-a"},
+	})
+	if err != nil {
+		t.Fatalf("marshal repos: %v", err)
+	}
+	inputs := contract.Inputs{Config: map[contract.ConfigKey]string{
+		workspace.ConfigKeyRoot:    wsRoot,
+		workspace.ConfigKeySubdirs: "scratch",
+		workspace.ConfigKeyRepos:   string(reposJSON),
+	}}
+
+	// Process 1: Apply mutates layout via SetState, then gets cancelled before
+	// writing the manifest, leaving an unfinished StatusApplying record.
+	ctx1, cancel1 := context.WithCancel(ctx)
+	defer cancel1()
+	fh1 := &faultHost{
+		OSHost: workspace.NewOSHost(
+			workspace.WithManifestPath(manifestPath),
+			workspace.WithDefaultRoot(wsRoot),
+		),
+		onOwner: func(callCtx context.Context) {
+			cancel1()
+			<-callCtx.Done()
+		},
+	}
+	u1 := workspace.New(fh1)
+	proc1 := platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc021-resume", StartTime: "proc-1"}
+	eng1, err := engine.New(engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Scope:       contract.ScopeUser,
+		Grace:       10 * time.Millisecond,
+		Providers:   map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u1.Provider()},
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-resume")),
+		Inspector:   fakeInspector{id: proc1},
+	})
+	if err != nil {
+		t.Fatalf("engine.New(1): %v", err)
+	}
+	plan1, err := eng1.Plan(ctx, u1, inputs)
+	if err != nil {
+		t.Fatalf("Plan(1): %v", err)
+	}
+	if err := eng1.Apply(ctx1, u1, plan1); !errors.Is(err, engine.ErrCancelled) {
+		t.Fatalf("Apply(1) = %v, want ErrCancelled", err)
+	}
+	for _, created := range []string{wsRoot, filepath.Join(wsRoot, "scratch"), filepath.Join(wsRoot, "repo-a")} {
+		if _, err := os.Stat(created); err != nil {
+			t.Fatalf("expected %s created before interruption: %v", created, err)
+		}
+	}
+
+	// Process 2: Brand-new StateProvider (never had Track called) must restore
+	// and pass engine's post-restore Snapshot verification without ErrRestoreMismatch.
+	host2 := workspace.NewOSHost(
+		workspace.WithManifestPath(manifestPath),
+		workspace.WithDefaultRoot(wsRoot),
+	)
+	u2 := workspace.New(host2)
+	proc2 := platform.ProcessIdentity{PID: os.Getpid() + 1, BootID: "boot-epc021-resume", StartTime: "proc-2"}
+	eng2, err := engine.New(engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Scope:       contract.ScopeUser,
+		Providers:   map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u2.Provider()},
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-resume")),
+		Inspector:   staticInspector{self: proc2, alive: map[platform.ProcessIdentity]bool{proc2: true}},
+	})
+	if err != nil {
+		t.Fatalf("engine.New(2): %v", err)
+	}
+	res, err := eng2.Resume(ctx, nil, engine.ResumeOptions{RestoreOnly: true})
+	if err != nil {
+		t.Fatalf("fresh-provider Resume failed: %v", err)
+	}
+	if res.Action != engine.ResumeRestored {
+		t.Fatalf("Resume action = %q, want %q", res.Action, engine.ResumeRestored)
+	}
+	for _, gone := range []string{filepath.Join(wsRoot, "repo-a"), filepath.Join(wsRoot, "scratch"), wsRoot, manifestPath} {
+		if _, err := os.Stat(gone); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s removed by fresh-provider Resume, got err=%v", gone, err)
+		}
+	}
+}
+
+func TestCleanlinessFailClosedDetachedHeadUnpushedTagAndLinkedWorktree(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	wskitDir := filepath.Join(realTmp, "wskit")
+	remotesDir := filepath.Join(realTmp, "remotes")
+	journalDir := filepath.Join(realTmp, "journal")
+	lockPath := filepath.Join(realTmp, "host.lock")
+	wsRoot := filepath.Join(realTmp, "workspace")
+	for _, d := range []string{wskitDir, remotesDir, journalDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	urlA := mustInitBareRepo(t, remotesDir, "main")
+	manifestPath := filepath.Join(wskitDir, "workspace.toml")
+	host := workspace.NewOSHost(workspace.WithManifestPath(manifestPath), workspace.WithDefaultRoot(wsRoot))
+	u := workspace.New(host)
+	eng, err := engine.New(engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Scope:       contract.ScopeUser,
+		Providers:   map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u.Provider()},
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-clean2")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc021-clean2"}},
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	reposJSON, _ := json.Marshal([]workspace.RepoSpec{{Name: "repo-a", URL: urlA, Branch: "main", Path: "repo-a"}})
+	plan, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
+		workspace.ConfigKeyRoot:    wsRoot,
+		workspace.ConfigKeySubdirs: "",
+		workspace.ConfigKeyRepos:   string(reposJSON),
+	}})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if err := eng.Apply(ctx, u, plan); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	entries, _ := os.ReadDir(filepath.Join(journalDir, "receipts"))
+	rawReceipt, _ := os.ReadFile(filepath.Join(journalDir, "receipts", entries[0].Name())) //nolint:gosec // temp receipt
+	var receipt contract.Receipt
+	if err := json.Unmarshal(rawReceipt, &receipt); err != nil {
+		t.Fatalf("unmarshal receipt: %v", err)
+	}
+	rtx := &revertTx{declared: map[string]bool{manifestPath: true}}
+	repoAPath := filepath.Join(wsRoot, "repo-a")
+
+	// 1. Detached HEAD MUST block Revert with ErrRepoDirty even with no unpushed commits.
+	runGitCmd(t, repoAPath, "checkout", "--detach", "HEAD")
+	if err := workspace.New(host).Revert(ctx, rtx, receipt); !errors.Is(err, workspace.ErrRepoDirty) {
+		t.Fatalf("Revert(detached HEAD) = %v, want ErrRepoDirty", err)
+	}
+	if _, err := os.Stat(repoAPath); err != nil {
+		t.Fatalf("repo-a must stay intact on detached HEAD refusal: %v", err)
+	}
+	runGitCmd(t, repoAPath, "checkout", "main")
+
+	// 2. Unpushed tag pointing to a local-only commit MUST block Revert with ErrRepoDirty.
+	if err := os.WriteFile(filepath.Join(repoAPath, "README.md"), []byte("tagged-only\n"), 0o600); err != nil {
+		t.Fatalf("modify README: %v", err)
+	}
+	runGitCmd(t, repoAPath, "add", "README.md")
+	runGitCmd(t, repoAPath, "-c", "user.name=Lab", "-c", "user.email=lab", "commit", "-m", "tagged commit")
+	runGitCmd(t, repoAPath, "tag", "local-unpushed")
+	runGitCmd(t, repoAPath, "reset", "--hard", "origin/main")
+	if err := workspace.New(host).Revert(ctx, rtx, receipt); !errors.Is(err, workspace.ErrRepoDirty) {
+		t.Fatalf("Revert(unpushed tag) = %v, want ErrRepoDirty", err)
+	}
+	if _, err := os.Stat(repoAPath); err != nil {
+		t.Fatalf("repo-a must stay intact on unpushed tag refusal: %v", err)
+	}
+	runGitCmd(t, repoAPath, "tag", "-d", "local-unpushed")
+
+	// 3. Linked git worktree MUST block Revert with ErrRepoDirty.
+	linkedWT := filepath.Join(realTmp, "linked-wt")
+	runGitCmd(t, repoAPath, "worktree", "add", "--detach", linkedWT)
+	if err := workspace.New(host).Revert(ctx, rtx, receipt); !errors.Is(err, workspace.ErrRepoDirty) {
+		t.Fatalf("Revert(linked worktree) = %v, want ErrRepoDirty", err)
+	}
+	if _, err := os.Stat(repoAPath); err != nil {
+		t.Fatalf("repo-a must stay intact on linked worktree refusal: %v", err)
+	}
+	runGitCmd(t, repoAPath, "worktree", "remove", "--force", linkedWT)
+
+	// 4. Once clean again, Revert succeeds.
+	if err := workspace.New(host).Revert(ctx, rtx, receipt); err != nil {
+		t.Fatalf("Revert(clean after removing guards) = %v, want nil", err)
+	}
+	if _, err := os.Stat(repoAPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected repo-a removed on clean Revert, got err=%v", err)
 	}
 }

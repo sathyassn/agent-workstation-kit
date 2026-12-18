@@ -382,8 +382,9 @@ func (h *OSHost) InspectRepo(ctx context.Context, path string) (RepoState, error
 	if branch, err := h.runGit(ctx, "-C", path, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
 		st.Branch = branch
 	}
-	// Fail-closed cleanliness proof: ALL THREE checks (working tree + ignored,
-	// stashes, and unpushed local commits) must exit 0 and produce empty output.
+	// Fail-closed cleanliness proof: working tree + ignored files, stashes,
+	// attached HEAD, unpushed commits/tags, and single-worktree checks must all
+	// exit 0 and pass before Revert or Restore may delete a repository.
 	porcelain, err := h.runGit(ctx, "-C", path, "status", "--porcelain", "--ignored")
 	if err != nil {
 		st.Dirty = true
@@ -406,7 +407,12 @@ func (h *OSHost) InspectRepo(ctx context.Context, path string) (RepoState, error
 		st.DirtyReason = "git stashes present"
 		return st, nil
 	}
-	unpushed, err := h.runGit(ctx, "-C", path, "rev-list", "--branches", "--not", "--remotes")
+	if _, err := h.runGit(ctx, "-C", path, "symbolic-ref", "-q", "HEAD"); err != nil {
+		st.Dirty = true
+		st.DirtyReason = "detached HEAD or unreadable symbolic ref"
+		return st, nil
+	}
+	unpushed, err := h.runGit(ctx, "-C", path, "rev-list", "HEAD", "--branches", "--tags", "--not", "--remotes")
 	if err != nil {
 		st.Dirty = true
 		st.DirtyReason = "git rev-list failed: " + err.Error()
@@ -414,7 +420,29 @@ func (h *OSHost) InspectRepo(ctx context.Context, path string) (RepoState, error
 	}
 	if strings.TrimSpace(unpushed) != "" {
 		st.Dirty = true
-		st.DirtyReason = "unpushed local commits present"
+		st.DirtyReason = "unpushed local commits or tags present"
+		return st, nil
+	}
+	wtOut, err := h.runGit(ctx, "-C", path, "worktree", "list", "--porcelain")
+	if err != nil {
+		st.Dirty = true
+		st.DirtyReason = "git worktree list failed: " + err.Error()
+		return st, nil
+	}
+	worktreeCount := 0
+	for _, line := range strings.Split(wtOut, "\n") {
+		if strings.HasPrefix(line, "worktree ") {
+			worktreeCount++
+		}
+	}
+	if worktreeCount == 0 {
+		st.Dirty = true
+		st.DirtyReason = "git worktree list returned no worktrees"
+		return st, nil
+	}
+	if worktreeCount > 1 {
+		st.Dirty = true
+		st.DirtyReason = "linked git worktrees present"
 		return st, nil
 	}
 	st.CleanProven = true
@@ -654,6 +682,15 @@ func (p *StateProvider) Restore(ctx context.Context, s contract.Snapshot) error 
 	if err := json.Unmarshal(s.Data, &snap); err != nil {
 		return fmt.Errorf("decode workspace snapshot: %w", err)
 	}
+	snapDirs := make([]string, 0, len(snap.Dirs))
+	for dp := range snap.Dirs {
+		snapDirs = append(snapDirs, dp)
+	}
+	snapRepos := make([]string, 0, len(snap.Repos))
+	for rp := range snap.Repos {
+		snapRepos = append(snapRepos, rp)
+	}
+	p.Track(snapDirs, snapRepos)
 	var reposToRemove []string
 	var reposToSweep []string
 	for rp, entry := range snap.Repos {
@@ -969,6 +1006,12 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		blockers:       slices.Clone(blockers),
 		changes:        slices.Clone(changes),
 	}
+	planRepos := make([]string, 0, len(repoPlans))
+	for _, rp := range repoPlans {
+		planRepos = append(planRepos, rp.destPath)
+	}
+	u.provider.Track(allDirs, planRepos)
+
 	planID, planDigest := computePlanID(b)
 	u.cachePlan(planID, b)
 
