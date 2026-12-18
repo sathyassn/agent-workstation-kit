@@ -1,4 +1,44 @@
 #!/bin/sh
 set -eu
-root=$(git rev-parse --show-toplevel)
-exec python3 "$root/scripts/check_git_discipline.py" reference-transaction "$@"
+root=$(git rev-parse --show-toplevel </dev/null)
+exec python3 -I -c '
+import os
+import subprocess
+import sys
+import types
+
+root = sys.argv[1]
+hook_args = sys.argv[2:]
+checker_rel = "scripts/check_git_discipline.py"
+checker_path = os.path.join(root, checker_rel)
+
+result = subprocess.run(
+    ["git", "show", f"HEAD:{checker_rel}"],
+    stdin=subprocess.DEVNULL,
+    capture_output=True,
+    check=False,
+)
+if result.returncode != 0:
+    detail = result.stderr.decode("utf-8", errors="replace").strip()
+    print(
+        f"Git discipline blocked the operation: unable to load HEAD:{checker_rel}: {detail}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+try:
+    source = result.stdout.decode("utf-8")
+    code = compile(source, checker_path, "exec")
+except (UnicodeDecodeError, SyntaxError, ValueError) as exc:
+    print(
+        f"Git discipline blocked the operation: invalid Python in HEAD:{checker_rel}: {exc}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+module = types.ModuleType("__main__")
+module.__file__ = checker_path
+sys.modules["__main__"] = module
+sys.argv = [checker_path, "reference-transaction", *hook_args]
+exec(code, module.__dict__)
+' "$root" "$@"

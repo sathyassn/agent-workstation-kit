@@ -821,6 +821,132 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
             self.policy,
         )
 
+    def _install_reference_hook_fixture(self, branch: str) -> str:
+        self._git("switch", "-q", "-c", branch)
+        shutil.copytree(ROOT / ".codeflow", self.repo / ".codeflow")
+        (self.repo / "scripts").mkdir(exist_ok=True)
+        shutil.copyfile(SCRIPT, self.repo / "scripts/check_git_discipline.py")
+        self._git("add", ".codeflow", "scripts")
+        self._git("commit", "-qm", "test: install reference-transaction fixture")
+        return self._git("rev-parse", "HEAD").strip()
+
+    def test_reference_hook_uses_head_checker_during_worktree_conflict(self) -> None:
+        base_hook = self._install_reference_hook_fixture("feat/ref-tx-conflict")
+        original = (self.repo / "scripts/check_git_discipline.py").read_text(
+            encoding="utf-8"
+        )
+        self._git("switch", "-q", "-c", "feat/ref-tx-other", base_hook)
+        self._commit(
+            "scripts/check_git_discipline.py",
+            original + "\n# side-branch marker\n",
+            "test: modify checker on side branch",
+        )
+        self._git("switch", "-q", "feat/ref-tx-conflict")
+        head = self._commit(
+            "scripts/check_git_discipline.py",
+            original + "\n# head-branch marker\n",
+            "test: modify checker on head branch",
+        )
+        self._git("config", "core.hooksPath", ".codeflow/git-hooks")
+
+        merge = subprocess.run(
+            ["git", "merge", "--no-edit", "feat/ref-tx-other"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(0, merge.returncode)
+        working_copy = (self.repo / "scripts/check_git_discipline.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("<<<<<<<", working_copy)
+
+        allowed = subprocess.run(
+            ["git", "update-ref", "refs/heads/feat/allowed-during-conflict", head],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, allowed.returncode, allowed.stderr)
+        self.assertEqual(
+            head, self._git("rev-parse", "refs/heads/feat/allowed-during-conflict").strip()
+        )
+
+        main_before = self._git("rev-parse", "refs/heads/main").strip()
+        blocked = subprocess.run(
+            ["git", "update-ref", "refs/heads/main", head],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(0, blocked.returncode)
+        self.assertIn("Git discipline blocked the operation", blocked.stderr)
+        self.assertEqual(main_before, self._git("rev-parse", "refs/heads/main").strip())
+
+        aborted = subprocess.run(
+            ["git", "merge", "--abort"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, aborted.returncode, aborted.stderr)
+
+    def test_reference_hook_refuses_missing_head_checker(self) -> None:
+        self._install_reference_hook_fixture("feat/missing-head-checker")
+        self._git("rm", "-q", "scripts/check_git_discipline.py")
+        self._git("commit", "-qm", "test: remove checker from HEAD")
+        head = self._git("rev-parse", "HEAD").strip()
+        self._git("config", "core.hooksPath", ".codeflow/git-hooks")
+
+        blocked = subprocess.run(
+            ["git", "update-ref", "refs/heads/feat/should-fail", head],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(0, blocked.returncode)
+        self.assertIn("unable to load HEAD:scripts/check_git_discipline.py", blocked.stderr)
+        check_ref = subprocess.run(
+            ["git", "show-ref", "--verify", "refs/heads/feat/should-fail"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(0, check_ref.returncode)
+
+    def test_reference_hook_refuses_invalid_head_checker(self) -> None:
+        self._install_reference_hook_fixture("feat/invalid-head-checker")
+        head = self._commit(
+            "scripts/check_git_discipline.py",
+            "def broken(:\n",
+            "test: commit invalid checker to HEAD",
+        )
+        self._git("config", "core.hooksPath", ".codeflow/git-hooks")
+
+        blocked = subprocess.run(
+            ["git", "update-ref", "refs/heads/feat/should-fail", head],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(0, blocked.returncode)
+        self.assertIn("invalid Python in HEAD:scripts/check_git_discipline.py", blocked.stderr)
+        check_ref = subprocess.run(
+            ["git", "show-ref", "--verify", "refs/heads/feat/should-fail"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(0, check_ref.returncode)
+
 
 if __name__ == "__main__":
     unittest.main()
