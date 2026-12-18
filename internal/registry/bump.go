@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"golang.org/x/mod/semver"
 )
 
 // BumpStage identifies one stage of the ADR 0005 section 9 pin-bump flow.
@@ -43,6 +44,8 @@ var (
 	ErrPermissionRequired = errors.New("human-merged PR approval required")
 	// ErrUnknownTool is returned when the requested tool ID is absent or mismatched.
 	ErrUnknownTool = errors.New("unknown or mismatched tool id in registry")
+	// ErrVersionNotNewer is returned when a bump candidate version is equal to or older than the current pin.
+	ErrVersionNotNewer = errors.New("candidate version is not newer than current pin")
 )
 
 var (
@@ -184,6 +187,53 @@ func ValidatePinSum(sum string) error {
 	return nil
 }
 
+func isGoModuleKind(kind Kind) bool {
+	return kind == KindGoLibrary || kind == KindGoTool
+}
+
+func validateEntryPinVersion(kind Kind, version string) error {
+	if err := ValidateExactPin(version); err != nil {
+		return err
+	}
+	if isGoModuleKind(kind) && !exactModVersion.MatchString(version) {
+		return fmt.Errorf("%w: %s version %q must be a v-prefixed Go module SemVer", ErrFloatingVersion, kind, version)
+	}
+	return nil
+}
+
+func validateEntryPinSum(kind Kind, sum string) error {
+	if err := ValidatePinSum(sum); err != nil {
+		return err
+	}
+	if isGoModuleKind(kind) && !h1Sum.MatchString(sum) {
+		return fmt.Errorf("%w: %s sum %q must be a go.sum h1: digest", ErrInvalidChecksum, kind, sum)
+	}
+	return nil
+}
+
+func canonicalSemver(version string) (string, bool) {
+	v := version
+	if !strings.HasPrefix(v, "v") {
+		v = "v" + v
+	}
+	if !semver.IsValid(v) {
+		return "", false
+	}
+	return v, true
+}
+
+func comparePinSemver(candidate, current string) (int, error) {
+	candV, ok := canonicalSemver(candidate)
+	if !ok {
+		return 0, fmt.Errorf("%w: invalid SemVer %q", ErrFloatingVersion, candidate)
+	}
+	curV, ok := canonicalSemver(current)
+	if !ok {
+		return 0, fmt.Errorf("%w: invalid current SemVer %q", ErrFloatingVersion, current)
+	}
+	return semver.Compare(candV, curV), nil
+}
+
 // EvaluateBump runs the lookup -> compatibility -> vetting -> permission stages
 // of ADR 0005 section 9. Checksum/signature verification runs and fails closed
 // BEFORE RunSmoke so an unverified artefact is never executed. If any check
@@ -212,9 +262,29 @@ func EvaluateBump(ctx context.Context, req BumpRequest) (BumpResult, error) {
 		res.Reasons = append(res.Reasons, msg)
 		return res, fmt.Errorf("%w: %s", ErrUnknownTool, msg)
 	}
-	if err := ValidateExactPin(cand.Version); err != nil {
+	if err := validateEntryPinVersion(req.Entry.Kind, cand.Version); err != nil {
 		res.Reasons = append(res.Reasons, err.Error())
 		return res, err
+	}
+	if err := validateEntryPinVersion(req.Entry.Kind, req.Entry.Version); err != nil {
+		msg := fmt.Sprintf("current pin version: %v", err)
+		res.Reasons = append(res.Reasons, msg)
+		return res, fmt.Errorf("current pin version: %w", err)
+	}
+	cmp, err := comparePinSemver(cand.Version, req.Entry.Version)
+	if err != nil {
+		res.Reasons = append(res.Reasons, err.Error())
+		return res, err
+	}
+	if cmp <= 0 {
+		var msg string
+		if cmp == 0 {
+			msg = fmt.Sprintf("candidate version %s equals current pin %s", cand.Version, req.Entry.Version)
+		} else {
+			msg = fmt.Sprintf("candidate version %s is older than current pin %s", cand.Version, req.Entry.Version)
+		}
+		res.Reasons = append(res.Reasons, msg)
+		return res, fmt.Errorf("%w: %s", ErrVersionNotNewer, msg)
 	}
 
 	// Stage 2: Compatibility.
@@ -233,8 +303,10 @@ func EvaluateBump(ctx context.Context, req BumpRequest) (BumpResult, error) {
 		}
 		compatErrs = append(compatErrs, note)
 	}
+	var sumErr error
 	checksumOK := true
-	if err := ValidatePinSum(cand.Sum); err != nil {
+	if err := validateEntryPinSum(req.Entry.Kind, cand.Sum); err != nil {
+		sumErr = err
 		compatErrs = append(compatErrs, err.Error())
 		checksumOK = false
 	} else if err := req.Verifier.VerifyChecksum(ctx, cand); err != nil {
@@ -243,6 +315,12 @@ func EvaluateBump(ctx context.Context, req BumpRequest) (BumpResult, error) {
 	}
 	if !checksumOK {
 		res.Reasons = append(res.Reasons, compatErrs...)
+		if sumErr != nil {
+			if len(compatErrs) == 1 {
+				return res, fmt.Errorf("%w: %w", ErrCompatibilityFailed, sumErr)
+			}
+			return res, fmt.Errorf("%w: %s; %w", ErrCompatibilityFailed, strings.Join(compatErrs[:len(compatErrs)-1], "; "), sumErr)
+		}
 		return res, fmt.Errorf("%w: %s", ErrCompatibilityFailed, strings.Join(compatErrs, "; "))
 	}
 	if err := req.Smoke.RunSmoke(ctx, cand); err != nil {
@@ -412,8 +490,39 @@ func ApplyApprovedBump(toolsTOML []byte, res BumpResult, approval PRApproval, la
 
 	updated := []byte(strings.Join(out, "\n") + "\n")
 	var decoded Tools
-	if _, err := toml.Decode(string(updated), &decoded); err != nil {
+	md, err := toml.Decode(string(updated), &decoded)
+	if err != nil {
 		return nil, fmt.Errorf("re-decode updated tools.toml: %w", err)
+	}
+	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		return nil, fmt.Errorf("updated tools.toml has unknown keys: %v", undecoded)
+	}
+	if decoded.SchemaVersion != 1 {
+		return nil, fmt.Errorf("updated tools.toml schema_version = %d, want 1", decoded.SchemaVersion)
+	}
+	ids := make(map[string]bool, len(decoded.Entries))
+	var foundUpdated bool
+	for _, e := range decoded.Entries {
+		if e.ID == res.ToolID {
+			foundUpdated = true
+			if err := validateEntryPinVersion(e.Kind, e.Version); err != nil {
+				return nil, err
+			}
+			if err := validateEntryPinSum(e.Kind, e.Sum); err != nil {
+				return nil, err
+			}
+			if entryErrs := checkEntry(e, ids); len(entryErrs) > 0 {
+				return nil, fmt.Errorf("updated tool %q failed registry entry validation: %w", res.ToolID, errors.Join(entryErrs...))
+			}
+			continue
+		}
+		if ids[e.ID] {
+			return nil, fmt.Errorf("updated tools.toml has duplicate registry id %q", e.ID)
+		}
+		ids[e.ID] = true
+	}
+	if !foundUpdated {
+		return nil, fmt.Errorf("%w: %q missing after update", ErrUnknownTool, res.ToolID)
 	}
 	return updated, nil
 }
