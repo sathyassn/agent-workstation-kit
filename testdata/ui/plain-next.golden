@@ -1,0 +1,23 @@
+NEXT run-lab-ws-01-20261123T120500Z
+  Stage:      remote
+  Unit:       ssh
+  Owner:      admin-01
+  Root:       true
+  Gate:       G1
+  Outcome:    deferred
+  Preview:    sudo /opt/agent-workstation-kit/bin/wskit ssh apply
+  Apply:      sudo /opt/agent-workstation-kit/bin/wskit ssh apply --apply
+  Probe:      wskit next --json
+  Log:        /var/log/agent-workstation-kit/run-lab-ws-01-ssh.jsonl
+  Blocked by: gate G1 access readiness
+
+HAND-OVER
+  Status:   open
+  Machine:  acme-ws-001
+  Account:  admin-01
+  Step:     Enrol mesh VPN and verify SSH access from a second device
+  Command:  sudo /opt/agent-workstation-kit/bin/wskit setup --stage remote --apply --approve-plan SHORT-DIGEST
+  Why:      Root remote-access changes require typed approval and a live second session.
+  Verify:   wskit status --json
+  Undo:     Run sudo /opt/agent-workstation-kit/bin/wskit ssh revert --apply
+  Probe:    wskit next --json

@@ -1,0 +1,1 @@
+{"schema_version":1,"code":5,"class":"refused","message":"root execution must run from the staged binary","rule":"root-staged-binary-only"}

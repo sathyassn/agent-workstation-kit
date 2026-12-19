@@ -1,0 +1,5 @@
+PLAN snapshots (plan-lab-ws-01-snapshots-002)
+  Digest:       fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+  Outcome:      skipped
+  Blocked by:   unsupported on darwin
+  Changes:      none

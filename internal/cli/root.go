@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/ui"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/catalog"
 	"github.com/sathyassn/agent-workstation-kit/internal/version"
 )
@@ -160,9 +161,10 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 	root := NewRootCommand(opts)
 	root.SetArgs(args)
 
-	mode := resolveOutputMode(outputFlagsFor(opts, args), opts.Getenv, isTerminal(opts.Stdout), isTerminal(opts.Stderr))
+	profile := resolveOutputProfile(outputFlagsFor(opts, args), opts.Getenv, isTerminal(opts.Stdout), isTerminal(opts.Stderr))
+	useFang := profile.Mode == ModeTUI && profile.Accessibility.Colour
 	var err error
-	if mode == ModeTUI {
+	if useFang {
 		// fang styles help and errors and prints the error itself. Signals
 		// stay with the caller, so they reach the engine's one cancel path.
 		err = fang.Execute(ctx, root,
@@ -174,28 +176,31 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 	if err == nil {
 		return nil
 	}
-	if werr := writeError(mode, opts, err); werr != nil {
-		return errors.Join(err, werr)
+	if !useFang {
+		if werr := writeError(profile, opts, err); werr != nil {
+			return errors.Join(err, werr)
+		}
 	}
 	return err
 }
 
-// writeError reports err in the output mode: JSON on standard output, one
-// plain line on standard error, or nothing when fang has already shown it.
-func writeError(mode OutputMode, opts Options, err error) error {
-	switch mode {
-	case ModeJSON:
-		return writeJSON(opts.Stdout, ToCLIError(err))
-	case ModePlain:
-		if _, werr := io.WriteString(opts.Stderr, programName+": "+err.Error()+"\n"); werr != nil {
-			return fmt.Errorf("write error: %w", werr)
-		}
-		return nil
-	case ModeTUI:
-		return nil
-	default:
-		return nil
+// writeError reports err through internal/ui: versioned JSON on standard
+// output in JSON mode, or one plain line on standard error otherwise.
+func writeError(profile ui.Profile, opts Options, err error) error {
+	feOpts := ui.Options{
+		Profile:     profile,
+		Stdout:      opts.Stdout,
+		Stderr:      opts.Stderr,
+		ProgramName: programName,
 	}
+	fe, ferr := ui.New(feOpts)
+	if ferr != nil {
+		return fmt.Errorf("create ui frontend: %w", ferr)
+	}
+	if werr := fe.RenderError(ToCLIError(err)); werr != nil {
+		return fmt.Errorf("write error: %w", werr)
+	}
+	return nil
 }
 
 // NewRootCommand builds the whole command tree: SPC-001's command matrix,

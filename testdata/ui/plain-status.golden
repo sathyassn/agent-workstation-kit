@@ -1,0 +1,4 @@
+STATUS firewall
+  Applied:  true
+  Drift:    none
+  Receipt:  run-acme-ws-001-20261123T121500Z (verified, 2026-11-23T12:15:30Z, 1 change)

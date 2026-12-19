@@ -1,0 +1,10 @@
+EXPLAIN ssh
+  What:     Hardens OpenSSH for named-user key-only login over the mesh VPN.
+  Why:      Prevents password guessing and restricts administrative access.
+  Options:  enabled, disabled
+  Default:  "enabled"
+  Risk:     high: misconfiguration can lock out remote logins.
+  Undo:     Run wskit ssh revert --apply.
+  Manual:   Install /etc/ssh/sshd_config.d/50-agent-workstation-kit.conf and reload ssh.
+  Sources:
+    - https://man.openbsd.org/sshd_config (Authoritative OpenSSH server configuration manual; verified 2026-11-22)

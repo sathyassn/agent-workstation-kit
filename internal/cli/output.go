@@ -2,24 +2,25 @@ package cli
 
 import (
 	"io"
-	"os"
+
+	"github.com/sathyassn/agent-workstation-kit/internal/ui"
 )
 
 // OutputMode is the front end a run uses (SPC-001 "Output").
-type OutputMode string
+type OutputMode = ui.Mode
 
 // Output modes.
 const (
-	ModeJSON  OutputMode = "json"
-	ModePlain OutputMode = "plain"
-	ModeTUI   OutputMode = "tui"
+	ModeJSON  = ui.ModeJSON
+	ModePlain = ui.ModePlain
+	ModeTUI   = ui.ModeTUI
 )
 
 const (
-	envPlain   = "WSKIT_PLAIN"
-	envTerm    = "TERM"
-	termDumb   = "dumb"
-	envPlainOn = "1"
+	envPlain   = ui.EnvPlain
+	envTerm    = ui.EnvTerm
+	termDumb   = ui.TermDumb
+	envPlainOn = ui.EnvPlainEnabled
 )
 
 // outputFlags are the two flags that choose the output mode.
@@ -28,27 +29,30 @@ type outputFlags struct {
 	plain bool
 }
 
-// resolveOutputMode applies SPC-001's precedence: --json first, then --plain
-// or WSKIT_PLAIN=1, then the terminal UI only when standard output and
-// standard error are both terminals and TERM is not dumb, else plain.
+// resolveOutputMode applies SPC-001's precedence via internal/ui.
 func resolveOutputMode(f outputFlags, getenv func(string) string, outTTY, errTTY bool) OutputMode {
-	switch {
-	case f.json:
-		return ModeJSON
-	case f.plain || getenv(envPlain) == envPlainOn:
-		return ModePlain
-	case outTTY && errTTY && getenv(envTerm) != termDumb:
-		return ModeTUI
-	default:
-		return ModePlain
-	}
+	return ui.ResolveMode(ui.ModeInput{
+		JSON:      f.json,
+		Plain:     f.plain,
+		StdoutTTY: outTTY,
+		StderrTTY: errTTY,
+		Getenv:    getenv,
+	})
+}
+
+// resolveOutputProfile resolves both the output mode and accessibility rules
+// via internal/ui.
+func resolveOutputProfile(f outputFlags, getenv func(string) string, outTTY, errTTY bool) ui.Profile {
+	return ui.ResolveProfile(ui.ModeInput{
+		JSON:      f.json,
+		Plain:     f.plain,
+		StdoutTTY: outTTY,
+		StderrTTY: errTTY,
+		Getenv:    getenv,
+	})
 }
 
 // isTerminal reports whether w is an *os.File attached to a terminal.
 func isTerminal(w io.Writer) bool {
-	f, ok := w.(*os.File)
-	if !ok {
-		return false
-	}
-	return isTerminalFd(f.Fd())
+	return ui.IsTerminal(w)
 }

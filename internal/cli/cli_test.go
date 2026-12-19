@@ -17,6 +17,7 @@ import (
 
 	wskit "github.com/sathyassn/agent-workstation-kit"
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/ui"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/catalog"
 )
 
@@ -545,5 +546,39 @@ func TestIsTerminalFalseWithoutTerminal(t *testing.T) {
 	}
 	if isTerminal(&bytes.Buffer{}) {
 		t.Error("a buffer reported as a terminal")
+	}
+}
+
+func TestExecuteJSONWinsOverPlainEnvAndNoColorDisablesFang(t *testing.T) {
+	t.Parallel()
+
+	schema := compileSchema(t, "error")
+	var out, errOut bytes.Buffer
+	err := Execute(context.Background(), []string{"--json", "bogus"}, Options{
+		Stdin:  strings.NewReader(""),
+		Stdout: &out,
+		Stderr: &errOut,
+		Getenv: func(k string) string {
+			if k == envPlain {
+				return envPlainOn
+			}
+			return ""
+		},
+		Version: testVersion,
+	})
+	if ExitCodeFor(err) != contract.ExitRefused || errOut.Len() != 0 {
+		t.Fatalf("--json with WSKIT_PLAIN=1: err=%v stderr=%q", err, errOut.String())
+	}
+	validateJSON(t, schema, out.Bytes())
+
+	// EnvNoColour disables colour even when both streams are terminals.
+	prof := resolveOutputProfile(outputFlags{}, func(k string) string {
+		if k == ui.EnvNoColour {
+			return "1"
+		}
+		return ""
+	}, true, true)
+	if prof.Mode != ModeTUI || prof.Accessibility.Colour {
+		t.Fatalf("resolveOutputProfile(NO_COLOR=1) = %+v, want ModeTUI with Colour=false", prof) //nolint:misspell // standard env var name
 	}
 }
