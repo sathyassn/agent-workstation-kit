@@ -83,21 +83,53 @@ type purposePreset struct {
 }
 
 type presetDefaults struct {
-	Resources  resourceDefaults              `toml:"resources"`
-	FormFactor map[string]formFactorDefaults `toml:"form_factor"`
-	Indexing   indexingDefaults              `toml:"indexing"`
+	Resources    resourceDefaults              `toml:"resources"`
+	ResourceInfo []resourceDefaultInfo         `toml:"resource_info"`
+	FormFactor   map[string]formFactorDefaults `toml:"form_factor"`
+	Indexing     indexingDefaults              `toml:"indexing"`
 }
 
 type resourceDefaults struct {
-	MemoryHighPercent    int    `toml:"memory_high_percent"`
-	MemoryMaxPercent     int    `toml:"memory_max_percent"`
-	SwapMaxPercent       int    `toml:"swap_max_percent"`
-	MemoryReservePercent int    `toml:"memory_reserve_percent"`
-	OOMDPressurePercent  int    `toml:"oomd_pressure_percent"`
-	Swappiness           any    `toml:"swappiness"`
-	ZramPercent          int    `toml:"zram_percent"`
-	Tmp                  string `toml:"tmp"`
-	DiskFreeFloorPercent int    `toml:"disk_free_floor_percent"`
+	Policy                      string `toml:"policy"`
+	ReserveFixedDesktopGiB      int    `toml:"reserve_fixed_desktop_gib"`
+	ReserveFixedHeadlessGiB     int    `toml:"reserve_fixed_headless_gib"`
+	ReserveRAMPercent           int    `toml:"reserve_ram_percent"`
+	MemoryHighHeadroomPercent   int    `toml:"memory_high_headroom_percent"`
+	MemoryHighHeadroomCapGiB    int    `toml:"memory_high_headroom_cap_gib"`
+	SwapDeviceSharePercent      int    `toml:"swap_device_share_percent"`
+	SwapMaxCapGiB               int    `toml:"swap_max_cap_gib"`
+	CPUWeight                   int    `toml:"cpu_weight"`
+	CPUReservePercent           int    `toml:"cpu_reserve_percent"`
+	CPUReserveMinCores          int    `toml:"cpu_reserve_min_cores"`
+	CPUReserveMaxCores          int    `toml:"cpu_reserve_max_cores"`
+	OOMDPressurePercent         int    `toml:"oomd_pressure_percent"`
+	Swappiness                  any    `toml:"swappiness"`
+	ZramPercent                 int    `toml:"zram_percent"`
+	Tmp                         string `toml:"tmp"`
+	DiskFreeFloorPercent        int    `toml:"disk_free_floor_percent"`
+	MacOSQoS                    string `toml:"macos_qos"`
+	MacOSNice                   int    `toml:"macos_nice"`
+	MacOSLaunchdProcessType     string `toml:"macos_launchd_process_type"`
+	MacOSLaunchdMaxFilesSoft    int    `toml:"macos_launchd_maxfiles_soft"`
+	MacOSLaunchdMaxFilesHard    int    `toml:"macos_launchd_maxfiles_hard"`
+	MacOSLaunchdMaxProcSoft     int    `toml:"macos_launchd_maxproc_soft"`
+	MacOSLaunchdMaxProcHard     int    `toml:"macos_launchd_maxproc_hard"`
+	MacOSPressureWarnAction     string `toml:"macos_pressure_warn_action"`
+	MacOSPressureCriticalAction string `toml:"macos_pressure_critical_action"`
+}
+
+type resourceDefaultInfo struct {
+	Key              string   `toml:"key"`
+	Setting          string   `toml:"setting"`
+	What             string   `toml:"what"`
+	Reason           string   `toml:"reason"`
+	Options          []string `toml:"options"`
+	HowToChange      string   `toml:"how_to_change"`
+	Risk             string   `toml:"risk"`
+	Undo             string   `toml:"undo"`
+	ManualEquivalent string   `toml:"manual_equivalent"`
+	VariesBy         []string `toml:"varies_by"`
+	Sources          []string `toml:"sources"`
 }
 
 type formFactorDefaults struct {

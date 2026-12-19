@@ -1,0 +1,28 @@
+sources for resource-limits:
+  - https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html
+    purpose:       Authoritative reference for MemoryHigh, MemoryMax, MemorySwapMax, CPUWeight, and ManagedOOM slice controls.
+    last_verified: 2026-11-23
+  - https://www.freedesktop.org/software/systemd/man/latest/systemd-oomd.service.html
+    purpose:       Documents systemd-oomd early OOM pressure handling and slice configuration.
+    last_verified: 2026-11-23
+  - https://systemd.io/CGROUP_DELEGATION/
+    purpose:       Explains cgroup v2 delegation and scope placement for user and container workloads.
+    last_verified: 2026-11-23
+  - https://github.com/systemd/zram-generator
+    purpose:       Upstream documentation for systemd-zram-generator configuration and sizing.
+    last_verified: 2026-11-23
+  - https://docs.kernel.org/admin-guide/sysctl/vm.html
+    purpose:       Linux kernel documentation for vm.swappiness and memory reclaim tuning.
+    last_verified: 2026-11-23
+  - https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html
+    purpose:       Apple launchd job documentation covering ProcessType, Nice, SoftResourceLimits, and HardResourceLimits.
+    last_verified: 2026-12-19
+  - https://developer.apple.com/library/archive/documentation/Performance/Conceptual/power_efficiency_guidelines_osx/PrioritizeWorkAtTheTaskLevel.html
+    purpose:       Apple Energy Efficiency Guide defining utility and background Quality of Service (QoS) priority classes.
+    last_verified: 2026-12-19
+  - https://developer.apple.com/documentation/dispatch/dispatch_source_memorypressure_flags
+    purpose:       Apple Dispatch memory-pressure states (normal, warn, critical) exposed via kern.memorystatus_vm_pressure_level.
+    last_verified: 2026-12-19
+  - https://github.com/stablyai/orca
+    purpose:       Upstream repository for Orca; tracks the known settings-CLI gap requiring the terminal-shell hand-over.
+    last_verified: 2026-12-19

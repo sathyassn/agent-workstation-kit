@@ -77,6 +77,8 @@ type Options struct {
 	// ResolveRootStep loads the staged preview and unit for a root apply.
 	// A nil result leaves the request to the command's normal implementation.
 	ResolveRootStep func(context.Context, RootSelection) (*RootStep, error)
+	// Resources overrides host tools and paths for resource-limits commands in tests.
+	Resources       *ResourceCLIOptions
 	checkExecutable func() error
 }
 
@@ -334,6 +336,13 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 	all := setup.Flags().Bool(flagAll, false, "run every stage in order")
 	units := addUnitFlag(setup)
 	setup.Flags().String(flagPlanFile, "", "use an exported setup plan")
+	setupStub := setup.RunE
+	setup.RunE = runE(func(cmd *cobra.Command, args []string) error {
+		if !flags.apply && flags.stage.stage == contract.StageResources {
+			return runResourcePlan(cmd, opts, flags, "", nil)
+		}
+		return setupStub(cmd, args)
+	})
 	wireRootApply(setup, opts, flags, func() RootSelection {
 		return RootSelection{Stage: flags.stage.stage, Units: units.units, All: *all, Config: flags.config}
 	})
@@ -355,7 +364,7 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 
 	return []*cobra.Command{
 		plan,
-		newStubCommand(contract.VerbExplain.String(), "Explain a unit or a configuration field"),
+		newExplainCommand(flags),
 		newStubCommand(contract.VerbStatus.String(), "Show the recorded status of every unit"),
 		newNextCommand(opts, flags),
 		newStubCommand(contract.VerbDoctor.String(), "Check the machine's health"),
@@ -392,12 +401,15 @@ func addUnitCommands(root *cobra.Command, opts Options, flags *sharedFlags) {
 		}
 		for _, v := range unitVerbs() {
 			cmd := newStubCommand(v.String(), fmt.Sprintf("%s the %s unit", v, name))
-			if v == contract.VerbApply {
+			if v == contract.VerbApply && entry.ID != contract.UnitResourceLimits {
 				wireRootApply(cmd, opts, flags, func() RootSelection {
 					return RootSelection{Units: []contract.UnitID{entry.ID}, Config: flags.config}
 				})
 			}
 			unit.AddCommand(cmd)
+		}
+		if entry.ID == contract.UnitResourceLimits {
+			wireResourceLimitsCommands(unit, opts, flags)
 		}
 	}
 }

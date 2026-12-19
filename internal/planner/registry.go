@@ -60,9 +60,10 @@ type presets struct {
 	Tiers          map[string]tierPreset    `toml:"tier"`
 	Purposes       map[string]purposePreset `toml:"purpose"`
 	Defaults       struct {
-		FormFactor map[string]factorDefaults `toml:"form_factor"`
-		Resources  map[string]any
-		Indexing   map[string]any
+		FormFactor   map[string]factorDefaults `toml:"form_factor"`
+		Resources    map[string]any
+		ResourceInfo []map[string]any `toml:"resource_info"`
+		Indexing     map[string]any
 	}
 }
 

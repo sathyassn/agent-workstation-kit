@@ -24,6 +24,7 @@ The GL.iNet remote-KVM product names and guides used in release candidate
 - [Claude Code LLM gateway](https://docs.anthropic.com/en/docs/claude-code/llm-gateway)
 - [Grok Build](https://docs.x.ai/build/overview)
 - [Grok Build enterprise deployment](https://docs.x.ai/build/enterprise)
+- [Orca agent manager](https://github.com/stablyai/orca)
 
 ## Source control
 
@@ -58,6 +59,9 @@ The GL.iNet remote-KVM product names and guides used in release candidate
 - [Apple FileVault guide](https://support.apple.com/en-ca/guide/mac-help/mh11785/mac)
 - [Apple Remote Login guide](https://support.apple.com/en-lamr/guide/mac-help/mchlp1066/mac)
 - [Apple Screen Sharing guide](https://support.apple.com/en-au/guide/mac-help/-mh11848/mac)
+- [Apple launchd jobs and ProcessType](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)
+- [Apple Quality of Service (QoS) classes](https://developer.apple.com/library/archive/documentation/Performance/Conceptual/power_efficiency_guidelines_osx/PrioritizeWorkAtTheTaskLevel.html)
+- [Apple Dispatch memory-pressure levels](https://developer.apple.com/documentation/dispatch/dispatch_source_memorypressure_flags)
 - [Ubuntu Secure Boot and DKMS/MOK signing](https://documentation.ubuntu.com/security/docs/security-features/platform-protections/secure-boot/)
 - [systemd resource control (MemoryHigh, MemoryMax, MemorySwapMax, ManagedOOM)](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html)
 - [systemd unit search paths and ConditionUser](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html)
@@ -88,6 +92,7 @@ The GL.iNet remote-KVM product names and guides used in release candidate
   is a preview on specified distributions and currently lacks Computer Use. Do
   not make it a prerequisite for Linux browser automation.
 - Prefer current Tailscale grants for a new deployment rather than starting with legacy ACL syntax.
+- **Orca agent manager (known gap: no settings CLI):** Orca stores its default terminal shell (`terminalDefaultShell`) in its local profile database with no settings CLI on Linux or macOS, so `wskit` cannot script it. Filing a dedicated upstream feature request on [Orca's repository](https://github.com/stablyai/orca) is tracked as a pending human follow-up (no upstream issue URL exists yet; record the filed issue link here once submitted). Until upstream ships a settings CLI, follow the manual [agent-manager terminal-shell hand-over](07-security-and-resources.md#agent-manager-terminals) and run its verify command.
 
 Automation sources checked 2026-11-19: [Homebrew inventory/install options](https://docs.brew.sh/Manpage),
 [mise official binary verification](https://mise.jdx.dev/installing-mise.html),

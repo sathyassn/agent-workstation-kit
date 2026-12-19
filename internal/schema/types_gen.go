@@ -304,6 +304,24 @@ const (
 	KeyResourcesReserveCores Key = "resources.reserve_cores"
 	// KeyResourcesCPUWeight is the "resources.cpu_weight" configuration key.
 	KeyResourcesCPUWeight Key = "resources.cpu_weight"
+	// KeyResourcesMacOSQos is the "resources.macos_qos" configuration key.
+	KeyResourcesMacOSQos Key = "resources.macos_qos"
+	// KeyResourcesMacOSNice is the "resources.macos_nice" configuration key.
+	KeyResourcesMacOSNice Key = "resources.macos_nice"
+	// KeyResourcesMacOSLaunchdProcessType is the "resources.macos_launchd_process_type" configuration key.
+	KeyResourcesMacOSLaunchdProcessType Key = "resources.macos_launchd_process_type"
+	// KeyResourcesMacOSLaunchdMaxfilesSoft is the "resources.macos_launchd_maxfiles_soft" configuration key.
+	KeyResourcesMacOSLaunchdMaxfilesSoft Key = "resources.macos_launchd_maxfiles_soft"
+	// KeyResourcesMacOSLaunchdMaxfilesHard is the "resources.macos_launchd_maxfiles_hard" configuration key.
+	KeyResourcesMacOSLaunchdMaxfilesHard Key = "resources.macos_launchd_maxfiles_hard"
+	// KeyResourcesMacOSLaunchdMaxprocSoft is the "resources.macos_launchd_maxproc_soft" configuration key.
+	KeyResourcesMacOSLaunchdMaxprocSoft Key = "resources.macos_launchd_maxproc_soft"
+	// KeyResourcesMacOSLaunchdMaxprocHard is the "resources.macos_launchd_maxproc_hard" configuration key.
+	KeyResourcesMacOSLaunchdMaxprocHard Key = "resources.macos_launchd_maxproc_hard"
+	// KeyResourcesMacOSPressureWarnAction is the "resources.macos_pressure_warn_action" configuration key.
+	KeyResourcesMacOSPressureWarnAction Key = "resources.macos_pressure_warn_action"
+	// KeyResourcesMacOSPressureCriticalAction is the "resources.macos_pressure_critical_action" configuration key.
+	KeyResourcesMacOSPressureCriticalAction Key = "resources.macos_pressure_critical_action"
 	// KeyBackupTarget is the "backup.target" configuration key.
 	KeyBackupTarget Key = "backup.target"
 	// KeyBackupRetentionDays is the "backup.retention_days" configuration key.
@@ -334,7 +352,7 @@ func (k Key) String() string { return string(k) }
 // Valid reports whether k is a known schema or safety-floor key.
 func (k Key) Valid() bool {
 	switch k {
-	case KeySchemaVersion, KeyProfile, KeyState, KeyDeploymentNamespace, KeyDeploymentContext, KeyDeploymentOwnership, KeyMachineHostname, KeyMachineDisplayName, KeyMachineUUID, KeyMachineAssetTag, KeyMachinePlatform, KeyMachineOSFamily, KeyMachineHardwareProfile, KeyMachineRole, KeyAccountsAgent, KeyAccountsHumans, KeyAccountsAdmins, KeyAccountsAdminAssignments, KeyAccountsServices, KeyAccountsOperators, KeyAccountsViewers, KeyAccountsSSHUsers, KeyAccountsMacOSProvisioning, KeyRemoteTailscaleTailnet, KeyRemoteTailscaleTags, KeyRemoteNomachinePort, KeyRemoteKVM, KeyRemotePreferredKVM, KeyRemoteFallbackKVM, KeyRemoteDesktopLockMode, KeyToolingInstallAgents, KeyToolingGWS, KeyToolingSecretsProvider, KeyToolingAntidoteRef, KeyToolingAptPackages, KeyToolingBrewFormulae, KeyToolingBrewCasks, KeyToolingMiseVersion, KeyToolingMiseSHA256, KeySourceControlGitLabHost, KeySourceControlGitLabIdentity, KeySourceControlGitLabPrincipal, KeySourceControlGitHubHost, KeySourceControlGitHubIdentity, KeySourceControlGitHubPrincipal, KeyCollaborationAtlassianSite, KeyCollaborationAtlassianIdentity, KeyCollaborationAtlassianPrincipal, KeyCollaborationAtlassianMCPAuth, KeyModelAuthCodex, KeyModelAuthClaude, KeyModelAuthGrok, KeySecurityDiskEncryptionRequired, KeySecuritySecureBootRequired, KeySecurityRemoteScope, KeySecurityEndpointManagement, KeyResourcesPolicy, KeyResourcesOSCPUReserveThreads, KeyResourcesOSMemoryReservePercent, KeyResourcesOSMemoryReserveGiB, KeyResourcesReserveFixedGiB, KeyResourcesReserveCores, KeyResourcesCPUWeight, KeyBackupTarget, KeyBackupRetentionDays, KeyMaintenanceTimezone, KeyMaintenanceUpdateWindow, KeyMaintenanceOwner, KeySafetyBackups, KeySafetyUndo, KeySafetyDeadManTimer, KeySafetySecretHandling, KeySafetyRootApprovalPhrase, KeySafetyStagedRootBinary:
+	case KeySchemaVersion, KeyProfile, KeyState, KeyDeploymentNamespace, KeyDeploymentContext, KeyDeploymentOwnership, KeyMachineHostname, KeyMachineDisplayName, KeyMachineUUID, KeyMachineAssetTag, KeyMachinePlatform, KeyMachineOSFamily, KeyMachineHardwareProfile, KeyMachineRole, KeyAccountsAgent, KeyAccountsHumans, KeyAccountsAdmins, KeyAccountsAdminAssignments, KeyAccountsServices, KeyAccountsOperators, KeyAccountsViewers, KeyAccountsSSHUsers, KeyAccountsMacOSProvisioning, KeyRemoteTailscaleTailnet, KeyRemoteTailscaleTags, KeyRemoteNomachinePort, KeyRemoteKVM, KeyRemotePreferredKVM, KeyRemoteFallbackKVM, KeyRemoteDesktopLockMode, KeyToolingInstallAgents, KeyToolingGWS, KeyToolingSecretsProvider, KeyToolingAntidoteRef, KeyToolingAptPackages, KeyToolingBrewFormulae, KeyToolingBrewCasks, KeyToolingMiseVersion, KeyToolingMiseSHA256, KeySourceControlGitLabHost, KeySourceControlGitLabIdentity, KeySourceControlGitLabPrincipal, KeySourceControlGitHubHost, KeySourceControlGitHubIdentity, KeySourceControlGitHubPrincipal, KeyCollaborationAtlassianSite, KeyCollaborationAtlassianIdentity, KeyCollaborationAtlassianPrincipal, KeyCollaborationAtlassianMCPAuth, KeyModelAuthCodex, KeyModelAuthClaude, KeyModelAuthGrok, KeySecurityDiskEncryptionRequired, KeySecuritySecureBootRequired, KeySecurityRemoteScope, KeySecurityEndpointManagement, KeyResourcesPolicy, KeyResourcesOSCPUReserveThreads, KeyResourcesOSMemoryReservePercent, KeyResourcesOSMemoryReserveGiB, KeyResourcesReserveFixedGiB, KeyResourcesReserveCores, KeyResourcesCPUWeight, KeyResourcesMacOSQos, KeyResourcesMacOSNice, KeyResourcesMacOSLaunchdProcessType, KeyResourcesMacOSLaunchdMaxfilesSoft, KeyResourcesMacOSLaunchdMaxfilesHard, KeyResourcesMacOSLaunchdMaxprocSoft, KeyResourcesMacOSLaunchdMaxprocHard, KeyResourcesMacOSPressureWarnAction, KeyResourcesMacOSPressureCriticalAction, KeyBackupTarget, KeyBackupRetentionDays, KeyMaintenanceTimezone, KeyMaintenanceUpdateWindow, KeyMaintenanceOwner, KeySafetyBackups, KeySafetyUndo, KeySafetyDeadManTimer, KeySafetySecretHandling, KeySafetyRootApprovalPhrase, KeySafetyStagedRootBinary:
 		return true
 	default:
 		return false
@@ -429,6 +447,15 @@ func AllKeys() []Key {
 		KeyResourcesReserveFixedGiB,
 		KeyResourcesReserveCores,
 		KeyResourcesCPUWeight,
+		KeyResourcesMacOSQos,
+		KeyResourcesMacOSNice,
+		KeyResourcesMacOSLaunchdProcessType,
+		KeyResourcesMacOSLaunchdMaxfilesSoft,
+		KeyResourcesMacOSLaunchdMaxfilesHard,
+		KeyResourcesMacOSLaunchdMaxprocSoft,
+		KeyResourcesMacOSLaunchdMaxprocHard,
+		KeyResourcesMacOSPressureWarnAction,
+		KeyResourcesMacOSPressureCriticalAction,
 		KeyBackupTarget,
 		KeyBackupRetentionDays,
 		KeyMaintenanceTimezone,
@@ -509,6 +536,15 @@ func AllProfileKeys() []Key {
 		KeyResourcesReserveFixedGiB,
 		KeyResourcesReserveCores,
 		KeyResourcesCPUWeight,
+		KeyResourcesMacOSQos,
+		KeyResourcesMacOSNice,
+		KeyResourcesMacOSLaunchdProcessType,
+		KeyResourcesMacOSLaunchdMaxfilesSoft,
+		KeyResourcesMacOSLaunchdMaxfilesHard,
+		KeyResourcesMacOSLaunchdMaxprocSoft,
+		KeyResourcesMacOSLaunchdMaxprocHard,
+		KeyResourcesMacOSPressureWarnAction,
+		KeyResourcesMacOSPressureCriticalAction,
 		KeyBackupTarget,
 		KeyBackupRetentionDays,
 		KeyMaintenanceTimezone,
@@ -1606,6 +1642,234 @@ func (v *ResourcePolicy) UnmarshalJSON(b []byte) error {
 func AllResourcePolicyValues() []ResourcePolicy {
 	return []ResourcePolicy{
 		ResourcePolicyMeasuredBalanced,
+	}
+}
+
+// MacOSQoS selects the taskpolicy Quality of Service class for macOS agent shells.
+type MacOSQoS string
+
+// MacOSQoS values generated from schema/profile.toml.
+const (
+	// MacOSQoSUtility is the "utility" MacOSQoS.
+	MacOSQoSUtility MacOSQoS = "utility"
+	// MacOSQoSBackground is the "background" MacOSQoS.
+	MacOSQoSBackground MacOSQoS = "background"
+	// MacOSQoSDefault is the "default" MacOSQoS.
+	MacOSQoSDefault MacOSQoS = "default"
+	// MacOSQoSUserInitiated is the "user-initiated" MacOSQoS.
+	MacOSQoSUserInitiated MacOSQoS = "user-initiated"
+)
+
+// String returns the canonical string value of v.
+func (v MacOSQoS) String() string { return string(v) }
+
+// Valid reports whether v is a known MacOSQoS value.
+func (v MacOSQoS) Valid() bool {
+	switch v {
+	case MacOSQoSUtility, MacOSQoSBackground, MacOSQoSDefault, MacOSQoSUserInitiated:
+		return true
+	default:
+		return false
+	}
+}
+
+// UnmarshalText decodes a MacOSQoS and rejects unknown values.
+func (v *MacOSQoS) UnmarshalText(b []byte) error {
+	val := MacOSQoS(b)
+	if !val.Valid() {
+		return fmt.Errorf("%w: MacOSQoS %q", ErrUnknownValue, string(b))
+	}
+	*v = val
+	return nil
+}
+
+// UnmarshalJSON decodes a MacOSQoS and rejects null and unknown values.
+func (v *MacOSQoS) UnmarshalJSON(b []byte) error {
+	if string(b) == "null" {
+		return fmt.Errorf("%w: MacOSQoS is null", ErrUnknownValue)
+	}
+	var raw string
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return fmt.Errorf("MacOSQoS: %w", err)
+	}
+	return v.UnmarshalText([]byte(raw))
+}
+
+// AllMacOSQoSValues returns a fresh slice of every valid MacOSQoS in schema order.
+func AllMacOSQoSValues() []MacOSQoS {
+	return []MacOSQoS{
+		MacOSQoSUtility,
+		MacOSQoSBackground,
+		MacOSQoSDefault,
+		MacOSQoSUserInitiated,
+	}
+}
+
+// MacOSLaunchdProcessType selects the launchd ProcessType for macOS agent services.
+type MacOSLaunchdProcessType string
+
+// MacOSLaunchdProcessType values generated from schema/profile.toml.
+const (
+	// MacOSLaunchdProcessTypeBackground is the "Background" MacOSLaunchdProcessType.
+	MacOSLaunchdProcessTypeBackground MacOSLaunchdProcessType = "Background"
+	// MacOSLaunchdProcessTypeAdaptive is the "Adaptive" MacOSLaunchdProcessType.
+	MacOSLaunchdProcessTypeAdaptive MacOSLaunchdProcessType = "Adaptive"
+	// MacOSLaunchdProcessTypeStandard is the "Standard" MacOSLaunchdProcessType.
+	MacOSLaunchdProcessTypeStandard MacOSLaunchdProcessType = "Standard"
+	// MacOSLaunchdProcessTypeInteractive is the "Interactive" MacOSLaunchdProcessType.
+	MacOSLaunchdProcessTypeInteractive MacOSLaunchdProcessType = "Interactive"
+)
+
+// String returns the canonical string value of v.
+func (v MacOSLaunchdProcessType) String() string { return string(v) }
+
+// Valid reports whether v is a known MacOSLaunchdProcessType value.
+func (v MacOSLaunchdProcessType) Valid() bool {
+	switch v {
+	case MacOSLaunchdProcessTypeBackground, MacOSLaunchdProcessTypeAdaptive, MacOSLaunchdProcessTypeStandard, MacOSLaunchdProcessTypeInteractive:
+		return true
+	default:
+		return false
+	}
+}
+
+// UnmarshalText decodes a MacOSLaunchdProcessType and rejects unknown values.
+func (v *MacOSLaunchdProcessType) UnmarshalText(b []byte) error {
+	val := MacOSLaunchdProcessType(b)
+	if !val.Valid() {
+		return fmt.Errorf("%w: MacOSLaunchdProcessType %q", ErrUnknownValue, string(b))
+	}
+	*v = val
+	return nil
+}
+
+// UnmarshalJSON decodes a MacOSLaunchdProcessType and rejects null and unknown values.
+func (v *MacOSLaunchdProcessType) UnmarshalJSON(b []byte) error {
+	if string(b) == "null" {
+		return fmt.Errorf("%w: MacOSLaunchdProcessType is null", ErrUnknownValue)
+	}
+	var raw string
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return fmt.Errorf("MacOSLaunchdProcessType: %w", err)
+	}
+	return v.UnmarshalText([]byte(raw))
+}
+
+// AllMacOSLaunchdProcessTypeValues returns a fresh slice of every valid MacOSLaunchdProcessType in schema order.
+func AllMacOSLaunchdProcessTypeValues() []MacOSLaunchdProcessType {
+	return []MacOSLaunchdProcessType{
+		MacOSLaunchdProcessTypeBackground,
+		MacOSLaunchdProcessTypeAdaptive,
+		MacOSLaunchdProcessTypeStandard,
+		MacOSLaunchdProcessTypeInteractive,
+	}
+}
+
+// MacOSPressureWarnAction selects runner admission behaviour under macOS warn memory pressure.
+type MacOSPressureWarnAction string
+
+// MacOSPressureWarnAction values generated from schema/profile.toml.
+const (
+	// MacOSPressureWarnActionDeferHeavy is the "defer-heavy" MacOSPressureWarnAction.
+	MacOSPressureWarnActionDeferHeavy MacOSPressureWarnAction = "defer-heavy"
+	// MacOSPressureWarnActionNone is the "none" MacOSPressureWarnAction.
+	MacOSPressureWarnActionNone MacOSPressureWarnAction = "none"
+)
+
+// String returns the canonical string value of v.
+func (v MacOSPressureWarnAction) String() string { return string(v) }
+
+// Valid reports whether v is a known MacOSPressureWarnAction value.
+func (v MacOSPressureWarnAction) Valid() bool {
+	switch v {
+	case MacOSPressureWarnActionDeferHeavy, MacOSPressureWarnActionNone:
+		return true
+	default:
+		return false
+	}
+}
+
+// UnmarshalText decodes a MacOSPressureWarnAction and rejects unknown values.
+func (v *MacOSPressureWarnAction) UnmarshalText(b []byte) error {
+	val := MacOSPressureWarnAction(b)
+	if !val.Valid() {
+		return fmt.Errorf("%w: MacOSPressureWarnAction %q", ErrUnknownValue, string(b))
+	}
+	*v = val
+	return nil
+}
+
+// UnmarshalJSON decodes a MacOSPressureWarnAction and rejects null and unknown values.
+func (v *MacOSPressureWarnAction) UnmarshalJSON(b []byte) error {
+	if string(b) == "null" {
+		return fmt.Errorf("%w: MacOSPressureWarnAction is null", ErrUnknownValue)
+	}
+	var raw string
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return fmt.Errorf("MacOSPressureWarnAction: %w", err)
+	}
+	return v.UnmarshalText([]byte(raw))
+}
+
+// AllMacOSPressureWarnActionValues returns a fresh slice of every valid MacOSPressureWarnAction in schema order.
+func AllMacOSPressureWarnActionValues() []MacOSPressureWarnAction {
+	return []MacOSPressureWarnAction{
+		MacOSPressureWarnActionDeferHeavy,
+		MacOSPressureWarnActionNone,
+	}
+}
+
+// MacOSPressureCriticalAction selects runner stop behaviour under macOS critical memory pressure.
+type MacOSPressureCriticalAction string
+
+// MacOSPressureCriticalAction values generated from schema/profile.toml.
+const (
+	// MacOSPressureCriticalActionStopNewestHeavy is the "stop-newest-heavy" MacOSPressureCriticalAction.
+	MacOSPressureCriticalActionStopNewestHeavy MacOSPressureCriticalAction = "stop-newest-heavy"
+	// MacOSPressureCriticalActionNone is the "none" MacOSPressureCriticalAction.
+	MacOSPressureCriticalActionNone MacOSPressureCriticalAction = "none"
+)
+
+// String returns the canonical string value of v.
+func (v MacOSPressureCriticalAction) String() string { return string(v) }
+
+// Valid reports whether v is a known MacOSPressureCriticalAction value.
+func (v MacOSPressureCriticalAction) Valid() bool {
+	switch v {
+	case MacOSPressureCriticalActionStopNewestHeavy, MacOSPressureCriticalActionNone:
+		return true
+	default:
+		return false
+	}
+}
+
+// UnmarshalText decodes a MacOSPressureCriticalAction and rejects unknown values.
+func (v *MacOSPressureCriticalAction) UnmarshalText(b []byte) error {
+	val := MacOSPressureCriticalAction(b)
+	if !val.Valid() {
+		return fmt.Errorf("%w: MacOSPressureCriticalAction %q", ErrUnknownValue, string(b))
+	}
+	*v = val
+	return nil
+}
+
+// UnmarshalJSON decodes a MacOSPressureCriticalAction and rejects null and unknown values.
+func (v *MacOSPressureCriticalAction) UnmarshalJSON(b []byte) error {
+	if string(b) == "null" {
+		return fmt.Errorf("%w: MacOSPressureCriticalAction is null", ErrUnknownValue)
+	}
+	var raw string
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return fmt.Errorf("MacOSPressureCriticalAction: %w", err)
+	}
+	return v.UnmarshalText([]byte(raw))
+}
+
+// AllMacOSPressureCriticalActionValues returns a fresh slice of every valid MacOSPressureCriticalAction in schema order.
+func AllMacOSPressureCriticalActionValues() []MacOSPressureCriticalAction {
+	return []MacOSPressureCriticalAction{
+		MacOSPressureCriticalActionStopNewestHeavy,
+		MacOSPressureCriticalActionNone,
 	}
 }
 
@@ -2732,6 +2996,178 @@ func FieldSpecs() []FieldSpec {
 			ManualEquivalent: "CPUWeight= in /etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf.",
 		},
 		{
+			Key:              KeyResourcesMacOSQos,
+			Section:          SectionResources,
+			Name:             "macos_qos",
+			Type:             FieldEnum,
+			EnumType:         "MacOSQoS",
+			EnumValues:       []string{"utility", "background", "default", "user-initiated"},
+			HasDefault:       true,
+			Default:          "utility",
+			Stage:            "resources",
+			What:             "macOS Quality of Service (QoS) class applied to agent terminals via taskpolicy.",
+			Why:              "Keeps the macOS desktop, Screen Sharing and SSH responsive while giving agent builds good throughput.",
+			Options:          []string{"utility", "background", "default", "user-initiated"},
+			Recommended:      "utility",
+			Risk:             "Setting default or user-initiated removes QoS clamping for agent terminals.",
+			Undo:             "Remove macos_qos and re-apply resource-limits.",
+			ManualEquivalent: "Run agent shells through /usr/sbin/taskpolicy -c utility.",
+		},
+		{
+			Key:              KeyResourcesMacOSNice,
+			Section:          SectionResources,
+			Name:             "macos_nice",
+			Type:             FieldInt,
+			HasDefault:       true,
+			Default:          int64(5),
+			HasMin:           true,
+			Min:              0,
+			HasMax:           true,
+			Max:              20,
+			Stage:            "resources",
+			What:             "macOS nice increment applied by the agent-work wrapper and agent-service policy plist.",
+			Why:              "Lowers CPU scheduling priority for agent shells relative to interactive user apps.",
+			Options:          []string{"integer from 0 through 20 (0 opts out of renicing)"},
+			Recommended:      "5",
+			Risk:             "Setting 0 removes nice priority separation on macOS.",
+			Undo:             "Remove macos_nice and re-apply resource-limits.",
+			ManualEquivalent: "Wrap the shell with /usr/bin/nice -n 5.",
+		},
+		{
+			Key:              KeyResourcesMacOSLaunchdProcessType,
+			Section:          SectionResources,
+			Name:             "macos_launchd_process_type",
+			Type:             FieldEnum,
+			EnumType:         "MacOSLaunchdProcessType",
+			EnumValues:       []string{"Background", "Adaptive", "Standard", "Interactive"},
+			HasDefault:       true,
+			Default:          "Background",
+			Stage:            "resources",
+			What:             "macOS launchd ProcessType written to the kit's agent-service policy plist.",
+			Why:              "Configures lower CPU and I/O priority for agent launchd services that adopt the kit policy plist.",
+			Options:          []string{"Background", "Adaptive", "Standard", "Interactive"},
+			Recommended:      "Background",
+			Risk:             "Using Interactive or Standard removes launchd throttling for background agent services.",
+			Undo:             "Remove macos_launchd_process_type and re-apply resource-limits.",
+			ManualEquivalent: "Set ProcessType in the agent service launchd plist.",
+		},
+		{
+			Key:              KeyResourcesMacOSLaunchdMaxfilesSoft,
+			Section:          SectionResources,
+			Name:             "macos_launchd_maxfiles_soft",
+			Type:             FieldInt,
+			HasDefault:       true,
+			Default:          int64(65536),
+			HasMin:           true,
+			Min:              1,
+			HasMax:           true,
+			Max:              10000000,
+			Stage:            "resources",
+			What:             "macOS launchd soft limit on open file descriptors (launchctl limit maxfiles).",
+			Why:              "Prevents multi-agent file watchers, compilers and test runners from hitting macOS's low default open-file limit.",
+			Options:          []string{"integer from 1 through 10000000, not exceeding macos_launchd_maxfiles_hard"},
+			Recommended:      "65536",
+			Risk:             "Setting too low causes EMFILE errors during parallel builds.",
+			Undo:             "Remove macos_launchd_maxfiles_soft and re-apply resource-limits.",
+			ManualEquivalent: "Run sudo /bin/launchctl limit maxfiles 65536 524288.",
+		},
+		{
+			Key:              KeyResourcesMacOSLaunchdMaxfilesHard,
+			Section:          SectionResources,
+			Name:             "macos_launchd_maxfiles_hard",
+			Type:             FieldInt,
+			HasDefault:       true,
+			Default:          int64(524288),
+			HasMin:           true,
+			Min:              1,
+			HasMax:           true,
+			Max:              10000000,
+			Stage:            "resources",
+			What:             "macOS launchd hard limit on open file descriptors (launchctl limit maxfiles).",
+			Why:              "Caps the maximum file descriptors any process can raise its soft limit to while allowing parallel builds.",
+			Options:          []string{"integer from 1 through 10000000, at least macos_launchd_maxfiles_soft"},
+			Recommended:      "524288",
+			Risk:             "Setting below the soft limit is refused.",
+			Undo:             "Remove macos_launchd_maxfiles_hard and re-apply resource-limits.",
+			ManualEquivalent: "Run sudo /bin/launchctl limit maxfiles 65536 524288.",
+		},
+		{
+			Key:              KeyResourcesMacOSLaunchdMaxprocSoft,
+			Section:          SectionResources,
+			Name:             "macos_launchd_maxproc_soft",
+			Type:             FieldInt,
+			HasDefault:       true,
+			Default:          int64(2048),
+			HasMin:           true,
+			Min:              1,
+			HasMax:           true,
+			Max:              10000000,
+			Stage:            "resources",
+			What:             "macOS launchd soft limit on processes (launchctl limit maxproc).",
+			Why:              "Bounds runaway fork explosions while allowing normal multi-agent toolchains and test suites.",
+			Options:          []string{"integer from 1 through 10000000, not exceeding macos_launchd_maxproc_hard"},
+			Recommended:      "2048",
+			Risk:             "Setting too low blocks parallel test runners.",
+			Undo:             "Remove macos_launchd_maxproc_soft and re-apply resource-limits.",
+			ManualEquivalent: "Run sudo /bin/launchctl limit maxproc 2048 4096.",
+		},
+		{
+			Key:              KeyResourcesMacOSLaunchdMaxprocHard,
+			Section:          SectionResources,
+			Name:             "macos_launchd_maxproc_hard",
+			Type:             FieldInt,
+			HasDefault:       true,
+			Default:          int64(4096),
+			HasMin:           true,
+			Min:              1,
+			HasMax:           true,
+			Max:              10000000,
+			Stage:            "resources",
+			What:             "macOS launchd hard limit on processes (launchctl limit maxproc).",
+			Why:              "Sets the hard ceiling on processes to contain runaway agent subshells where macOS lacks cgroup TasksMax.",
+			Options:          []string{"integer from 1 through 10000000, at least macos_launchd_maxproc_soft"},
+			Recommended:      "4096",
+			Risk:             "Setting below the soft limit is refused.",
+			Undo:             "Remove macos_launchd_maxproc_hard and re-apply resource-limits.",
+			ManualEquivalent: "Run sudo /bin/launchctl limit maxproc 2048 4096.",
+		},
+		{
+			Key:              KeyResourcesMacOSPressureWarnAction,
+			Section:          SectionResources,
+			Name:             "macos_pressure_warn_action",
+			Type:             FieldEnum,
+			EnumType:         "MacOSPressureWarnAction",
+			EnumValues:       []string{"defer-heavy", "none"},
+			HasDefault:       true,
+			Default:          "defer-heavy",
+			Stage:            "resources",
+			What:             "Runner admission policy when macOS reports warn memory pressure.",
+			Why:              "Pauses new heavy and medium jobs once the kernel signals memory pressure while letting light jobs run.",
+			Options:          []string{"defer-heavy", "none"},
+			Recommended:      "defer-heavy",
+			Risk:             "Setting none allows new heavy builds under memory pressure.",
+			Undo:             "Remove macos_pressure_warn_action and re-apply resource-limits.",
+			ManualEquivalent: "Check wskit resource-limits check-pressure before launching heavy jobs.",
+		},
+		{
+			Key:              KeyResourcesMacOSPressureCriticalAction,
+			Section:          SectionResources,
+			Name:             "macos_pressure_critical_action",
+			Type:             FieldEnum,
+			EnumType:         "MacOSPressureCriticalAction",
+			EnumValues:       []string{"stop-newest-heavy", "none"},
+			HasDefault:       true,
+			Default:          "stop-newest-heavy",
+			Stage:            "resources",
+			What:             "Runner stop policy when macOS reports critical memory pressure.",
+			Why:              "Mitigates macOS's lack of per-group OOM ceilings by directing the runner to stop the newest heavy job before the desktop freezes.",
+			Options:          []string{"stop-newest-heavy", "none"},
+			Recommended:      "stop-newest-heavy",
+			Risk:             "Setting none leaves critical memory pressure unchecked on macOS.",
+			Undo:             "Remove macos_pressure_critical_action and re-apply resource-limits.",
+			ManualEquivalent: "Set mac_critical_action in ~/.config/agent-resources/policy.toml.",
+		},
+		{
 			Key:              KeyBackupTarget,
 			Section:          SectionBackup,
 			Name:             "target",
@@ -3060,13 +3496,22 @@ type SecurityConfig struct {
 
 // ResourcesConfig holds the [resources] table of a Schema 3 machine profile.
 type ResourcesConfig struct {
-	Policy                 ResourcePolicy `toml:"policy" json:"policy"`
-	OSCPUReserveThreads    int64          `toml:"os_cpu_reserve_threads" json:"os_cpu_reserve_threads"`
-	OSMemoryReservePercent *int64         `toml:"os_memory_reserve_percent,omitempty" json:"os_memory_reserve_percent,omitempty"`
-	OSMemoryReserveGiB     *int64         `toml:"os_memory_reserve_gib,omitempty" json:"os_memory_reserve_gib,omitempty"`
-	ReserveFixedGiB        *float64       `toml:"reserve_fixed_gib,omitempty" json:"reserve_fixed_gib,omitempty"`
-	ReserveCores           *int64         `toml:"reserve_cores,omitempty" json:"reserve_cores,omitempty"`
-	CPUWeight              *int64         `toml:"cpu_weight,omitempty" json:"cpu_weight,omitempty"`
+	Policy                      ResourcePolicy               `toml:"policy" json:"policy"`
+	OSCPUReserveThreads         int64                        `toml:"os_cpu_reserve_threads" json:"os_cpu_reserve_threads"`
+	OSMemoryReservePercent      *int64                       `toml:"os_memory_reserve_percent,omitempty" json:"os_memory_reserve_percent,omitempty"`
+	OSMemoryReserveGiB          *int64                       `toml:"os_memory_reserve_gib,omitempty" json:"os_memory_reserve_gib,omitempty"`
+	ReserveFixedGiB             *float64                     `toml:"reserve_fixed_gib,omitempty" json:"reserve_fixed_gib,omitempty"`
+	ReserveCores                *int64                       `toml:"reserve_cores,omitempty" json:"reserve_cores,omitempty"`
+	CPUWeight                   *int64                       `toml:"cpu_weight,omitempty" json:"cpu_weight,omitempty"`
+	MacOSQos                    *MacOSQoS                    `toml:"macos_qos,omitempty" json:"macos_qos,omitempty"`
+	MacOSNice                   *int64                       `toml:"macos_nice,omitempty" json:"macos_nice,omitempty"`
+	MacOSLaunchdProcessType     *MacOSLaunchdProcessType     `toml:"macos_launchd_process_type,omitempty" json:"macos_launchd_process_type,omitempty"`
+	MacOSLaunchdMaxfilesSoft    *int64                       `toml:"macos_launchd_maxfiles_soft,omitempty" json:"macos_launchd_maxfiles_soft,omitempty"`
+	MacOSLaunchdMaxfilesHard    *int64                       `toml:"macos_launchd_maxfiles_hard,omitempty" json:"macos_launchd_maxfiles_hard,omitempty"`
+	MacOSLaunchdMaxprocSoft     *int64                       `toml:"macos_launchd_maxproc_soft,omitempty" json:"macos_launchd_maxproc_soft,omitempty"`
+	MacOSLaunchdMaxprocHard     *int64                       `toml:"macos_launchd_maxproc_hard,omitempty" json:"macos_launchd_maxproc_hard,omitempty"`
+	MacOSPressureWarnAction     *MacOSPressureWarnAction     `toml:"macos_pressure_warn_action,omitempty" json:"macos_pressure_warn_action,omitempty"`
+	MacOSPressureCriticalAction *MacOSPressureCriticalAction `toml:"macos_pressure_critical_action,omitempty" json:"macos_pressure_critical_action,omitempty"`
 }
 
 // BackupConfig holds the [backup] table of a Schema 3 machine profile.

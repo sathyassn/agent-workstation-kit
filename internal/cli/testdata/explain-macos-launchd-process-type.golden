@@ -1,0 +1,16 @@
+subject:           resources.macos_launchd_process_type
+default:           Background
+what:              macOS launchd ProcessType written to the kit's agent-service policy plist.
+reason:            Applies lower CPU and I/O priority to agent launchd services where macOS has no systemd slice weights.
+how to change:     Set resources.macos_launchd_process_type in the machine profile or pass --set resources.macos_launchd_process_type=VALUE; set Standard to opt out of throttling.
+varies by:         OS (macOS only)
+options:
+  - Background (recommended)
+  - Adaptive
+  - Standard
+  - Interactive
+risk:              Using Interactive or Standard removes launchd throttling for background agent services.
+undo:              Remove resources.macos_launchd_process_type from the profile and re-apply resource-limits.
+manual equivalent: Set <key>ProcessType</key><string>Background</string> in the agent launchd plist.
+sources:
+  - https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html (Apple launchd job documentation covering ProcessType, Nice, SoftResourceLimits, and HardResourceLimits.; verified 2026-12-19)

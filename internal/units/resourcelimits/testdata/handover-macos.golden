@@ -1,0 +1,10 @@
+HAND-OVER
+  Machine:  acme-mac-001
+  Account:  agent-01
+  Step:     Set the agent manager's terminal shell to /opt/agent-workstation-kit/bin/agent-work-shell in Orca (Settings -> Terminal -> Terminal shell (terminalDefaultShell))
+  Value:    /opt/agent-workstation-kit/bin/agent-work-shell
+  Steps:    1. Open Orca in the agent-01 graphical session. 2. Open Settings -> Terminal -> Terminal shell (terminalDefaultShell). 3. Enter the exact value /opt/agent-workstation-kit/bin/agent-work-shell (runs the shell at utility QoS with nice 5) and save. 4. Open a new terminal in Orca and run: wskit resource-limits verify-terminal --os darwin
+  Why:      Orca stores terminalDefaultShell in its local profile database with no settings CLI, so setup cannot script it. Running new terminals through the macOS agent-work wrapper starts every agent shell at utility QoS with nice 5 via taskpolicy and nice.
+  Verify:   wskit resource-limits verify-terminal --os darwin
+  Undo:     Open Orca -> Settings -> Terminal -> Terminal shell (terminalDefaultShell), clear the custom shell value so Orca falls back to /bin/zsh, save, and open a new terminal.
+  Guide:    docs/07-security-and-resources.md#agent-manager-terminals

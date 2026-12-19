@@ -309,6 +309,12 @@ func TestStageFlagAndNoScope(t *testing.T) {
 
 	for _, st := range contract.AllStages() {
 		r := execute(t, contract.CmdSetup.String(), "--stage", st.String())
+		if st == contract.StageResources {
+			if r.err != nil {
+				t.Errorf("setup --stage %s: err=%v, want preview success", st, r.err)
+			}
+			continue
+		}
 		var e *Error
 		if !errors.As(r.err, &e) || e.Class != ClassNotImplemented {
 			t.Errorf("setup --stage %s: err=%v, want the not-implemented stub", st, r.err)

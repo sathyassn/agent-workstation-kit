@@ -101,6 +101,26 @@ name = "ResourcePolicy"
 doc = "ResourcePolicy names the cgroup and memory-reserve policy profile."
 values = ["measured-balanced"]
 
+[[enum]]
+name = "MacOSQoS"
+doc = "MacOSQoS selects the taskpolicy Quality of Service class for macOS agent shells."
+values = ["utility", "background", "default", "user-initiated"]
+
+[[enum]]
+name = "MacOSLaunchdProcessType"
+doc = "MacOSLaunchdProcessType selects the launchd ProcessType for macOS agent services."
+values = ["Background", "Adaptive", "Standard", "Interactive"]
+
+[[enum]]
+name = "MacOSPressureWarnAction"
+doc = "MacOSPressureWarnAction selects runner admission behaviour under macOS warn memory pressure."
+values = ["defer-heavy", "none"]
+
+[[enum]]
+name = "MacOSPressureCriticalAction"
+doc = "MacOSPressureCriticalAction selects runner stop behaviour under macOS critical memory pressure."
+values = ["stop-newest-heavy", "none"]
+
 # ---------------------------------------------------------------------------
 # Safety floor (non-configurable invariants refused across every layer)
 # ---------------------------------------------------------------------------
@@ -1202,6 +1222,155 @@ risk = "Raising above 100 prioritises background agent work over interactive ses
 undo = "Remove cpu_weight and re-apply resource-limits."
 requires = []
 manual_equivalent = "CPUWeight= in /etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf."
+
+[[field]]
+key = "resources.macos_qos"
+type = "enum"
+enum = "MacOSQoS"
+required = false
+default = "utility"
+stage = "resources"
+what = "macOS Quality of Service (QoS) class applied to agent terminals via taskpolicy."
+why = "Keeps the macOS desktop, Screen Sharing and SSH responsive while giving agent builds good throughput."
+options = ["utility", "background", "default", "user-initiated"]
+recommended = "utility"
+risk = "Setting default or user-initiated removes QoS clamping for agent terminals."
+undo = "Remove macos_qos and re-apply resource-limits."
+requires = []
+manual_equivalent = "Run agent shells through /usr/sbin/taskpolicy -c utility."
+
+[[field]]
+key = "resources.macos_nice"
+type = "int"
+required = false
+default = 5
+min = 0
+max = 20
+stage = "resources"
+what = "macOS nice increment applied by the agent-work wrapper and agent-service policy plist."
+why = "Lowers CPU scheduling priority for agent shells relative to interactive user apps."
+options = ["integer from 0 through 20 (0 opts out of renicing)"]
+recommended = "5"
+risk = "Setting 0 removes nice priority separation on macOS."
+undo = "Remove macos_nice and re-apply resource-limits."
+requires = []
+manual_equivalent = "Wrap the shell with /usr/bin/nice -n 5."
+
+[[field]]
+key = "resources.macos_launchd_process_type"
+type = "enum"
+enum = "MacOSLaunchdProcessType"
+required = false
+default = "Background"
+stage = "resources"
+what = "macOS launchd ProcessType written to the kit's agent-service policy plist."
+why = "Configures lower CPU and I/O priority for agent launchd services that adopt the kit policy plist."
+options = ["Background", "Adaptive", "Standard", "Interactive"]
+recommended = "Background"
+risk = "Using Interactive or Standard removes launchd throttling for background agent services."
+undo = "Remove macos_launchd_process_type and re-apply resource-limits."
+requires = []
+manual_equivalent = "Set ProcessType in the agent service launchd plist."
+
+[[field]]
+key = "resources.macos_launchd_maxfiles_soft"
+type = "int"
+required = false
+default = 65536
+min = 1
+max = 10000000
+stage = "resources"
+what = "macOS launchd soft limit on open file descriptors (launchctl limit maxfiles)."
+why = "Prevents multi-agent file watchers, compilers and test runners from hitting macOS's low default open-file limit."
+options = ["integer from 1 through 10000000, not exceeding macos_launchd_maxfiles_hard"]
+recommended = "65536"
+risk = "Setting too low causes EMFILE errors during parallel builds."
+undo = "Remove macos_launchd_maxfiles_soft and re-apply resource-limits."
+requires = []
+manual_equivalent = "Run sudo /bin/launchctl limit maxfiles 65536 524288."
+
+[[field]]
+key = "resources.macos_launchd_maxfiles_hard"
+type = "int"
+required = false
+default = 524288
+min = 1
+max = 10000000
+stage = "resources"
+what = "macOS launchd hard limit on open file descriptors (launchctl limit maxfiles)."
+why = "Caps the maximum file descriptors any process can raise its soft limit to while allowing parallel builds."
+options = ["integer from 1 through 10000000, at least macos_launchd_maxfiles_soft"]
+recommended = "524288"
+risk = "Setting below the soft limit is refused."
+undo = "Remove macos_launchd_maxfiles_hard and re-apply resource-limits."
+requires = []
+manual_equivalent = "Run sudo /bin/launchctl limit maxfiles 65536 524288."
+
+[[field]]
+key = "resources.macos_launchd_maxproc_soft"
+type = "int"
+required = false
+default = 2048
+min = 1
+max = 10000000
+stage = "resources"
+what = "macOS launchd soft limit on processes (launchctl limit maxproc)."
+why = "Bounds runaway fork explosions while allowing normal multi-agent toolchains and test suites."
+options = ["integer from 1 through 10000000, not exceeding macos_launchd_maxproc_hard"]
+recommended = "2048"
+risk = "Setting too low blocks parallel test runners."
+undo = "Remove macos_launchd_maxproc_soft and re-apply resource-limits."
+requires = []
+manual_equivalent = "Run sudo /bin/launchctl limit maxproc 2048 4096."
+
+[[field]]
+key = "resources.macos_launchd_maxproc_hard"
+type = "int"
+required = false
+default = 4096
+min = 1
+max = 10000000
+stage = "resources"
+what = "macOS launchd hard limit on processes (launchctl limit maxproc)."
+why = "Sets the hard ceiling on processes to contain runaway agent subshells where macOS lacks cgroup TasksMax."
+options = ["integer from 1 through 10000000, at least macos_launchd_maxproc_soft"]
+recommended = "4096"
+risk = "Setting below the soft limit is refused."
+undo = "Remove macos_launchd_maxproc_hard and re-apply resource-limits."
+requires = []
+manual_equivalent = "Run sudo /bin/launchctl limit maxproc 2048 4096."
+
+[[field]]
+key = "resources.macos_pressure_warn_action"
+type = "enum"
+enum = "MacOSPressureWarnAction"
+required = false
+default = "defer-heavy"
+stage = "resources"
+what = "Runner admission policy when macOS reports warn memory pressure."
+why = "Pauses new heavy and medium jobs once the kernel signals memory pressure while letting light jobs run."
+options = ["defer-heavy", "none"]
+recommended = "defer-heavy"
+risk = "Setting none allows new heavy builds under memory pressure."
+undo = "Remove macos_pressure_warn_action and re-apply resource-limits."
+requires = []
+manual_equivalent = "Check wskit resource-limits check-pressure before launching heavy jobs."
+
+[[field]]
+key = "resources.macos_pressure_critical_action"
+type = "enum"
+enum = "MacOSPressureCriticalAction"
+required = false
+default = "stop-newest-heavy"
+stage = "resources"
+what = "Runner stop policy when macOS reports critical memory pressure."
+why = "Mitigates macOS's lack of per-group OOM ceilings by directing the runner to stop the newest heavy job before the desktop freezes."
+options = ["stop-newest-heavy", "none"]
+recommended = "stop-newest-heavy"
+risk = "Setting none leaves critical memory pressure unchecked on macOS."
+undo = "Remove macos_pressure_critical_action and re-apply resource-limits."
+requires = []
+manual_equivalent = "Set mac_critical_action in ~/.config/agent-resources/policy.toml."
 
 # ---------------------------------------------------------------------------
 # [backup]

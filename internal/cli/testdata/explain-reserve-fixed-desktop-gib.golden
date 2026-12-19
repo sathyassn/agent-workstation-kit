@@ -1,0 +1,14 @@
+subject:           resources.reserve_fixed_desktop_gib
+default:           8
+what:              Fixed RAM reserve in GiB kept for the OS, desktop session and agent manager on desktop hosts.
+reason:            Keeps the graphical desktop, agent manager and SSH responsive when coding agents spike memory.
+how to change:     Set resources.reserve_fixed_gib in the machine profile or pass --set resources.reserve_fixed_gib=N; omit to keep the 8 GiB desktop default.
+varies by:         host role (desktop 8 GiB, headless 2 GiB)
+options:
+  - positive finite number below 1000000 via resources.reserve_fixed_gib
+risk:              Lowering below measured non-agent memory use risks desktop stalls and swap thrashing.
+undo:              Remove resources.reserve_fixed_gib from the profile and re-apply resource-limits.
+manual equivalent: Adjust MemoryMax and MemoryHigh in /etc/systemd/user/agent-work.slice on Linux; on macOS the reserve is approximate and used by the runner admission budget.
+sources:
+  - https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html (Authoritative reference for MemoryHigh, MemoryMax, MemorySwapMax, CPUWeight, and ManagedOOM slice controls.; verified 2026-11-23)
+  - https://developer.apple.com/documentation/dispatch/dispatch_source_memorypressure_flags (Apple Dispatch memory-pressure states (normal, warn, critical) exposed via kern.memorystatus_vm_pressure_level.; verified 2026-12-19)

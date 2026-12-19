@@ -58,6 +58,46 @@ last_verified = "2026-11-23"
 next_review = "2027-05-23"
 
 [[source]]
+id = "apple-launchd-plist"
+url = "https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html"
+units = ["resource-limits"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["resource-limits", "launchd", "macos"]
+purpose = "Apple launchd job documentation covering ProcessType, Nice, SoftResourceLimits, and HardResourceLimits."
+last_verified = "2026-12-19"
+next_review = "2027-06-19"
+
+[[source]]
+id = "apple-qos-classes"
+url = "https://developer.apple.com/library/archive/documentation/Performance/Conceptual/power_efficiency_guidelines_osx/PrioritizeWorkAtTheTaskLevel.html"
+units = ["resource-limits"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["resource-limits", "qos", "macos"]
+purpose = "Apple Energy Efficiency Guide defining utility and background Quality of Service (QoS) priority classes."
+last_verified = "2026-12-19"
+next_review = "2027-06-19"
+
+[[source]]
+id = "apple-dispatch-memory-pressure"
+url = "https://developer.apple.com/documentation/dispatch/dispatch_source_memorypressure_flags"
+units = ["resource-limits"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["resource-limits", "memory-pressure", "macos"]
+purpose = "Apple Dispatch memory-pressure states (normal, warn, critical) exposed via kern.memorystatus_vm_pressure_level."
+last_verified = "2026-12-19"
+next_review = "2027-06-19"
+
+[[source]]
+id = "orca-agent-manager"
+url = "https://github.com/stablyai/orca"
+units = ["resource-limits"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["resource-limits", "agent-manager", "handover"]
+purpose = "Upstream repository for Orca; tracks the known settings-CLI gap requiring the terminal-shell hand-over."
+last_verified = "2026-12-19"
+next_review = "2027-06-19"
+
+[[source]]
 id = "ubuntu-ufw"
 url = "https://documentation.ubuntu.com/server/how-to/security/firewalls/"
 units = ["firewall"]

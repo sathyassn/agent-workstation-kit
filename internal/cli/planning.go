@@ -33,7 +33,7 @@ func checkPreviewSelectors(root, cmd *cobra.Command, f *sharedFlags) error {
 	if f.apply || cmd.Name() == contract.VerbApply.String() {
 		return NewRefusal("preview-selectors", errors.New("--platform and --form-factor cannot be used with apply"))
 	}
-	if cmd.Parent() != root || cmd.Name() != contract.VerbPlan.String() {
+	if cmd.Name() != contract.VerbPlan.String() {
 		return NewError(ClassUsage, errors.New("--platform and --form-factor are preview selectors for plan"))
 	}
 	for _, flag := range []string{flagPlatform, flagFormFactor} {

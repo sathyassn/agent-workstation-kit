@@ -1,0 +1,10 @@
+HAND-OVER
+  Machine:  acme-ws-001
+  Account:  agent-01
+  Step:     Set the agent manager's terminal shell to /opt/agent-workstation-kit/scripts/agent-work-shell in Orca (Settings -> Terminal -> Terminal shell (terminalDefaultShell))
+  Value:    /opt/agent-workstation-kit/scripts/agent-work-shell
+  Steps:    1. Open Orca as agent-01. 2. Open Settings -> Terminal -> Terminal shell (terminalDefaultShell). 3. Enter the exact value /opt/agent-workstation-kit/scripts/agent-work-shell and save. 4. Open a new terminal in Orca and run: wskit resource-limits verify-terminal --os linux
+  Why:      Orca stores terminalDefaultShell in its local profile database with no settings CLI, so setup cannot script it. Running new terminals through agent-work-shell places each agent terminal inside agent-work.slice under the memory and CPU ceiling.
+  Verify:   wskit resource-limits verify-terminal --os linux
+  Undo:     Open Orca -> Settings -> Terminal -> Terminal shell (terminalDefaultShell), clear the custom shell value so Orca falls back to the account's default login shell, save, and open a new terminal.
+  Guide:    docs/07-security-and-resources.md#agent-manager-terminals

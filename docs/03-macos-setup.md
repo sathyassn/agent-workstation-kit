@@ -264,6 +264,10 @@ Before production use, capture evidence for:
   and restore work.
 - Realistic multi-session load retains measured OS headroom without crippling
   agent throughput.
+- macOS resource equivalents (launchd `maxfiles`/`maxproc`, `ProcessType`,
+  `taskpolicy -c utility` + `nice 5` wrapper, recorded memory-ceiling gap and
+  the Orca terminal-shell hand-over) are verified as documented in
+  [Agent work equivalents on macOS](07-security-and-resources.md#agent-work-equivalents-on-macos).
 
 The repository path is implemented and testable, but live Mac evidence remains
 pending until these checks are exercised on the selected Mac mini or Mac Studio.

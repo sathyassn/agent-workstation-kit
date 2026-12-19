@@ -118,16 +118,29 @@ bus, or a scope error), it prints a one-line warning on standard error and
 runs the plain shell, so a terminal never closes immediately; `validate-host.sh`
 then reports that terminal's agents as outside the slice.
 
-Set it as the agent manager's terminal shell, in the agent account:
+Set it as the agent manager's terminal shell in the agent account. Because Orca stores `terminalDefaultShell` in its local profile database with no settings CLI on either OS (recorded in [primary sources](11-primary-sources.md#source-interpretation-notes)), setup prints a hand-over with numbered steps, the exact value, how to verify and how to undo. Sanitised UI screenshots of the Orca terminal-shell panel for both OSes (`docs/images/manual-steps/terminal-shell-setting.linux.png` and `docs/images/manual-steps/terminal-shell-setting.macos.png`, per [manual-step screenshots](standards/screenshots.md)) are tracked in [TSK-049](../project-management/tasks/TSK-049.md).
 
-- Orca: set the default terminal shell to
-  `/opt/agent-workstation-kit/scripts/agent-work-shell`. Orca stores this as
-  the `terminalDefaultShell` setting; that key was read from the Orca
-  application's own code, and the label of the field in Orca's settings screen
-  was not confirmed. Check it on the host, then open a new terminal and confirm
-  with `cat /proc/self/cgroup` that the path contains `/agent-work.slice/`.
-- Another agent manager: set its terminal shell or shell command to the same
-  path, then make the same check.
+#### Linux manual step
+
+1. Open Orca as the agent account (for example `agent-01`).
+2. Open **Settings -> Terminal -> Terminal shell** (`terminalDefaultShell`).
+3. Enter the exact value `/opt/agent-workstation-kit/scripts/agent-work-shell` and save.
+4. Open a new terminal in Orca so the shell starts inside `agent-work.slice`.
+
+- **Verify:** in the new Orca terminal, run `wskit resource-limits verify-terminal --os linux` (or confirm `cat /proc/self/cgroup` contains `/agent-work.slice/`). It passes when the shell runs inside `agent-work.slice` and fails when it runs in an uncapped `orca_ptys_*.slice` or login session.
+- **Undo:** open **Settings -> Terminal -> Terminal shell** (`terminalDefaultShell`), clear the custom value so Orca falls back to the account's default login shell, save, and open a new terminal.
+
+#### macOS manual step
+
+1. Open Orca in the agent account's graphical session (for example `agent-01`).
+2. Open **Settings -> Terminal -> Terminal shell** (`terminalDefaultShell`).
+3. Enter the exact value `/opt/agent-workstation-kit/bin/agent-work-shell` (the macOS agent-work wrapper, which by default starts the login shell at `utility` QoS with `nice 5` via `/usr/sbin/taskpolicy -c utility /usr/bin/nice -n 5`; setting `resources.macos_nice = 0` omits `/usr/bin/nice`) and save.
+4. Open a new terminal in Orca so the shell starts through the wrapper.
+
+- **Verify:** in the new Orca terminal, run `wskit resource-limits verify-terminal --os darwin` (or the verify command printed by the hand-over, which includes `--qos` and `--min-nice` when defaults are overridden). It inspects the process's effective QoS clamp (`taskinfo`) and nice value (`ps -o ni=`), passing at the configured QoS (default `utility`, or stricter) and minimum nice (default `5`), and failing on an unset terminal.
+- **Undo:** open **Settings -> Terminal -> Terminal shell** (`terminalDefaultShell`), clear the custom value so Orca falls back to `/bin/zsh`, save, and open a new terminal.
+
+- Another agent manager: set its terminal shell or shell command to the matching OS wrapper path above, then run the same verify command.
 
 **Slice naming.** systemd places a slice in the tree by its name: each dash
 marks a level, so `foo-bar.slice` is a child of `foo.slice`
@@ -288,6 +301,34 @@ automated because it can destroy homes, credentials, or project state. The
 pilot rollback exercise must therefore use the documented recovery console,
 reviewed package rollback, and backup/restore plan—not a generic destructive
 uninstall command.
+
+### Agent work equivalents on macOS
+
+macOS has no per-group memory ceiling or CPU quota equivalent to Linux cgroups and `systemd-oomd` (recorded as a capability gap in `registry/capabilities.toml` and shown in `wskit plan` and `wskit resource-limits plan`). The `resource-limits` unit applies the available macOS controls instead:
+
+| Control | macOS mechanism | Default | Notes |
+|---|---|---|---|
+| Open-file limit | `launchctl limit maxfiles` + `/Library/LaunchDaemons/dev.agent-workstation-kit.resource-limits.plist` | `65536` soft / `524288` hard | Prevents `EMFILE` errors during concurrent builds and watchers |
+| Process limit | `launchctl limit maxproc` + boot LaunchDaemon plist | `2048` soft / `4096` hard | Bounds runaway fork storms where macOS lacks `TasksMax` |
+| Service priority | `/Library/Application Support/agent-workstation-kit/agent-service-policy.plist` | `ProcessType = Background`, `Nice = 5` | Lowers CPU and I/O priority for agent launchd services |
+| Agent terminal shell | `/opt/agent-workstation-kit/bin/agent-work-shell` | `taskpolicy -c utility` + `nice -n 5` | Set in Orca via the [macOS manual step](#macos-manual-step) and verified with `wskit resource-limits verify-terminal --os darwin` |
+| Memory-pressure policy | `wskit resource-limits check-pressure` reading `kern.memorystatus_vm_pressure_level` | `warn = defer-heavy`, `critical = stop-newest-heavy` | Reports admission and stop decisions (`warn` defers heavy jobs; `critical` directs the runner to stop the newest heavy job; unreadable pressure is treated conservatively as `warn`) |
+| Reserve baseline | `footprint` (root) or `ps` RSS (non-root) | 8 GiB desktop / 2 GiB headless + 2% of RAM | Labelled approximate on macOS because no cgroup baseline exists |
+| `/tmp` | Already disk-backed on macOS | Report only | No tmpfs mount change needed |
+
+**Inspecting defaults, planning, applying and verifying.** Every resource default lives in `registry/presets.toml` with curated primary references in `registry/sources.toml`, and overrides live under `[resources]` in `schema/profile.toml` or `--set`:
+
+```bash
+wskit explain resource-limits
+wskit explain resource-limits --sources
+wskit explain resources.macos_qos
+wskit setup --stage resources
+wskit resource-limits plan --platform darwin
+wskit resource-limits verify --os darwin
+wskit resource-limits check-pressure
+```
+
+**Safe rollback.** Reverting `resource-limits` verifies every managed file and live `launchctl limit` value against the applied receipt and verifies every pre-apply backup before changing anything. If a managed file or limit changed after apply, or a backup is missing, revert fails closed without mutating the host.
 
 ## Human approval boundaries
 

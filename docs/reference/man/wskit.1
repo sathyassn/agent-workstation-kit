@@ -465,10 +465,16 @@ status the doctor unit
 verify the doctor unit
 
 .SS wskit explain
-\fBwskit explain\fR
+\fBwskit explain SUBJECT [flags]\fR
 
 .PP
 Explain a unit or a configuration field
+
+.PP
+\fB--sources\fR
+
+.PP
+list only curated primary sources from registry/sources.toml
 
 .SS wskit firewall
 \fBwskit firewall\fR
@@ -931,22 +937,64 @@ verify the remote-desktop unit
 The resource-limits unit (ops)
 
 .SS wskit resource-limits apply
-\fBwskit resource-limits apply\fR
+\fBwskit resource-limits apply [flags]\fR
 
 .PP
 apply the resource-limits unit
 
+.PP
+\fB--os string\fR
+
+.PP
+target OS for preview (linux or darwin)
+
+.PP
+\fB--set stringArray\fR
+
+.PP
+override a resource configuration value as KEY=VALUE (repeatable)
+
+.SS wskit resource-limits check-pressure
+\fBwskit resource-limits check-pressure [flags]\fR
+
+.PP
+Read macOS memory pressure and report the runner admission/stop decision
+
+.PP
+\fB--set stringArray\fR
+
+.PP
+override a resource configuration value as KEY=VALUE (repeatable)
+
 .SS wskit resource-limits explain
-\fBwskit resource-limits explain\fR
+\fBwskit resource-limits explain [SETTING] [flags]\fR
 
 .PP
 explain the resource-limits unit
 
+.PP
+\fB--sources\fR
+
+.PP
+list only curated primary sources from registry/sources.toml
+
 .SS wskit resource-limits plan
-\fBwskit resource-limits plan\fR
+\fBwskit resource-limits plan [flags]\fR
 
 .PP
 plan the resource-limits unit
+
+.PP
+\fB--os string\fR
+
+.PP
+target OS for preview (linux or darwin)
+
+.PP
+\fB--set stringArray\fR
+
+.PP
+override a resource configuration value as KEY=VALUE (repeatable)
 
 .SS wskit resource-limits revert
 \fBwskit resource-limits revert\fR
@@ -961,10 +1009,58 @@ revert the resource-limits unit
 status the resource-limits unit
 
 .SS wskit resource-limits verify
-\fBwskit resource-limits verify\fR
+\fBwskit resource-limits verify [flags]\fR
 
 .PP
 verify the resource-limits unit
+
+.PP
+\fB--os string\fR
+
+.PP
+target OS (linux or darwin)
+
+.PP
+\fB--set stringArray\fR
+
+.PP
+override a resource configuration value as KEY=VALUE (repeatable)
+
+.SS wskit resource-limits verify-terminal
+\fBwskit resource-limits verify-terminal [flags]\fR
+
+.PP
+Verify that an agent terminal runs inside the resource ceiling
+
+.PP
+\fB--cgroup-file string\fR
+
+.PP
+cgroup file path on Linux (defaults to /proc/self/cgroup)
+
+.PP
+\fB--min-nice int\fR
+
+.PP
+required minimum nice value on macOS
+
+.PP
+\fB--os string\fR
+
+.PP
+target OS (linux or darwin; defaults to host OS)
+
+.PP
+\fB--pid int\fR
+
+.PP
+process ID to inspect on macOS (defaults to current PID)
+
+.PP
+\fB--qos string\fR
+
+.PP
+required macOS QoS class (default utility)
 
 .SS wskit resume
 \fBwskit resume [flags]\fR

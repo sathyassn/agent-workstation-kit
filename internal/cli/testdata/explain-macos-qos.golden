@@ -1,0 +1,16 @@
+subject:           resources.macos_qos
+default:           utility
+what:              macOS Quality of Service (QoS) class applied to agent terminals via taskpolicy.
+reason:            Keeps the macOS desktop, Screen Sharing and SSH responsive while allowing agent builds good throughput on Apple silicon (utility default per ADR 0005 section 8a).
+how to change:     Set resources.macos_qos in the machine profile or pass --set resources.macos_qos=VALUE; set default to opt out of QoS clamping.
+varies by:         OS (macOS only)
+options:
+  - utility (recommended)
+  - background
+  - default
+  - user-initiated
+risk:              Setting default or user-initiated removes QoS throttling for agent terminals; background may restrict work to efficiency cores.
+undo:              Remove resources.macos_qos from the profile and re-apply resource-limits.
+manual equivalent: Start agent terminals through /usr/sbin/taskpolicy -c utility.
+sources:
+  - https://developer.apple.com/library/archive/documentation/Performance/Conceptual/power_efficiency_guidelines_osx/PrioritizeWorkAtTheTaskLevel.html (Apple Energy Efficiency Guide defining utility and background Quality of Service (QoS) priority classes.; verified 2026-12-19)

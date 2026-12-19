@@ -32,17 +32,375 @@ topology = "separate"
 remote_access = true
 units = ["mesh-vpn", "firewall", "ssh", "remote-desktop", "agentctl", "workloads", "resource-limits"]
 
-# Best-practice defaults. Shares are percentages, read at run time.
+# Best-practice resource defaults (principle 13; reserve-based sizing per
+# ADR 0005 section 7a and macOS equivalents per section 8a).
+# Each value lives once here; [[defaults.resource_info]] carries its reason,
+# change path and source references in registry/sources.toml.
 [defaults.resources]
-memory_high_percent = 70
-memory_max_percent = 80
-swap_max_percent = 10
-memory_reserve_percent = 10
+policy = "measured-balanced"
+reserve_fixed_desktop_gib = 8
+reserve_fixed_headless_gib = 2
+reserve_ram_percent = 2
+memory_high_headroom_percent = 10
+memory_high_headroom_cap_gib = 8
+swap_device_share_percent = 25
+swap_max_cap_gib = 8
+cpu_weight = 50
+cpu_reserve_percent = 5
+cpu_reserve_min_cores = 2
+cpu_reserve_max_cores = 4
 oomd_pressure_percent = 60
 swappiness = "auto"
 zram_percent = 0
 tmp = "auto"
 disk_free_floor_percent = 10
+macos_qos = "utility"
+macos_nice = 5
+macos_launchd_process_type = "Background"
+macos_launchd_maxfiles_soft = 65536
+macos_launchd_maxfiles_hard = 524288
+macos_launchd_maxproc_soft = 2048
+macos_launchd_maxproc_hard = 4096
+macos_pressure_warn_action = "defer-heavy"
+macos_pressure_critical_action = "stop-newest-heavy"
+
+[[defaults.resource_info]]
+key = "policy"
+setting = "resources.policy"
+what = "Resource-ceiling policy applied to agent workloads."
+reason = "Reserves memory and CPU headroom for the OS and desktop while capping agent work using measured host capacity."
+options = ["measured-balanced: reserve-based memory and CPU ceiling"]
+how_to_change = "Set resources.policy in the machine profile or pass --set resources.policy=measured-balanced (only measured-balanced is supported)."
+risk = "Unsupported policy names fail validation before any host change."
+undo = "Revert the resource-limits unit to restore the prior policy state."
+manual_equivalent = "Manage systemd user slices on Linux or launchd limits and taskpolicy wrappers on macOS."
+varies_by = ["none"]
+sources = ["systemd-resource-control", "apple-launchd-plist"]
+
+[[defaults.resource_info]]
+key = "reserve_fixed_desktop_gib"
+setting = "resources.reserve_fixed_desktop_gib"
+what = "Fixed RAM reserve in GiB kept for the OS, desktop session and agent manager on desktop hosts."
+reason = "Keeps the graphical desktop, agent manager and SSH responsive when coding agents spike memory."
+options = ["positive finite number below 1000000 via resources.reserve_fixed_gib"]
+how_to_change = "Set resources.reserve_fixed_gib in the machine profile or pass --set resources.reserve_fixed_gib=N; omit to keep the 8 GiB desktop default."
+risk = "Lowering below measured non-agent memory use risks desktop stalls and swap thrashing."
+undo = "Remove resources.reserve_fixed_gib from the profile and re-apply resource-limits."
+manual_equivalent = "Adjust MemoryMax and MemoryHigh in /etc/systemd/user/agent-work.slice on Linux; on macOS the reserve is approximate and used by the runner admission budget."
+varies_by = ["host role (desktop 8 GiB, headless 2 GiB)"]
+sources = ["systemd-resource-control", "apple-dispatch-memory-pressure"]
+
+[[defaults.resource_info]]
+key = "reserve_fixed_headless_gib"
+setting = "resources.reserve_fixed_headless_gib"
+what = "Fixed RAM reserve in GiB kept for the OS and system services on headless hosts."
+reason = "Protects SSH, system services and recovery access on servers without a graphical desktop."
+options = ["positive finite number below 1000000 via resources.reserve_fixed_gib"]
+how_to_change = "Set resources.reserve_fixed_gib in the machine profile or pass --set resources.reserve_fixed_gib=N; omit to keep the 2 GiB headless default."
+risk = "Lowering below 2 GiB risks losing SSH and recovery responsiveness under heavy agent memory pressure."
+undo = "Remove resources.reserve_fixed_gib from the profile and re-apply resource-limits."
+manual_equivalent = "Adjust MemoryMax and MemoryHigh in /etc/systemd/user/agent-work.slice on Linux."
+varies_by = ["host role (desktop 8 GiB, headless 2 GiB)"]
+sources = ["systemd-resource-control"]
+
+[[defaults.resource_info]]
+key = "reserve_ram_percent"
+setting = "resources.reserve_ram_percent"
+what = "Proportional RAM reserve percentage added to the fixed reserve (fixed + 2% of RAM)."
+reason = "Scales kernel slab, page tables and filesystem metadata headroom cleanly from 16 GiB laptops to 512 GiB workstations."
+options = ["override full reserve via resources.os_memory_reserve_percent (5..50) or resources.reserve_fixed_gib"]
+how_to_change = "Set resources.os_memory_reserve_percent or resources.reserve_fixed_gib in the machine profile; omit to keep fixed + 2% of RAM."
+risk = "Removing proportional reserve on large-RAM hosts can under-reserve kernel structures."
+undo = "Remove the reserve override from the profile and re-apply resource-limits."
+manual_equivalent = "Compute RAM - (fixed + 2% of RAM) when setting MemoryMax on agent-work.slice."
+varies_by = ["total host RAM"]
+sources = ["systemd-resource-control"]
+
+[[defaults.resource_info]]
+key = "memory_high_headroom_percent"
+setting = "resources.memory_high_headroom_percent"
+what = "Percentage headroom below MemoryMax used to compute the MemoryHigh throttling threshold."
+reason = "Slows runaway agent allocations before they reach MemoryMax and trigger OOM kills."
+options = ["derived formula: MemoryMax - min(10% of MemoryMax, 8 GiB)"]
+how_to_change = "Adjust resources.reserve_fixed_gib or resources.os_memory_reserve_percent to change the derived ceiling."
+risk = "Setting MemoryHigh too close to MemoryMax skips soft reclaim and causes abrupt kills."
+undo = "Revert the resource-limits unit."
+manual_equivalent = "Set MemoryHigh= in /etc/systemd/user/agent-work.slice."
+varies_by = ["MemoryMax"]
+sources = ["systemd-resource-control"]
+
+[[defaults.resource_info]]
+key = "memory_high_headroom_cap_gib"
+setting = "resources.memory_high_headroom_cap_gib"
+what = "Upper bound in GiB on the gap between MemoryHigh and MemoryMax."
+reason = "Prevents very large workstations (128 GiB to 512 GiB) from throttling tens of GiB early."
+options = ["derived formula cap of 8 GiB"]
+how_to_change = "Controlled by the reserve-based formula in ADR 0005 section 7a; override total reserve with resources.reserve_fixed_gib."
+risk = "A larger gap wastes usable RAM before throttling begins; a smaller gap reduces reclaim time."
+undo = "Revert the resource-limits unit."
+manual_equivalent = "Set MemoryHigh= in /etc/systemd/user/agent-work.slice."
+varies_by = ["MemoryMax"]
+sources = ["systemd-resource-control"]
+
+[[defaults.resource_info]]
+key = "swap_device_share_percent"
+setting = "resources.swap_device_share_percent"
+what = "Share of the host swap device allocated to agent-work MemorySwapMax."
+reason = "Sizes agent swap from the real swap device rather than RAM so agents cannot fill host swap and stall the desktop."
+options = ["derived formula: min(25% of swap device, 8 GiB)"]
+how_to_change = "Sized from the active swap device and planned zram; configure host swap or zram to adjust."
+risk = "Allowing unbounded swap lets leaking agents thrash disk I/O and stall every session."
+undo = "Revert the resource-limits unit."
+manual_equivalent = "Set MemorySwapMax= in /etc/systemd/user/agent-work.slice."
+varies_by = ["host swap device size"]
+sources = ["systemd-resource-control", "zram-generator"]
+
+[[defaults.resource_info]]
+key = "swap_max_cap_gib"
+setting = "resources.swap_max_cap_gib"
+what = "Maximum swap cap in GiB for agent-work MemorySwapMax."
+reason = "Bounds swap reclaim latency on hosts with very large swap partitions."
+options = ["derived formula cap of 8 GiB"]
+how_to_change = "Controlled by the reserve-based formula in ADR 0005 section 7a."
+risk = "Allowing more than 8 GiB of agent swap extends thrashing recovery times."
+undo = "Revert the resource-limits unit."
+manual_equivalent = "Set MemorySwapMax= in /etc/systemd/user/agent-work.slice."
+varies_by = ["host swap device size"]
+sources = ["systemd-resource-control"]
+
+[[defaults.resource_info]]
+key = "cpu_weight"
+setting = "resources.cpu_weight"
+what = "systemd CPUWeight assigned to agent.slice relative to desktop slices (weight 100)."
+reason = "Keeps interactive desktop, terminal and SSH sessions responsive when agent builds saturate all cores."
+options = ["integer from 1 through 10000 (default 50)"]
+how_to_change = "Set resources.cpu_weight in the machine profile or pass --set resources.cpu_weight=N; set 100 to match desktop priority."
+risk = "Values above 100 prioritise background agent work ahead of interactive sessions."
+undo = "Remove resources.cpu_weight from the profile and re-apply resource-limits."
+manual_equivalent = "Set CPUWeight= in /etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf."
+varies_by = ["none"]
+sources = ["systemd-resource-control", "systemd-cgroup-delegation"]
+
+[[defaults.resource_info]]
+key = "cpu_reserve_percent"
+setting = "resources.cpu_reserve_percent"
+what = "Percentage of logical CPUs reserved for the OS and desktop before clamping."
+reason = "Leaves dedicated CPU capacity for interactive sessions, SSH and recovery on busy workstations."
+options = ["override core count via resources.reserve_cores (0..1024)"]
+how_to_change = "Set resources.reserve_cores in the machine profile or pass --set resources.reserve_cores=N; set 0 to opt out of core reservation."
+risk = "Reserving 0 cores lets agent work contend for every CPU thread."
+undo = "Remove resources.reserve_cores from the profile and re-apply resource-limits."
+manual_equivalent = "Set CPUQuota= on /etc/systemd/user/agent-work.slice."
+varies_by = ["logical CPU count"]
+sources = ["systemd-resource-control"]
+
+[[defaults.resource_info]]
+key = "cpu_reserve_min_cores"
+setting = "resources.cpu_reserve_min_cores"
+what = "Minimum reserved CPU cores before the 1-2 core machine floor adjustment."
+reason = "Ensures medium hosts reserve at least 2 threads for OS and desktop responsiveness while keeping at least 1 core for agent work on tiny machines."
+options = ["override core count via resources.reserve_cores (0..1024)"]
+how_to_change = "Set resources.reserve_cores in the machine profile or pass --set resources.reserve_cores=N."
+risk = "Over-reserving on small machines starves agent work; the formula never drops CPUQuota below 100%."
+undo = "Remove resources.reserve_cores from the profile and re-apply resource-limits."
+manual_equivalent = "Set CPUQuota= on /etc/systemd/user/agent-work.slice."
+varies_by = ["logical CPU count"]
+sources = ["systemd-resource-control"]
+
+[[defaults.resource_info]]
+key = "cpu_reserve_max_cores"
+setting = "resources.cpu_reserve_max_cores"
+what = "Maximum reserved CPU cores capped by the automatic formula."
+reason = "Prevents high-core workstations from holding back an unnecessarily large share of CPUs."
+options = ["override core count via resources.reserve_cores (0..1024)"]
+how_to_change = "Set resources.reserve_cores in the machine profile or pass --set resources.reserve_cores=N."
+risk = "Raising the reserve too high reduces agent build throughput."
+undo = "Remove resources.reserve_cores from the profile and re-apply resource-limits."
+manual_equivalent = "Set CPUQuota= on /etc/systemd/user/agent-work.slice."
+varies_by = ["logical CPU count"]
+sources = ["systemd-resource-control"]
+
+[[defaults.resource_info]]
+key = "oomd_pressure_percent"
+setting = "resources.oomd_pressure_percent"
+what = "Memory pressure-stall (PSI) percentage limit for systemd-oomd on agent-work.slice."
+reason = "Terminates runaway agent work early under sustained memory pressure before the whole machine freezes."
+options = ["percentage 1..100 (default 60)"]
+how_to_change = "Override via resource policy settings or opt out when systemd-oomd is absent; on macOS, memory-pressure admission handles this instead."
+risk = "Setting too low kills healthy builds; disabling leaves OOM recovery to the kernel killer."
+undo = "Revert the resource-limits unit."
+manual_equivalent = "Set ManagedOOMMemoryPressure=kill and ManagedOOMMemoryPressureLimit=60% on agent-work.slice."
+varies_by = ["none"]
+sources = ["systemd-oomd", "systemd-resource-control"]
+
+[[defaults.resource_info]]
+key = "swappiness"
+setting = "resources.swappiness"
+what = "Linux vm.swappiness tuning policy applied alongside the resource ceiling."
+reason = "Uses 100 with zram, 10 with disk swap only, and leaves untouched when no swap exists, avoiding premature disk swap stalls."
+options = ["auto", "keep", "integer 0..200"]
+how_to_change = "Pass --swappiness keep to opt out or an integer value; default auto adapts to zram vs disk swap."
+risk = "High swappiness on disk swap can increase latency under load."
+undo = "Revert the resource-limits unit to restore the previous vm.swappiness."
+manual_equivalent = "Configure vm.swappiness in /etc/sysctl.d/ and apply with sysctl --system."
+varies_by = ["swap topology (zram, disk swap, none)"]
+sources = ["linux-vm-sysctl", "zram-generator"]
+
+[[defaults.resource_info]]
+key = "zram_percent"
+setting = "resources.zram_percent"
+what = "Percentage of RAM configured for compressed zram swap on Linux (0 disables zram changes)."
+reason = "Keeps fixed workstations at 0 by default while portable form factors default to 25% for fast in-RAM swap."
+options = ["0 (disabled)", "integer 1..50 when systemd-zram-generator is installed"]
+how_to_change = "Override per form factor or pass --zram-percent N; set 0 to leave zram untouched."
+risk = "Enabling zram without systemd-zram-generator is refused before applying."
+undo = "Revert the resource-limits unit to remove /etc/systemd/zram-generator.conf."
+manual_equivalent = "Edit /etc/systemd/zram-generator.conf and reload systemd."
+varies_by = ["form factor (fixed 0%, portable 25%)"]
+sources = ["zram-generator"]
+
+[[defaults.resource_info]]
+key = "tmp"
+setting = "resources.tmp"
+what = "Policy for keeping /tmp disk-backed on Linux (report-only on macOS where /tmp is already on disk)."
+reason = "Prevents RAM-backed tmpfs /tmp mounts from consuming agent memory and refilling swap with build scratch."
+options = ["auto", "disk", "keep"]
+how_to_change = "Select keep to opt out of masking packaged tmp.mount; on macOS /tmp is already disk-backed."
+risk = "Leaving /tmp on tmpfs lets build artefacts consume RAM directly."
+undo = "Unmask tmp.mount on Linux or revert the resource-limits unit."
+manual_equivalent = "Mask systemd tmp.mount on Linux; macOS needs no change."
+varies_by = ["OS (Linux masks tmp.mount if tmpfs; macOS reports on-disk /tmp)"]
+sources = ["systemd-resource-control"]
+
+[[defaults.resource_info]]
+key = "disk_free_floor_percent"
+setting = "resources.disk_free_floor_percent"
+what = "Minimum free disk share percentage below which doctor and admission warn with cleanup guidance."
+reason = "Catches runaway caches, logs and build artefacts before the disk fills and breaks git, journals or recovery."
+options = ["percentage 1..50 (default 10)"]
+how_to_change = "Adjust in machine resource policy configuration; default 10% applies across both OSes."
+risk = "Setting too low reduces lead time before writes fail with ENOSPC."
+undo = "Restore the default 10% floor."
+manual_equivalent = "Monitor free disk percentage with df and prune caches when below 10%."
+varies_by = ["none"]
+sources = ["systemd-resource-control"]
+
+[[defaults.resource_info]]
+key = "macos_qos"
+setting = "resources.macos_qos"
+what = "macOS Quality of Service (QoS) class applied to agent terminals via taskpolicy."
+reason = "Keeps the macOS desktop, Screen Sharing and SSH responsive while allowing agent builds good throughput on Apple silicon (utility default per ADR 0005 section 8a)."
+options = ["utility (recommended)", "background", "default", "user-initiated"]
+how_to_change = "Set resources.macos_qos in the machine profile or pass --set resources.macos_qos=VALUE; set default to opt out of QoS clamping."
+risk = "Setting default or user-initiated removes QoS throttling for agent terminals; background may restrict work to efficiency cores."
+undo = "Remove resources.macos_qos from the profile and re-apply resource-limits."
+manual_equivalent = "Start agent terminals through /usr/sbin/taskpolicy -c utility."
+varies_by = ["OS (macOS only)"]
+sources = ["apple-qos-classes"]
+
+[[defaults.resource_info]]
+key = "macos_nice"
+setting = "resources.macos_nice"
+what = "Positive nice increment applied by the macOS agent-work wrapper and agent-service policy plist."
+reason = "Lowers CPU scheduling priority of agent shells relative to interactive user apps without starving builds."
+options = ["integer 0 through 20 (default 5; 0 opts out of renicing)"]
+how_to_change = "Set resources.macos_nice in the machine profile or pass --set resources.macos_nice=N; set 0 to opt out of renicing."
+risk = "Setting 0 removes nice priority separation between agents and interactive apps."
+undo = "Remove resources.macos_nice from the profile and re-apply resource-limits."
+manual_equivalent = "Wrap the agent shell with /usr/bin/nice -n 5 or set Nice in the launchd plist."
+varies_by = ["OS (macOS only)"]
+sources = ["apple-launchd-plist", "apple-qos-classes"]
+
+[[defaults.resource_info]]
+key = "macos_launchd_process_type"
+setting = "resources.macos_launchd_process_type"
+what = "macOS launchd ProcessType written to the kit's agent-service policy plist."
+reason = "Applies lower CPU and I/O priority to agent launchd services where macOS has no systemd slice weights."
+options = ["Background (recommended)", "Adaptive", "Standard", "Interactive"]
+how_to_change = "Set resources.macos_launchd_process_type in the machine profile or pass --set resources.macos_launchd_process_type=VALUE; set Standard to opt out of throttling."
+risk = "Using Interactive or Standard removes launchd throttling for background agent services."
+undo = "Remove resources.macos_launchd_process_type from the profile and re-apply resource-limits."
+manual_equivalent = "Set <key>ProcessType</key><string>Background</string> in the agent launchd plist."
+varies_by = ["OS (macOS only)"]
+sources = ["apple-launchd-plist"]
+
+[[defaults.resource_info]]
+key = "macos_launchd_maxfiles_soft"
+setting = "resources.macos_launchd_maxfiles_soft"
+what = "macOS launchd soft limit on open file descriptors (launchctl limit maxfiles)."
+reason = "Prevents multi-agent file watchers, language servers and test suites from hitting macOS's low default open-file limit."
+options = ["integer 1 through 10000000, not exceeding macos_launchd_maxfiles_hard (default 65536)"]
+how_to_change = "Set resources.macos_launchd_maxfiles_soft in the machine profile or pass --set resources.macos_launchd_maxfiles_soft=N."
+risk = "Setting too low causes EMFILE failures during concurrent builds."
+undo = "Remove resources.macos_launchd_maxfiles_soft and revert or re-apply resource-limits."
+manual_equivalent = "Run sudo /bin/launchctl limit maxfiles 65536 524288 and install a LaunchDaemon plist."
+varies_by = ["OS (macOS only)"]
+sources = ["apple-launchd-plist"]
+
+[[defaults.resource_info]]
+key = "macos_launchd_maxfiles_hard"
+setting = "resources.macos_launchd_maxfiles_hard"
+what = "macOS launchd hard limit on open file descriptors (launchctl limit maxfiles)."
+reason = "Sets the upper bound on file descriptors any process can raise its soft limit to while supporting parallel builds."
+options = ["integer 1 through 10000000, at least macos_launchd_maxfiles_soft (default 524288)"]
+how_to_change = "Set resources.macos_launchd_maxfiles_hard in the machine profile or pass --set resources.macos_launchd_maxfiles_hard=N."
+risk = "Setting below the soft limit is refused before apply."
+undo = "Remove resources.macos_launchd_maxfiles_hard and revert or re-apply resource-limits."
+manual_equivalent = "Run sudo /bin/launchctl limit maxfiles 65536 524288 and install a LaunchDaemon plist."
+varies_by = ["OS (macOS only)"]
+sources = ["apple-launchd-plist"]
+
+[[defaults.resource_info]]
+key = "macos_launchd_maxproc_soft"
+setting = "resources.macos_launchd_maxproc_soft"
+what = "macOS launchd soft limit on processes (launchctl limit maxproc)."
+reason = "Contains runaway agent fork storms where macOS lacks cgroup TasksMax while supporting normal parallel builds."
+options = ["integer 1 through 10000000, not exceeding macos_launchd_maxproc_hard (default 2048)"]
+how_to_change = "Set resources.macos_launchd_maxproc_soft in the machine profile or pass --set resources.macos_launchd_maxproc_soft=N."
+risk = "Setting too low blocks parallel compilers and browser test suites."
+undo = "Remove resources.macos_launchd_maxproc_soft and revert or re-apply resource-limits."
+manual_equivalent = "Run sudo /bin/launchctl limit maxproc 2048 4096 and install a LaunchDaemon plist."
+varies_by = ["OS (macOS only)"]
+sources = ["apple-launchd-plist"]
+
+[[defaults.resource_info]]
+key = "macos_launchd_maxproc_hard"
+setting = "resources.macos_launchd_maxproc_hard"
+what = "macOS launchd hard limit on processes (launchctl limit maxproc)."
+reason = "Establishes the hard process cap for runaway subshells on macOS."
+options = ["integer 1 through 10000000, at least macos_launchd_maxproc_soft (default 4096)"]
+how_to_change = "Set resources.macos_launchd_maxproc_hard in the machine profile or pass --set resources.macos_launchd_maxproc_hard=N."
+risk = "Setting below the soft limit is refused before apply."
+undo = "Remove resources.macos_launchd_maxproc_hard and revert or re-apply resource-limits."
+manual_equivalent = "Run sudo /bin/launchctl limit maxproc 2048 4096 and install a LaunchDaemon plist."
+varies_by = ["OS (macOS only)"]
+sources = ["apple-launchd-plist"]
+
+[[defaults.resource_info]]
+key = "macos_pressure_warn_action"
+setting = "resources.macos_pressure_warn_action"
+what = "Runner admission policy when macOS reports warn memory pressure (kern.memorystatus_vm_pressure_level = 2)."
+reason = "Stops admitting new heavy and medium jobs once macOS signals memory pressure, mitigating the lack of per-group memory caps."
+options = ["defer-heavy (recommended)", "none (opt out)"]
+how_to_change = "Set resources.macos_pressure_warn_action in the machine profile or pass --set resources.macos_pressure_warn_action=none to opt out."
+risk = "Setting none allows new heavy builds to launch under memory pressure."
+undo = "Remove resources.macos_pressure_warn_action from the profile and re-apply resource-limits."
+manual_equivalent = "Query wskit resource-limits check-pressure before starting heavy jobs on macOS."
+varies_by = ["OS (macOS only)"]
+sources = ["apple-dispatch-memory-pressure"]
+
+[[defaults.resource_info]]
+key = "macos_pressure_critical_action"
+setting = "resources.macos_pressure_critical_action"
+what = "Runner stop policy when macOS reports critical memory pressure (kern.memorystatus_vm_pressure_level = 4)."
+reason = "Mitigates macOS's lack of per-group OOM ceilings by directing the runner to stop the newest heavy job before the desktop stalls."
+options = ["stop-newest-heavy (recommended)", "none (opt out)"]
+how_to_change = "Set resources.macos_pressure_critical_action in the machine profile or pass --set resources.macos_pressure_critical_action=none to opt out."
+risk = "Setting none leaves critical memory pressure unchecked on macOS."
+undo = "Remove resources.macos_pressure_critical_action from the profile and re-apply resource-limits."
+manual_equivalent = "Set mac_critical_action in ~/.config/agent-resources/policy.toml."
+varies_by = ["OS (macOS only)"]
+sources = ["apple-dispatch-memory-pressure"]
 
 [defaults.form_factor.portable]
 remote_access = false
