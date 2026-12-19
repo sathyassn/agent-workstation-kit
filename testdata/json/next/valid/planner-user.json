@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "run_id": "run-fixture",
+  "stage": "agent",
+  "unit": "browser-tunnel",
+  "owner": "setup-user",
+  "root": false,
+  "gate": null,
+  "preview_argv": [
+    "wskit",
+    "plan",
+    "--plan-file",
+    "/tmp/plan (review).json"
+  ],
+  "apply_argv": [
+    "wskit",
+    "setup",
+    "--unit",
+    "browser-tunnel",
+    "--plan-file",
+    "/tmp/plan (review).json",
+    "--apply"
+  ],
+  "handover": null,
+  "probe": null,
+  "log_path": null,
+  "blocked_by": [],
+  "outcome": null
+}
