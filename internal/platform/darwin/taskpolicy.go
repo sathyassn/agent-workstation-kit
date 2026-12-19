@@ -258,24 +258,21 @@ func (i *ProcessPolicyInspector) InspectPID(ctx context.Context, pid int) (Proce
 // Fixture-only assumption note (H1): this parser has been validated only against
 // synthetic fixtures on Linux and awaits live macOS 26 `taskinfo` capture
 // (tracked under pending live-Mac qualification in docs/03-macos-setup.md).
-// It handles documented Apple policy section headers ("Effective policy:",
-// "Requested policy:", "Live policy:"), resets section state on any new
-// top-level header, accepts "qos clamp" or "qos_clamp" with ":" or "=", and
+// It requires an explicit, unambiguous "Effective policy:" section (at any
+// indentation level), accepts "qos clamp" or "qos_clamp" with ":" or "=", and
 // recognises plain tier names, "tier <name>", "QOS_CLASS_*", and "THREAD_QOS_*"
 // tokens with optional parenthetical suffixes (for example "THREAD_QOS_UTILITY (2)").
-// When an Effective policy section is present, its verdict (including explicit
-// "none"/"unspecified" or an omitted clamp line) is authoritative and never
-// falls back to Requested policy.
+// Positive clamp results come solely from inside that Effective policy section;
+// Requested policy, Live policy, unrelated sections, nested sub-headers,
+// sectionless output, duplicate Effective policy sections, conflicting clamp
+// lines, and unrecognised clamp tokens never establish an effective clamp.
 func parseTaskinfoQoSClamp(out string) (QoSClass, bool, bool) {
 	inEffective := false
-	sawEffectiveSection := false
+	effectiveIndent := 0
+	effectiveSections := 0
 	sawEffectiveClampLine := false
 	var effectiveQoS QoSClass
 	effectiveHasClamp := false
-
-	sawRecognised := false
-	var fallback QoSClass
-	hasFallback := false
 
 	for rawLine := range strings.Lines(out) {
 		trimmed := strings.TrimSpace(rawLine)
@@ -283,20 +280,27 @@ func parseTaskinfoQoSClamp(out string) (QoSClass, bool, bool) {
 			continue
 		}
 		lower := strings.ToLower(trimmed)
-		isIndented := strings.HasPrefix(rawLine, " ") || strings.HasPrefix(rawLine, "\t")
+		indent := leadingIndentWidth(rawLine)
 
-		if !isIndented && strings.HasSuffix(lower, ":") {
-			switch {
-			case strings.HasPrefix(lower, "effective policy"):
+		if strings.HasSuffix(lower, ":") {
+			header := strings.TrimSpace(strings.TrimSuffix(lower, ":"))
+			if header == "effective policy" {
+				effectiveSections++
+				if effectiveSections > 1 {
+					return "", false, false
+				}
 				inEffective = true
-				sawEffectiveSection = true
-				sawRecognised = true
-			case strings.HasPrefix(lower, "requested policy"), strings.HasPrefix(lower, "live policy"):
-				inEffective = false
-				sawRecognised = true
-			default:
+				effectiveIndent = indent
+			} else {
 				inEffective = false
 			}
+			continue
+		}
+
+		if inEffective && indent <= effectiveIndent {
+			inEffective = false
+		}
+		if !inEffective {
 			continue
 		}
 
@@ -304,30 +308,40 @@ func parseTaskinfoQoSClamp(out string) (QoSClass, bool, bool) {
 		if !ok {
 			continue
 		}
-		sawRecognised = true
 		q, clamped, validToken := parseQoSLabel(val)
 		if !validToken {
-			continue
+			return "", false, false
 		}
-		if inEffective {
-			sawEffectiveClampLine = true
-			effectiveQoS = q
-			effectiveHasClamp = clamped
-			continue
+		if sawEffectiveClampLine && (q != effectiveQoS || clamped != effectiveHasClamp) {
+			return "", false, false
 		}
-		if !sawEffectiveSection && clamped && !hasFallback {
-			fallback = q
-			hasFallback = true
-		}
+		sawEffectiveClampLine = true
+		effectiveQoS = q
+		effectiveHasClamp = clamped
 	}
 
-	if sawEffectiveSection {
-		if sawEffectiveClampLine {
-			return effectiveQoS, effectiveHasClamp, true
-		}
-		return "", false, true
+	if effectiveSections != 1 {
+		return "", false, false
 	}
-	return fallback, hasFallback, sawRecognised
+	if sawEffectiveClampLine {
+		return effectiveQoS, effectiveHasClamp, true
+	}
+	return "", false, true
+}
+
+func leadingIndentWidth(line string) int {
+	width := 0
+	for i := range len(line) {
+		switch line[i] {
+		case ' ':
+			width++
+		case '\t':
+			width = (width/8 + 1) * 8
+		default:
+			return width
+		}
+	}
+	return width
 }
 
 func extractQoSClampValue(lowerLine string) (string, bool) {

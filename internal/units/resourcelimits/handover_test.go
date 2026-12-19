@@ -211,4 +211,62 @@ func TestVerifyTerminalFakeProcessDataBothOSes(t *testing.T) {
 			}
 		})
 	}
+
+	// M1: VerifyTerminal must never pass on requested-only or requested+live-none
+	// or indented effective-none outputs even when nice >= 5.
+	for _, tc := range []struct {
+		name    string
+		stdout  string
+		wantErr bool
+	}{
+		{
+			name:    "requested utility with live none fails closed",
+			stdout:  "Requested policy:\n  qos clamp: utility\nLive policy:\n  qos clamp: none\n",
+			wantErr: true,
+		},
+		{
+			name:    "requested-only utility fails closed",
+			stdout:  "Requested policy:\n  qos clamp: utility\n",
+			wantErr: true,
+		},
+		{
+			name:    "indented requested utility with indented effective none fails ceiling",
+			stdout:  "  Requested policy:\n    qos clamp: utility\n  Effective policy:\n    qos clamp: none\n",
+			wantErr: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runner := funcRunner(func(_ context.Context, spec platform.ExecSpec) (platform.ExecResult, error) {
+				if spec.Argv[0] == "/usr/bin/taskinfo" {
+					return platform.ExecResult{Stdout: tc.stdout}, nil
+				}
+				return platform.ExecResult{Stdout: " 5\n"}, nil
+			})
+			res, err := resourcelimits.VerifyTerminal(ctx, resourcelimits.VerifyTerminalOptions{
+				OS:       "darwin",
+				PID:      5099,
+				WantQoS:  darwin.QoSUtility,
+				MinNice:  resourcelimits.IntPtr(5),
+				Runner:   runner,
+				Taskinfo: "/usr/bin/taskinfo",
+				PS:       "/bin/ps",
+			})
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("VerifyTerminal(%s) = (%+v, nil), want error", tc.name, res)
+				}
+				if res.OK {
+					t.Fatalf("VerifyTerminal(%s) must not report OK on error", tc.name)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("VerifyTerminal(%s): unexpected err %v", tc.name, err)
+			}
+			if res.OK {
+				t.Fatalf("VerifyTerminal(%s) unexpectedly passed: %+v", tc.name, res)
+			}
+		})
+	}
 }

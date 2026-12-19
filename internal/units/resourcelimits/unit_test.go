@@ -13,7 +13,9 @@ import (
 	"testing"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/resourcelimits"
 )
 
@@ -633,5 +635,185 @@ func TestMacOSWrapperInstalledOutsideStagedKitTree(t *testing.T) {
 		if strings.HasPrefix(p, "/opt/agent-workstation-kit") {
 			t.Errorf("OwnedPaths entry %q must not live inside staged /opt/agent-workstation-kit tree", p)
 		}
+	}
+}
+
+type fakeProcessInspector struct{ id platform.ProcessIdentity }
+
+func (f fakeProcessInspector) Self(context.Context) (platform.ProcessIdentity, error) {
+	return f.id, nil
+}
+
+func (f fakeProcessInspector) Alive(context.Context, platform.ProcessIdentity) (bool, error) {
+	return true, nil
+}
+
+func TestMacOSFreshInstallThroughRealEngineCreatesWrapperDirAndRepeatsCleanly(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name              string
+		seedPlistDirsOnly bool
+	}{
+		{name: "completely empty root", seedPlistDirsOnly: false},
+		{name: "plist dirs present without wrapper dir", seedPlistDirsOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tmp, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(tmp, 0o700); err != nil { //nolint:gosec // private test temp directory
+				t.Fatal(err)
+			}
+			root := filepath.Join(tmp, "root")
+			journalDir := filepath.Join(tmp, "journal")
+			lockPath := filepath.Join(tmp, "host.lock")
+			if err := os.MkdirAll(root, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if tc.seedPlistDirsOnly {
+				for _, p := range []string{
+					filepath.Dir(resourcelimits.MacOSLaunchdLimitsPlistPath),
+					filepath.Dir(resourcelimits.MacOSAgentServicePolicyPath),
+				} {
+					seeded := filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(p, "/")))
+					if err := os.MkdirAll(seeded, 0o755); err != nil { //nolint:gosec // test macOS system dirs
+						t.Fatal(err)
+					}
+					if err := os.Chmod(seeded, 0o755); err != nil { //nolint:gosec // test macOS system dir mode independent of umask
+						t.Fatal(err)
+					}
+				}
+			}
+
+			host := newFakeDarwinHost()
+			runner := host.runner()
+			owner := contract.Owner{UID: os.Getuid(), GID: os.Getgid()}
+			u := resourcelimits.New(resourcelimits.Options{
+				Root:      root,
+				HostOS:    "darwin",
+				Runner:    runner,
+				HostOwner: &owner,
+			})
+
+			table := platformtest.NewProcessTable("boot-tsk032-h1")
+			cont := platformtest.NewContainment(table)
+			cont.SetRun(func(runCtx context.Context, spec platform.LaunchSpec) (contract.CommandResult, error) {
+				res, runErr := runner.Run(runCtx, platform.ExecSpec{
+					Argv: spec.Argv,
+					Env:  spec.Env,
+					Dir:  spec.Dir,
+				})
+				if spec.Output != nil && res.Stdout != "" {
+					_, _ = spec.Output.Write([]byte(res.Stdout))
+				}
+				if spec.Stderr != nil && res.Stderr != "" {
+					_, _ = spec.Stderr.Write([]byte(res.Stderr))
+				}
+				return contract.CommandResult{ExitCode: res.ExitCode, Duration: res.Duration}, runErr
+			})
+
+			eng, err := engine.New(engine.Options{
+				Root:        root,
+				JournalDir:  journalDir,
+				HostLock:    lockPath,
+				Scope:       contract.ScopeUser,
+				Containment: cont,
+				Inspector:   fakeProcessInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-tsk032-h1"}},
+				Providers: map[contract.StateProviderName]contract.StateProvider{
+					contract.ProviderLaunchd: u.LaunchdProvider(),
+				},
+			})
+			if err != nil {
+				t.Fatalf("engine.New: %v", err)
+			}
+
+			in := contract.Inputs{
+				Platform: contract.PlatformFacts{OS: "darwin", Arch: "arm64", OSVersion: "26.0"},
+				Config:   map[contract.ConfigKey]string{},
+			}
+			plan, err := eng.Plan(ctx, u, in)
+			if err != nil {
+				t.Fatalf("first eng.Plan: %v", err)
+			}
+			if err := eng.Apply(ctx, u, plan); err != nil {
+				t.Fatalf("first eng.Apply on fresh root failed: %v", err)
+			}
+
+			// Verify every created ancestor along the wrapper path is owned by the
+			// configured host owner (root in production) and traversable by the
+			// non-root agent account (other r-x, not group/world writable).
+			for _, dir := range []string{
+				"/usr",
+				"/usr/local",
+				"/usr/local/libexec",
+				filepath.Dir(resourcelimits.MacOSAgentWorkShellPath),
+				filepath.Dir(resourcelimits.MacOSLaunchdLimitsPlistPath),
+				filepath.Dir(resourcelimits.MacOSAgentServicePolicyPath),
+			} {
+				realDir := filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(dir, "/")))
+				info, statErr := os.Stat(realDir)
+				if statErr != nil {
+					t.Fatalf("stat %s: %v", dir, statErr)
+				}
+				perm := info.Mode().Perm()
+				if !info.IsDir() {
+					t.Fatalf("%s is not a directory", dir)
+				}
+				if perm&0o005 != 0o005 {
+					t.Errorf("%s mode %04o lacks other read+traverse access for agent account", dir, perm)
+				}
+				if perm&0o022 != 0 {
+					t.Errorf("%s mode %04o must not be group/world writable", dir, perm)
+				}
+			}
+
+			wrapperReal := filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(resourcelimits.MacOSAgentWorkShellPath, "/")))
+			winfo, err := os.Stat(wrapperReal)
+			if err != nil {
+				t.Fatalf("stat wrapper: %v", err)
+			}
+			if winfo.Mode().Perm() != 0o755 {
+				t.Errorf("wrapper mode = %04o, want 0755", winfo.Mode().Perm())
+			}
+
+			// Repeat install with identical inputs must be a clean no-op.
+			plan2, err := eng.Plan(ctx, u, in)
+			if err != nil {
+				t.Fatalf("second eng.Plan: %v", err)
+			}
+			for _, ch := range plan2.Changes {
+				if ch.Action != contract.ActionNone {
+					t.Errorf("repeat install change %s = %s, want ActionNone", ch.Target, ch.Action)
+				}
+			}
+			if err := eng.Apply(ctx, u, plan2); err != nil {
+				t.Fatalf("second eng.Apply (repeat install): %v", err)
+			}
+
+			// Repeat install with updated QoS must replace the wrapper cleanly.
+			inUpdated := contract.Inputs{
+				Platform: contract.PlatformFacts{OS: "darwin", Arch: "arm64", OSVersion: "26.0"},
+				Config:   map[contract.ConfigKey]string{"resources.macos_qos": "background"},
+			}
+			plan3, err := eng.Plan(ctx, u, inUpdated)
+			if err != nil {
+				t.Fatalf("third eng.Plan (override): %v", err)
+			}
+			if err := eng.Apply(ctx, u, plan3); err != nil {
+				t.Fatalf("third eng.Apply (override): %v", err)
+			}
+			updatedBytes, err := os.ReadFile(wrapperReal) //nolint:gosec // test temp root path
+			if err != nil {
+				t.Fatalf("read updated wrapper: %v", err)
+			}
+			if !strings.Contains(string(updatedBytes), "-c background") {
+				t.Fatalf("updated wrapper missing -c background:\n%s", string(updatedBytes))
+			}
+		})
 	}
 }

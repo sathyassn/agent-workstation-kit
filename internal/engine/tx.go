@@ -174,7 +174,9 @@ func (t *tx) record(en ManifestEntry, action contract.ChangeAction, after contra
 	t.e.fault(PointMutation)
 }
 
-// WriteFile replaces path with data atomically.
+// WriteFile replaces path with data atomically, creating any missing ancestor
+// directories safely (no-follow, package-DB checked, fsynced) with ownership
+// matching owner and traversal bits derived from perm.
 func (t *tx) WriteFile(ctx context.Context, path string, data []byte, perm fs.FileMode, owner contract.Owner) error {
 	t.opMu.Lock()
 	defer t.opMu.Unlock()
@@ -182,7 +184,14 @@ func (t *tx) WriteFile(ctx context.Context, path string, data []byte, perm fs.Fi
 	if err != nil {
 		return err
 	}
-	p, err := t.e.openParent(t.e.real(path))
+	real := t.e.real(path)
+	p, err := t.e.openParent(real)
+	if errors.Is(err, fs.ErrNotExist) {
+		if err := t.e.createTargetParentsWithMode(filepath.Dir(real), parentDirModeForFile(perm), &owner); err != nil {
+			return err
+		}
+		p, err = t.e.openParent(real)
+	}
 	if err != nil {
 		return err
 	}

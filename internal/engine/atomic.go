@@ -270,10 +270,37 @@ func (e *Engine) mkdirDurable(path string) error {
 	return e.mkdirDurableAt(p)
 }
 
+// parentDirModeForFile derives the mode for newly created ancestor directories
+// of a file written with perm. Private files (0600/0700) get 0700 parents;
+// group-accessible files get 0750; world-accessible files (0644/0755) get 0755
+// so non-root accounts (such as the agent account executing a root-owned
+// wrapper) can traverse the directory without gaining write access.
+func parentDirModeForFile(perm fs.FileMode) fs.FileMode {
+	mode := fs.FileMode(privateMode)
+	if perm&0o070 != 0 {
+		mode |= 0o050
+	}
+	if perm&0o007 != 0 {
+		mode |= 0o055
+	}
+	return mode
+}
+
 func (e *Engine) mkdirDurableAt(p parent) error {
-	err := unix.Mkdirat(p.fd(), p.name, privateMode)
+	return e.mkdirDurableAtMode(p, privateMode, nil)
+}
+
+func (e *Engine) mkdirDurableAtMode(p parent, mode fs.FileMode, owner *contract.Owner) error {
+	dirPerm := mode & fs.ModePerm
+	err := unix.Mkdirat(p.fd(), p.name, uint32(dirPerm))
 	switch {
 	case err == nil:
+		if owner != nil || dirPerm != privateMode {
+			if err := finishCreatedDir(p, dirPerm, owner); err != nil {
+				_ = unix.Unlinkat(p.fd(), p.name, unix.AT_REMOVEDIR)
+				return err
+			}
+		}
 		e.trace(traceEntry, p.dir.Name(), p.name)
 	case errors.Is(err, unix.EEXIST):
 		st, statErr := p.lstat()
@@ -289,9 +316,35 @@ func (e *Engine) mkdirDurableAt(p parent) error {
 	return e.syncDir(p)
 }
 
+func finishCreatedDir(p parent, dirPerm fs.FileMode, owner *contract.Owner) error {
+	fd, err := unix.Openat(p.fd(), p.name, dirFlags, 0)
+	if err != nil {
+		return fmt.Errorf("open created folder %q: %w", p.path(), err)
+	}
+	d := os.NewFile(uintptr(fd), p.path())
+	if owner != nil {
+		if err := chownFile(d, *owner); err != nil {
+			_ = d.Close()
+			return err
+		}
+	}
+	if err := d.Chmod(dirPerm); err != nil {
+		_ = d.Close()
+		return fmt.Errorf("chmod folder %q: %w", p.path(), err)
+	}
+	if err := d.Close(); err != nil {
+		return fmt.Errorf("close folder %q: %w", p.path(), err)
+	}
+	return nil
+}
+
 // createTargetParents creates only missing ancestors of a declared file.
 // Empty directories can remain after undo so other files can safely use them.
 func (e *Engine) createTargetParents(dir string) error {
+	return e.createTargetParentsWithMode(dir, privateMode, nil)
+}
+
+func (e *Engine) createTargetParentsWithMode(dir string, mode fs.FileMode, owner *contract.Owner) error {
 	d, err := e.openTargetDir(dir)
 	if err == nil {
 		_ = d.Close()
@@ -300,7 +353,11 @@ func (e *Engine) createTargetParents(dir string) error {
 	if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err := e.createTargetParents(filepath.Dir(dir)); err != nil {
+	parentDir := filepath.Dir(dir)
+	if parentDir == dir {
+		return err
+	}
+	if err := e.createTargetParentsWithMode(parentDir, mode, owner); err != nil {
 		return err
 	}
 	p, err := e.openParent(dir)
@@ -308,7 +365,7 @@ func (e *Engine) createTargetParents(dir string) error {
 		return err
 	}
 	defer p.close()
-	return e.mkdirDurableAt(p)
+	return e.mkdirDurableAtMode(p, mode, owner)
 }
 
 // checkExistingAncestors checks the deepest existing folder of path and

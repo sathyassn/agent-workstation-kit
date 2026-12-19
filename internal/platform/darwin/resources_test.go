@@ -397,6 +397,62 @@ func TestTaskinfoAndFootprintHardenedParsers(t *testing.T) {
 			wantClamp: false,
 		},
 		{
+			name:    "requested utility with live none rejected without effective section",
+			stdout:  "Requested policy:\n  qos clamp: utility\nLive policy:\n  qos clamp: none\n",
+			wantErr: true,
+		},
+		{
+			name:    "requested-only utility clamp rejected",
+			stdout:  "Requested policy:\n  qos clamp: utility\n",
+			wantErr: true,
+		},
+		{
+			name:      "indented requested utility with indented effective none is unclamped",
+			stdout:    "  Requested policy:\n    qos clamp: utility\n  Effective policy:\n    qos clamp: none\n",
+			wantClamp: false,
+		},
+		{
+			name:      "indented requested none with indented effective utility parses utility",
+			stdout:    "  Requested policy:\n    qos clamp: none\n  Effective policy:\n    qos clamp: utility\n",
+			wantClamp: true,
+			wantQoS:   darwin.QoSUtility,
+		},
+		{
+			name:    "unrelated section only rejected",
+			stdout:  "Suppressed:\n  qos clamp: utility\n",
+			wantErr: true,
+		},
+		{
+			name:    "sectionless qos clamp rejected as ambiguous",
+			stdout:  "qos clamp: utility\n",
+			wantErr: true,
+		},
+		{
+			name:    "duplicate effective policy sections rejected as ambiguous",
+			stdout:  "Effective policy:\n\tqos clamp: utility\nEffective policy:\n\tqos clamp: none\n",
+			wantErr: true,
+		},
+		{
+			name:    "unrecognised effective clamp token rejected",
+			stdout:  "Effective policy:\n\tqos clamp: mystery_tier\n",
+			wantErr: true,
+		},
+		{
+			name:    "conflicting clamp lines inside effective section rejected",
+			stdout:  "Effective policy:\n\tqos clamp: utility\n\tqos clamp: none\n",
+			wantErr: true,
+		},
+		{
+			name:      "nested subheader inside effective section does not bleed",
+			stdout:    "Effective policy:\n\trole: default\n\tsuppressed:\n\t\tqos clamp: background\n",
+			wantClamp: false,
+		},
+		{
+			name:      "unindented clamp line after effective section does not bleed",
+			stdout:    "Effective policy:\n\trole: default\nqos clamp: utility\n",
+			wantClamp: false,
+		},
+		{
 			name:    "empty unrecognisable output fails closed",
 			stdout:  "unexpected garbage output\n",
 			wantErr: true,
