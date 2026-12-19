@@ -228,6 +228,7 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
             ["git", *args],
             cwd=self.repo,
             check=True,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
         )
