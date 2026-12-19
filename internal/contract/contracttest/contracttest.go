@@ -560,7 +560,7 @@ func checkSetStateWriteFailure(
 
 // gatedStateProvider pauses the first SetState after its Snapshot has
 // returned and before its Write takes effect, until the check releases it,
-// and reports when a second Snapshot starts. A Tx that holds one lock
+// and reports when a second Snapshot has captured state. A Tx that holds one lock
 // across snapshot, write and receipt keeps the second call out of Snapshot
 // for as long as the first is paused; a Tx that locks each provider call on
 // its own lets the second Snapshot run at once.
@@ -591,13 +591,15 @@ func (p *gatedStateProvider) Snapshot(ctx context.Context) (contract.Snapshot, e
 	p.snapshots++
 	n := p.snapshots
 	p.mu.Unlock()
-	if n > 1 {
+	snapshot, err := p.FakeStateProvider.Snapshot(ctx)
+	// The signal releases the first write, so send it after capturing state.
+	if n > 1 && err == nil {
 		select {
 		case p.second <- struct{}{}:
 		default:
 		}
 	}
-	return p.FakeStateProvider.Snapshot(ctx)
+	return snapshot, err
 }
 
 func (p *gatedStateProvider) Write(ctx context.Context, key contract.StateKey, want contract.State) error {
