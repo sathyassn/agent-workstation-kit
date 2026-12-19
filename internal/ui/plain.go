@@ -32,7 +32,9 @@ type PlainFrontend struct {
 	mu sync.Mutex
 }
 
-// NewPlain constructs a PlainFrontend for opts.
+// NewPlain constructs a PlainFrontend for opts. Its recorded Profile is
+// normalised to ModePlain with plain accessibility constraints while
+// preserving terminal width geometry.
 func NewPlain(opts Options) (*PlainFrontend, error) {
 	if opts.Profile.Mode == "" {
 		opts.Profile = ResolveProfile(ModeInput{Plain: true})
@@ -42,7 +44,7 @@ func NewPlain(opts Options) (*PlainFrontend, error) {
 		return nil, err
 	}
 	return &PlainFrontend{
-		profile:     opts.Profile,
+		profile:     plainProfile(opts.Profile),
 		stdout:      opts.Stdout,
 		stderr:      opts.Stderr,
 		verbose:     opts.Verbose,
@@ -344,9 +346,37 @@ func joinArgv(argv []string) string {
 	}
 	parts := make([]string, len(argv))
 	for i, a := range argv {
-		parts[i] = sanitizePlain(a)
+		parts[i] = shellQuote(sanitizePlain(a))
 	}
 	return strings.Join(parts, " ")
+}
+
+// shellQuote formats s as one POSIX shell word, leaving safe bare words
+// unquoted and single-quoting empty strings or arguments containing whitespace
+// or shell metacharacters.
+func shellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(s); i++ {
+		if !isSafeShellByte(s[i]) {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func isSafeShellByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '_' || b == '.' || b == '/' || b == '-' ||
+		b == ':' || b == '@' || b == '+' || b == ','
 }
 
 func joinPlainList(items []string) string {

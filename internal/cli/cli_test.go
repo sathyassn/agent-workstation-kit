@@ -571,14 +571,14 @@ func TestExecuteJSONWinsOverPlainEnvAndNoColorDisablesFang(t *testing.T) {
 	}
 	validateJSON(t, schema, out.Bytes())
 
-	// EnvNoColour disables colour even when both streams are terminals.
+	// EnvNoColour disables colour, animation and prompts even when both streams are terminals.
 	prof := resolveOutputProfile(outputFlags{}, func(k string) string {
 		if k == ui.EnvNoColour {
 			return "1"
 		}
 		return ""
 	}, true, true)
-	if prof.Mode != ModeTUI || prof.Accessibility.Colour {
-		t.Fatalf("resolveOutputProfile(NO_COLOR=1) = %+v, want ModeTUI with Colour=false", prof) //nolint:misspell // standard env var name
+	if prof.Mode != ModeTUI || !prof.Accessibility.NoColour || prof.Accessibility.Colour || prof.Accessibility.Animation || prof.Accessibility.Prompts {
+		t.Fatalf("resolveOutputProfile(NO_COLOR=1) = %+v, want ModeTUI with NoColour=true and Colour/Animation/Prompts=false", prof) //nolint:misspell // standard env var name
 	}
 }

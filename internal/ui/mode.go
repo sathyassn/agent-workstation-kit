@@ -106,8 +106,9 @@ func ResolveMode(in ModeInput) Mode {
 }
 
 // ResolveProfile resolves the output Mode and its Accessibility constraints
-// from in. EnvNoColour follows no-color.org: any non-empty value disables
-// colour and animation; an empty string leaves them enabled when Mode is ModeTUI.
+// from in. EnvNoColour follows no-color.org for empty vs non-empty values:
+// any non-empty value disables colour, animation and prompts; an empty string
+// leaves them enabled when Mode is ModeTUI.
 func ResolveProfile(in ModeInput) Profile {
 	getenv := safeGetenv(in.Getenv)
 	mode := ResolveMode(in)
@@ -127,11 +128,20 @@ func ResolveProfile(in ModeInput) Profile {
 			NoColour:  noColour,
 			Colour:    isTUI && !noColourEnv,
 			Animation: isTUI && !noColourEnv,
-			Prompts:   isTUI,
+			Prompts:   isTUI && !noColourEnv,
 			Narrow:    width > 0 && width < NarrowWidth,
 			Width:     width,
 		},
 	}
+}
+
+func plainProfile(p Profile) Profile {
+	p.Mode = ModePlain
+	p.Accessibility.NoColour = true
+	p.Accessibility.Colour = false
+	p.Accessibility.Animation = false
+	p.Accessibility.Prompts = false
+	return p
 }
 
 // DetectProfile inspects stdout, stderr and getenv to produce a Profile.

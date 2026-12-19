@@ -624,6 +624,9 @@ func TestAccessibilityNoColorAnimationOrPrompt(t *testing.T) {
 			if prof.Accessibility.Animation {
 				t.Fatalf("Animation = true, want false for %s", tc.name)
 			}
+			if prof.Accessibility.Prompts {
+				t.Fatalf("Prompts = true, want false for %s", tc.name)
+			}
 
 			var out, errOut bytes.Buffer
 			fe, err := ui.New(ui.Options{
@@ -633,6 +636,12 @@ func TestAccessibilityNoColorAnimationOrPrompt(t *testing.T) {
 			})
 			if err != nil {
 				t.Fatalf("ui.New: %v", err)
+			}
+			if fe.Profile().Mode != fe.Mode() {
+				t.Fatalf("Profile().Mode = %q disagrees with Mode() = %q", fe.Profile().Mode, fe.Mode())
+			}
+			if fe.Profile().Accessibility.Prompts {
+				t.Fatalf("Profile().Accessibility.Prompts = true for %s", tc.name)
 			}
 
 			if err := fe.RenderEvent(hostileEvent); err != nil {
@@ -948,4 +957,254 @@ func TestTUIFactoryAndConsumeEventsCancel(t *testing.T) {
 	if err := ui.ConsumeEvents(ctx, fe, ch); !errors.Is(err, context.Canceled) {
 		t.Fatalf("ConsumeEvents cancelled err = %v, want context.Canceled", err)
 	}
+}
+
+func sampleHandoverQuoted() contract.Handover {
+	return contract.Handover{
+		SchemaVersion: 1,
+		Machine:       "acme-ws-001",
+		Account:       "admin-01",
+		Step:          "Run root setup with a spaced profile path",
+		Command: contract.HandoverCommand{
+			Argv: []string{
+				"sudo",
+				"/opt/agent-workstation-kit/bin/wskit",
+				"setup",
+				"--config",
+				"/etc/agent kit/acme's profile.toml",
+				"--note",
+				"$(id);true",
+			},
+		},
+		Why: "Root changes with spaces and shell characters must copy cleanly.",
+		Verify: contract.HandoverVerify{
+			Argv: []string{"wskit", "status", "--config", "/etc/agent kit/acme's profile.toml", "--json"},
+		},
+		Probe: &contract.Probe{
+			Argv: []string{"wskit", "next", "--config", "/etc/agent kit/acme's profile.toml", "--json"},
+		},
+		Status: contract.HandoverOpen,
+	}
+}
+
+func sampleNextQuoted() contract.Next {
+	stage := contract.StageRemote
+	unit := contract.UnitSSH
+	owner := "admin-01"
+	gate := "G1"
+	logPath := "/var/log/agent-workstation-kit/run-lab-ws-01-ssh.jsonl"
+	outcome := contract.OutcomeDeferred
+	ho := sampleHandoverQuoted()
+	return contract.Next{
+		SchemaVersion: 1,
+		RunID:         contract.RunID("run-lab-ws-01-20261123T120500Z"),
+		Stage:         &stage,
+		Unit:          &unit,
+		Owner:         &owner,
+		Root:          true,
+		Gate:          &gate,
+		PreviewArgv:   []string{"sudo", "/opt/agent-workstation-kit/bin/wskit", "ssh", "apply", "--config", "/etc/agent kit/host 01.toml"},
+		ApplyArgv:     []string{"sudo", "/opt/agent-workstation-kit/bin/wskit", "ssh", "apply", "--config", "/etc/agent kit/host 01.toml", "--apply"},
+		Handover:      &ho,
+		Probe:         &contract.Probe{Argv: []string{"wskit", "next", "--config", "/etc/agent kit/host 01.toml", "--json"}},
+		LogPath:       &logPath,
+		BlockedBy:     []string{"gate G1 access readiness"},
+		Outcome:       &outcome,
+	}
+}
+
+func TestNoColorDisablesPromptsAndFallbackProfileMatchesPlain(t *testing.T) {
+	t.Parallel()
+
+	t.Run("TUIFactory receives Prompts=false under NO_COLOR on tty", func(t *testing.T) { //nolint:misspell // standard env var name
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		var seen ui.Profile
+		called := false
+		prof := ui.ResolveProfile(ui.ModeInput{
+			StdoutTTY: true,
+			StderrTTY: true,
+			Width:     90,
+			Getenv:    envFunc(map[string]string{ui.EnvNoColour: "1", ui.EnvTerm: "xterm-256color"}),
+		})
+		_, err := ui.New(ui.Options{
+			Profile: prof,
+			Stdout:  &out,
+			Stderr:  &errOut,
+			TUIFactory: func(o ui.Options) (ui.Frontend, error) {
+				called = true
+				seen = o.Profile
+				return ui.NewPlain(o)
+			},
+		})
+		if err != nil {
+			t.Fatalf("ui.New: %v", err)
+		}
+		if !called {
+			t.Fatal("expected TUIFactory to be called for ModeTUI")
+		}
+		if seen.Mode != ui.ModeTUI {
+			t.Fatalf("TUIFactory saw Mode = %q, want %q", seen.Mode, ui.ModeTUI)
+		}
+		if !seen.Accessibility.NoColour || seen.Accessibility.Colour || seen.Accessibility.Animation || seen.Accessibility.Prompts {
+			t.Fatalf("TUIFactory saw Accessibility = %+v, want NoColour=true and Colour/Animation/Prompts=false", seen.Accessibility)
+		}
+	})
+
+	t.Run("nil TUIFactory fallback reports plain mode and plain accessibility", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		prof := ui.ResolveProfile(ui.ModeInput{
+			StdoutTTY: true,
+			StderrTTY: true,
+			Width:     60,
+			Getenv:    envFunc(map[string]string{ui.EnvTerm: "xterm-256color"}),
+		})
+		fe, err := ui.New(ui.Options{
+			Profile: prof,
+			Stdout:  &out,
+			Stderr:  &errOut,
+		})
+		if err != nil {
+			t.Fatalf("ui.New: %v", err)
+		}
+		if fe.Mode() != ui.ModePlain {
+			t.Fatalf("Mode() = %q, want %q", fe.Mode(), ui.ModePlain)
+		}
+		got := fe.Profile()
+		if got.Mode != ui.ModePlain {
+			t.Fatalf("Profile().Mode = %q, want %q", got.Mode, ui.ModePlain)
+		}
+		if !got.Accessibility.NoColour || got.Accessibility.Colour || got.Accessibility.Animation || got.Accessibility.Prompts {
+			t.Fatalf("fallback Profile().Accessibility = %+v, want plain constraints", got.Accessibility)
+		}
+		if got.Accessibility.Width != 60 || !got.Accessibility.Narrow {
+			t.Fatalf("fallback geometry = (Width=%d, Narrow=%v), want (60, true)", got.Accessibility.Width, got.Accessibility.Narrow)
+		}
+	})
+
+	t.Run("NewPlain normalises a ModeTUI profile to ModePlain", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		fe, err := ui.NewPlain(ui.Options{
+			Profile: ui.ResolveProfile(ui.ModeInput{StdoutTTY: true, StderrTTY: true, Width: 120}),
+			Stdout:  &out,
+			Stderr:  &errOut,
+		})
+		if err != nil {
+			t.Fatalf("ui.NewPlain: %v", err)
+		}
+		got := fe.Profile()
+		if got.Mode != ui.ModePlain || !got.Accessibility.NoColour || got.Accessibility.Colour || got.Accessibility.Animation || got.Accessibility.Prompts {
+			t.Fatalf("NewPlain Profile() = %+v, want ModePlain with plain accessibility", got)
+		}
+		if got.Accessibility.Width != 120 || got.Accessibility.Narrow {
+			t.Fatalf("NewPlain geometry = (Width=%d, Narrow=%v), want (120, false)", got.Accessibility.Width, got.Accessibility.Narrow)
+		}
+	})
+}
+
+func TestPlainArgvShellQuoting(t *testing.T) {
+	t.Parallel()
+
+	t.Run("plain-handover-quoted", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		fe, err := ui.New(ui.Options{
+			Profile: ui.ResolveProfile(ui.ModeInput{Plain: true}),
+			Stdout:  &out,
+			Stderr:  &errOut,
+		})
+		if err != nil {
+			t.Fatalf("ui.New: %v", err)
+		}
+		if err := fe.RenderHandover(sampleHandoverQuoted()); err != nil {
+			t.Fatalf("RenderHandover: %v", err)
+		}
+		if errOut.Len() != 0 {
+			t.Fatalf("expected empty stderr, got %q", errOut.String())
+		}
+		assertNoANSIOrAnimation(t, "stdout", out.String())
+		checkSnapshot(t, "plain-handover-quoted", out.String())
+	})
+
+	t.Run("plain-next-quoted", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		fe, err := ui.New(ui.Options{
+			Profile: ui.ResolveProfile(ui.ModeInput{Plain: true}),
+			Stdout:  &out,
+			Stderr:  &errOut,
+		})
+		if err != nil {
+			t.Fatalf("ui.New: %v", err)
+		}
+		if err := fe.RenderNext(sampleNextQuoted()); err != nil {
+			t.Fatalf("RenderNext: %v", err)
+		}
+		if errOut.Len() != 0 {
+			t.Fatalf("expected empty stderr, got %q", errOut.String())
+		}
+		assertNoANSIOrAnimation(t, "stdout", out.String())
+		checkSnapshot(t, "plain-next-quoted", out.String())
+	})
+
+	t.Run("shell metacharacters and empty arguments", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			argv []string
+			want string
+		}{
+			{
+				name: "empty argument",
+				argv: []string{"wskit", "plan", ""},
+				want: "wskit plan ''",
+			},
+			{
+				name: "single quote",
+				argv: []string{"wskit", "--note", "a'b"},
+				want: "wskit --note 'a'\\''b'",
+			},
+			{
+				name: "double quote and dollar and backtick",
+				argv: []string{"wskit", `a"b`, "$HOME", "`id`"},
+				want: "wskit 'a\"b' '$HOME' '`id`'",
+			},
+			{
+				name: "semicolon pipe glob tilde equals",
+				argv: []string{"wskit", "a;b", "a|b", "*.toml", "~/cfg", "--stage=remote"},
+				want: "wskit 'a;b' 'a|b' '*.toml' '~/cfg' '--stage=remote'",
+			},
+			{
+				name: "ANSI and newline flattened then quoted",
+				argv: []string{"wskit", "\x1b[31mhi\x1b[0m\nthere"},
+				want: "wskit 'hi there'",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var out, errOut bytes.Buffer
+				fe, err := ui.NewPlain(ui.Options{Stdout: &out, Stderr: &errOut})
+				if err != nil {
+					t.Fatalf("ui.NewPlain: %v", err)
+				}
+				h := sampleHandoverQuoted()
+				h.Command.Argv = tc.argv
+				h.Verify.Argv = tc.argv
+				if err := fe.RenderHandover(h); err != nil {
+					t.Fatalf("RenderHandover: %v", err)
+				}
+				wantCmd := "  Command:  " + tc.want + "\n"
+				wantVerify := "  Verify:   " + tc.want + "\n"
+				if !strings.Contains(out.String(), wantCmd) {
+					t.Errorf("missing %q in:\n%s", wantCmd, out.String())
+				}
+				if !strings.Contains(out.String(), wantVerify) {
+					t.Errorf("missing %q in:\n%s", wantVerify, out.String())
+				}
+			})
+		}
+	})
 }

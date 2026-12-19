@@ -1,0 +1,22 @@
+NEXT run-lab-ws-01-20261123T120500Z
+  Stage:      remote
+  Unit:       ssh
+  Owner:      admin-01
+  Root:       true
+  Gate:       G1
+  Outcome:    deferred
+  Preview:    sudo /opt/agent-workstation-kit/bin/wskit ssh apply --config '/etc/agent kit/host 01.toml'
+  Apply:      sudo /opt/agent-workstation-kit/bin/wskit ssh apply --config '/etc/agent kit/host 01.toml' --apply
+  Probe:      wskit next --config '/etc/agent kit/host 01.toml' --json
+  Log:        /var/log/agent-workstation-kit/run-lab-ws-01-ssh.jsonl
+  Blocked by: gate G1 access readiness
+
+HAND-OVER
+  Status:   open
+  Machine:  acme-ws-001
+  Account:  admin-01
+  Step:     Run root setup with a spaced profile path
+  Command:  sudo /opt/agent-workstation-kit/bin/wskit setup --config '/etc/agent kit/acme'\''s profile.toml' --note '$(id);true'
+  Why:      Root changes with spaces and shell characters must copy cleanly.
+  Verify:   wskit status --config '/etc/agent kit/acme'\''s profile.toml' --json
+  Probe:    wskit next --config '/etc/agent kit/acme'\''s profile.toml' --json

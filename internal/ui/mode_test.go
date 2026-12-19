@@ -173,7 +173,7 @@ func TestResolveProfileAccessibility(t *testing.T) {
 			wantWidth:  120,
 		},
 		{
-			name: "EnvNoColour=1 disables colour on tty",
+			name: "EnvNoColour=1 disables colour, animation and prompts on tty",
 			in: ui.ModeInput{
 				StdoutTTY: true,
 				StderrTTY: true,
@@ -184,7 +184,7 @@ func TestResolveProfileAccessibility(t *testing.T) {
 			wantNoCol:  true,
 			wantColor:  false,
 			wantAnim:   false,
-			wantPrompt: true,
+			wantPrompt: false,
 			wantNarrow: false,
 			wantWidth:  100,
 		},
