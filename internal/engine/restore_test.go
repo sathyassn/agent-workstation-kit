@@ -162,6 +162,7 @@ func TestRestoreValidatorsAndMismatchesFailClosed(t *testing.T) {
 		hostProv := newHostnameProvider(runner)
 		u := &fileAndStateUnit{root: w.root, hostProv: hostProv, newHostname: "lab-ws-mutated"}
 		providers := map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: hostProv}
+		requireFaultInjection(t)
 		eCrash, self := w.engine(t, func(o *engine.Options) {
 			o.Providers = providers
 			o.Fault = crashAt(engine.PointApplied)
@@ -197,6 +198,7 @@ func TestRestoreValidatorsAndMismatchesFailClosed(t *testing.T) {
 		hostProv := newHostnameProvider(runner)
 		u := &fileAndStateUnit{root: w.root, hostProv: hostProv, newHostname: "lab-ws-mutated"}
 		providers := map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: hostProv}
+		requireFaultInjection(t)
 		eCrash, self := w.engine(t, func(o *engine.Options) {
 			o.Providers = providers
 			o.Fault = crashAt(engine.PointApplied)
@@ -553,6 +555,7 @@ func TestSetStateRefusesUnregisteredProvider(t *testing.T) {
 		u := &fileAndStateUnit{root: w.root, hostProv: hostProv, newHostname: "lab-ws-mutated"}
 		// Crash right after the SetState mutation.
 		muts := 0
+		requireFaultInjection(t)
 		eCrash, self := w.engine(t, func(o *engine.Options) {
 			o.Providers = providers
 			o.Fault = func(p engine.Point) {
@@ -750,6 +753,7 @@ func TestRestoreValidatesWholeManifestBeforeReplayingState(t *testing.T) {
 	}
 	providers := map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: hostProv}
 	u := &fileAndStateUnit{root: w.root, hostProv: hostProv, newHostname: "lab-ws-mutated"}
+	requireFaultInjection(t)
 	eCrash, self := w.engine(t, func(o *engine.Options) {
 		o.Providers = providers
 		o.Fault = crashAt(engine.PointApplied)
@@ -902,6 +906,7 @@ func TestRestorePreValidatesTargetsBeforeMutatingState(t *testing.T) {
 	}
 	providers := map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: hostProv}
 	u := &absentFileAndStateUnit{root: w.root, hostProv: hostProv, newHostname: "lab-ws-mutated"}
+	requireFaultInjection(t)
 	eCrash, self := w.engine(t, func(o *engine.Options) {
 		o.Providers = providers
 		o.Fault = crashAt(engine.PointApplied)
@@ -1060,6 +1065,7 @@ func TestSetStateRunsInsideRecordedContainment(t *testing.T) {
 		// before the containment is emptied or marked finished, and leave the
 		// containment busy as a surviving child process would.
 		u := &fileAndStateUnit{root: w.root, hostProv: countingProv, newHostname: "lab-ws-mutated"}
+		requireFaultInjection(t)
 		eCrash, self := w.engine(t, func(o *engine.Options) {
 			o.Providers = providers
 			o.Fault = crashAt(engine.PointCommandDone)
@@ -1119,6 +1125,7 @@ func TestSetStateRunsInsideRecordedContainment(t *testing.T) {
 		}
 		providers := map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: countingProv}
 		u := &fileAndStateUnit{root: w.root, hostProv: countingProv, newHostname: "lab-ws-mutated"}
+		requireFaultInjection(t)
 		eCrash, self := w.engine(t, func(o *engine.Options) {
 			o.Providers = providers
 			o.Fault = crashAt(engine.PointCommandDone)
@@ -1171,6 +1178,7 @@ func TestRestorePreValidatesStaleTempDirectoryBeforeMutatingState(t *testing.T) 
 	}
 	providers := map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: hostProv}
 	u := &absentFileAndStateUnit{root: w.root, hostProv: hostProv, newHostname: "lab-ws-mutated"}
+	requireFaultInjection(t)
 	eCrash, self := w.engine(t, func(o *engine.Options) {
 		o.Providers = providers
 		o.Fault = crashAt(engine.PointApplied)
@@ -1215,6 +1223,7 @@ func TestRecoveryStateRestoreRunsInsideRecordedContainment(t *testing.T) {
 		providers := map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: hostProv}
 		u := &fileAndStateUnit{root: w.root, hostProv: hostProv, newHostname: "lab-ws-mutated"}
 
+		requireFaultInjection(t)
 		eCrash, self := w.engine(t, func(o *engine.Options) {
 			o.Providers = providers
 			o.Fault = crashAt(engine.PointApplied)
@@ -1252,6 +1261,7 @@ func TestRecoveryStateRestoreRunsInsideRecordedContainment(t *testing.T) {
 		providers := map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: hostProv}
 		u := &fileAndStateUnit{root: w.root, hostProv: hostProv, newHostname: "lab-ws-mutated"}
 
+		requireFaultInjection(t)
 		eCrash, self := w.engine(t, func(o *engine.Options) {
 			o.Providers = providers
 			o.Fault = crashAt(engine.PointApplied)

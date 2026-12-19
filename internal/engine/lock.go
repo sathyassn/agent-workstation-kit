@@ -102,7 +102,7 @@ func (l *locks) takeHost(ctx context.Context) error {
 	if l.journal != nil {
 		return ErrLockOrder
 	}
-	h, err := acquireLock(ctx, l.e.opts.HostLock, l.e.opts.LockPoll)
+	h, err := acquireLock(ctx, l.e.executionLock, l.e.opts.LockPoll)
 	if err != nil {
 		return err
 	}

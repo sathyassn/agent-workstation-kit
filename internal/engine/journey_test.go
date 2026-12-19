@@ -1,3 +1,5 @@
+//go:build faultinject
+
 package engine_test
 
 import (

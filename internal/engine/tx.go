@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -172,6 +173,9 @@ func (t *tx) record(en ManifestEntry, action contract.ChangeAction, after contra
 
 // WriteFile replaces path with data atomically.
 func (t *tx) WriteFile(ctx context.Context, path string, data []byte, perm fs.FileMode, owner contract.Owner) error {
+	if t.e.isClient() && owner.UID != -1 && owner.UID != os.Geteuid() {
+		return ErrClientScope
+	}
 	t.opMu.Lock()
 	defer t.opMu.Unlock()
 	en, err := t.begin(ctx, path)
@@ -501,6 +505,9 @@ func (r containedCommandRunner) Run(ctx context.Context, spec platform.ExecSpec)
 // after the launch acknowledgement. A package-manager transaction runs with
 // a context that neither cancel nor its timeout can end.
 func (t *tx) Run(ctx context.Context, c contract.Command) (contract.CommandResult, error) {
+	if t.e.isClient() && c.PackageTransaction {
+		return contract.CommandResult{}, ErrClientScope
+	}
 	for _, k := range c.EnvKeys {
 		if !t.env[k] {
 			return contract.CommandResult{}, &contract.UndeclaredTargetError{Kind: contract.TargetEnvKey, Target: k}
@@ -590,7 +597,11 @@ func (e *Engine) runContained(
 	}, func(ack platform.LaunchAck) error {
 		// The supervisor waits at its gate until this is durable.
 		sup = ack.Supervisor
-		return e.setRecordCommand(bk, l, rec, mu, &CommandRecord{Name: name, PackageTransaction: pkgTxn, Supervisor: sup})
+		if err := e.setRecordCommand(bk, l, rec, mu, &CommandRecord{Name: name, PackageTransaction: pkgTxn, Supervisor: sup}); err != nil {
+			return err
+		}
+		e.fault(PointLaunchAck)
+		return nil
 	})
 	e.fault(PointCommandDone)
 	if err != nil {

@@ -118,6 +118,7 @@ type Record struct {
 	PlanDigestKind   PlanDigestKind           `json:"plan_digest_kind,omitempty"`
 	PlanDroppedNotes []string                 `json:"plan_dropped_notes,omitempty"`
 	Scope            contract.Scope           `json:"scope"`
+	Client           bool                     `json:"client,omitempty"`
 	Executor         platform.ProcessIdentity `json:"executor"`
 	CmdSeq           int                      `json:"cmd_seq,omitempty"`
 	Command          *CommandRecord           `json:"command,omitempty"`
@@ -146,6 +147,9 @@ func (e *Engine) readRecord() (*Record, error) {
 	}
 	if (r.Version != recordVersionV1 && r.Version != recordVersion) || r.Op != OpApply || !r.Status.valid() || !r.PlanDigestKind.valid() || platform.ValidateRunID(r.RunID) != nil {
 		return nil, fmt.Errorf("%w: %q", ErrCorruptRecord, e.recordPath())
+	}
+	if r.Client && (r.Scope != contract.ScopeUser || r.PlanID != "" || r.PlanDigest != "" || r.PlanDigestKind != "") {
+		return nil, fmt.Errorf("%w: %q has invalid client binding", ErrCorruptRecord, e.recordPath())
 	}
 	return &r, nil
 }

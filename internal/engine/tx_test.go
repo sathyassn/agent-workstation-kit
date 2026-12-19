@@ -345,6 +345,13 @@ func TestRestoreKeepsSetuidBit(t *testing.T) {
 	if err := os.Chmod(a, 0o700|os.ModeSetuid); err != nil {
 		t.Fatal(err)
 	}
+	before, err := os.Stat(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Mode()&os.ModeSetuid == 0 {
+		failOrSkipInCI(t, "test filesystem or sandbox did not retain the setuid bit before apply")
+	}
 	e, _ := w.engine(t)
 	u := &refusalUnit{testUnit: testUnit{root: w.root}, op: func(ctx context.Context, tx contract.Tx) error {
 		if err := tx.WriteFile(ctx, pathA, []byte("x"), 0o600, contract.Owner{UID: os.Getuid(), GID: os.Getgid()}); err != nil {

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
@@ -18,16 +19,19 @@ import (
 
 // The child-process protocol of the kill harness.
 const (
-	envChildDir   = "WSKIT_TEST_CHILD_DIR"
-	envChildMode  = "WSKIT_TEST_CHILD_MODE"
-	envKillAt     = "WSKIT_TEST_KILL_AT"
-	envKillPoint  = "WSKIT_TEST_KILL_POINT"
-	modeApply     = "apply"
-	modeResume    = "resume"
-	killedFile    = "killed"
-	completedFile = "completed"
-	faultHostFile = "fault-hostname.json"
-	maxBoundaries = 500
+	envChildDir       = "WSKIT_TEST_CHILD_DIR"
+	envChildMode      = "WSKIT_TEST_CHILD_MODE"
+	envKillAt         = "WSKIT_TEST_KILL_AT"
+	envKillPoint      = "WSKIT_TEST_KILL_POINT"
+	modeApply         = "apply"
+	modeResume        = "resume"
+	modeClientApply   = "client-apply"
+	modeClientResume  = "client-resume"
+	modeClientRestore = "client-restore"
+	killedFile        = "killed"
+	completedFile     = "completed"
+	faultHostFile     = "fault-hostname.json"
+	maxBoundaries     = 500
 )
 
 func faultHostnameProvider(t *testing.T, w *world) contract.StateProvider {
@@ -61,26 +65,45 @@ func TestHelperFaultChild(t *testing.T) {
 	fault := func(p engine.Point) {
 		count++
 		if count == n || (point != "" && p == point) {
-			_ = os.WriteFile(filepath.Join(dir, killedFile), []byte(p), 0o600) //nolint:gosec // the parent test's temp dir
+			if err := os.WriteFile(filepath.Join(dir, killedFile), []byte(p), 0o600); err != nil { //nolint:gosec // parent test's temp dir
+				t.Fatal(err)
+			}
 			_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
 			select {}
 		}
 	}
+	mode := os.Getenv(envChildMode)
+	var e *engine.Engine
+	var u contract.Unit
+	var p contract.Plan
 	w := worldAt(dir)
-	hostProv := faultHostnameProvider(t, w)
-	providers := map[contract.StateProviderName]contract.StateProvider{
-		contract.ProviderHostname: hostProv,
-	}
-	e, _ := w.engine(t, func(o *engine.Options) {
+	opt := func(o *engine.Options) {
 		o.Fault = fault
-		o.Providers = providers
-	})
-	u := &testUnit{root: w.root, hostProv: hostProv}
+		// Child processes are run serially and reaped before another starts.
+		// Give each child its own executor identity in the fake process table.
+		o.Inspector = w.table.Inspector(platform.ProcessIdentity{BootID: bootA, PID: os.Getpid(), StartTime: "fixture-start"})
+	}
+	switch mode {
+	case modeApply, modeResume:
+		hostProv := faultHostnameProvider(t, w)
+		e, _ = w.engine(t, opt, func(o *engine.Options) {
+			o.Providers = map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: hostProv}
+		})
+		u, p = &testUnit{root: w.root, hostProv: hostProv}, testPlan()
+	case modeClientApply, modeClientResume, modeClientRestore:
+		w.journal = clientJournal(w)
+		e = clientEngine(t, w, opt)
+		u = newClientUnit(w)
+	default:
+		t.Fatalf("unknown child mode %q", mode)
+	}
 	var err error
-	if os.Getenv(envChildMode) == modeResume {
-		_, err = e.Resume(context.Background(), resolverFor(u), engine.ResumeOptions{})
-	} else {
-		err = e.Apply(context.Background(), u, testPlan())
+	switch mode {
+	case modeApply, modeClientApply:
+		err = e.Apply(t.Context(), u, p)
+	case modeResume, modeClientResume, modeClientRestore:
+		resolve := func(context.Context, contract.UnitID) (contract.Unit, contract.Plan, error) { return u, p, nil }
+		_, err = e.Resume(t.Context(), resolve, engine.ResumeOptions{RestoreOnly: mode == modeClientRestore})
 	}
 	if err != nil {
 		t.Fatalf("child %s: %v", os.Getenv(envChildMode), err)
@@ -94,13 +117,25 @@ func TestHelperFaultChild(t *testing.T) {
 // or completed when it ran to the end.
 func runChild(t *testing.T, dir, mode string, env ...string) (engine.Point, bool) {
 	t.Helper()
-	_ = os.Remove(filepath.Join(dir, killedFile))
+	for _, marker := range []string{killedFile, completedFile} {
+		if err := os.Remove(filepath.Join(dir, marker)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
 	// #nosec G204,G702 -- re-runs this test binary.
-	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperFaultChild$", "-test.count=1")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHelperFaultChild$", "-test.count=1")
 	cmd.Env = append(os.Environ(), append([]string{envChildDir + "=" + dir, envChildMode + "=" + mode}, env...)...)
 	out, err := cmd.CombinedOutput()
-	if _, statErr := os.Stat(filepath.Join(dir, completedFile)); statErr == nil {
+	if err == nil {
+		if _, statErr := os.Stat(filepath.Join(dir, completedFile)); statErr != nil {
+			t.Fatalf("child %s exited without completing: %v\n%s", mode, statErr, out)
+		}
 		return "", true
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("child %s: %v\n%s", mode, ctx.Err(), out)
 	}
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) {
@@ -183,6 +218,7 @@ func assertFinished(t *testing.T, w *world, what string) {
 // unit's Apply refuses to start from anything but the original files and
 // hostname, so every reapply proves the restore ran first.
 func TestKillAtEveryApplyBoundaryRecovers(t *testing.T) {
+	requireFaultInjection(t)
 	seen := map[engine.Point]bool{}
 	actions := map[engine.ResumeAction]int{}
 	for n := 1; ; n++ {
@@ -215,9 +251,9 @@ func TestKillAtEveryApplyBoundaryRecovers(t *testing.T) {
 		}
 	}
 	for _, p := range []engine.Point{
-		engine.PointAtomicTemp, engine.PointAtomicRenamed, engine.PointBackupEntry, engine.PointIntent,
+		engine.PointAtomicTemp, engine.PointAtomicRenamed, engine.PointBackupEntry, engine.PointManifest, engine.PointIntent,
 		engine.PointMutation, engine.PointStateBackup, engine.PointStateWrite,
-		engine.PointLaunch, engine.PointCommandDone, engine.PointCommandEmptied, engine.PointApplied,
+		engine.PointLaunch, engine.PointLaunchAck, engine.PointCommandDone, engine.PointCommandEmptied, engine.PointApplied,
 		engine.PointVerified, engine.PointReceipt, engine.PointIdle,
 	} {
 		if !seen[p] {
@@ -234,6 +270,7 @@ func TestKillAtEveryApplyBoundaryRecovers(t *testing.T) {
 // (including mid state-restore at PointStateRestore). The start after that
 // must still end with the unit applied: recovery is itself safe to interrupt.
 func TestKillDuringRecoveryRecovers(t *testing.T) {
+	requireFaultInjection(t)
 	seen := map[engine.Point]bool{}
 	for m := 1; ; m++ {
 		if m > maxBoundaries {
@@ -254,7 +291,12 @@ func TestKillDuringRecoveryRecovers(t *testing.T) {
 		nextStart(t, w)
 		assertFinished(t, w, "resume kill "+strconv.Itoa(m)+" at "+string(point))
 	}
-	if !seen[engine.PointStateRestore] {
-		t.Errorf("no kill at %s during recovery", engine.PointStateRestore)
+	for _, p := range []engine.Point{
+		engine.PointClaimed, engine.PointEmptied, engine.PointRecoverLocked, engine.PointRestoreStart,
+		engine.PointStateRestore, engine.PointRestoreEntry, engine.PointRestored, engine.PointIdle,
+	} {
+		if !seen[p] {
+			t.Errorf("no kill at %s during recovery", p)
+		}
 	}
 }

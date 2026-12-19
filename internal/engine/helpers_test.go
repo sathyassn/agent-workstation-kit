@@ -27,6 +27,13 @@ const (
 
 var errNotRestored = errors.New("apply started from a state that was not restored")
 
+func requireFaultInjection(t *testing.T) {
+	t.Helper()
+	if !engine.FaultInjectionEnabledForTest {
+		t.Skip("requires -tags faultinject")
+	}
+}
+
 func ptr(s string) *string { return &s }
 
 // originalState is the machine before any apply; appliedState after one.
@@ -375,6 +382,7 @@ func runCrashing(fn func()) (crashed bool) {
 // dead, and returns the dead executor's identity.
 func (w *world) abandon(t *testing.T, p engine.Point, u contract.Unit) platform.ProcessIdentity {
 	t.Helper()
+	requireFaultInjection(t)
 	e, self := w.engine(t, func(o *engine.Options) { o.Fault = crashAt(p) })
 	if !runCrashing(func() { _ = e.Apply(context.Background(), u, testPlan()) }) {
 		t.Fatalf("apply did not reach %s", p)
