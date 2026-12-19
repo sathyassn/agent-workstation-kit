@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -547,6 +548,11 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 	svc := &fakeService{masked: true, enabled: false, active: false}
 	svcProv := remotedesktop.NewServiceStateProvider(svc)
 	owner := contract.Owner{UID: os.Getuid(), GID: os.Getgid()}
+	if fi, err := os.Stat(srvPath); err == nil {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
+			owner = contract.Owner{UID: int(st.Uid), GID: int(st.Gid)}
+		}
+	}
 	host := remotedesktop.NewOSHost(remotedesktop.OSLinux,
 		remotedesktop.WithServerCfgPath(srvPath),
 		remotedesktop.WithNodeCfgPath(nodePath),
