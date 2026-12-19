@@ -1,0 +1,11 @@
+id = "TSK-1047"
+uid = "a6f40e21-08f0-48fe-9a7d-54b2839f03cc"
+kind = "TSK"
+title = "Fix gatedStateProvider.Snapshot race in contracttest"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-19T21:27:53Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
