@@ -77,6 +77,7 @@ restating changing product choices, field definitions, or operating rules.
 | Local users, privileges, and `agentctl` | [Accounts and access](04-accounts-and-access.md) |
 | Hostnames and Linux `/etc/hosts` loopback | [Machine identity unit](machine-identity.md) |
 | Installed developer tools | [Development tooling](05-tooling.md) |
+| Pinned language runtimes (`mise`) | [Runtimes unit](runtimes.md) |
 | GitHub, GitLab, Atlassian, and model identities | [Agent and provider identities](06-agent-and-source-control-identities.md) |
 | Host security and resource controls | [Security and resource controls](07-security-and-resources.md) |
 | Network, remote desktop, KVM, and file movement | [Network, remote access, and files](08-network-remote-access-and-files.md) |
