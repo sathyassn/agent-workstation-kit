@@ -8,13 +8,15 @@
 # tests/catalog_tables.py checks that every unit ID here is in the catalog.
 
 schema_version = 1
+default_purpose = "developer"
+default_tier = "standard"
 
 [tier.minimal]
-units = ["shell", "git-identity", "runtimes", "doctor", "audit-agent"]
+units = ["shell", "git-identity", "runtimes", "doctor"]
 
 [tier.standard]
 extends = "minimal"
-units = ["tools", "agent-settings", "mcp", "resource-limits", "browser-tunnel", "indexing"]
+units = ["tools", "agent-settings", "mcp", "resource-limits", "browser-tunnel", "indexing", "audit-agent"]
 
 [tier.full]
 extends = "standard"
@@ -28,7 +30,7 @@ units = []
 [purpose.agent-host]
 topology = "separate"
 remote_access = true
-units = ["mesh-vpn", "firewall", "ssh", "remote-desktop", "agentctl", "workloads"]
+units = ["mesh-vpn", "firewall", "ssh", "remote-desktop", "agentctl", "workloads", "resource-limits"]
 
 # Best-practice defaults. Shares are percentages, read at run time.
 [defaults.resources]
@@ -48,9 +50,13 @@ zram_percent = 25
 disk_encryption = "required"
 always_on_services = false
 roaming_firewall = true
+sleep_aware_backups = true
 
 [defaults.form_factor.fixed]
 disk_encryption = "warn"
+always_on_services = true
+roaming_firewall = false
+sleep_aware_backups = false
 
 [defaults.indexing]
 macos_development_volumes = "off"
