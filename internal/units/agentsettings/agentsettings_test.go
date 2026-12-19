@@ -209,7 +209,7 @@ func TestConfigTrustTrustSyncPlaceholdersAndProjectOverrideDetection(t *testing.
 		t.Fatalf("SyncCodexTrust output unexpected:\n%s", updated)
 	}
 
-	// AC-8: Claude Linux sandbox placeholders — only exact 0-byte read-only names are candidates;
+	// AC-8: Claude Linux sandbox placeholders: only exact 0-byte read-only names are candidates;
 	// unrelated empty files and non-empty files with those names are untouched; refuses when sandbox active.
 	realTmp, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
