@@ -27,6 +27,13 @@ cannot be inspected. This check is independent of `SSH_CONNECTION`, which
 ## Resource policy
 
 Start with observation. Measure idle OS use and realistic peak workloads before enforcing ceilings.
+Run the read-only probe with `scripts/resource-assessment.sh [--account NAME]`.
+On macOS it reports `ram_total_bytes` and `swap_total`, `swap_used` and
+`swap_free` with the `M` (MiB) suffix from macOS for swap. On either platform,
+`--account NAME` reports `account_process_count`, `account_rss_kib` and
+`account_cpu_percent` for processes with that account's effective UID. RSS and
+CPU are sums of the per-process values from `ps`. Failed readings show
+`unavailable` and the probe continues.
 
 Use systemd/cgroup controls in this order:
 
