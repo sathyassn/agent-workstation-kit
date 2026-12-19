@@ -1083,6 +1083,84 @@ func TestSerializedCheckRejectsPerCallLock(t *testing.T) {
 	})
 }
 
+func TestGatedStateProviderSnapshotsBeforeSignallingSecond(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	initial := contract.State{Value: initialHostname}
+	updated := contract.State{Value: "value-a"}
+
+	t.Run("second is not signalled before underlying Snapshot starts", func(t *testing.T) {
+		t.Parallel()
+		p := newGatedStateProvider(initial)
+		if _, err := p.Snapshot(ctx); err != nil {
+			t.Fatalf("first Snapshot failed: %v", err)
+		}
+
+		signalledEarly := false
+		probeCtx := &probeContext{
+			Context: ctx,
+			onErr: func() {
+				select {
+				case <-p.second:
+					signalledEarly = true
+				default:
+				}
+			},
+		}
+		if _, err := p.Snapshot(probeCtx); err != nil {
+			t.Fatalf("second Snapshot failed: %v", err)
+		}
+		if signalledEarly {
+			t.Fatal("p.second was signalled before FakeStateProvider.Snapshot ran")
+		}
+		select {
+		case <-p.second:
+		default:
+			t.Fatal("p.second was not signalled after second Snapshot completed")
+		}
+	})
+
+	t.Run("Write triggered by second signal cannot race into second Snapshot", func(t *testing.T) {
+		t.Parallel()
+		for range 50 {
+			p := newGatedStateProvider(initial)
+			if _, err := p.Snapshot(ctx); err != nil {
+				t.Fatalf("first Snapshot failed: %v", err)
+			}
+
+			ready := make(chan struct{})
+			writeDone := make(chan error, 1)
+			go func() {
+				close(ready)
+				<-p.second
+				writeDone <- p.FakeStateProvider.Write(ctx, declaredState, updated)
+			}()
+			<-ready
+
+			snap, err := p.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("second Snapshot failed: %v", err)
+			}
+			if err := <-writeDone; err != nil {
+				t.Fatalf("Write after second signal failed: %v", err)
+			}
+
+			verify := NewFakeStateProvider(contract.ProviderHostname, nil)
+			if err := verify.Restore(ctx, snap); err != nil {
+				t.Fatalf("Restore second snapshot failed: %v", err)
+			}
+			got, err := verify.Read(ctx, declaredState)
+			if err != nil {
+				t.Fatalf("Read restored snapshot failed: %v", err)
+			}
+			if got != initial {
+				t.Fatalf("second Snapshot captured %+v after p.second triggered a Write, want %+v", got, initial)
+			}
+		}
+	})
+}
+
 // delayedEntryTx delays the second SetState call before it enters SetState
 // (measured at ctx.Err), so tests can verify that checkSetStateSerialized
 // waits for the second call to enter SetState before starting its probe wait.
