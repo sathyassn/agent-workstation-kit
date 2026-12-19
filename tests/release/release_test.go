@@ -24,7 +24,7 @@ const envRunReleaseCheck = "WSKIT_TEST_RELEASE_BINARIES"
 
 var (
 	releaseTargets   = [][2]string{{"linux", "amd64"}, {"linux", "arm64"}, {"darwin", "arm64"}}
-	requiredBinaries = []string{"agentctl", "wskit"}
+	requiredBinaries = []string{"agentctl", "orca-seat-cli", "orca-seat-cli-install", "wskit"}
 	faultSymbol      = regexp.MustCompile(`/internal/engine\.(?:defaultFault\..+|parseKillAt(?:\..+)?)$`)
 	faultEnvDecl     = regexp.MustCompile(`(?m)^const EnvFaultKillAt = "([A-Za-z_][A-Za-z0-9_]*)"$`)
 )

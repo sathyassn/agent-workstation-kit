@@ -1,0 +1,42 @@
+schema_version = 1
+
+[[gap]]
+unit = "packages-user"
+os = "linux"
+skip = true
+reason = "Ubuntu packages are installed through the root packages unit."
+
+[[gap]]
+unit = "agentctl"
+os = "darwin"
+skip = true
+reason = "The agentctl helper is specific to Linux workloads."
+
+[[gap]]
+unit = "remote-desktop"
+os = "darwin"
+skip = true
+reason = "Screen Sharing is enabled by the operator at the access gate."
+
+[[gap]]
+unit = "indexing"
+os = "linux"
+skip = true
+reason = "Linux indexing is checked by doctor."
+
+[[gap]]
+unit = "snapshots"
+os = "darwin"
+skip = true
+reason = "The kit snapshot unit requires a supported Linux filesystem."
+
+[[gap]]
+unit = "browser-tunnel"
+topology = "separate"
+skip = true
+reason = "The agent owns the private hook store, while the person connects over SSH."
+
+[[gap]]
+unit = "resource-limits"
+os = "darwin"
+reason = "macOS has no per-group memory ceiling. The resource unit uses priority and process limits."
