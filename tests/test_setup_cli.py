@@ -218,13 +218,27 @@ class NoWritesWithoutApplyTests(unittest.TestCase):
         import shutil
         with tempfile.TemporaryDirectory() as directory:
             kit = Path(directory) / "kit"
-            shutil.copytree(ROOT, kit, ignore=shutil.ignore_patterns(".git", "__pycache__", ".worktrees"))
-            # An empty HOME keeps the doctor's forge checks off the developer's
-            # own sign-ins: gh and glab find no login and make no request.
+            shutil.copytree(ROOT / "scripts", kit / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+            home = Path(directory) / "home"
+            home.mkdir()
+            stub_bin = Path(directory) / "bin"
+            stub_bin.mkdir()
+            for tool in ("gh", "glab"):
+                shim = stub_bin / tool
+                shim.write_text("#!/bin/sh\nexit 1\n")
+                shim.chmod(0o755)
+            # Isolated HOME/XDG and stub forge CLIs keep doctor off the host's
+            # sign-ins, keyring/D-Bus daemons, and update notifiers during cleanup.
             env = {key: value for key, value in os.environ.items()
                    if key not in {"GH_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN", "GH_CONFIG_DIR",
-                                  "GLAB_CONFIG_DIR", "XDG_CONFIG_HOME"}}
-            env["HOME"] = directory
+                                  "GLAB_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
+                                  "XDG_CACHE_HOME", "XDG_DATA_HOME", "DBUS_SESSION_BUS_ADDRESS"}}
+            env["HOME"] = str(home)
+            env["XDG_CONFIG_HOME"] = str(home / ".config")
+            env["XDG_STATE_HOME"] = str(home / ".local/state")
+            env["XDG_CACHE_HOME"] = str(home / ".cache")
+            env["XDG_DATA_HOME"] = str(home / ".local/share")
+            env["PATH"] = str(stub_bin) + os.pathsep + env.get("PATH", "")
             for action in ("help", "doctor"):
                 result = subprocess.run(["bash", str(kit / "scripts/setup-workstation.sh"), action],
                                         capture_output=True, text=True, timeout=60, env=env)
