@@ -53,6 +53,17 @@ type Tx interface {
 	Run(ctx context.Context, c Command) (CommandResult, error)
 }
 
+// FileTx is the transaction surface for units whose managed regions need
+// placement or validation beyond EnsureBlock.
+type FileTx interface {
+	// ReplaceFile checks the current bytes against before and preserves existing
+	// metadata. An empty digest represents absence. Nil data removes the file.
+	ReplaceFile(ctx context.Context, path string, before Digest, data []byte) error
+	// ReadBackup reads a declared file as it was before a verified run of the
+	// same unit. Nil bytes represent absence.
+	ReadBackup(ctx context.Context, run RunID, path string) ([]byte, error)
+}
+
 // Sink receives events. Deliver never blocks; a slow sink is coalesced or
 // spilled by the engine (SPC-001 "Events").
 type Sink interface {
