@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "run_id": "run-fixture",
+  "stage": "baseline",
+  "unit": "baseline",
+  "owner": "root",
+  "root": true,
+  "gate": null,
+  "preview_argv": [
+    "wskit",
+    "plan",
+    "--plan-file",
+    "/tmp/plan (review).json"
+  ],
+  "apply_argv": [],
+  "handover": {
+    "schema_version": 1,
+    "machine": "target workstation",
+    "account": "setup-user",
+    "step": "Review the baseline preview.",
+    "command": {
+      "argv": [],
+      "display": "Build a plan on the target before applying."
+    },
+    "why": "This unit requires the staged root executor and the operator's approval.",
+    "verify": {
+      "argv": []
+    },
+    "undo": null,
+    "probe": null,
+    "status": "open"
+  },
+  "probe": null,
+  "log_path": null,
+  "blocked_by": [
+    "Build a plan on the target before applying."
+  ],
+  "outcome": null
+}
