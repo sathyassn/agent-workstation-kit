@@ -606,6 +606,10 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 		firewall.WithAvahiController(avahi),
 		firewall.WithAvahiProvider(avahiProv),
 	)
+	origAvahiState, err := host.ReadFile(ctx, avahiPath)
+	if err != nil || !origAvahiState.HasOwner {
+		t.Fatalf("ReadFile(orig avahi): state=%+v err=%v", origAvahiState, err)
+	}
 	u := firewall.New(host)
 	eng, err := engine.New(engine.Options{
 		JournalDir:  journalDir,
@@ -682,8 +686,8 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 	if avahi.reloads != reloadsBefore+1 || ufw.snap.Enabled {
 		t.Fatalf("retry Revert did not complete: reloads=%d ufw=%+v", avahi.reloads, ufw.snap)
 	}
-	if gotOwner := rtx.writtenOwners[avahiPath]; gotOwner != owner {
-		t.Fatalf("Revert did not preserve owner: got %+v want %+v", gotOwner, owner)
+	if gotOwner := rtx.writtenOwners[avahiPath]; gotOwner != origAvahiState.Owner {
+		t.Fatalf("Revert did not preserve owner: got %+v want %+v", gotOwner, origAvahiState.Owner)
 	}
 
 	// 4. mdns=on discovers non-mesh LAN interfaces (eth0, wlan0), excludes tailscale0,
