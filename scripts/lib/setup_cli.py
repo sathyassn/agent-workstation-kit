@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from terminal_ui import UI
 from path_safety import outside_kit
+import forge_tokens
 
 COMMANDS = ("guide", "init", "plan", "run", "resume", "status", "check-access", "workloads", "doctor")
 
@@ -59,9 +60,15 @@ def doctor(ui):
     for name in ("git", "ssh", "sftp", "brew" if platform == "macos" else "apt-get"):
         rows.append((name, shutil.which(name) or "missing: complete the OS day-zero prerequisite"))
     rows.append(("This executor", "root: staged /opt execution only" if os.geteuid() == 0 else "non-root: package-owner or declared agent scopes"))
+    plain = forge_tokens.plain_token_files()
+    for path in plain:
+        rows.append(("Forge token", "FAIL: token in a plain file: " + str(path) + "; sign in again with the keyring"))
+    rows.extend(forge_tokens.expiry_rows())
     ui.table(("Check", "Result"), rows)
     ui.say("Next: finish docs/runbooks/day-zero-" + ("macos" if platform == "macos" else "linux") + ".md, then plan the approved profile.")
-    return 0 if platform != "unsupported" else 2
+    if platform == "unsupported":
+        return 2
+    return 1 if plain else 0
 
 
 def path_input(ui, prompt, *, existing=False, new=False, directory=False, default=None):

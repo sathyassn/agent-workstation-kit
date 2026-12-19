@@ -98,7 +98,7 @@ Every detector defaults to `block` mode in `tests/public_scan_modes.json`:
 | `ipv6` | Private and public IPv6 addresses | Documentation range `2001:db8::/32`; loopback `::1`; unspecified `::` |
 | `mac-address` | Colon, hyphen, and dot-quad MAC addresses | RFC 7042 documentation range `00:00:5e:00:53:00` through `00:00:5e:00:53:ff`; null and broadcast |
 | `home-path` | `/Users/<name>`, `/home/<name>`, and Windows `Users\<name>` paths | Exact placeholder usernames (`alice`, `bob`, `agent`, `agent-01`, `admin`, `admin-01`, `operator`, `user`, `username`, `example`, `runner`, `ubuntu`, `dev`, `acme`, `lab`) |
-| `private-dns` | `*.ts.net`, `*.internal`, and `*.local` names | Exact placeholder hosts (`host-a.ts.net`, `host-a.internal`, `host-a.local`, `host-a.example.ts.net`, `example.ts.net`, `example.internal`, `example.local`, `localhost.local`) |
+| `private-dns` | `*.ts.net`, `*.internal`, and `*.local` names | Exact placeholder hosts (`host-a.ts.net`, `host-a.internal`, `host-a.local`, `host-a.example.ts.net`, `example.ts.net`, `example.internal`, `example.local`, `localhost.local`) and Go's local-time selector (the `Local` member of package `time`), in any file |
 | `cloud-id` | AWS ARNs/account IDs, GCP project/billing IDs, Azure subscription/tenant IDs, Cloudflare account IDs | Documented placeholder IDs (`123456789012`, `000000000000`, `111122223333`, `example-project`, `acme-example-project`, all-zero and all-one UUIDs) |
 | `chat-tracker-id` | Slack, Discord, Atlassian/Jira, and explicit chat/tracker user IDs | Documented placeholder IDs (`U00000000`, `U00EXAMPLE`, `000000000000000000`, `000000:00000000-0000-0000-0000-000000000000`) |
 | `secret` | Cloud access keys, GitHub/GitLab/Slack/Tailscale/Google tokens, private key headers | AWS documentation example access key ID |
@@ -322,7 +322,8 @@ Hash-bound binary exceptions live in `tests/public_scan_binary_exceptions.json`:
   aggregator job publishes the exact GitHub check context
   `public-scan / result` (via `name: public-scan / result`) and fails closed
   unless both Linux and macOS succeeded and reported both verification outputs.
-- Required jobs in `.github/workflows/ci.yml` (`repository-validation`,
+- For pull requests, `.github/workflows/ci.yml` runs only when the target
+  branch is `main`. Its required jobs (`repository-validation`,
   `secret-scan`, `macos-host-lock`) run no head-controlled privacy or
   public-release scan steps (`repository-validation` runs `make repo-ci-check`,
   which runs only non-privacy unit tests via `unit-non-privacy-check` and
@@ -342,7 +343,9 @@ Hash-bound binary exceptions live in `tests/public_scan_binary_exceptions.json`:
   exceptions, scan workflows, and `.github/CODEOWNERS` itself) depends on the
   repository protection setup in `TSK-040`.
 - Locally, the `pre-push` hook runs `make IDENTITY_SOURCE=local ci-check`
-  (worktree check with strict local workstation identity) and scans
+  (worktree check with strict local workstation identity; skipped only for a
+  fast-forward push of `codeflow/registry` whose commits change nothing but
+  `ids/<KIND>/<n>.toml` files) and scans
   every new commit (tree and commit message) and annotated tag message pushed to
   the destination remote across all pushed refs (branches and tags alike,
   excluding commits via `--remotes=<remote>` only when the destination push URL
@@ -362,6 +365,217 @@ Hash-bound binary exceptions live in `tests/public_scan_binary_exceptions.json`:
 - [ ] Validate unique technical hostnames, case-insensitive assigned display
       names, UUIDs, asset tags, assignments, and retired names across the whole fleet.
 - [ ] Record toolkit revision, reviewer, tests, canary, rollback, and rollout cohort.
+
+## 1.0.0 (Go kit)
+
+Complete this section for the exact commit proposed as `1.0.0`. The five
+criteria below are the ones in
+[Criteria for 1.0.0](maintenance/releasing.md#criteria-for-100) (EPC-030). Each
+row names the evidence that closes it, the EPC-030 task that produces it, and
+where the evidence is recorded. None of that evidence exists yet, so every box
+stays unchecked until the owner checks it against the release commit.
+
+### Criterion 1: roadmap epics merged
+
+- **Closes with:** every epic the [roadmap](plan/roadmap.md) lists for 1.0.0 is
+  merged, and each has its per-PR evidence.
+- **Produced by:** each epic's own tasks; EPC-030 task 5 gathers the links.
+- **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5.
+- [ ] Every roadmap epic for 1.0.0 is merged with its evidence.
+
+### Criterion 2: one clean setup on each supported OS
+
+- **Closes with:** a run record for each of L1 and M1 (see the run matrix),
+  each scored PASS. Each record shows a setup from the interview to the stable
+  point and one deliberate interrupt that the agent diagnoses and resumes. The
+  two records together cover both account topologies (L1 separate, M1 single)
+  and the `developer` run on a portable Mac (M1).
+- **Produced by:** EPC-030 task 1 (record format and scorer), task 3 (the
+  Ubuntu run) and task 4 (the macOS run).
+- **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5, which links each
+  record and its scorer output.
+- [ ] The L1 and M1 records both scored PASS.
+
+### Criterion 3: revert to baseline
+
+- **Closes with:** the revert report in each of the L1 and M1 records shows
+  `revert --to baseline` passing the match digest, with every left-out
+  difference listed with its proved origin.
+- **Produced by:** EPC-030 task 3 and task 4.
+- **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5.
+- [ ] The match digest passes on L1 and on M1.
+
+### Criterion 4: doctor green and a docs-only walkthrough
+
+- **Closes with:** a green doctor report at the stable point of each of L1 and
+  M1, and a walkthrough in which an agent conducts the setup from the published docs
+  alone.
+- **Produced by:** EPC-030 task 1 (the rehearsal), task 3 and task 4.
+- **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5.
+- [ ] The doctor is green on L1 and on M1, and the docs-only walkthrough
+      passes.
+
+### Criterion 5: release checklist complete
+
+- **Closes with:** the owner checks every required row in this section against
+  the release commit: the five criteria rows and the release integrity rows.
+  A proposed addition counts only if the owner has accepted it.
+- **Produced by:** EPC-030 task 2 (this section) and the runs and release
+  work in tasks 3 to 5.
+- **Recorded in:** this section, on the release commit.
+- [ ] Every required row, and every accepted proposed addition, is checked.
+
+### Run matrix
+
+Two runs cover the criteria above. A third is optional.
+
+| Run | OS | Hardware | Role and tier | Topology | Form factor |
+|---|---|---|---|---|---|
+| L1 | Ubuntu | A disposable VM or a spare machine | `agent-host`, full | separate | fixed |
+| M1 | macOS | A portable Mac set aside for the run (real hardware) | `developer`, standard (the defaults) | single | portable |
+| M2 (optional) | macOS | A disposable VM | `agent-host`, full | separate | fixed |
+
+- **Why two runs:** L1 covers the separate topology and the root-heavy stages.
+  M1 covers the single topology, the portable defaults (no remote-access gate,
+  and the disk-encryption hand-over) and the browser tunnel composed, which is
+  supported only in the single topology. Each topology runs end to end once, as
+  section 2g of the [setup architecture](design/setup-architecture.md) asks.
+- **M1 is real hardware:** the form factor is detected from the model and the
+  battery, and criterion 2 names a portable Mac.
+- **M1 revert:** `revert --to baseline` on a person's own Mac removes what the
+  run added, which should not happen on a machine in daily use. The owner
+  chooses between a portable Mac that is set aside for the run and wiped
+  afterwards, and a fixture that replays M1's ledger. The setup architecture
+  allows the fixture.
+- **M2 is optional:** the licence terms for a macOS VM and the VM's root-stage
+  behaviour are both unverified. If M2 does not run, no criterion above depends
+  on it; the 0.2.0-rc items it would cover are listed below as proposed for
+  closure. If the owner runs M2, it is also where account create and repeat,
+  secure-token consequences and MDM account verification would be shown, since
+  they belong to the separate topology; the M2 record then has to show them.
+- **Open for the owner:** which hardware is set aside for M1, and whether M2
+  runs.
+
+### Release integrity
+
+- **Signed checksums for every target.**
+  - **Closes with:** a checksum file that covers every target the signed build
+    produces, signed with the release key.
+  - **Produced by:** TSK-004 (the signed release build); the release PR in
+    EPC-030 task 5 attaches the result.
+  - **Owner's verification:** after the release is published, the owner downloads
+    the assets, verifies the signature on the checksum file with the release
+    public key, then checks each downloaded binary against the signed checksum
+    file with system tools.
+  - **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5.
+  - [ ] The signed checksum file verifies for every target.
+- **Public-release gates on the final commit.**
+  - **Closes with:** `make ci-check`, the strict `make public-check` and the
+    secret scan all pass on the exact clean release commit.
+  - **Produced by:** EPC-030 task 5 (the release PR).
+  - **Recorded in:** the release PR and the 1.0.0 evidence index, EPC-030 task 5.
+  - [ ] `make ci-check`, strict `make public-check` and the secret scan pass
+        on the release commit.
+- **The owner tags, signs and publishes.**
+  - **Closes with:** the owner creates the tag, signs the checksum file and
+    publishes the release, as in [Versions](maintenance/releasing.md#versions).
+    A merged release PR is not publication, and an agent never tags or publishes.
+  - **Produced by:** the owner.
+  - **Recorded in:** the published release, and wherever the owner tracks
+    releases ([After the release](maintenance/releasing.md#after-the-release)).
+  - [ ] The owner has tagged, signed and published.
+
+### Proposed additions to the criteria
+
+The EPC-030 draft proposes two criteria beyond the five in
+[Criteria for 1.0.0](maintenance/releasing.md#criteria-for-100). They are worded
+as rows here for the owner's decision. This section does not change the EPC-030
+record or `releasing.md`; they count toward `1.0.0`, and toward criterion 5,
+only if the owner accepts them there.
+
+- **The browser tunnel on the client mode of T2, standalone and composed.**
+  - **Closes with:** the M1 record shows the tunnel running on the client mode
+    of T2, once standalone and once composed, in the single-account run. The L1
+    record shows it `skipped` with its section 2g reason, since it is skipped
+    under the separate topology in 1.0.
+  - **Produced by:** EPC-030 task 4 (M1) and task 3 (L1).
+  - **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5.
+  - [ ] The tunnel runs standalone and composed on M1, and is `skipped` on L1.
+- **The release checklist has a 1.0.0 section and it is complete.**
+  - **Closes with:** this section exists, and every required row in it, plus any
+    proposed addition the owner has accepted, is checked on the release commit
+    (criterion 5 above).
+  - **Produced by:** EPC-030 task 2 (this section).
+  - **Recorded in:** this section, on the release commit.
+  - [ ] This section exists, and every required row and accepted addition is
+        checked.
+
+### Unchecked 0.2.0-rc items
+
+The Python and shell line is frozen at `0.2.0-rc.7`, and its follow-up lists
+([rc.6](#release-candidate-020-rc6-follow-up) and
+[rc.7](#release-candidate-020-rc7-automation)) still hold unchecked items. The
+tables below give each one a disposition for 1.0.0:
+
+- **Carried:** 1.0.0 inherits the item. The run that covers it is named, or the
+  release integrity row when no run does. The run's record does not exist yet.
+- **Proposed for closure:** the item is not covered by any run in the matrix,
+  and a reason is given. These dispositions are proposals for the owner's
+  decision. Nothing is closed here, and every item stays unchecked in its own
+  list until the owner decides.
+
+A row marked "in part", or marked "part N of M", splits one item into the
+pieces that differ. A condition in a disposition ("only if", "when") is decided
+by the run record or by the owner's hardware choice.
+
+#### From the rc.6 follow-up
+
+| Item | Disposition | Run or reason |
+|---|---|---|
+| Private feedback tracker reconciled against the pilot observations | Proposed for closure | It reconciles the Python kit's pilot against a private tracker that this repository does not hold. The Go kit's own findings are recorded by the runs and fixed in the owning epic. |
+| Independent review of the readiness, plan and acceptance paths | Proposed for closure | Those are Python-line paths, frozen at `0.2.0-rc.7`. Each Go kit pull request gets its own independent review. |
+| `make ci-check`, strict `make public-check` and the secret scan on the final clean commit | Carried | The "Public-release gates on the final commit" row above; no run is involved. Hosted checks still need an explicitly approved push or pull request. |
+| Fresh install and interruption or resume, on physical hosts | Carried | L1 (Ubuntu) and M1 (macOS). L1 may be a VM; M1 is real hardware. |
+| Repeat-run user-state preservation | Proposed for closure | Convergence on a repeat run belongs to EPC-024. Neither run repeats a completed setup. |
+| Encrypted cold-unlock evidence | Proposed for closure | Neither run reboots into an encrypted unlock: M1 hands disk encryption to the person, and L1 may be a VM. The owner can ask for it in a run instead. |
+| Named-user SSH access (part of the connectivity item) | Carried | L1: the agent account cannot SSH and named people can. |
+| Viewer TCP and Screen Sharing (part 1 of 2 of the rest of the connectivity item) | Proposed for closure | No run in the matrix connects a remote viewer. The remote desktop unit epic (EPC-017) carries its own criteria. |
+| Listener and address, SFTP file transfer, Orca connect and reconnect (part 2 of 2) | Proposed for closure | No run in the matrix connects a file-transfer client or reconnects Orca. Epic to be confirmed by the owner. |
+| Provider real runs and container smoke (part 1 of 3 of one item) | Proposed for closure | These exercise the Python workload helper. Neither run covers them, and the workloads and agentctl epic (EPC-019) carries its own criteria. |
+| Project browser preview (part 2 of 3) | Proposed for closure | The preview belongs to the Python workload helper. The browser tunnel row under "Proposed additions to the criteria" covers the tunnel only. Epic to be confirmed by the owner. |
+| App restart, sleep and wake, independent recovery, host reboot (part 3 of 3) | Proposed for closure | Neither run is defined to restart an app, sleep or wake the host, or test independent recovery. Host reboot is covered only where the rc.7 Ubuntu reboot row carries it. Epic to be confirmed by the owner. |
+| Optional package and app sources, and update and rollback ownership | Carried in part | Package selection and rollback ownership: L1 (APT) and M1 (Homebrew), through the revert report. Update ownership is proposed for closure: the update watch epic (EPC-027) carries it. |
+| Human approves publication and the private fleet's new pin separately | Carried | The "owner tags, signs and publishes" row above. The fleet pin changes afterwards, in a reviewed pull request in the private fleet ([After the release](maintenance/releasing.md#after-the-release)). |
+
+#### From the rc.7 automation
+
+| Item | Disposition | Run or reason |
+|---|---|---|
+| Independent review of the executor, privileged staging checks, SSH-install guard, account helper and live-verification semantics | Proposed for closure | That executor is the frozen Python line. The Go engine's pull requests get their own independent review. |
+| Physical Ubuntu APT, postinst, masking and firewall failure recovery (part 1 of 3 of one rc.7 item) | Carried | L1: the harness-chosen interrupt, diagnosed and resumed. It tests recovery at one fault point, not every failure the item lists. |
+| Preserving an existing administrator's SSH through that recovery (part 2 of 3) | Carried only if the L1 record shows it; otherwise proposed for closure | The agent-account SSH check in the rc.6 table is a different check and does not cover this. The EPC-030 task 3 criteria do not list it today, so it counts as carried only once the L1 record shows an existing administrator's SSH access after the recovery. |
+| Reboot qualification of the Ubuntu host (part 3 of 3) | Carried when L1 is the spare machine; proposed for closure when L1 is a VM | A VM reboot does not qualify physical hardware. The owner's choice of L1 hardware decides which. |
+| Physical Mac native Homebrew owner (part 1 of 3 of one rc.7 item) | Carried | M1. |
+| Mac account create and repeat, secure-token consequences, MDM account verification (part 2 of 3) | Carried to M2 only if the owner runs M2; otherwise proposed for closure | These belong to the separate topology, which on macOS only M2 would cover, and the M2 note in the run matrix lists them. M1 is the single topology. |
+| Mac container runtime and privacy paths (part 3 of 3) | Proposed for closure | The item tests the Python kit's macOS container and privacy setup. Neither L1 nor M1 is defined to exercise them. The owner can ask for them in M1 instead. |
+| Real project browser and container runs; real SSH or SFTP plus Orca and Screen Sharing reconnect | Carried in part | The browser path: the M1 browser tunnel row. Container runs, file transfer and the reconnects are proposed for closure, for the reasons given in the rc.6 table. |
+
+#### Also unchecked, named by the EPC-030 draft
+
+These sit in the Engineering section above, not in the two lists. The EPC-030
+draft names NoMachine identity and four-session load as inherited items, so
+they are dispositioned here with the two live-host items next to them.
+
+| Item | Disposition | Run or reason |
+|---|---|---|
+| Ubuntu pilot hardware record, Secure Boot and MOK, kernel-update test (part 1 of 3 of one item) | Proposed for closure | They describe one pilot of the Python kit on specific hardware and firmware. Epic to be confirmed by the owner. If L1 is the spare machine, the owner can carry them to L1 instead. |
+| NoMachine identity behaviour (part 2 of 3) | Proposed for closure | One result from a Python kit pilot. The remote desktop unit epic (EPC-017) carries its own criteria. If L1 is the spare machine, the owner can carry it to L1 instead. |
+| Four-session load (part 3 of 3) | Proposed for closure | One result from a Python kit pilot. The resources unit epic (EPC-010) carries its own criteria. If L1 is the spare machine, the owner can carry it to L1 instead. |
+| macOS guidance exercised on selected Apple hardware | Carried | M1 (real hardware). |
+| Preview and rollback (part 1 of 4 of one item) | Carried | L1 and M1, through the plan and the revert report (criterion 3). |
+| Repeat-apply (part 2 of 4) | Proposed for closure | Neither run repeats a completed setup. The convergence epic (EPC-024) carries its own criteria. |
+| Backup and restore (part 3 of 4) | Proposed for closure | Neither run takes or restores a snapshot. The snapshots epic (EPC-020) carries its own criteria. |
+| Recovery evidence (part 4 of 4) | Proposed for closure | Neither run is defined to test recovery beyond the L1 interrupt. Epic to be confirmed by the owner. |
 
 ## Release candidate 0.2.0-rc.6 follow-up
 
