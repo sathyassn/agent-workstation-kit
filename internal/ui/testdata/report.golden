@@ -1,0 +1,28 @@
+Run run-20261201-0930  exit 3, a person must act
+
+Units
+  verified  baseline  1 change, 1 backup
+  failed    firewall  no changes, 0 backups
+
+Failures
+  failed firewall at apply: ufw exited 1
+    next: wskit firewall plan
+    log: /var/log/wskit/run-20261201-0930.log
+    backup: b-2
+
+Waiting for a person
++------------------------------------------------------------------------------+
+| HAND-OVER (open)                                                             |
+| Machine:  the target workstation                                             |
+| Account:  the admin account                                                  |
+| Step:     Approve the device in the tailnet admin console                    |
+| Why:      Device approval is a sign-in step the kit never performs           |
+| Undo:     Remove the device in the admin console                             |
+| The kit does not continue past this step until the verify command passes.    |
++------------------------------------------------------------------------------+
+Command:
+  Admin console > Machines > lab-ws-01 > Approve
+Verify:
+  wskit mesh-vpn verify
+
+Full log: /var/log/wskit/run-20261201-0930.log

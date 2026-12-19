@@ -1,0 +1,14 @@
++------------------------------------------------------------------------------+
+| ROOT CONFIRMATION                                                            |
+| Machine:     lab-ws-01                                                       |
+| Stage:       remote                                                          |
+| Plan:        plan-2                                                          |
+| Changes:     2 changes                                                       |
+| Cannot undo: host keys rotated                                               |
++------------------------------------------------------------------------------+
+Runs as root:
+  sudo /opt/agent-workstation-kit/bin/wskit setup --stage remote --apply
+
+Type lab-ws-01 to approve this exact plan, or press esc to stop.
+> lab-ws-0
+That does not match. Nothing has run.
