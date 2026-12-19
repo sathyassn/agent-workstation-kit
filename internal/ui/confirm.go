@@ -52,6 +52,9 @@ func (m ConfirmModel) Init() tea.Cmd { return nil }
 
 // Update implements tea.Model.
 func (m ConfirmModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.approved || m.declined {
+		return m, nil
+	}
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		if msg.Width > 0 {

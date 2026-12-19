@@ -37,13 +37,15 @@ func RenderStatus(t Theme, v StatusView, width int) string {
 		}
 		for _, u := range st.Units {
 			total++
+			if u.Applied {
+				applied++
+			}
 			var state string
 			switch {
 			case len(u.Drift) > 0:
 				drifted++
 				state = t.Bad.Render(fmt.Sprintf("%-11s", "drift"))
 			case u.Applied:
-				applied++
 				state = t.Good.Render(fmt.Sprintf("%-11s", "applied"))
 			default:
 				state = t.Dim.Render(fmt.Sprintf("%-11s", "not applied"))
@@ -58,7 +60,7 @@ func RenderStatus(t Theme, v StatusView, width int) string {
 			}
 		}
 	}
-	summary := fmt.Sprintf("%d of %d %s applied, %d with drift.", applied+drifted, total, plural(total, "unit", "units"), drifted)
+	summary := fmt.Sprintf("%d of %d %s applied, %d with drift.", applied, total, plural(total, "unit", "units"), drifted)
 	var next string
 	if v.Next != "" {
 		next = t.Label.Render("Next: ") + v.Next

@@ -377,6 +377,174 @@ func TestConfirmWithoutPhraseNeverApproves(t *testing.T) {
 	}
 }
 
+func TestConfirmIgnoresInputAfterDecision(t *testing.T) {
+	type step struct {
+		name     string
+		first    tea.Msg
+		after    []tea.Msg
+		approved bool
+		declined bool
+	}
+	tests := []step{
+		{
+			name:     "esc then enter stays declined",
+			first:    keyEsc,
+			after:    []tea.Msg{keyEnter, keyBackspace, tea.KeyPressMsg{Code: 'x', Text: "x"}},
+			approved: false,
+			declined: true,
+		},
+		{
+			name:     "ctrl+c then enter stays declined",
+			first:    keyCtrlC,
+			after:    []tea.Msg{keyEnter},
+			approved: false,
+			declined: true,
+		},
+		{
+			name:     "enter then esc and edits stays approved",
+			first:    keyEnter,
+			after:    []tea.Msg{keyEsc, keyCtrlC, keyBackspace, tea.KeyPressMsg{Code: 'x', Text: "x"}},
+			approved: true,
+			declined: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var m tea.Model = NewConfirmModel(plain, fixtureConfirm())
+			for _, r := range "lab-ws-01" {
+				m, _ = m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+			}
+			var cmd tea.Cmd
+			m, cmd = m.Update(tt.first)
+			if cmd == nil {
+				t.Fatalf("expected quit cmd on %v", tt.first)
+			}
+			for _, msg := range tt.after {
+				m, cmd = m.Update(msg)
+				if cmd != nil {
+					t.Fatalf("post-terminal msg %T returned non-nil cmd", msg)
+				}
+			}
+			cm := m.(ConfirmModel)
+			if cm.Approved() != tt.approved || cm.Declined() != tt.declined {
+				t.Fatalf("approved=%v declined=%v, want approved=%v declined=%v",
+					cm.Approved(), cm.Declined(), tt.approved, tt.declined)
+			}
+			if string(cm.typed) != "lab-ws-01" {
+				t.Fatalf("typed mutated after decision: got %q, want %q", string(cm.typed), "lab-ws-01")
+			}
+		})
+	}
+}
+
+func TestSecretPromptIgnoresInputAfterTerminalState(t *testing.T) {
+	tests := []struct {
+		name      string
+		first     tea.Msg
+		after     []tea.Msg
+		wantVal   string
+		submitted bool
+		cancelled bool
+	}{
+		{
+			name:  "enter then esc and edits keeps submitted value",
+			first: keyEnter,
+			after: []tea.Msg{
+				tea.KeyPressMsg{Code: 'z', Text: "z"},
+				tea.PasteMsg{Content: "pasted"},
+				keyBackspace,
+				keyEsc,
+				keyCtrlC,
+			},
+			wantVal:   "abc",
+			submitted: true,
+			cancelled: false,
+		},
+		{
+			name:  "esc then enter and edits stays cancelled",
+			first: keyEsc,
+			after: []tea.Msg{
+				tea.KeyPressMsg{Code: 'z', Text: "z"},
+				tea.PasteMsg{Content: "pasted"},
+				keyEnter,
+			},
+			wantVal:   "",
+			submitted: false,
+			cancelled: true,
+		},
+		{
+			name:      "ctrl+c then enter stays cancelled",
+			first:     keyCtrlC,
+			after:     []tea.Msg{keyEnter},
+			wantVal:   "",
+			submitted: false,
+			cancelled: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var m tea.Model = NewSecretPrompt(plain, "key")
+			for _, r := range "abc" {
+				m, _ = m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+			}
+			var cmd tea.Cmd
+			m, cmd = m.Update(tt.first)
+			if cmd == nil {
+				t.Fatalf("expected quit cmd on %v", tt.first)
+			}
+			for _, msg := range tt.after {
+				m, cmd = m.Update(msg)
+				if cmd != nil {
+					t.Fatalf("post-terminal msg %T returned non-nil cmd", msg)
+				}
+			}
+			sp := m.(SecretPrompt)
+			gotVal, gotSubmitted := sp.Value()
+			if gotVal != tt.wantVal || gotSubmitted != tt.submitted || sp.Cancelled() != tt.cancelled {
+				t.Fatalf("Value()=(%q, %v) Cancelled()=%v, want (%q, %v) %v",
+					gotVal, gotSubmitted, sp.Cancelled(), tt.wantVal, tt.submitted, tt.cancelled)
+			}
+		})
+	}
+}
+
+func TestRenderStatusCountsAppliedIndependentlyOfDrift(t *testing.T) {
+	tests := []struct {
+		name        string
+		units       []contract.Status
+		wantSummary string
+	}{
+		{
+			name: "unapplied unit with drift is not counted as applied",
+			units: []contract.Status{
+				{Unit: contract.UnitBaseline, Applied: true},
+				{Unit: contract.UnitSSH, Applied: true, Drift: []string{"config changed"}},
+				{Unit: contract.UnitFirewall, Applied: false, Drift: []string{"unexpected rule"}},
+				{Unit: contract.UnitMeshVPN, Applied: false},
+			},
+			wantSummary: "2 of 4 units applied, 2 with drift.",
+		},
+		{
+			name: "single unapplied drifted unit",
+			units: []contract.Status{
+				{Unit: contract.UnitFirewall, Applied: false, Drift: []string{"unexpected rule"}},
+			},
+			wantSummary: "0 of 1 unit applied, 1 with drift.",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := RenderStatus(plain, StatusView{
+				Machine: "lab-ws-01",
+				Stages:  []StageStatus{{Stage: contract.StageRemote, Units: tt.units}},
+			}, DefaultWidth)
+			if !strings.Contains(got, tt.wantSummary) {
+				t.Fatalf("RenderStatus missing %q in:\n%s", tt.wantSummary, got)
+			}
+		})
+	}
+}
+
 // The colour theme styles output; the plain theme never does.
 func TestThemeColour(t *testing.T) {
 	colour := RenderPlan(NewTheme(true), fixturePlan(), DefaultWidth)

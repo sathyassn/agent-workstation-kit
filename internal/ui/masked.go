@@ -49,6 +49,9 @@ func (m SecretPrompt) Init() tea.Cmd { return nil }
 
 // Update implements tea.Model.
 func (m SecretPrompt) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.submitted || m.cancelled {
+		return m, nil
+	}
 	switch msg := msg.(type) {
 	case tea.PasteMsg:
 		m.value = append(m.value, []rune(strings.TrimRight(msg.Content, "\r\n"))...)
