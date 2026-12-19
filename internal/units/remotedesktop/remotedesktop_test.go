@@ -99,13 +99,30 @@ func (s *fakeService) Reload(context.Context) error {
 	return nil
 }
 
+type rootedHost struct {
+	*remotedesktop.OSHost
+	root string
+}
+
+func (h *rootedHost) ReadFile(ctx context.Context, path string) (remotedesktop.FileState, error) {
+	return h.OSHost.ReadFile(ctx, filepath.Join(h.root, path))
+}
+
 type revertTx struct {
+	root          string
 	declared      map[string]bool
 	backups       map[contract.BackupRef][]byte
 	modes         map[contract.BackupRef]fs.FileMode
 	owners        map[contract.BackupRef]contract.Owner
 	writtenOwners map[string]contract.Owner
 	events        []contract.Event
+}
+
+func (r *revertTx) resolve(path string) string {
+	if r.root == "" {
+		return path
+	}
+	return filepath.Join(r.root, path)
 }
 
 var (
@@ -136,10 +153,11 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 	if !r.declared[path] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
 	}
-	if err := os.WriteFile(path, data, perm); err != nil {
+	realPath := r.resolve(path)
+	if err := os.WriteFile(realPath, data, perm); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
-	if err := os.Chmod(path, perm); err != nil {
+	if err := os.Chmod(realPath, perm); err != nil {
 		return fmt.Errorf("chmod %s: %w", path, err)
 	}
 	if r.writtenOwners == nil {
@@ -153,7 +171,7 @@ func (r *revertTx) Remove(_ context.Context, path string) error {
 	if !r.declared[path] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(r.resolve(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
 	return nil
@@ -526,16 +544,18 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	nxDir := filepath.Join(realTmp, "nx", "etc")
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	srvRel := "/usr/NX/etc/server.cfg"
+	nodeRel := "/usr/NX/etc/node.cfg"
+	srvPath := filepath.Join(fsRoot, srvRel)
+	nodePath := filepath.Join(fsRoot, nodeRel)
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
-	for _, d := range []string{nxDir, journalDir} {
+	for _, d := range []string{filepath.Dir(srvPath), journalDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
-	srvPath := filepath.Join(nxDir, "server.cfg")
-	nodePath := filepath.Join(nxDir, "node.cfg")
 	origSrv := []byte("# prior server.cfg\nNXPort 4000\nCreateDisplay 1\n")
 	origNode := []byte("# prior node.cfg\nPhysicalDesktopSharing 0\n")
 	if err := os.WriteFile(srvPath, origSrv, 0o640); err != nil { //nolint:gosec // temp fixture
@@ -553,20 +573,26 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 			owner = contract.Owner{UID: int(st.Uid), GID: int(st.Gid)}
 		}
 	}
-	host := remotedesktop.NewOSHost(remotedesktop.OSLinux,
-		remotedesktop.WithServerCfgPath(srvPath),
-		remotedesktop.WithNodeCfgPath(nodePath),
-		remotedesktop.WithOwner(owner),
-		remotedesktop.WithFirewallChecker(&fakeFirewall{active: true}),
-		remotedesktop.WithS5BarrierChecker(&fakeS5{disarmed: true}),
-		remotedesktop.WithServiceController(svc),
-		remotedesktop.WithServiceStateProvider(svcProv),
-	)
+	host := &rootedHost{
+		OSHost: remotedesktop.NewOSHost(remotedesktop.OSLinux,
+			remotedesktop.WithServerCfgPath(srvRel),
+			remotedesktop.WithNodeCfgPath(nodeRel),
+			remotedesktop.WithOwner(owner),
+			remotedesktop.WithFirewallChecker(&fakeFirewall{active: true}),
+			remotedesktop.WithS5BarrierChecker(&fakeS5{disarmed: true}),
+			remotedesktop.WithServiceController(svc),
+			remotedesktop.WithServiceStateProvider(svcProv),
+		),
+		root: fsRoot,
+	}
 	u := remotedesktop.New(host)
+	// Use a test Root with ScopeUser per Wave 1 root-admission contract (a9c4087)
+	// while the unit itself keeps Describe().Scope == ScopeRoot.
 	eng, err := engine.New(engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-rd")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-rd"}},
 		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
@@ -587,6 +613,8 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 	svc.failReleaseOnce = true
 	if err := eng.Apply(ctx, u, plan); err == nil {
 		t.Fatal("expected eng.Apply to fail on Release error")
+	} else if errors.Is(err, engine.ErrRootApprovalRequired) {
+		t.Fatalf("unexpected root approval error in test-root harness: %v", err)
 	}
 	if !svc.masked || svc.active {
 		t.Fatalf("service not rolled back on Release failure: %+v", svc)
@@ -634,6 +662,7 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 	// 3. Revert preflight guards: wrong r.Unit and corrupted backup refuse before mutating anything.
 	desc, _ := u.Describe(ctx)
 	receipt, rtx := loadVerifiedReceiptAndBackups(t, journalDir, desc)
+	rtx.root = fsRoot
 	wrongUnit := receipt
 	wrongUnit.Unit = contract.UnitSSH
 	if err := u.Revert(ctx, rtx, wrongUnit); !errors.Is(err, remotedesktop.ErrInvalidConfig) {
@@ -684,7 +713,7 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 	if st, err := os.Stat(srvPath); err != nil || st.Mode().Perm() != 0o640 {
 		t.Fatalf("expected restored server.cfg mode 0640, got err=%v mode=%v", err, st.Mode().Perm())
 	}
-	if gotOwner, ok := rtx.writtenOwners[srvPath]; !ok || gotOwner != owner {
+	if gotOwner, ok := rtx.writtenOwners[srvRel]; !ok || gotOwner != owner {
 		t.Fatalf("expected restored server.cfg owner %+v, got %+v (ok=%v)", owner, gotOwner, ok)
 	}
 
@@ -703,21 +732,25 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 		return rctx.Err()
 	}
 	svcResProv := remotedesktop.NewServiceStateProvider(svcRes)
-	hostRes := remotedesktop.NewOSHost(remotedesktop.OSLinux,
-		remotedesktop.WithServerCfgPath(srvPath),
-		remotedesktop.WithNodeCfgPath(nodePath),
-		remotedesktop.WithOwner(owner),
-		remotedesktop.WithFirewallChecker(&fakeFirewall{active: true}),
-		remotedesktop.WithS5BarrierChecker(&fakeS5{disarmed: true}),
-		remotedesktop.WithServiceController(svcRes),
-		remotedesktop.WithServiceStateProvider(svcResProv),
-	)
+	hostRes := &rootedHost{
+		OSHost: remotedesktop.NewOSHost(remotedesktop.OSLinux,
+			remotedesktop.WithServerCfgPath(srvRel),
+			remotedesktop.WithNodeCfgPath(nodeRel),
+			remotedesktop.WithOwner(owner),
+			remotedesktop.WithFirewallChecker(&fakeFirewall{active: true}),
+			remotedesktop.WithS5BarrierChecker(&fakeS5{disarmed: true}),
+			remotedesktop.WithServiceController(svcRes),
+			remotedesktop.WithServiceStateProvider(svcResProv),
+		),
+		root: fsRoot,
+	}
 	uRes := remotedesktop.New(hostRes)
 	deadPID := 999992
 	eng1, err := engine.New(engine.Options{
 		JournalDir:  resumeJournal,
 		HostLock:    resumeLock,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Grace:       15 * time.Millisecond,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-rd-res")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: deadPID, BootID: "boot-rd-res"}},
@@ -736,7 +769,8 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 	eng2, err := engine.New(engine.Options{
 		JournalDir:  resumeJournal,
 		HostLock:    resumeLock,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-rd-res")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-rd-res"}, deadPIDs: map[int]bool{deadPID: true}},
 		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcResProv},
