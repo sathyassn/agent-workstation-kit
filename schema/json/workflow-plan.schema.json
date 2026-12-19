@@ -1,0 +1,445 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sathyassn/agent-workstation-kit/schema/json/workflow-plan.schema.json",
+  "title": "Workflow Plan",
+  "description": "The resolved setup preview, with its input hashes and canonical digest.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "digest",
+    "preview_only",
+    "platform",
+    "purpose",
+    "tier",
+    "form_factor",
+    "topology",
+    "settings",
+    "accounts",
+    "units",
+    "phases",
+    "capability_gaps",
+    "warnings",
+    "input_digests"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "digest": {
+      "$ref": "plan.schema.json#/$defs/digest"
+    },
+    "preview_only": {
+      "type": "boolean"
+    },
+    "platform": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "os",
+        "os_version",
+        "arch"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "os": {
+          "enum": [
+            "linux",
+            "darwin"
+          ]
+        },
+        "os_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "arch": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "purpose": {
+      "enum": [
+        "developer",
+        "agent-host"
+      ]
+    },
+    "tier": {
+      "enum": [
+        "minimal",
+        "standard",
+        "full"
+      ]
+    },
+    "form_factor": {
+      "enum": [
+        "portable",
+        "fixed"
+      ]
+    },
+    "topology": {
+      "enum": [
+        "single",
+        "separate"
+      ]
+    },
+    "settings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "always_on_services",
+        "roaming_firewall",
+        "remote_access",
+        "disk_encryption",
+        "sleep_aware_backups",
+        "reasons"
+      ],
+      "properties": {
+        "always_on_services": {
+          "type": "boolean"
+        },
+        "roaming_firewall": {
+          "type": "boolean"
+        },
+        "remote_access": {
+          "type": "boolean"
+        },
+        "disk_encryption": {
+          "enum": [
+            "required",
+            "warn"
+          ]
+        },
+        "sleep_aware_backups": {
+          "type": "boolean"
+        },
+        "reasons": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "always_on_services",
+            "roaming_firewall",
+            "remote_access",
+            "disk_encryption",
+            "sleep_aware_backups"
+          ],
+          "properties": {
+            "always_on_services": {
+              "type": "string",
+              "minLength": 1
+            },
+            "roaming_firewall": {
+              "type": "string",
+              "minLength": 1
+            },
+            "remote_access": {
+              "type": "string",
+              "minLength": 1
+            },
+            "disk_encryption": {
+              "type": "string",
+              "minLength": 1
+            },
+            "sleep_aware_backups": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "accounts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "admin",
+        "people",
+        "agent",
+        "package_owner",
+        "ssh",
+        "conductor_before",
+        "conductor_after",
+        "resource_boundary",
+        "removal",
+        "protected"
+      ],
+      "properties": {
+        "admin": {
+          "type": "string",
+          "minLength": 1
+        },
+        "people": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1
+        },
+        "package_owner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ssh": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "conductor_before": {
+          "type": "string",
+          "minLength": 1
+        },
+        "conductor_after": {
+          "type": "string",
+          "minLength": 1
+        },
+        "resource_boundary": {
+          "enum": [
+            "agent-account-slice",
+            "agent-work-slice"
+          ]
+        },
+        "removal": {
+          "enum": [
+            "none",
+            "kit-created-only"
+          ]
+        },
+        "protected": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        }
+      }
+    },
+    "units": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "stage",
+          "privilege",
+          "depends",
+          "outcome"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "plan.schema.json#/$defs/unit_id"
+          },
+          "stage": {
+            "enum": [
+              "baseline",
+              "packages-user",
+              "packages",
+              "identity",
+              "services",
+              "agent",
+              "remote",
+              "resources",
+              "audit",
+              "audit-agent",
+              null
+            ]
+          },
+          "privilege": {
+            "enum": [
+              "root",
+              "agent",
+              "package-owner",
+              "user",
+              null
+            ]
+          },
+          "depends": {
+            "type": "array",
+            "items": {
+              "$ref": "plan.schema.json#/$defs/unit_id"
+            },
+            "uniqueItems": true
+          },
+          "outcome": {
+            "enum": [
+              "skipped",
+              null
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "if": {
+          "properties": {
+            "outcome": {
+              "const": "skipped"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "reason"
+          ]
+        },
+        "else": {
+          "properties": {
+            "stage": {
+              "type": "string"
+            },
+            "privilege": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "minItems": 1
+    },
+    "phases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "stage",
+          "gate",
+          "units",
+          "outcome"
+        ],
+        "properties": {
+          "stage": {
+            "enum": [
+              "baseline",
+              "packages-user",
+              "packages",
+              "identity",
+              "services",
+              "agent",
+              "remote",
+              "resources",
+              "audit",
+              "audit-agent",
+              null
+            ]
+          },
+          "gate": {
+            "enum": [
+              "recovery",
+              "access",
+              "session",
+              "s5-disarm",
+              "sign-ins",
+              null
+            ]
+          },
+          "units": {
+            "type": "array",
+            "items": {
+              "$ref": "plan.schema.json#/$defs/unit_id"
+            },
+            "uniqueItems": true
+          },
+          "outcome": {
+            "enum": [
+              "skipped",
+              null
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "stage": {
+                "type": "string"
+              },
+              "gate": {
+                "type": "null"
+              }
+            }
+          },
+          {
+            "properties": {
+              "stage": {
+                "type": "null"
+              },
+              "gate": {
+                "type": "string"
+              },
+              "units": {
+                "maxItems": 0
+              }
+            }
+          }
+        ],
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "outcome": {
+                  "const": "skipped"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "reason"
+              ]
+            }
+          }
+        ]
+      },
+      "minItems": 1
+    },
+    "capability_gaps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "unit",
+          "reason"
+        ],
+        "properties": {
+          "unit": {
+            "$ref": "plan.schema.json#/$defs/unit_id"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "input_digests": {
+      "type": "object",
+      "minProperties": 4,
+      "additionalProperties": {
+        "$ref": "plan.schema.json#/$defs/digest"
+      }
+    }
+  }
+}
