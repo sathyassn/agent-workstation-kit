@@ -31,7 +31,7 @@ when running against `/etc/systemd/system`) before running `apt-get install`:
 - `nomachine` -> `nxserver.service` (released by `remote-desktop` after `s5-disarm`)
 
 After installation, `Apply` ALWAYS re-checks effective masked and inactive
-state for every guarded unit — even if `apt-get install` fails — and `Verify`
+state for every guarded unit, even if `apt-get install` fails, and `Verify`
 checks the same guard so no remote-access daemon listens before S5.
 
 ## How to verify and undo
