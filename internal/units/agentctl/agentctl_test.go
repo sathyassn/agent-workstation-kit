@@ -28,11 +28,19 @@ func (f fakeInspector) Alive(context.Context, platform.ProcessIdentity) (bool, e
 
 type fakeHost struct {
 	*agentctl.OSHost
+	root           string
 	verifyErr      error
 	dirErr         error
 	visudoErr      error
 	visudoCalls    int
 	lastVisudoData []byte
+}
+
+func (f *fakeHost) ReadFile(ctx context.Context, path string) (agentctl.FileState, error) {
+	if f.root != "" {
+		path = filepath.Join(f.root, path)
+	}
+	return f.OSHost.ReadFile(ctx, path)
 }
 
 func (f *fakeHost) Owner(context.Context) (contract.Owner, error) {
@@ -65,12 +73,20 @@ type backupMetaEntry struct {
 }
 
 type revertTx struct {
+	root       string
 	declared   map[string]bool
 	backups    map[contract.BackupRef][]byte
 	backupMeta map[contract.BackupRef]backupMetaEntry
 	failPath   string
 	failedOnce map[string]bool
 	events     []contract.Event
+}
+
+func (r *revertTx) resolve(path string) string {
+	if r.root == "" {
+		return path
+	}
+	return filepath.Join(r.root, path)
 }
 
 var (
@@ -113,7 +129,8 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 	if r.shouldFail(path) {
 		return errors.New("injected mid-revert write interruption")
 	}
-	tmp := path + ".revert-tmp"
+	realPath := r.resolve(path)
+	tmp := realPath + ".revert-tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
@@ -121,7 +138,7 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 		_ = os.Remove(tmp)
 		return fmt.Errorf("chmod %s: %w", path, err)
 	}
-	return os.Rename(tmp, path)
+	return os.Rename(tmp, realPath)
 }
 
 func (r *revertTx) Remove(_ context.Context, path string) error {
@@ -131,7 +148,7 @@ func (r *revertTx) Remove(_ context.Context, path string) error {
 	if r.shouldFail(path) {
 		return errors.New("injected mid-revert remove interruption")
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(r.resolve(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
 	return nil
@@ -269,30 +286,35 @@ func TestApplyVisudoRollbackVerifyAndEveryBoundaryInterruptedRevertThroughRealEn
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	cfgDir := filepath.Join(realTmp, "etc-agentctl")
-	sudDir := filepath.Join(realTmp, "etc-sudoers-d")
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	configRel := "/etc/agentctl/config.toml"
+	sudoersRel := "/etc/sudoers.d/agentctl"
+	configPath := filepath.Join(fsRoot, configRel)
+	sudoersPath := filepath.Join(fsRoot, sudoersRel)
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
-	for _, d := range []string{cfgDir, sudDir, journalDir} {
+	for _, d := range []string{filepath.Dir(configPath), filepath.Dir(sudoersPath), journalDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
-	configPath := filepath.Join(cfgDir, "config.toml")
-	sudoersPath := filepath.Join(sudDir, "agentctl")
 
 	fh := &fakeHost{
 		OSHost: agentctl.NewOSHost(
 			agentctl.WithOS("linux"),
-			agentctl.WithConfigPath(configPath),
-			agentctl.WithSudoersPath(sudoersPath),
+			agentctl.WithConfigPath(configRel),
+			agentctl.WithSudoersPath(sudoersRel),
 		),
+		root: fsRoot,
 	}
 	u := agentctl.New(fh)
+	// Use a test Root with ScopeUser per Wave 1 root-admission contract (a9c4087)
+	// while the unit itself keeps Describe().Scope == ScopeRoot.
 	eng, err := engine.New(engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc019-ac")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc019-ac"}},
 	})
@@ -355,12 +377,12 @@ func TestApplyVisudoRollbackVerifyAndEveryBoundaryInterruptedRevertThroughRealEn
 		t.Fatalf("did not find verified receipt")
 	}
 	desc, _ := u.Describe(ctx)
-	rtx := &revertTx{declared: map[string]bool{}}
+	rtx := &revertTx{root: fsRoot, declared: map[string]bool{}}
 	for _, p := range desc.OwnedPaths {
 		rtx.declared[p] = true
 	}
 
-	for _, failTarget := range []string{sudoersPath, configPath} {
+	for _, failTarget := range []string{sudoersRel, configRel} {
 		rtx.failPath = failTarget
 		if err := agentctl.New(fh).Revert(ctx, rtx, receipt); err == nil {
 			t.Fatalf("expected injected revert interruption on %s", failTarget)
@@ -388,17 +410,18 @@ func TestReplaceRevertValidatesBackupSudoersAndRestoresMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	cfgDir := filepath.Join(realTmp, "etc-agentctl")
-	sudDir := filepath.Join(realTmp, "etc-sudoers-d")
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	configRel := "/etc/agentctl/config.toml"
+	sudoersRel := "/etc/sudoers.d/agentctl"
+	configPath := filepath.Join(fsRoot, configRel)
+	sudoersPath := filepath.Join(fsRoot, sudoersRel)
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
-	for _, d := range []string{cfgDir, sudDir, journalDir} {
+	for _, d := range []string{filepath.Dir(configPath), filepath.Dir(sudoersPath), journalDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
-	configPath := filepath.Join(cfgDir, "config.toml")
-	sudoersPath := filepath.Join(sudDir, "agentctl")
 
 	origCfg := []byte("# prior config\nschema_version = 1\n")
 	origSud := []byte("# prior sudoers\nagent-01 ALL=(root) NOPASSWD: /opt/agent-workstation-kit/bin/agentctl version\n")
@@ -415,15 +438,19 @@ func TestReplaceRevertValidatesBackupSudoersAndRestoresMode(t *testing.T) {
 	fh := &fakeHost{
 		OSHost: agentctl.NewOSHost(
 			agentctl.WithOS("linux"),
-			agentctl.WithConfigPath(configPath),
-			agentctl.WithSudoersPath(sudoersPath),
+			agentctl.WithConfigPath(configRel),
+			agentctl.WithSudoersPath(sudoersRel),
 		),
+		root: fsRoot,
 	}
 	u := agentctl.New(fh)
+	// Use a test Root with ScopeUser per Wave 1 root-admission contract (a9c4087)
+	// while the unit itself keeps Describe().Scope == ScopeRoot.
 	eng, err := engine.New(engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc019-rep")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc019-rep"}},
 	})
@@ -454,7 +481,8 @@ func TestReplaceRevertValidatesBackupSudoersAndRestoresMode(t *testing.T) {
 	_ = json.Unmarshal(rawMan, &engMan)
 
 	rtx := &revertTx{
-		declared:   map[string]bool{configPath: true, sudoersPath: true},
+		root:       fsRoot,
+		declared:   map[string]bool{configRel: true, sudoersRel: true},
 		backups:    map[contract.BackupRef][]byte{},
 		backupMeta: map[contract.BackupRef]backupMetaEntry{},
 	}
