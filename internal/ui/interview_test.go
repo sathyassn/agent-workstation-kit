@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -418,6 +420,202 @@ func TestNewInterviewRefusals(t *testing.T) {
 	if _, err := NewInterview(customOnly, InterviewOptions{Mode: schema.InterviewCustom}); err != nil {
 		t.Fatalf("custom mode asks a non-quick question: %v", err)
 	}
+}
+
+func TestNewInterviewQuickRefusesInvalidSkippedDefaults(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		skipped schema.Question
+	}{
+		{
+			name:    "required non-quick secret",
+			skipped: schema.Question{ID: "token", Title: "Auth key", Kind: schema.KindSecret, Required: true},
+		},
+		{
+			name:    "required non-quick text without default",
+			skipped: schema.Question{ID: "owner", Title: "Git identity", Kind: schema.KindText, Required: true},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			set := schema.QuestionSet{Groups: []schema.QuestionGroup{{
+				ID: "g", Title: "G",
+				Questions: []schema.Question{
+					{ID: "name", Title: "Machine name", Kind: schema.KindText, Default: "lab-01", Quick: true},
+					tt.skipped,
+				},
+			}}}
+			_, err := NewInterview(set, InterviewOptions{Mode: schema.InterviewQuick})
+			if !errors.Is(err, schema.ErrQuestionSet) || !errors.Is(err, schema.ErrAnswer) {
+				t.Fatalf("NewInterview(quick) = %v, want ErrQuestionSet and ErrAnswer", err)
+			}
+			if _, err := NewInterview(set, InterviewOptions{Mode: schema.InterviewCustom}); err != nil {
+				t.Fatalf("NewInterview(custom) = %v, want nil", err)
+			}
+		})
+	}
+}
+
+func TestInterviewEmptySelectAndConfirmDefaultsMatchAcrossModes(t *testing.T) {
+	t.Parallel()
+	set := schema.QuestionSet{Groups: []schema.QuestionGroup{{
+		ID: "g", Title: "Defaults",
+		Questions: []schema.Question{
+			{ID: "name", Title: "Machine name", Kind: schema.KindText, Default: "lab-01", Quick: true},
+			{
+				ID: "purpose", Title: "Purpose", Kind: schema.KindSelect,
+				Options: []schema.Option{{Value: "agent-host", Label: "Agent host"}, {Value: "developer", Label: "Developer"}},
+			},
+			{ID: "exit_node", Title: "Act as exit node", Kind: schema.KindConfirm},
+		},
+	}}}
+
+	quickH := startInterview(t, set, schema.InterviewQuick)
+	quickH.waitText("Machine name")
+	quickH.key(tea.KeyEnter)
+	quickH.wait()
+	quickAns, err := quickH.m.Answers()
+	if err != nil {
+		t.Fatalf("quick Answers: %v", err)
+	}
+
+	customH := startInterview(t, set, schema.InterviewCustom)
+	customH.waitText("Machine name")
+	customH.key(tea.KeyEnter)
+	customH.waitText("Purpose")
+	customH.key(tea.KeyEnter)
+	customH.waitText("Act as exit node")
+	customH.key(tea.KeyEnter)
+	customH.wait()
+	customAns, err := customH.m.Answers()
+	if err != nil {
+		t.Fatalf("custom Answers: %v", err)
+	}
+
+	want := map[string]string{
+		"name":      "lab-01",
+		"purpose":   "agent-host",
+		"exit_node": schema.ConfirmNo,
+	}
+	assertAnswers(t, quickAns, want)
+	assertAnswers(t, customAns, want)
+	for _, q := range set.Groups[0].Questions {
+		if err := q.CheckAnswer(quickAns[q.ID]); err != nil {
+			t.Errorf("quick answer for %s (%q) failed CheckAnswer: %v", q.ID, quickAns[q.ID], err)
+		}
+	}
+}
+
+var ansiSGRPattern = regexp.MustCompile(`\x1b\[([0-9;:]*)m`)
+
+// hasANSIColour reports whether s contains any ANSI SGR foreground, background,
+// or underline colour escape code.
+func hasANSIColour(s string) bool {
+	for _, match := range ansiSGRPattern.FindAllStringSubmatch(s, -1) {
+		if match[1] == "" {
+			continue
+		}
+		parts := strings.Split(match[1], ";")
+		for i := 0; i < len(parts); i++ {
+			head, _, _ := strings.Cut(parts[i], ":")
+			code, err := strconv.Atoi(head)
+			if err != nil {
+				continue
+			}
+			switch {
+			case code == 38 || code == 48 || code == 58:
+				return true
+			case (code >= 30 && code <= 39) || (code >= 40 && code <= 49) ||
+				code == 59 || (code >= 90 && code <= 97) || (code >= 100 && code <= 107):
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestStripANSIColour(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "plain text", in: "hello", want: "hello"},
+		{name: "standard fg", in: "\x1b[37mhello\x1b[m", want: "hello\x1b[m"},
+		{name: "fg and bg", in: "\x1b[30;47mNo\x1b[m", want: "No\x1b[m"},
+		{name: "rgb fg", in: "\x1b[38;2;98;98;98menter\x1b[m", want: "enter\x1b[m"},
+		{name: "256 fg", in: "\x1b[38;5;240mplaceholder\x1b[m", want: "placeholder\x1b[m"},
+		{name: "keeps reverse and drops colour", in: "\x1b[1;31;7mhi\x1b[0m", want: "\x1b[1;7mhi\x1b[0m"},
+		{name: "keeps trailing attr after 256 fg", in: "\x1b[38;5;7;7mhi\x1b[m", want: "\x1b[7mhi\x1b[m"},
+		{name: "colon 256 fg with attr", in: "\x1b[38:5:240;7mhi\x1b[m", want: "\x1b[7mhi\x1b[m"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := stripANSIColour(tt.in); got != tt.want {
+				t.Fatalf("stripANSIColour(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestInterviewNoColourEmitsNoANSIColour(t *testing.T) {
+	t.Parallel()
+	set := schema.QuestionSet{Groups: []schema.QuestionGroup{
+		{ID: "g1", Title: "Text and select", Questions: []schema.Question{
+			{ID: "name", Title: "Machine name", Kind: schema.KindText, Required: true, Quick: true, Why: "name"},
+			{ID: "motd", Title: "Banner", Kind: schema.KindText, Default: "hi", Why: "motd"},
+			{
+				ID: "purpose", Title: "Purpose", Kind: schema.KindSelect, Default: "agent-host",
+				Options: []schema.Option{{Value: "agent-host"}, {Value: "developer"}},
+				Why:     "purpose",
+			},
+		}},
+		{ID: "g2", Title: "Secret and confirm", Questions: []schema.Question{
+			{ID: "authkey", Title: "Auth key", Kind: schema.KindSecret, Required: true, Why: "secret"},
+			{ID: "exit_node", Title: "Act as exit node", Kind: schema.KindConfirm, Default: schema.ConfirmNo, Why: "confirm"},
+		}},
+	}}
+
+	// Sanity check: default colour mode does emit ANSI colour codes.
+	colourModel, err := NewInterview(set, InterviewOptions{Mode: schema.InterviewCustom, Width: 70})
+	if err != nil {
+		t.Fatalf("NewInterview(colour): %v", err)
+	}
+	if !hasANSIColour(colourModel.Render()) {
+		t.Fatal("default colour mode did not emit ANSI colour codes; colour check may be broken")
+	}
+
+	h := startInterview(t, set, schema.InterviewCustom)
+	checkFrame := func(label, frame string) {
+		t.Helper()
+		if hasANSIColour(frame) {
+			t.Errorf("NoColour frame %q contains ANSI colour sequence:\n%q", label, frame)
+		}
+	}
+
+	checkFrame("initial text", h.waitText("Machine name"))
+	h.key(tea.KeyEnter)
+	checkFrame("validation error", h.waitText("Machine name is required"))
+	h.typeText("lab-01")
+	h.key(tea.KeyEnter)
+	h.waitFrame("motd", panelFor("motd"))
+	// Clear optional text with default so placeholder renders both focused and blurred.
+	h.key(tea.KeyBackspace)
+	h.key(tea.KeyBackspace)
+	checkFrame("focused placeholder", h.waitText("hi"))
+	h.key(tea.KeyEnter)
+	checkFrame("select with blurred placeholder", h.waitFrame("purpose", panelFor("purpose")))
+	h.key(tea.KeyEnter)
+	checkFrame("secret", h.waitFrame("secret", panelFor("secret")))
+	h.typeText(testSecret)
+	h.key(tea.KeyEnter)
+	checkFrame("confirm", h.waitFrame("confirm", panelFor("confirm")))
+	h.key(tea.KeyEnter)
+	h.wait()
 }
 
 func assertAnswers(t *testing.T, got, want map[string]string) {

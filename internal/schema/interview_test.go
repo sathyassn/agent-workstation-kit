@@ -41,9 +41,27 @@ func TestQuestionSetValidate(t *testing.T) {
 			s.Groups[0].Questions[1].Options = nil
 			s.Groups[0].Questions[1].Default = ""
 		}, want: "a select needs options"},
+		{name: "select empty option value", mutate: func(s *QuestionSet) {
+			s.Groups[0].Questions[1].Options = []Option{{Value: ""}, {Value: "agent-host"}}
+		}, want: "options[0].value: empty"},
+		{name: "select whitespace option value", mutate: func(s *QuestionSet) {
+			s.Groups[0].Questions[1].Options = []Option{{Value: "   "}, {Value: "agent-host"}}
+		}, want: "options[0].value: empty"},
+		{name: "select duplicate option value", mutate: func(s *QuestionSet) {
+			s.Groups[0].Questions[1].Options = []Option{{Value: "agent-host"}, {Value: "agent-host"}}
+		}, want: "duplicate agent-host"},
 		{name: "bad confirm default", mutate: func(s *QuestionSet) { s.Groups[0].Questions[3].Default = "yes" }, want: "must be true or false"},
 		{name: "bad pattern", mutate: func(s *QuestionSet) { s.Groups[0].Questions[0].Pattern = "[" }, want: "does not compile"},
 		{name: "pattern on select", mutate: func(s *QuestionSet) { s.Groups[0].Questions[1].Pattern = "x" }, want: "only text questions"},
+		{name: "text default fails pattern", mutate: func(s *QuestionSet) { s.Groups[0].Questions[0].Default = "Lab 01" }, want: "does not match the expected format"},
+		{name: "text default fails pattern with hint", mutate: func(s *QuestionSet) {
+			s.Groups[0].Questions[0].PatternHint = "lower-case only"
+			s.Groups[0].Questions[0].Default = "BAD"
+		}, want: "lower-case only"},
+		{name: "required text whitespace default", mutate: func(s *QuestionSet) {
+			s.Groups[0].Questions[0].Pattern = ""
+			s.Groups[0].Questions[0].Default = "   "
+		}, want: "Machine name is required"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -128,5 +146,41 @@ func TestQuestionAsked(t *testing.T) {
 	}
 	if !ValidMode(InterviewQuick) || !ValidMode(InterviewCustom) || ValidMode("guided") {
 		t.Fatal("ValidMode accepts exactly quick and custom")
+	}
+}
+
+func TestQuestionDefaultValue(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		q    Question
+		want string
+	}{
+		{name: "text default", q: Question{Kind: KindText, Default: "lab-01"}, want: "lab-01"},
+		{name: "text empty", q: Question{Kind: KindText}, want: ""},
+		{name: "secret empty", q: Question{Kind: KindSecret}, want: ""},
+		{name: "secret ignores default", q: Question{Kind: KindSecret, Default: "nope"}, want: ""},
+		{name: "confirm empty normalises to false", q: Question{Kind: KindConfirm}, want: ConfirmNo},
+		{name: "confirm true", q: Question{Kind: KindConfirm, Default: ConfirmYes}, want: ConfirmYes},
+		{name: "confirm false", q: Question{Kind: KindConfirm, Default: ConfirmNo}, want: ConfirmNo},
+		{
+			name: "select empty normalises to first option",
+			q:    Question{Kind: KindSelect, Options: []Option{{Value: "agent-host"}, {Value: "developer"}}},
+			want: "agent-host",
+		},
+		{
+			name: "select explicit default",
+			q:    Question{Kind: KindSelect, Default: "developer", Options: []Option{{Value: "agent-host"}, {Value: "developer"}}},
+			want: "developer",
+		},
+		{name: "select empty without options", q: Question{Kind: KindSelect}, want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := tt.q.DefaultValue(); got != tt.want {
+				t.Fatalf("DefaultValue() = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

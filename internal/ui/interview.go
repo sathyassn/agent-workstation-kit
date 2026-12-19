@@ -3,6 +3,8 @@ package ui
 import (
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -48,9 +50,12 @@ type InterviewOptions struct {
 	Mode schema.InterviewMode
 	// Width is the form width in cells; zero uses 80.
 	Width int
-	// NoColour selects the plain Huh theme for terminals without colour.
+	// NoColour selects a monochrome Huh theme and strips ANSI colour sequences
+	// for terminals without colour.
 	NoColour bool
 }
+
+var ansiSGRRe = regexp.MustCompile(`\x1b\[([0-9;:]*)m`)
 
 // Interview is the Bubble Tea model for the interview: a Huh form of grouped
 // questions with inline validation, and a why, risk and undo panel for the
@@ -65,11 +70,13 @@ type Interview struct {
 	text      map[string]*string
 	flags     map[string]*bool
 	width     int
+	noColour  bool
 }
 
 // NewInterview builds the shell for set in the given mode. Quick mode asks
 // only questions marked Quick and keeps every other default; custom mode asks
-// every question. Groups with nothing to ask are left out.
+// every question. Groups with nothing to ask are left out. Quick mode refuses
+// a set whose skipped questions have an invalid effective default.
 func NewInterview(set schema.QuestionSet, opts InterviewOptions) (*Interview, error) {
 	if !schema.ValidMode(opts.Mode) {
 		return nil, fmt.Errorf("%w: %q", ErrInterviewMode, opts.Mode)
@@ -84,6 +91,7 @@ func NewInterview(set schema.QuestionSet, opts InterviewOptions) (*Interview, er
 		text:      map[string]*string{},
 		flags:     map[string]*bool{},
 		width:     opts.Width,
+		noColour:  opts.NoColour,
 	}
 	if m.width <= 0 {
 		m.width = defaultWidth
@@ -95,6 +103,10 @@ func NewInterview(set schema.QuestionSet, opts InterviewOptions) (*Interview, er
 			m.questions[q.ID] = q
 			m.order = append(m.order, q.ID)
 			if !q.Asked(opts.Mode) {
+				if err := q.CheckAnswer(q.DefaultValue()); err != nil {
+					return nil, fmt.Errorf("interview: %w: skipped question %q has invalid default: %w",
+						schema.ErrQuestionSet, q.ID, err)
+				}
 				continue
 			}
 			m.asked[q.ID] = true
@@ -109,7 +121,7 @@ func NewInterview(set schema.QuestionSet, opts InterviewOptions) (*Interview, er
 	}
 	theme := huh.ThemeFunc(huh.ThemeCharm)
 	if opts.NoColour {
-		theme = huh.ThemeFunc(huh.ThemeBase)
+		theme = huh.ThemeFunc(noColourTheme)
 	}
 	m.form = huh.NewForm(groups...).
 		WithTheme(theme).
@@ -125,7 +137,7 @@ func (m *Interview) field(q schema.Question) huh.Field {
 	check := q.CheckAnswer
 	switch q.Kind {
 	case schema.KindSelect:
-		v := q.Default
+		v := q.DefaultValue()
 		m.text[q.ID] = &v
 		opts := make([]huh.Option[string], 0, len(q.Options))
 		for _, o := range q.Options {
@@ -138,7 +150,7 @@ func (m *Interview) field(q schema.Question) huh.Field {
 		return huh.NewSelect[string]().Key(q.ID).Title(q.Title).
 			Options(opts...).Value(&v).Validate(check)
 	case schema.KindConfirm:
-		b := q.Default == schema.ConfirmYes
+		b := q.DefaultValue() == schema.ConfirmYes
 		m.flags[q.ID] = &b
 		return huh.NewConfirm().Key(q.ID).Title(q.Title).Value(&b).
 			Validate(func(v bool) error { return check(confirmValue(v)) })
@@ -150,10 +162,10 @@ func (m *Interview) field(q schema.Question) huh.Field {
 			Validate(func(s string) error { return secretCheck(q, s) })
 	case schema.KindText:
 	}
-	v := q.Default
+	v := q.DefaultValue()
 	m.text[q.ID] = &v
 	return huh.NewInput().Key(q.ID).Title(q.Title).Value(&v).
-		Placeholder(q.Default).Validate(check)
+		Placeholder(v).Validate(check)
 }
 
 // secretCheck validates a secret and returns a message that never quotes it.
@@ -199,7 +211,11 @@ func (m *Interview) Render() string {
 			parts = append(parts, m.Panel(q))
 		}
 	}
-	return strings.Join(parts, "\n")
+	out := strings.Join(parts, "\n")
+	if m.noColour {
+		return stripANSIColour(out)
+	}
+	return out
 }
 
 func (m *Interview) heading() string {
@@ -225,8 +241,8 @@ func (m *Interview) Panel(q schema.Question) string {
 		labelRisk + ": " + note(q.Risk),
 		labelUndo + ": " + note(q.Undo),
 	}
-	if q.Kind != schema.KindSecret && q.Default != "" {
-		lines = append(lines, labelDefault+": "+q.Default)
+	if def := q.DefaultValue(); q.Kind != schema.KindSecret && def != "" {
+		lines = append(lines, labelDefault+": "+def)
 	}
 	style := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, 1).Width(m.width)
 	return style.Render(strings.Join(lines, "\n"))
@@ -254,7 +270,7 @@ func (m *Interview) Answers() (map[string]string, error) {
 		q := m.questions[id]
 		switch {
 		case !m.asked[id]:
-			out[id] = q.Default
+			out[id] = q.DefaultValue()
 		case q.Kind == schema.KindConfirm:
 			out[id] = confirmValue(*m.flags[id])
 		default:
@@ -277,4 +293,115 @@ func (m *Interview) RedactedAnswers() (map[string]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// noColourTheme returns a monochrome Huh theme derived from huh.ThemeBase with
+// all foreground, background, border and help colours removed.
+func noColourTheme(isDark bool) *huh.Styles {
+	t := huh.ThemeBase(isDark)
+	t.Form.Base = stripStyleColour(t.Form.Base)
+	t.Group.Base = stripStyleColour(t.Group.Base)
+	t.Group.Title = stripStyleColour(t.Group.Title)
+	t.Group.Description = stripStyleColour(t.Group.Description)
+	t.FieldSeparator = stripStyleColour(t.FieldSeparator)
+	stripFieldColours(&t.Focused)
+	stripFieldColours(&t.Blurred)
+	t.Focused.FocusedButton = t.Focused.FocusedButton.Reverse(true)
+	t.Blurred.FocusedButton = t.Blurred.FocusedButton.Reverse(true)
+	t.Help.Ellipsis = stripStyleColour(t.Help.Ellipsis)
+	t.Help.ShortKey = stripStyleColour(t.Help.ShortKey)
+	t.Help.ShortDesc = stripStyleColour(t.Help.ShortDesc)
+	t.Help.ShortSeparator = stripStyleColour(t.Help.ShortSeparator)
+	t.Help.FullKey = stripStyleColour(t.Help.FullKey)
+	t.Help.FullDesc = stripStyleColour(t.Help.FullDesc)
+	t.Help.FullSeparator = stripStyleColour(t.Help.FullSeparator)
+	return t
+}
+
+func stripFieldColours(f *huh.FieldStyles) {
+	f.Base = stripStyleColour(f.Base)
+	f.Title = stripStyleColour(f.Title)
+	f.Description = stripStyleColour(f.Description)
+	f.ErrorIndicator = stripStyleColour(f.ErrorIndicator)
+	f.ErrorMessage = stripStyleColour(f.ErrorMessage)
+	f.SelectSelector = stripStyleColour(f.SelectSelector)
+	f.Option = stripStyleColour(f.Option)
+	f.NextIndicator = stripStyleColour(f.NextIndicator)
+	f.PrevIndicator = stripStyleColour(f.PrevIndicator)
+	f.Directory = stripStyleColour(f.Directory)
+	f.File = stripStyleColour(f.File)
+	f.MultiSelectSelector = stripStyleColour(f.MultiSelectSelector)
+	f.SelectedOption = stripStyleColour(f.SelectedOption)
+	f.SelectedPrefix = stripStyleColour(f.SelectedPrefix)
+	f.UnselectedOption = stripStyleColour(f.UnselectedOption)
+	f.UnselectedPrefix = stripStyleColour(f.UnselectedPrefix)
+	f.TextInput.Cursor = stripStyleColour(f.TextInput.Cursor)
+	f.TextInput.CursorText = stripStyleColour(f.TextInput.CursorText)
+	f.TextInput.Placeholder = stripStyleColour(f.TextInput.Placeholder)
+	f.TextInput.Prompt = stripStyleColour(f.TextInput.Prompt)
+	f.TextInput.Text = stripStyleColour(f.TextInput.Text)
+	f.FocusedButton = stripStyleColour(f.FocusedButton)
+	f.BlurredButton = stripStyleColour(f.BlurredButton)
+	f.Card = stripStyleColour(f.Card)
+	f.NoteTitle = stripStyleColour(f.NoteTitle)
+	f.Next = stripStyleColour(f.Next)
+}
+
+func stripStyleColour(s lipgloss.Style) lipgloss.Style {
+	return s.
+		UnsetForeground().
+		UnsetBackground().
+		UnsetBorderForeground().
+		UnsetBorderForegroundBlend().
+		UnsetBorderBackground().
+		UnsetMarginBackground()
+}
+
+// stripANSIColour removes ANSI SGR foreground, background and underline colour
+// parameters while keeping non-colour attributes such as reverse video and
+// reset. This also strips default blurred textinput colours that Huh v2 does
+// not override from its theme.
+func stripANSIColour(s string) string {
+	return ansiSGRRe.ReplaceAllStringFunc(s, func(seq string) string {
+		params := seq[2 : len(seq)-1]
+		if params == "" {
+			return seq
+		}
+		parts := strings.Split(params, ";")
+		kept := make([]string, 0, len(parts))
+		dropped := false
+		for i := 0; i < len(parts); i++ {
+			part := parts[i]
+			head, _, hasColon := strings.Cut(part, ":")
+			code, err := strconv.Atoi(head)
+			if err != nil {
+				kept = append(kept, part)
+				continue
+			}
+			switch {
+			case code == 38 || code == 48 || code == 58:
+				dropped = true
+				if !hasColon && i+1 < len(parts) {
+					switch parts[i+1] {
+					case "5":
+						i = min(i+2, len(parts)-1)
+					case "2":
+						i = min(i+4, len(parts)-1)
+					}
+				}
+			case (code >= 30 && code <= 39) || (code >= 40 && code <= 49) ||
+				code == 59 || (code >= 90 && code <= 97) || (code >= 100 && code <= 107):
+				dropped = true
+			default:
+				kept = append(kept, part)
+			}
+		}
+		if !dropped {
+			return seq
+		}
+		if len(kept) == 0 {
+			return ""
+		}
+		return "\x1b[" + strings.Join(kept, ";") + "m"
+	})
 }

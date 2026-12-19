@@ -95,9 +95,30 @@ func (q Question) Asked(m InterviewMode) bool {
 	return m == InterviewCustom || q.Quick
 }
 
+// DefaultValue returns the effective default answer for q: ConfirmNo for a
+// confirm question with no explicit default, the first option's value for a
+// select question with no explicit default, empty for a secret, and Default
+// otherwise.
+func (q Question) DefaultValue() string {
+	switch q.Kind {
+	case KindSecret:
+		return ""
+	case KindConfirm:
+		if q.Default == "" {
+			return ConfirmNo
+		}
+	case KindSelect:
+		if q.Default == "" && len(q.Options) > 0 {
+			return q.Options[0].Value
+		}
+	case KindText:
+	}
+	return q.Default
+}
+
 // Validate checks the question set is renderable: unique IDs, known kinds,
-// select defaults among the options, compilable patterns, and no secret
-// defaults. It returns a *ValidationError wrapping ErrQuestionSet.
+// non-empty unique select options, valid defaults, compilable patterns, and no
+// secret defaults. It returns a *ValidationError wrapping ErrQuestionSet.
 func (s QuestionSet) Validate() error {
 	var issues []Issue
 	seen := map[string]bool{}
@@ -149,6 +170,18 @@ func (q Question) check(path string, seen map[string]bool) []Issue {
 		if len(q.Options) == 0 {
 			add("options", "a select needs options")
 		}
+		optSeen := make(map[string]bool, len(q.Options))
+		for oi, o := range q.Options {
+			op := fmt.Sprintf("options[%d].value", oi)
+			switch {
+			case strings.TrimSpace(o.Value) == "":
+				add(op, "empty")
+			case optSeen[o.Value]:
+				add(op, "duplicate "+o.Value)
+			default:
+				optSeen[o.Value] = true
+			}
+		}
 		if q.Default != "" && !q.hasOption(q.Default) {
 			add("default", "not among the options")
 		}
@@ -159,11 +192,19 @@ func (q Question) check(path string, seen map[string]bool) []Issue {
 	default:
 		add("kind", fmt.Sprintf("unknown kind %q", q.Kind))
 	}
+	patternOK := true
 	if q.Pattern != "" {
 		if q.Kind != KindText {
 			add("pattern", "only text questions take a pattern")
+			patternOK = false
 		} else if _, err := regexp.Compile(q.Pattern); err != nil {
 			add("pattern", "does not compile")
+			patternOK = false
+		}
+	}
+	if q.Kind == KindText && q.Default != "" && patternOK {
+		if err := q.CheckAnswer(q.Default); err != nil {
+			add("default", strings.TrimPrefix(err.Error(), ErrAnswer.Error()+": "))
 		}
 	}
 	return issues
