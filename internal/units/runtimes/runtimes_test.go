@@ -460,8 +460,13 @@ func TestApplyVerifyInterruptedRevertAndBackupDigestCheckThroughRealEngine(t *te
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
 	}
-	if err := eng.Apply(ctx, unit, plan); err != nil {
-		t.Fatalf("engine.Apply: %v", err)
+	// Pre-existing config.toml without mise.lock is reported as drift by Status;
+	// Apply refuses until the caller explicitly authorises re-apply (TSK-021).
+	if err := eng.Apply(ctx, unit, plan); !errors.Is(err, engine.ErrDriftFound) {
+		t.Fatalf("engine.Apply with pre-existing config.toml = %v, want ErrDriftFound", err)
+	}
+	if err := eng.ApplyWithDrift(ctx, unit, plan, engine.DriftReapply); err != nil {
+		t.Fatalf("engine.ApplyWithDrift: %v", err)
 	}
 	if got := strings.Join(ranArgv, " "); got != miseStub+" install --locked" {
 		t.Fatalf("mise argv = %q, want %q", got, miseStub+" install --locked")
