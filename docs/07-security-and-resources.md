@@ -144,16 +144,16 @@ and source (formula or explicit override) before apply.
 
 | Change | Setting | Default | When it takes effect |
 |---|---|---|---|
-| Memory reserve | `fixed + 2% of RAM` (never below the fixed part); fixed part is 8 GiB when `graphical.target` or a display manager is active, 2 GiB headless, or `--reserve-fixed-gib` | 8 GiB desktop or 2 GiB headless + 2% of RAM | Preview |
-| Memory ceiling | `MemoryMax = RAM - reserve` (refuses when below 2 GiB); `MemoryHigh = MemoryMax - min(10% of MemoryMax, 8 GiB)` | Reserve-based formula | New and restarted work in the slice |
-| Swap for agent work | `MemorySwapMax = min(25% of total swap, 8 GiB)`, where total swap is disk swap plus the planned zram when `--zram-percent` is set (replacing any existing zram size rather than adding to it), or active swap otherwise; `0` when there is none | Formula from `/proc/swaps` and `--zram-percent` | Same |
-| CPU controls | `CPUWeight=50` in `/etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf` (omits `ConditionUser=`, so it applies to every user's `agent.slice`; `app.slice` and `session.slice` keep 100); `reserved = clamp(ceil(cores * 0.05), 2, 4)`, lowered on 1 or 2 CPUs so agent work keeps one core, and `CPUQuota = (cores - reserved) * 100%` on `agent-work.slice` | Formula from `/proc/cpuinfo` | Same |
-| systemd-oomd | Enabled; kills in the slice above the pressure limit (states `enabled`, `enabled-runtime`, `static` and `alias` count as enabled) | 60% | At once |
-| oomd scope | Overrides each vendor oomd drop-in for `user@.service` and `-.slice` with `ManagedOOM...=auto`, so oomd acts only on `agent-work.slice` | | At once |
+| Memory reserve | `fixed + 2% of RAM` (never below the fixed part); fixed part is 16 GiB on desktop hosts with at least 32 GiB RAM, 8 GiB on smaller desktop hosts, 2 GiB headless, or `--reserve-fixed-gib` | 16 GiB desktop (>= 32 GiB RAM), 8 GiB smaller desktop, or 2 GiB headless + 2% of RAM | Preview |
+| Memory ceiling | `MemoryMax = RAM - reserve` on `user-UID.slice` (refuses when below 2 GiB), 85% of that ceiling on `agent-work.slice`, and 75% on `orca_agents.slice`; `MemoryHigh = MemoryMax - min(10% of MemoryMax, 8 GiB)` per slice | Reserve-based formula (formula v3) | New and restarted work in the slice |
+| Swap for agent work | `MemorySwapMax = min(10% of disk swap, 1 GiB)` on disk-only swap; `min(25% of total swap, 8 GiB)` with zram, where total swap is disk swap plus the planned zram when `--zram-percent` is set (replacing any existing zram size rather than adding to it), or active swap otherwise; `0` when there is none | Formula from `/proc/swaps` and `--zram-percent` | Same |
+| CPU controls | `CPUWeight=50` in `/etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf` and `orca_agents.slice` (omits `ConditionUser=` on `agent.slice`, so it applies to every user's `agent.slice`; `app.slice` and `session.slice` keep 100); `reserved = clamp(ceil(cores * 0.05), 2, 4)`, lowered on 1 or 2 CPUs so agent work keeps one core, and `CPUQuota = (cores - reserved) * 100%` on `agent-work.slice` | Formula from `/proc/cpuinfo` | Same |
+| systemd-oomd | Enabled; kills in `agent-work.slice` and `orca_agents.slice` above the pressure limit and on swap, with `/etc/systemd/oomd.conf.d/50-agent-workstation.conf` (`DefaultMemoryPressureDurationSec=10s`, `SwapUsedLimit=50%`) when `systemd-oomd` is installed (states `enabled`, `enabled-runtime`, `static` and `alias` count as enabled) | 50% | At once |
+| oomd scope | Overrides each vendor oomd drop-in for `user@.service` and `-.slice` with `ManagedOOM...=auto`, so oomd acts only on user workload slices (`agent-work.slice` and `orca_agents.slice`; `user-UID.slice` omits `ManagedOOM*`) | | At once |
 | Swappiness | `vm.swappiness`: 100 with zram, 10 with disk swap only, unchanged with no swap | auto | At once |
 | zram | `/etc/systemd/zram-generator.conf` at a share of RAM; needs `systemd-zram-generator` | off (0) | Next boot |
 | `/tmp` | Masks the packaged `tmp.mount` when it makes `/tmp` a RAM-backed tmpfs | auto | Next boot |
-| Old policy | Removes the earlier `user-UID.slice` drop-in | | At once |
+| Desktop shield | Protects user `session.slice` and `agent-desktop.slice` (`MemoryLow=2G`, `ManagedOOMPreference=omit`, propagated through `user.slice`, `user-UID.slice`, and `user@UID.service`); optional `--protect-desktop-uid UID` shields a separate desktop user slice (`MemoryMin=4G`, `MemoryLow=8G`, `ManagedOOMPreference=omit`, `CPUWeight=200`); refuses legacy `50-agent-fleet.conf` | Enabled (user); optional multi-user | At once |
 | Lingering | `loginctl enable-linger` so the user manager runs at boot | | At once |
 
 Reserve-based sizing is the default: it reserves what the OS and desktop need
@@ -179,8 +179,11 @@ Flags for tuning or explicit overrides:
   2 GiB, outside agent work is refused unless `--allow-small-reserve` is
   given. The preview then labels the reserve "overridden" and says when it was
   accepted below the reserve.
-- Other policy flags: `--oomd-pressure-percent N`, `--swappiness auto|keep|N`,
-  `--zram-percent N`, `--tmp auto|disk|keep`.
+- Other policy flags: `--oomd-pressure-percent N` (default 50),
+  `--protect-desktop-uid UID` (shields a separate desktop `user-<UID>.slice`
+  with `MemoryMin=4G`, `MemoryLow=8G`, `ManagedOOMPreference=omit`, and
+  `CPUWeight=200`), `--swappiness auto|keep|N`, `--zram-percent N`,
+  `--tmp auto|disk|keep`.
 
 The `resources` phase of a plan uses the reserve-based formula by default and
 passes `--reserve-fixed-gib`, `--reserve-cores`, `--cpu-weight`, or
@@ -230,11 +233,12 @@ and records every change (files, directories created by this apply such as
 oomd service) in `receipt.tsv` there. Each newly created state folder
 (`/var/lib/agent-workstation-kit`, `resource-policy`, `backups/` and
 `installed/`) and its parent are flushed to disk before the first policy file
-is written. The receipt also keeps the formula version, the approved inputs
-(every flag), the readings the values came from (RAM, active swap, active
-zram, planned zram, cores, host role) and every value written. A receipt from
-an earlier version or formula is refused without migration; revert it with the
-version that applied it, then apply again. A repeat apply with the same inputs
+is written. The receipt also keeps the formula version (currently formula v3),
+the approved inputs (every flag), the readings the values came from (RAM,
+active swap, active zram, planned zram, cores, host role) and every value
+written. Formula v3 refuses any receipt from an earlier receipt version or
+formula version without migration; revert it with the version that applied it,
+then apply again. A repeat apply with the same inputs
 reuses those readings and changes nothing, even when the host now reads a
 different amount of memory or swap; it says which reading changed. Different
 inputs are refused until you revert. The phase verifier derives the expected

@@ -54,14 +54,14 @@ bash-check:
 	fi
 
 shell-check: bash-check
-	@for file in scripts/*.sh scripts/agent-work-shell scripts/lib/*.sh agentctl/* .codeflow/git-hooks/*; do \
+	@for file in scripts/*.sh scripts/agent-work-shell scripts/run-bounded scripts/lib/*.sh agentctl/* .codeflow/git-hooks/*; do \
 		[ -f "$$file" ] || continue; \
 		case "$$file" in *.md|*.yaml) continue ;; esac; \
 		"$(BASH_BIN)" -n "$$file"; \
 	done
 	@if command -v shellcheck >/dev/null 2>&1; then \
 		set --; \
-		for file in scripts/*.sh scripts/agent-work-shell scripts/lib/*.sh agentctl/* .codeflow/git-hooks/*; do \
+		for file in scripts/*.sh scripts/agent-work-shell scripts/run-bounded scripts/lib/*.sh agentctl/* .codeflow/git-hooks/*; do \
 			[ -f "$$file" ] || continue; \
 			set -- "$$@" "$$file"; \
 		done; \
@@ -80,6 +80,7 @@ unit-non-privacy-check: bash-check
 	@$(PYTHON) -B -c 'import os, pathlib, sys, unittest; tdir = os.path.abspath("tests"); sys.path.insert(0, tdir); loader = unittest.TestLoader(); suite = unittest.TestSuite(loader.discover(tdir, pattern=p.name, top_level_dir=tdir) for p in sorted(pathlib.Path(tdir).glob("test_*.py")) if not p.name.startswith("test_public_")); res = unittest.TextTestRunner().run(suite); sys.exit(0 if res.wasSuccessful() and res.testsRun > 0 else 1)'
 	@"$(BASH_BIN)" tests/test_shell_behaviour.sh
 	@"$(BASH_BIN)" tests/test_resource_policy.sh
+	@"$(BASH_BIN)" tests/test_guardrails_phase1.sh
 
 unit-public-scan-check:
 	@$(PYTHON) -B -m unittest discover -s tests -t tests -p 'test_public_*.py'

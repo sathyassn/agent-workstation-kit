@@ -294,6 +294,7 @@ RESOURCE_INT_FLAGS = {
     "--memory-max-percent": (20, 95),
     "--swap-max-percent": (0, 50),
     "--oomd-pressure-percent": (10, 99),
+    "--protect-desktop-uid": (1, 999999),
     "--cpu-weight": (1, 10000),
     "--reserve-cores": (0, 1024),
     "--zram-percent": (0, 100),
@@ -304,7 +305,8 @@ RESOURCE_DEFAULTS = {
     "--memory-high-percent": None,
     "--memory-max-percent": None,
     "--swap-max-percent": None,
-    "--oomd-pressure-percent": 60,
+    "--oomd-pressure-percent": 50,
+    "--protect-desktop-uid": None,
     "--cpu-weight": None,
     "--reserve-cores": None,
     "--swappiness": "auto",
@@ -321,16 +323,23 @@ RESOURCE_INPUT_KEYS = (
     ("cpu_weight", "--cpu-weight"),
     ("reserve_cores", "--reserve-cores"),
     ("oomd_pressure_percent", "--oomd-pressure-percent"),
+    ("protect_desktop_uid", "--protect-desktop-uid"),
     ("swappiness", "--swappiness"),
     ("zram_percent", "--zram-percent"),
     ("tmp", "--tmp"),
     ("allow_small_reserve", "--allow-small-reserve"),
 )
 AGENT_SLICE = Path("/etc/systemd/user/agent-work.slice")
+AGENT_WORK_DROPIN = Path("/etc/systemd/user/agent-work.slice.d/50-agent-workstation.conf")
 AGENT_PARENT_SLICE = Path("/etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf")
+ORCA_AGENTS_SLICE = Path("/etc/systemd/user/orca_agents.slice.d/50-agent-workstation.conf")
+SESSION_SLICE_DROPIN = Path("/etc/systemd/user/session.slice.d/50-agent-workstation.conf")
+AGENT_DESKTOP_SLICE_DROPIN = Path("/etc/systemd/user/agent-desktop.slice.d/50-agent-workstation.conf")
+USER_ROOT_SLICE_DROPIN = Path("/etc/systemd/system/user.slice.d/50-agent-workstation.conf")
+OOMD_CONF_DROPIN = Path("/etc/systemd/oomd.conf.d/50-agent-workstation.conf")
 RESOURCE_RECEIPT = Path("/var/lib/agent-workstation-kit/resource-policy/receipt.tsv")
 RESOURCE_RECEIPT_VERSION = 2
-RESOURCE_FORMULA_VERSION = 2
+RESOURCE_FORMULA_VERSION = 3
 EARLIER_RECEIPT_ERROR = "This host's resource policy was applied by an earlier version. Revert it with the version that applied it, then apply again."
 CGROUP_CONTROLLERS = Path("/sys/fs/cgroup/cgroup.controllers")
 OOMD_BINARIES = (Path("/usr/lib/systemd/systemd-oomd"), Path("/lib/systemd/systemd-oomd"))
@@ -567,7 +576,7 @@ def resource_values(profile, total, command=(), *, swap_total_kib=None, cpu_core
     if reserve_pct is not None:
         reserve_kib = total * reserve_pct // 100
     else:
-        role_default_kib = (8 if desktop else 2) * gib
+        role_default_kib = (16 if (desktop and total >= 32 * gib) else 8 if desktop else 2) * gib
         if options["--reserve-fixed-gib"] is not None:
             fixed_kib = int(float(options["--reserve-fixed-gib"]) * gib + 0.5)
         else:
@@ -599,13 +608,26 @@ def resource_values(profile, total, command=(), *, swap_total_kib=None, cpu_core
             raise ValueError("MemoryHigh must be positive and below MemoryMax")
 
     swap_pct = options["--swap-max-percent"]
-    swap_basis = (swap_total_kib - active_zram_kib) + planned_zram_kib if planned_zram_kib > 0 else swap_total_kib
+    disk_swap_kib = swap_total_kib - active_zram_kib
+    swap_basis = disk_swap_kib + planned_zram_kib if planned_zram_kib > 0 else swap_total_kib
+    disk_only_swap = (planned_zram_kib == 0 and active_zram_kib == 0 and disk_swap_kib > 0)
     if swap_pct is not None:
         swap_max = total * swap_pct // 100
     elif swap_basis == 0:
         swap_max = 0
+    elif disk_only_swap:
+        swap_max = min(swap_basis * 10 // 100, 1 * gib)
     else:
         swap_max = min(swap_basis * 25 // 100, 8 * gib)
+
+    work_max = maximum * 85 // 100
+    orca_max = maximum * 75 // 100
+    if high_pct is not None:
+        work_high = high * 85 // 100
+        orca_high = high * 75 // 100
+    else:
+        work_high = work_max - min(work_max * 10 // 100, 8 * gib)
+        orca_high = orca_max - min(orca_max * 10 // 100, 8 * gib)
 
     if options["--reserve-cores"] is not None:
         reserved_cores = options["--reserve-cores"]
@@ -624,6 +646,10 @@ def resource_values(profile, total, command=(), *, swap_total_kib=None, cpu_core
         "TasksMax": str(max(4096, min(16384, total // gib * 128))),
         "MemoryHigh": str(high) + "K",
         "MemoryMax": str(maximum) + "K",
+        "WorkMemoryHigh": str(work_high) + "K",
+        "WorkMemoryMax": str(work_max) + "K",
+        "OrcaMemoryHigh": str(orca_high) + "K",
+        "OrcaMemoryMax": str(orca_max) + "K",
         "MemorySwapMax": str(swap_max) + "K",
         "ManagedOOMMemoryPressureLimit": str(options["--oomd-pressure-percent"]) + "%",
         "reserve_kib": str(reserve_kib),
@@ -746,13 +772,21 @@ def effective_resource_problems(agent, uid, values, run=None, controllers_path=C
         if controller not in delegated_names:
             problems.append("user@%d.service does not delegate the %s controller" % (uid, controller))
     user = ["systemctl", "--user", "--machine=" + agent + "@", "show"]
+    orca_tasks_max = str(min(int(values["TasksMax"]), 4096))
     expected = {
         "agent-work.slice": {
-            "MemoryHigh": str(int(values["MemoryHigh"][:-1]) * 1024),
-            "MemoryMax": str(int(values["MemoryMax"][:-1]) * 1024),
+            "MemoryHigh": str(int(values["WorkMemoryHigh"][:-1]) * 1024),
+            "MemoryMax": str(int(values["WorkMemoryMax"][:-1]) * 1024),
             "MemorySwapMax": str(int(values["MemorySwapMax"][:-1]) * 1024),
             "TasksMax": values["TasksMax"],
             "CPUQuotaPerSecUSec": int(values["CPUQuota"][:-1]) * 10_000,
+        },
+        "orca_agents.slice": {
+            "CPUWeight": values["CPUWeight"],
+            "TasksMax": orca_tasks_max,
+            "MemoryHigh": str(int(values["OrcaMemoryHigh"][:-1]) * 1024),
+            "MemoryMax": str(int(values["OrcaMemoryMax"][:-1]) * 1024),
+            "MemorySwapMax": str(int(values["MemorySwapMax"][:-1]) * 1024),
         },
         "agent.slice": {"CPUWeight": values["CPUWeight"]},
     }
@@ -790,10 +824,35 @@ def agent_processes_outside_slice(root, uid, proc_root="/proc"):
 
 def agent_slice_text(agent, values, oomd):
     """Render agent-work.slice exactly as apply-resource-policy-linux.sh writes it."""
-    lines = ["# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.", "[Unit]", "Description=Agent work ceiling for " + agent, "ConditionUser=" + agent, "", "[Slice]"]
-    lines += [key + "=" + values[key] for key in ("CPUQuota", "TasksMax", "MemoryHigh", "MemoryMax", "MemorySwapMax")]
+    lines = [
+        "# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.",
+        "[Unit]",
+        "Description=Agent work ceiling for " + agent,
+        "ConditionUser=" + agent,
+        "",
+        "[Slice]",
+        "CPUQuota=" + values["CPUQuota"],
+        "TasksMax=" + values["TasksMax"],
+        "MemoryHigh=" + values["WorkMemoryHigh"],
+        "MemoryMax=" + values["WorkMemoryMax"],
+        "MemorySwapMax=" + values["MemorySwapMax"],
+    ]
     if oomd:
-        lines += ["ManagedOOMMemoryPressure=kill", "ManagedOOMMemoryPressureLimit=" + values["ManagedOOMMemoryPressureLimit"]]
+        lines += ["ManagedOOMMemoryPressure=kill", "ManagedOOMMemoryPressureLimit=" + values["ManagedOOMMemoryPressureLimit"], "ManagedOOMSwap=kill"]
+    return "\n".join(lines) + "\n"
+
+
+def agent_work_dropin_text(values, oomd=True):
+    """Render agent-work.slice.d/50-agent-workstation.conf exactly as apply writes it."""
+    lines = [
+        "# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.",
+        "[Slice]",
+        "MemoryHigh=" + values["WorkMemoryHigh"],
+        "MemoryMax=" + values["WorkMemoryMax"],
+        "MemorySwapMax=" + values["MemorySwapMax"],
+    ]
+    if oomd:
+        lines += ["ManagedOOMMemoryPressure=kill", "ManagedOOMMemoryPressureLimit=" + values["ManagedOOMMemoryPressureLimit"], "ManagedOOMSwap=kill"]
     return "\n".join(lines) + "\n"
 
 
@@ -801,12 +860,97 @@ def user_slice_path(uid):
     return Path("/etc/systemd/system/user-" + str(uid) + ".slice.d/50-agent-workstation.conf")
 
 
+def user_service_dropin_path(uid):
+    return Path("/etc/systemd/system/user@" + str(uid) + ".service.d/50-agent-workstation.conf")
+
+
 def user_slice_text(agent, values):
     """Render the user-<uid>.slice cap exactly as apply-resource-policy-linux.sh writes it."""
-    lines = ["# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.",
-             "# The whole account of " + agent + ", not only agent-work.slice.", "[Slice]"]
-    lines += [key + "=" + values[key] for key in ("CPUQuota", "TasksMax", "MemoryHigh", "MemoryMax", "MemorySwapMax")]
+    lines = [
+        "# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.",
+        "# The whole account of " + agent + ", not only agent-work.slice.",
+        "# ManagedOOM* is intentionally omitted here: systemd-oomd ignores ManagedOOMPreference=omit",
+        "# across the system/user ownership boundary, so oomd kill rules stay confined to user slices.",
+        "[Slice]",
+        "CPUQuota=" + values["CPUQuota"],
+        "TasksMax=" + values["TasksMax"],
+        "MemoryLow=2G",
+        "MemoryHigh=" + values["MemoryHigh"],
+        "MemoryMax=" + values["MemoryMax"],
+        "MemorySwapMax=" + values["MemorySwapMax"],
+    ]
     return "\n".join(lines) + "\n"
+
+
+def user_root_slice_text():
+    """Render /etc/systemd/system/user.slice.d/50-agent-workstation.conf."""
+    return "\n".join([
+        "# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.",
+        "[Slice]",
+        "MemoryLow=2G",
+    ]) + "\n"
+
+
+def user_service_dropin_text():
+    """Render /etc/systemd/system/user@<uid>.service.d/50-agent-workstation.conf."""
+    return "\n".join([
+        "# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.",
+        "[Service]",
+        "MemoryLow=2G",
+    ]) + "\n"
+
+
+def user_desktop_protect_text():
+    """Render user session.slice / agent-desktop.slice protection drop-ins."""
+    return "\n".join([
+        "# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.",
+        "[Slice]",
+        "MemoryLow=2G",
+        "ManagedOOMPreference=omit",
+    ]) + "\n"
+
+
+def orca_slice_text(values, oomd=True):
+    """Render the orca_agents.slice drop-in exactly as apply-resource-policy-linux.sh writes it."""
+    tasks_max = min(int(values["TasksMax"]), 4096)
+    lines = [
+        "# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.",
+        "[Slice]",
+        "CPUWeight=" + values["CPUWeight"],
+        "TasksMax=" + str(tasks_max),
+        "MemoryHigh=" + values["OrcaMemoryHigh"],
+        "MemoryMax=" + values["OrcaMemoryMax"],
+        "MemorySwapMax=" + values["MemorySwapMax"],
+    ]
+    if oomd:
+        lines += ["ManagedOOMMemoryPressure=kill", "ManagedOOMMemoryPressureLimit=" + values["ManagedOOMMemoryPressureLimit"], "ManagedOOMSwap=kill"]
+    return "\n".join(lines) + "\n"
+
+
+def oomd_conf_text():
+    """Render /etc/systemd/oomd.conf.d/50-agent-workstation.conf."""
+    return "\n".join([
+        "# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.",
+        "[OOM]",
+        "DefaultMemoryPressureDurationSec=10s",
+        "SwapUsedLimit=50%",
+    ]) + "\n"
+
+
+def desktop_protect_path(desktop_uid):
+    return Path("/etc/systemd/system/user-" + str(desktop_uid) + ".slice.d/50-desktop-protect.conf")
+
+
+def desktop_protect_text():
+    """Render the desktop protection drop-in for user-<desktop-uid>.slice."""
+    return "\n".join([
+        "# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.",
+        "[Slice]",
+        "MemoryMin=4G",
+        "MemoryLow=8G",
+        "ManagedOOMPreference=omit",
+        "CPUWeight=200",
+    ]) + "\n"
 
 
 def agent_parent_slice_text(values):
@@ -898,8 +1042,23 @@ def verify_phase(plan, name, root):
             uid = pwd.getpwnam(agent).pw_uid
             oomd = any(item.exists() for item in OOMD_BINARIES)
             problems = []
-            for path, expected in ((AGENT_SLICE, agent_slice_text(agent, values, oomd)), (AGENT_PARENT_SLICE, agent_parent_slice_text(values)),
-                                   (user_slice_path(uid), user_slice_text(agent, values))):
+            expected_files = [
+                (AGENT_SLICE, agent_slice_text(agent, values, oomd)),
+                (AGENT_WORK_DROPIN, agent_work_dropin_text(values, oomd)),
+                (AGENT_PARENT_SLICE, agent_parent_slice_text(values)),
+                (ORCA_AGENTS_SLICE, orca_slice_text(values, oomd)),
+                (SESSION_SLICE_DROPIN, user_desktop_protect_text()),
+                (AGENT_DESKTOP_SLICE_DROPIN, user_desktop_protect_text()),
+                (USER_ROOT_SLICE_DROPIN, user_root_slice_text()),
+                (user_slice_path(uid), user_slice_text(agent, values)),
+                (user_service_dropin_path(uid), user_service_dropin_text()),
+            ]
+            if oomd:
+                expected_files.append((OOMD_CONF_DROPIN, oomd_conf_text()))
+            desktop_uid = resource_options(command, profile).get("--protect-desktop-uid")
+            if desktop_uid is not None:
+                expected_files.append((desktop_protect_path(desktop_uid), desktop_protect_text()))
+            for path, expected in expected_files:
                 if path.parent.is_symlink() or path.is_symlink() or not path.is_file() or path.stat().st_uid != 0 or stat.S_IMODE(path.stat().st_mode) != 0o644 or path.read_text() != expected:
                     problems.append(str(path) + " is missing, not root-owned 0644, or differs from the receipt")
             problems += effective_resource_problems(agent, uid, values)

@@ -1,0 +1,528 @@
+#!/usr/bin/env python3
+"""Read-only Linux OS and snap update checker (zero sudo, phased-aware).
+
+Emits schema `os-update-check/1` JSON with counts by category (security,
+kernel, regular, phased, snap), reboot status, and a zero-spam `action_needed`
+boolean and `urgency` level.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+
+SCHEMA_VERSION = "os-update-check/1"
+KERNEL_PREFIXES = ("linux-image-", "linux-headers-", "linux-modules-")
+PHASED_RE = re.compile(r"\(phased\s+(\d+)%\)")
+APT_UPGRADABLE_RE = re.compile(r"^([^/\s]+)/([^\s]+)\s+([^\s]+)\s+([^\s]+)\s+\[upgradable from:\s+([^\]]+)\]")
+DEFAULT_UNATTENDED_STAMP = Path("/var/lib/apt/periodic/unattended-upgrades-stamp")
+DEFAULT_UNATTENDED_FALLBACKS = (
+    Path("/var/lib/apt/periodic/upgrade-stamp"),
+    Path("/var/log/unattended-upgrades/unattended-upgrades.log"),
+)
+
+
+def run_cmd(argv: list[str], timeout: int = 45) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            argv,
+            check=False,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            env={**os.environ, "LC_ALL": "C", "LANG": "C"},
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(argv, 127, "", str(exc))
+
+
+def parse_apt_upgradable(output: str) -> list[dict[str, str]]:
+    """Parse `apt list --upgradable` output into package dicts."""
+    pkgs: list[dict[str, str]] = []
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("Listing"):
+            continue
+        m = APT_UPGRADABLE_RE.match(line)
+        if not m:
+            continue
+        pkgs.append({
+            "name": m.group(1),
+            "suite": m.group(2),
+            "candidate": m.group(3),
+            "arch": m.group(4),
+            "installed": m.group(5),
+        })
+    return pkgs
+
+
+def parse_apt_policy(output: str) -> dict[str, dict[str, object]]:
+    """Parse `apt-cache policy <pkgs...>` output per package.
+
+    Returns {pkg_name: {"candidate": str, "phased": bool, "security": bool}}.
+    """
+    info: dict[str, dict[str, object]] = {}
+    current: str | None = None
+    in_candidate_block = False
+    candidate_ver = ""
+    for raw in output.splitlines():
+        if raw and not raw.startswith(" ") and raw.endswith(":"):
+            current = raw[:-1].strip()
+            info[current] = {"candidate": "", "phased": False, "security": False}
+            in_candidate_block = False
+            candidate_ver = ""
+            continue
+        if current is None:
+            continue
+        stripped = raw.strip()
+        if stripped.startswith("Candidate:"):
+            candidate_ver = stripped.split(":", 1)[1].strip()
+            info[current]["candidate"] = candidate_ver
+            in_candidate_block = False
+        elif candidate_ver and stripped.startswith(candidate_ver):
+            in_candidate_block = True
+            if PHASED_RE.search(stripped):
+                info[current]["phased"] = True
+        elif candidate_ver and stripped.startswith("***"):
+            in_candidate_block = False
+        elif in_candidate_block:
+            if raw.startswith("        ") or raw.startswith("\t"):
+                if "-security" in stripped:
+                    info[current]["security"] = True
+                if PHASED_RE.search(stripped):
+                    info[current]["phased"] = True
+            else:
+                in_candidate_block = False
+    return info
+
+
+def classify_apt_packages(
+    upgradable: list[dict[str, str]],
+    policy: dict[str, dict[str, object]],
+) -> dict[str, list[str]]:
+    """Classify upgradable apt packages into security, kernel, regular, phased."""
+    buckets: dict[str, list[str]] = {
+        "security": [],
+        "kernel": [],
+        "regular": [],
+        "phased": [],
+    }
+    for pkg in upgradable:
+        name = pkg["name"]
+        suite = pkg.get("suite", "")
+        pol = policy.get(name, {})
+        is_phased = bool(pol.get("phased"))
+        is_security = bool(pol.get("security")) or ("-security" in suite)
+        is_kernel = name.startswith(KERNEL_PREFIXES)
+        if is_phased and not is_security:
+            buckets["phased"].append(name)
+        elif is_security:
+            buckets["security"].append(name)
+        elif is_kernel:
+            buckets["kernel"].append(name)
+        else:
+            buckets["regular"].append(name)
+    for key in buckets:
+        buckets[key] = sorted(set(buckets[key]))
+    return buckets
+
+
+def parse_snap_refresh_list(output: str, returncode: int) -> tuple[str, list[str]]:
+    """Parse `snap refresh --list` output. Fails soft if snap is absent/offline."""
+    if returncode != 0:
+        if "All snaps up to date" in output:
+            return "ok", []
+        return "error", []
+    snaps: list[str] = []
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("Name ") or "All snaps up to date" in line:
+            continue
+        fields = line.split()
+        if fields:
+            snaps.append(fields[0])
+    return "ok", sorted(set(snaps))
+
+
+def detect_reboot_status(
+    reboot_flag: Path,
+    reboot_pkgs_path: Path,
+    running_kernel: str,
+    installed_kernels: list[str],
+) -> dict[str, object]:
+    reboot_required = reboot_flag.exists()
+    reboot_pkgs: list[str] = []
+    if reboot_pkgs_path.is_file():
+        try:
+            reboot_pkgs = sorted({
+                line.strip()
+                for line in reboot_pkgs_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if line.strip()
+            })
+        except OSError:
+            reboot_pkgs = []
+    newest_kernel = installed_kernels[-1] if installed_kernels else running_kernel
+    kernel_mismatch = bool(installed_kernels and running_kernel and newest_kernel != running_kernel)
+    return {
+        "reboot_required": reboot_required,
+        "reboot_required_pkgs": reboot_pkgs,
+        "running_kernel": running_kernel,
+        "newest_installed_kernel": newest_kernel,
+        "kernel_mismatch": kernel_mismatch,
+    }
+
+
+def list_installed_kernels(dpkg_output: str) -> list[str]:
+    versions: list[str] = []
+    for line in dpkg_output.splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
+            continue
+        status, pkg = parts
+        if "install ok installed" not in status:
+            continue
+        if not pkg.startswith("linux-image-"):
+            continue
+        ver = pkg[len("linux-image-"):]
+        if re.match(r"^[0-9]+\.[0-9]+\.", ver):
+            versions.append(ver)
+    return sorted(set(versions), key=_kernel_sort_key)
+
+
+def _kernel_sort_key(version: str) -> tuple[tuple[int, str], ...]:
+    tokens = re.split(r"([0-9]+)", version)
+    return tuple((0, f"{int(tok):010d}") if tok.isdigit() else (1, tok) for tok in tokens if tok)
+
+
+def read_unattended_upgrade_mtime(stamp_path: Path) -> float | None:
+    try:
+        return stamp_path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def resolve_unattended_upgrade_status(
+    stamp_path: Path,
+    fallback_paths: tuple[Path, ...] | list[Path] | None = None,
+) -> tuple[float | None, str]:
+    """Return (mtime, source) checking unattended-upgrades-stamp first, then fallbacks.
+
+    When `fallback_paths` is None and `stamp_path` is the default stamp path,
+    checks `upgrade-stamp` and the unattended-upgrades log mtime as fallbacks.
+    Returns `(None, "unavailable")` when none of the checked paths exist.
+    """
+    mtime = read_unattended_upgrade_mtime(stamp_path)
+    if mtime is not None:
+        return mtime, "stamp"
+
+    candidates = (
+        DEFAULT_UNATTENDED_FALLBACKS
+        if (fallback_paths is None and stamp_path == DEFAULT_UNATTENDED_STAMP)
+        else (fallback_paths or ())
+    )
+    for fb in candidates:
+        fb_mtime = read_unattended_upgrade_mtime(fb)
+        if fb_mtime is not None:
+            if fb.name == "upgrade-stamp":
+                return fb_mtime, "upgrade-stamp-fallback"
+            return fb_mtime, "log-mtime-fallback"
+    return None, "unavailable"
+
+
+def compute_fingerprint(
+    packages: dict[str, list[str]],
+    reboot_required: bool,
+    reboot_pkgs: list[str],
+) -> str:
+    payload = {
+        "security": packages.get("security", []),
+        "kernel": packages.get("kernel", []),
+        "regular": packages.get("regular", []),
+        "snap": packages.get("snap", []),
+        "reboot_required": reboot_required,
+        "reboot_required_pkgs": reboot_pkgs,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def evaluate_policy(
+    *,
+    packages: dict[str, list[str]],
+    reboot_required: bool,
+    reboot_pkgs: list[str],
+    kernel_mismatch: bool,
+    unattended_last_mtime: float | None,
+    now_ts: float,
+    batch_threshold: int = 15,
+    batch_age_days: int = 7,
+    prior_state: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Apply zero-spam trigger policy and fingerprint deduplication."""
+    sec_cnt = len(packages.get("security", []))
+    kern_cnt = len(packages.get("kernel", []))
+    reg_cnt = len(packages.get("regular", []))
+    snap_cnt = len(packages.get("snap", []))
+    non_phased_apt = sec_cnt + kern_cnt + reg_cnt
+
+    fingerprint = compute_fingerprint(packages, reboot_required, reboot_pkgs)
+
+    urgency = "none"
+    action_needed = False
+    reasons: list[str] = []
+
+    reboot_is_kernel_or_sec = reboot_required and (
+        kernel_mismatch
+        or any(p.startswith(KERNEL_PREFIXES) or "linux-base" in p for p in reboot_pkgs)
+        or sec_cnt > 0
+    )
+
+    unattended_stamp_unavailable = unattended_last_mtime is None
+    unattended_stale = (
+        unattended_last_mtime is not None
+        and (now_ts - unattended_last_mtime) >= 24 * 3600
+    )
+
+    if sec_cnt > 0 and unattended_stale:
+        urgency = "URGENT"
+        action_needed = True
+        reasons.append(f"{sec_cnt} security apt update(s) not auto-installed within 24h")
+    elif reboot_is_kernel_or_sec:
+        urgency = "IMPORTANT"
+        action_needed = True
+        reasons.append("reboot required for kernel or security update")
+        if sec_cnt > 0 and unattended_stamp_unavailable:
+            reasons.append("unattended-upgrades stamp unavailable; 24h auto-install window unconfirmed")
+    elif sec_cnt > 0:
+        urgency = "IMPORTANT"
+        action_needed = True
+        reasons.append(f"{sec_cnt} security apt update(s) pending")
+        if unattended_stamp_unavailable:
+            reasons.append("unattended-upgrades stamp unavailable; 24h auto-install window unconfirmed")
+    elif reboot_required:
+        urgency = "normal"
+        action_needed = True
+        reasons.append("reboot required")
+
+    first_seen_ts = now_ts
+    if prior_state and isinstance(prior_state, dict):
+        if prior_state.get("fingerprint") == fingerprint and isinstance(prior_state.get("first_seen_ts"), (int, float)):
+            first_seen_ts = float(prior_state["first_seen_ts"])
+
+    age_days = (now_ts - first_seen_ts) / 86400.0
+    if not action_needed:
+        if non_phased_apt >= batch_threshold:
+            urgency = "normal"
+            action_needed = True
+            reasons.append(f"{non_phased_apt} non-phased apt updates waiting (threshold {batch_threshold})")
+        elif (non_phased_apt > 0 or snap_cnt > 0) and age_days >= batch_age_days:
+            urgency = "normal"
+            action_needed = True
+            reasons.append(f"{non_phased_apt} apt and {snap_cnt} snap update(s) waiting >= {batch_age_days} days")
+
+    urgency_rank = {"none": 0, "normal": 1, "IMPORTANT": 2, "URGENT": 3}
+    deduplicated = False
+    if action_needed and prior_state and isinstance(prior_state, dict):
+        last_fp = prior_state.get("last_notified_fingerprint")
+        last_ts = prior_state.get("last_notified_ts")
+        last_urg = str(prior_state.get("last_notified_urgency", "none"))
+        if (
+            last_fp == fingerprint
+            and isinstance(last_ts, (int, float))
+            and (now_ts - float(last_ts)) < batch_age_days * 86400.0
+            and urgency_rank.get(urgency, 0) <= urgency_rank.get(last_urg, 0)
+        ):
+            action_needed = False
+            deduplicated = True
+            reasons.append("deduplicated against recent alert for unchanged fingerprint")
+
+    if not reasons:
+        phased_cnt = len(packages.get("phased", []))
+        if phased_cnt > 0 and non_phased_apt == 0 and snap_cnt == 0 and not reboot_required:
+            reason = f"clean ({phased_cnt} phased apt package(s) held back by rollout)"
+        else:
+            reason = "clean (no actionable updates or reboot pending)"
+    else:
+        reason = "; ".join(reasons)
+
+    new_state = {
+        "fingerprint": fingerprint,
+        "first_seen_ts": first_seen_ts,
+        "last_notified_fingerprint": fingerprint if action_needed else (prior_state or {}).get("last_notified_fingerprint"),
+        "last_notified_ts": now_ts if action_needed else (prior_state or {}).get("last_notified_ts"),
+        "last_notified_urgency": urgency if action_needed else (prior_state or {}).get("last_notified_urgency", "none"),
+    }
+
+    return {
+        "fingerprint": fingerprint,
+        "action_needed": action_needed,
+        "deduplicated": deduplicated,
+        "urgency": urgency,
+        "reason": reason,
+        "state": new_state,
+    }
+
+
+def write_json_atomic(path: Path, payload: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".os-update-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def collect_live_status(
+    *,
+    reboot_flag: Path,
+    reboot_pkgs_path: Path,
+    unattended_stamp: Path,
+    batch_threshold: int,
+    batch_age_days: int,
+    prior_state: dict[str, object] | None,
+) -> tuple[dict[str, object], dict[str, object]]:
+    now_ts = time.time()
+    apt_status = "unavailable"
+    upgradable: list[dict[str, str]] = []
+    policy: dict[str, dict[str, object]] = {}
+    if shutil.which("apt"):
+        res = run_cmd(["apt", "list", "--upgradable"])
+        if res.returncode == 0:
+            apt_status = "ok"
+            upgradable = parse_apt_upgradable(res.stdout)
+            if upgradable and shutil.which("apt-cache"):
+                pol_res = run_cmd(["apt-cache", "policy", *[p["name"] for p in upgradable]])
+                if pol_res.returncode == 0:
+                    policy = parse_apt_policy(pol_res.stdout)
+        else:
+            apt_status = "error"
+
+    apt_buckets = classify_apt_packages(upgradable, policy)
+
+    snap_status = "unavailable"
+    snap_pkgs: list[str] = []
+    if shutil.which("snap"):
+        snap_res = run_cmd(["snap", "refresh", "--list"])
+        snap_status, snap_pkgs = parse_snap_refresh_list(snap_res.stdout + "\n" + snap_res.stderr, snap_res.returncode)
+
+    packages = {**apt_buckets, "snap": snap_pkgs}
+
+    running_kernel = os.uname().release
+    installed_kernels: list[str] = []
+    if shutil.which("dpkg-query"):
+        dq = run_cmd(["dpkg-query", "-W", "-f=${Status}\t${Package}\n", "linux-image-*"])
+        if dq.returncode == 0:
+            installed_kernels = list_installed_kernels(dq.stdout)
+
+    reboot_info = detect_reboot_status(reboot_flag, reboot_pkgs_path, running_kernel, installed_kernels)
+    unattended_mtime, unattended_stamp_source = resolve_unattended_upgrade_status(unattended_stamp)
+
+    decision = evaluate_policy(
+        packages=packages,
+        reboot_required=bool(reboot_info["reboot_required"]),
+        reboot_pkgs=list(reboot_info["reboot_required_pkgs"]),  # type: ignore[arg-type]
+        kernel_mismatch=bool(reboot_info["kernel_mismatch"]),
+        unattended_last_mtime=unattended_mtime,
+        now_ts=now_ts,
+        batch_threshold=batch_threshold,
+        batch_age_days=batch_age_days,
+        prior_state=prior_state,
+    )
+
+    counts = {
+        "security": len(packages["security"]),
+        "kernel": len(packages["kernel"]),
+        "regular": len(packages["regular"]),
+        "phased": len(packages["phased"]),
+        "snap": len(packages["snap"]),
+        "non_phased_apt": len(packages["security"]) + len(packages["kernel"]) + len(packages["regular"]),
+    }
+
+    report: dict[str, object] = {
+        "schema": SCHEMA_VERSION,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts)),
+        "apt_status": apt_status,
+        "snap_status": snap_status,
+        "running_kernel": reboot_info["running_kernel"],
+        "newest_installed_kernel": reboot_info["newest_installed_kernel"],
+        "kernel_mismatch": reboot_info["kernel_mismatch"],
+        "reboot_required": reboot_info["reboot_required"],
+        "reboot_required_pkgs": reboot_info["reboot_required_pkgs"],
+        "unattended_upgrades_last_run": (
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(unattended_mtime))
+            if unattended_mtime is not None
+            else None
+        ),
+        "unattended_upgrades_stamp_source": unattended_stamp_source,
+        "counts": counts,
+        "packages": packages,
+        "fingerprint": decision["fingerprint"],
+        "action_needed": decision["action_needed"],
+        "deduplicated": decision["deduplicated"],
+        "urgency": decision["urgency"],
+        "reason": decision["reason"],
+    }
+    return report, decision["state"]  # type: ignore[return-value]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Read-only Linux OS and snap update checker (zero sudo).",
+    )
+    parser.add_argument("--out", type=Path, default=None, help="Atomic JSON output path")
+    parser.add_argument("--state-file", type=Path, default=None, help="Deduplication state JSON path")
+    parser.add_argument("--stdout", action="store_true", help="Also print JSON to stdout when --out is set")
+    parser.add_argument("--batch-threshold", type=int, default=15, help="Non-phased apt count for normal batch alert")
+    parser.add_argument("--batch-age-days", type=int, default=7, help="Days before re-alerting or batching held updates")
+    parser.add_argument("--reboot-required-path", type=Path, default=Path("/var/run/reboot-required"))
+    parser.add_argument("--reboot-pkgs-path", type=Path, default=Path("/var/run/reboot-required.pkgs"))
+    parser.add_argument("--unattended-stamp", type=Path, default=DEFAULT_UNATTENDED_STAMP)
+    args = parser.parse_args(argv)
+
+    prior_state: dict[str, object] | None = None
+    if args.state_file and args.state_file.is_file():
+        try:
+            loaded = json.loads(args.state_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prior_state = loaded
+        except (OSError, ValueError):
+            prior_state = None
+
+    report, new_state = collect_live_status(
+        reboot_flag=args.reboot_required_path,
+        reboot_pkgs_path=args.reboot_pkgs_path,
+        unattended_stamp=args.unattended_stamp,
+        batch_threshold=args.batch_threshold,
+        batch_age_days=args.batch_age_days,
+        prior_state=prior_state,
+    )
+
+    if args.state_file:
+        write_json_atomic(args.state_file, new_state)
+    if args.out:
+        write_json_atomic(args.out, report)
+    if args.out is None or args.stdout:
+        sys.stdout.write(json.dumps(report, indent=2) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
