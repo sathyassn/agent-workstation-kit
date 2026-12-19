@@ -46,6 +46,14 @@ func (p *fakeProvider) CollectHostAudit(context.Context, doctor.Config) (doctor.
 
 type fakeHost struct {
 	*doctor.OSHost
+	root string
+}
+
+func (f *fakeHost) ReadFile(ctx context.Context, path string) (doctor.FileState, error) {
+	if f.root != "" {
+		path = filepath.Join(f.root, path)
+	}
+	return f.OSHost.ReadFile(ctx, path)
 }
 
 func (f *fakeHost) Owner(context.Context) (contract.Owner, error) {
@@ -64,12 +72,20 @@ type backupMetaEntry struct {
 // revertTx is a unit-local revert harness exercising Unit.Revert directly until
 // EPC-005 wires full engine-driven revert transactions.
 type revertTx struct {
+	root       string
 	declared   map[string]bool
 	backups    map[contract.BackupRef][]byte
 	backupMeta map[contract.BackupRef]backupMetaEntry
 	failPath   string
 	failedOnce map[string]bool
 	events     []contract.Event
+}
+
+func (r *revertTx) resolve(path string) string {
+	if r.root == "" {
+		return path
+	}
+	return filepath.Join(r.root, path)
 }
 
 var (
@@ -112,7 +128,8 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 	if r.shouldFail(path) {
 		return errors.New("injected mid-revert write interruption")
 	}
-	tmp := path + ".revert-tmp"
+	realPath := r.resolve(path)
+	tmp := realPath + ".revert-tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
@@ -120,7 +137,7 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 		_ = os.Remove(tmp)
 		return fmt.Errorf("chmod %s: %w", path, err)
 	}
-	return os.Rename(tmp, path)
+	return os.Rename(tmp, realPath)
 }
 
 func (r *revertTx) Remove(_ context.Context, path string) error {
@@ -130,7 +147,7 @@ func (r *revertTx) Remove(_ context.Context, path string) error {
 	if r.shouldFail(path) {
 		return errors.New("injected mid-revert remove interruption")
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(r.resolve(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
 	return nil
@@ -315,15 +332,20 @@ func TestDualOutputDriftExit6MissingDirBlockerAndInterruptedRevertBothOS(t *test
 			if err != nil {
 				t.Fatalf("EvalSymlinks: %v", err)
 			}
-			logDir := filepath.Join(realTmp, "log")
-			exportDir := filepath.Join(realTmp, "export")
+			fsRoot := filepath.Join(realTmp, "fsroot")
+			reportRel := "/var/log/wskit/doctor/latest.json"
+			exportRel := "/var/lib/wskit/export/doctor-latest.json"
+			reportPath := filepath.Join(fsRoot, reportRel)
+			exportPath := filepath.Join(fsRoot, exportRel)
+			logDir := filepath.Dir(reportPath)
+			exportDir := filepath.Dir(exportPath)
 			journalDir := filepath.Join(realTmp, "journal")
 			lockPath := filepath.Join(realTmp, "host.lock")
-			if err := os.MkdirAll(journalDir, 0o700); err != nil {
-				t.Fatalf("mkdir journalDir: %v", err)
+			for _, d := range []string{fsRoot, journalDir} {
+				if err := os.MkdirAll(d, 0o700); err != nil {
+					t.Fatalf("mkdir %s: %v", d, err)
+				}
 			}
-			reportPath := filepath.Join(logDir, "latest.json")
-			exportPath := filepath.Join(exportDir, "doctor-latest.json")
 
 			now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 			// Build synthetic token fixtures dynamically so static secret scanners do not
@@ -365,18 +387,21 @@ func TestDualOutputDriftExit6MissingDirBlockerAndInterruptedRevertBothOS(t *test
 			}
 			osHost := doctor.NewOSHost(
 				doctor.WithOS(goos),
-				doctor.WithReportPath(reportPath),
-				doctor.WithExportPath(exportPath),
+				doctor.WithReportPath(reportRel),
+				doctor.WithExportPath(exportRel),
 				doctor.WithAuditProvider(prov),
 			)
-			fh := &fakeHost{OSHost: osHost}
+			fh := &fakeHost{OSHost: osHost, root: fsRoot}
 			u := doctor.New(fh)
 
 			sink := &recordingSink{}
+			// Use a test Root with ScopeUser per Wave 1 root-admission contract (a9c4087)
+			// while the unit itself keeps Describe().Scope == ScopeRoot.
 			eng, err := engine.New(engine.Options{
 				JournalDir:  journalDir,
 				HostLock:    lockPath,
-				Scope:       contract.ScopeRoot,
+				Root:        fsRoot,
+				Scope:       contract.ScopeUser,
 				Sink:        sink,
 				Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc022-doc-" + goos)),
 				Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc022-doc-" + goos}},
@@ -476,8 +501,9 @@ func TestDualOutputDriftExit6MissingDirBlockerAndInterruptedRevertBothOS(t *test
 				t.Fatalf("did not find verified receipt")
 			}
 			rtx := &revertTx{
-				declared: map[string]bool{reportPath: true, exportPath: true},
-				failPath: reportPath,
+				root:     fsRoot,
+				declared: map[string]bool{reportRel: true, exportRel: true},
+				failPath: reportRel,
 			}
 			if err := doctor.New(fh).Revert(ctx, rtx, receipt); err == nil {
 				t.Fatalf("expected injected revert interruption")
