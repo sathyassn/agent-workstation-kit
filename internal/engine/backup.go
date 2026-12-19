@@ -499,14 +499,14 @@ func (e *Engine) readManifest(runID contract.RunID) (*Manifest, error) {
 // restore a kill interrupted is finished by running it again. Every error is
 // wrapped in ErrRestoreFailed so it fails closed with exit 4 and leaves the
 // intent unfinished.
-func (e *Engine) restore(ctx context.Context, l *locks, rec *Record, m *Manifest) error {
-	if err := e.restoreInner(ctx, l, rec, m); err != nil {
+func (e *Engine) restore(ctx context.Context, l *locks, rec *Record, m *Manifest, log io.Writer) error {
+	if err := e.restoreInner(ctx, l, rec, m, log); err != nil {
 		return fmt.Errorf("%w: %w", ErrRestoreFailed, err)
 	}
 	return nil
 }
 
-func (e *Engine) restoreInner(ctx context.Context, l *locks, rec *Record, m *Manifest) error {
+func (e *Engine) restoreInner(ctx context.Context, l *locks, rec *Record, m *Manifest, log io.Writer) error {
 	dir := e.backupDir(m.RunID)
 	if err := e.validateManifestForRestore(dir, m); err != nil {
 		return err
@@ -515,7 +515,7 @@ func (e *Engine) restoreInner(ctx context.Context, l *locks, rec *Record, m *Man
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("restore state %s: %w", st.Provider, err)
 		}
-		if err := e.restoreState(ctx, l, rec, dir, st); err != nil {
+		if err := e.restoreState(ctx, l, rec, dir, st, log); err != nil {
 			return err
 		}
 		e.fault(PointRestoreEntry)
@@ -645,7 +645,7 @@ func (e *Engine) validateTargetRestorable(en ManifestEntry) error {
 	}
 }
 
-func (e *Engine) restoreState(ctx context.Context, l *locks, rec *Record, dir string, st ManifestState) error {
+func (e *Engine) restoreState(ctx context.Context, l *locks, rec *Record, dir string, st ManifestState, log io.Writer) error {
 	data, err := readFileAt(filepath.Join(dir, st.Data))
 	if err != nil {
 		return fmt.Errorf("%w: read state backup %q: %w", ErrRestoreMismatch, st.Provider, err)
@@ -659,7 +659,7 @@ func (e *Engine) restoreState(ctx context.Context, l *locks, rec *Record, dir st
 	}
 	pkgTxn := st.Provider == contract.ProviderPackages
 	var failed error
-	runner := e.containedStateRunner(l, rec, pkgTxn, func(err error) {
+	runner := e.containedStateRunner(l, rec, pkgTxn, log, func(err error) {
 		if failed == nil {
 			failed = err
 		}

@@ -5,6 +5,7 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
+	"github.com/sathyassn/agent-workstation-kit/internal/redact"
 )
 
 // Sentinel errors. They are for errors.Is and are never reassigned.
@@ -35,6 +36,8 @@ var (
 	// ErrEventLog reports that an event could not be written, so the step
 	// fails closed (SPC-001 "Events").
 	ErrEventLog = errors.New("event log write failed")
+	// ErrToolLog reports failure to write a private step log.
+	ErrToolLog = errors.New("step log write failed")
 	// ErrUnsupported reports a Tx operation this engine does not provide
 	// yet. Declared-target checks still run first.
 	ErrUnsupported = errors.New("operation not supported by this engine")
@@ -109,6 +112,8 @@ func ExitCode(err error) contract.ExitCode {
 	switch {
 	case err == nil:
 		return contract.ExitDone
+	case errors.Is(err, ErrDriftFound):
+		return contract.ExitDriftFound
 	case errors.Is(err, ErrCancelled):
 		return contract.ExitCancelled
 	case errors.Is(err, ErrActiveExecutor),
@@ -122,7 +127,8 @@ func ExitCode(err error) contract.ExitCode {
 		errors.Is(err, platform.ErrContainmentNotEmpty),
 		errors.Is(err, platform.ErrSupervisorState):
 		return contract.ExitRecoveryBlocks
-	case errors.Is(err, contract.ErrUndeclaredTarget),
+	case errors.Is(err, ErrDriftChoice),
+		errors.Is(err, contract.ErrUndeclaredTarget),
 		errors.Is(err, ErrPackageDBPath),
 		errors.Is(err, ErrPackageDBScan),
 		errors.Is(err, ErrTargetChanged),
@@ -133,5 +139,17 @@ func ExitCode(err error) contract.ExitCode {
 		return contract.ExitRefused
 	default:
 		return contract.ExitFailed
+	}
+}
+
+// Keep typed errors available to callers while masking the default display.
+type redactedError struct{ cause error }
+
+func (e redactedError) Error() string { return redact.String(e.cause.Error()) }
+func (e redactedError) Unwrap() error { return e.cause }
+
+func redactReturnedError(err *error) {
+	if *err != nil {
+		*err = redactedError{cause: *err}
 	}
 }
