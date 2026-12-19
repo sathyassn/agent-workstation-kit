@@ -1,5 +1,3 @@
-//go:build faultinject
-
 package engine_test
 
 import (
@@ -134,13 +132,13 @@ func TestHelperJourneyChild(t *testing.T) {
 	}
 	e, _ := w.engine(t, func(o *engine.Options) {
 		o.Providers = providers
-		o.Fault = func(p engine.Point) {
+		engine.SetPointHookForTest(o, func(p engine.Point) {
 			if p == killPoint {
 				_ = os.WriteFile(filepath.Join(dir, journeyKilled), []byte(p), 0o600) //nolint:gosec // parent test temp dir
 				_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
 				select {}
 			}
-		}
+		})
 	})
 	u := &journeyUnit{root: w.root, hostProv: hostProv}
 	_ = e.Apply(context.Background(), u, journeyPlan())

@@ -11,8 +11,6 @@ import (
 	"testing"
 )
 
-const FaultInjectionEnabledForTest = true
-
 func TestParseKillAt(t *testing.T) {
 	tests := []struct {
 		in   string

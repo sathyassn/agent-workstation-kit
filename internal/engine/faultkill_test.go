@@ -1,3 +1,5 @@
+//go:build faultinject
+
 package engine_test
 
 import (
@@ -14,7 +16,6 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
-	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 )
 
 // The child-process protocol of the kill harness.
@@ -30,24 +31,8 @@ const (
 	modeClientRestore = "client-restore"
 	killedFile        = "killed"
 	completedFile     = "completed"
-	faultHostFile     = "fault-hostname.json"
 	maxBoundaries     = 500
 )
-
-func faultHostnameProvider(t *testing.T, w *world) contract.StateProvider {
-	t.Helper()
-	runner, err := platformtest.NewFileHostnameRunner(filepath.Join(w.dir, faultHostFile), platformtest.HostnameState{
-		Static:        testOrigHostname,
-		Pretty:        "Lab Fault Orig",
-		Transient:     testOrigHostname,
-		LocalHostName: testOrigHostname,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	w.wireHostnameRunner(runner)
-	return newHostnameProvider(runner)
-}
 
 // TestHelperFaultChild is not a test: it is the child process of the kill
 // harness. It runs one apply or resume and SIGKILLs itself at the Nth
@@ -187,30 +172,6 @@ func finished(t *testing.T, w *world) bool {
 	return r != nil && r.Outcome == contract.OutcomeVerified
 }
 
-// assertFinished checks the end state every kill must reach: the unit
-// applied, the record idle, a verified receipt for the last run, and no
-// temporary files. When a fault-hostname fixture was seeded in w.dir, it also
-// verifies the applied hostname state.
-func assertFinished(t *testing.T, w *world, what string) {
-	t.Helper()
-	w.assertState(t, appliedState(), what)
-	w.assertNoTemps(t)
-	if _, err := os.Stat(filepath.Join(w.dir, faultHostFile)); err == nil {
-		hostProv := faultHostnameProvider(t, w)
-		gotHost, err := hostProv.Read(context.Background(), platform.HostnameKeyStatic)
-		if err != nil || gotHost.Value != testAppliedHostname {
-			t.Fatalf("%s: hostname = %+v, %v; want %q", what, gotHost, err, testAppliedHostname)
-		}
-	}
-	rec := w.record(t)
-	if rec == nil || rec.Status != engine.StatusIdle {
-		t.Fatalf("%s: record = %+v, want idle", what, rec)
-	}
-	if r := w.receipt(t, rec.RunID); r == nil || r.Outcome != contract.OutcomeVerified {
-		t.Fatalf("%s: receipt for %s = %+v, want verified", what, rec.RunID, r)
-	}
-}
-
 // TestKillAtEveryApplyBoundaryRecovers is AC-1: for N = 1, 2, ..., a child
 // apply is SIGKILLed at its Nth boundary (including before, inside and after
 // SetState), until an apply runs to the end with no kill. After each kill,
@@ -218,7 +179,6 @@ func assertFinished(t *testing.T, w *world, what string) {
 // unit's Apply refuses to start from anything but the original files and
 // hostname, so every reapply proves the restore ran first.
 func TestKillAtEveryApplyBoundaryRecovers(t *testing.T) {
-	requireFaultInjection(t)
 	seen := map[engine.Point]bool{}
 	actions := map[engine.ResumeAction]int{}
 	for n := 1; ; n++ {
@@ -270,7 +230,6 @@ func TestKillAtEveryApplyBoundaryRecovers(t *testing.T) {
 // (including mid state-restore at PointStateRestore). The start after that
 // must still end with the unit applied: recovery is itself safe to interrupt.
 func TestKillDuringRecoveryRecovers(t *testing.T) {
-	requireFaultInjection(t)
 	seen := map[engine.Point]bool{}
 	for m := 1; ; m++ {
 		if m > maxBoundaries {

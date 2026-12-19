@@ -555,9 +555,6 @@ func TestEnginePlanBackupApplySeqMonotonicInRealSink(t *testing.T) {
 // interrupted Apply started from Engine.Plan resumes cleanly when neither the
 // unit plan nor the target changed, while still refusing an actual plan change.
 func TestResumeMatchesEnginePlanDigest(t *testing.T) {
-	if !FaultInjectionEnabledForTest {
-		t.Skip("requires -tags faultinject")
-	}
 	type crashSentinel struct{}
 	runInterrupted := func(t *testing.T, e *Engine, u contract.Unit, p contract.Plan) {
 		t.Helper()
@@ -614,7 +611,7 @@ func TestResumeMatchesEnginePlanDigest(t *testing.T) {
 				Containment: cont,
 				Inspector:   table.Inspector(firstID),
 				metaOps:     ops,
-				Fault: func(pt Point) {
+				pointHook: func(pt Point) {
 					if pt == PointMutation {
 						panic(crashSentinel{})
 					}
@@ -689,7 +686,7 @@ func TestResumeMatchesEnginePlanDigest(t *testing.T) {
 			Containment: cont,
 			Inspector:   table.Inspector(firstID),
 			metaOps:     droppedXattrMetaOps{},
-			Fault: func(pt Point) {
+			pointHook: func(pt Point) {
 				if pt == PointMutation {
 					panic(crashSentinel{})
 				}
@@ -1074,9 +1071,6 @@ func (m *dynamicDropMetaOps) Apply(f *os.File, meta FileMetadata) error {
 // match the plan basis recorded in the intent and reapply cleanly, while still
 // refusing genuine plan changes or newly appearing dropped xattrs.
 func TestResumeSucceedsWhenDroppedXattrVanishesAfterRestore(t *testing.T) {
-	if !FaultInjectionEnabledForTest {
-		t.Skip("requires -tags faultinject")
-	}
 	type crashSentinel struct{}
 	runInterrupted := func(t *testing.T, e *Engine, u contract.Unit, p contract.Plan) {
 		t.Helper()
@@ -1127,7 +1121,7 @@ func TestResumeSucceedsWhenDroppedXattrVanishesAfterRestore(t *testing.T) {
 				Containment: cont,
 				Inspector:   table.Inspector(firstID),
 				metaOps:     ops,
-				Fault: func(pt Point) {
+				pointHook: func(pt Point) {
 					if pt == PointMutation {
 						// File was just replaced: com.apple.macl is gone forever.
 						ops.setDropped(nil)
@@ -1212,7 +1206,7 @@ func TestResumeSucceedsWhenDroppedXattrVanishesAfterRestore(t *testing.T) {
 			Containment: cont,
 			Inspector:   table.Inspector(firstID),
 			metaOps:     ops,
-			Fault: func(pt Point) {
+			pointHook: func(pt Point) {
 				if pt == PointMutation {
 					ops.setDropped(nil)
 					panic(crashSentinel{})
@@ -1298,9 +1292,6 @@ func (u verbatimDigestUnit) Status(context.Context) (contract.Status, error) {
 // 64-lowercase-hex string shape, so a Unit.Plan returning a 64-hex digest
 // resumes cleanly without mismatch.
 func TestResumeMatchesVerbatim64HexUnitPlanDigest(t *testing.T) {
-	if !FaultInjectionEnabledForTest {
-		t.Skip("requires -tags faultinject")
-	}
 	type crashSentinel struct{}
 	runInterrupted := func(t *testing.T, e *Engine, u contract.Unit, p contract.Plan) {
 		t.Helper()
@@ -1351,7 +1342,7 @@ func TestResumeMatchesVerbatim64HexUnitPlanDigest(t *testing.T) {
 			Scope:       contract.ScopeUser,
 			Containment: cont,
 			Inspector:   table.Inspector(firstID),
-			Fault: func(pt Point) {
+			pointHook: func(pt Point) {
 				if pt == PointMutation {
 					panic(crashSentinel{})
 				}
@@ -1422,7 +1413,7 @@ func TestResumeMatchesVerbatim64HexUnitPlanDigest(t *testing.T) {
 			Scope:       contract.ScopeUser,
 			Containment: cont,
 			Inspector:   table.Inspector(firstID),
-			Fault: func(pt Point) {
+			pointHook: func(pt Point) {
 				if pt == PointMutation {
 					panic(crashSentinel{})
 				}
@@ -1632,9 +1623,6 @@ func TestDeliverPlainSinkConcurrentProgressMonotonicSeq(t *testing.T) {
 // inspect target protected/dropped attributes and refuse with ErrPlanChanged
 // if a dropped attribute (such as com.apple.macl) appeared after the crash.
 func TestResumeVerbatimRefusesNewDroppedXattrAfterCrash(t *testing.T) {
-	if !FaultInjectionEnabledForTest {
-		t.Skip("requires -tags faultinject")
-	}
 	type crashSentinel struct{}
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -1663,7 +1651,7 @@ func TestResumeVerbatimRefusesNewDroppedXattrAfterCrash(t *testing.T) {
 		Containment: cont,
 		Inspector:   table.Inspector(firstID),
 		metaOps:     ops,
-		Fault: func(pt Point) {
+		pointHook: func(pt Point) {
 			if pt == PointMutation {
 				panic(crashSentinel{})
 			}
@@ -1731,9 +1719,6 @@ func TestResumeVerbatimRefusesNewDroppedXattrAfterCrash(t *testing.T) {
 // records must carry version 2 (because PlanDigestKind and PlanDroppedNotes
 // were added), while existing version 1 records remain readable cleanly.
 func TestIntentRecordVersionV2AndV1BackwardCompat(t *testing.T) {
-	if !FaultInjectionEnabledForTest {
-		t.Skip("requires -tags faultinject")
-	}
 	t.Run("newly_written_record_carries_v2", func(t *testing.T) {
 		dir, err := filepath.EvalSymlinks(t.TempDir())
 		if err != nil {
@@ -1808,7 +1793,7 @@ func TestIntentRecordVersionV2AndV1BackwardCompat(t *testing.T) {
 			Scope:       contract.ScopeUser,
 			Containment: cont,
 			Inspector:   table.Inspector(firstID),
-			Fault: func(pt Point) {
+			pointHook: func(pt Point) {
 				if pt == PointMutation {
 					panic(crashSentinel{})
 				}

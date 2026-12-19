@@ -22,6 +22,9 @@ func configureFault(opts *Options) {
 }
 
 func (e *Engine) fault(p Point) {
+	if e.opts.pointHook != nil {
+		e.opts.pointHook(p)
+	}
 	if e.opts.Fault != nil {
 		e.opts.Fault(p)
 	}

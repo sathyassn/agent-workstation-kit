@@ -137,12 +137,12 @@ func TestTwoResumersOnlyOneProceeds(t *testing.T) {
 			paused := make(chan struct{})
 			resume := make(chan struct{})
 			first, _ := w.engine(t, func(o *engine.Options) {
-				o.Fault = func(p engine.Point) {
+				engine.SetPointHookForTest(o, func(p engine.Point) {
 					if p == pause {
 						close(paused)
 						<-resume
 					}
-				}
+				})
 			})
 			done := make(chan error, 1)
 			go func() {
@@ -194,12 +194,12 @@ func TestApplyDuringRecoveryIsSerialized(t *testing.T) {
 			paused := make(chan struct{})
 			resume := make(chan struct{})
 			r, _ := w.engine(t, func(o *engine.Options) {
-				o.Fault = func(p engine.Point) {
+				engine.SetPointHookForTest(o, func(p engine.Point) {
 					if p == tc.pause {
 						close(paused)
 						<-resume
 					}
-				}
+				})
 			})
 			recovered := make(chan error, 1)
 			go func() {
