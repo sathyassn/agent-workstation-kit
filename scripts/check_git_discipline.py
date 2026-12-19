@@ -197,7 +197,13 @@ def validate_branch(
         ):
             return
         raise DisciplineError("Dependabot branch description is invalid")
-    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", remainder):
+    # CodeFlow names a standalone task's branch task/TSK-NNN-<slug>, so a
+    # description may start with one upper-case work id; task/ requires it.
+    if branch.startswith("task/"):
+        token = r"TSK-[0-9]{3,}-"
+    else:
+        token = r"(?:(?:TSK|EPC)-[0-9]{3,}-)?"
+    if not re.fullmatch(token + r"[a-z0-9]+(?:-[a-z0-9]+)*", remainder, re.ASCII):
         raise DisciplineError("branch description must be lower-case kebab-case")
 
 
