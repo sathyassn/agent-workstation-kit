@@ -76,6 +76,7 @@ restating changing product choices, field definitions, or operating rules.
 | macOS configuration phases | [macOS setup](03-macos-setup.md) |
 | Local users, privileges, and `agentctl` | [Accounts and access](04-accounts-and-access.md) |
 | Installed developer tools | [Development tooling](05-tooling.md) |
+| Pinned language runtimes (`mise`) | [Runtimes unit](runtimes.md) |
 | GitHub, GitLab, Atlassian, and model identities | [Agent and provider identities](06-agent-and-source-control-identities.md) |
 | Host security and resource controls | [Security and resource controls](07-security-and-resources.md) |
 | Network, remote desktop, KVM, and file movement | [Network, remote access, and files](08-network-remote-access-and-files.md) |
@@ -89,6 +90,7 @@ restating changing product choices, field definitions, or operating rules.
 | Code layout and areas of the Go kit | [Architecture](architecture.md) |
 | Phases, epics and their order | [Roadmap](plan/roadmap.md) |
 | Which epic, task and test proves each design decision | [Traceability](plan/traceability.md) |
+| One named agent account per person, and what it can and cannot do | [Minimal agent account](plan/minimal-agent-account.md) and its [stress test](plan/minimal-agent-account-stress-test.md) |
 
 ## Task runbooks
 
@@ -103,6 +105,7 @@ restating changing product choices, field definitions, or operating rules.
 | Record first-node evidence | [First Linux pilot](runbooks/first-linux-pilot.md) |
 | Accept Minisforum MS-S1 Max hardware | [MS-S1 Max acceptance](hardware/minisforum-ms-s1-max.md) |
 | Create a draft PR or MR as the agent identity | [Draft change](runbooks/create-draft-change.md) |
+| Move a Linux host's agents to one named agent account | [Agent account switch](runbooks/agent-account-switch-linux.md) |
 | Migrate legacy profiles | [Pre-v2 migration](runbooks/migrate-v1-to-v2.md) or [schema 2 to 3](runbooks/migrate-v2-to-v3.md) |
 
 ## Maintaining the kit

@@ -5,7 +5,9 @@
 /.github/workflows/public-scan.yml @sathyassn
 /.github/workflows/ci.yml @sathyassn
 /.github/ @sathyassn
+/registry/ @sathyassn
 /tests/check_public_release.py @sathyassn
+/tests/release/ @sathyassn
 /tests/public_scan_identity.py @sathyassn
 /tests/public_scan_keyed.py @sathyassn
 /tests/public_scan_keyed_list.json @sathyassn

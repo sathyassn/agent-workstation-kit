@@ -20,10 +20,11 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+import scan_deadline
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -381,14 +382,15 @@ class LocalIdentityCollectionAndMatchingTests(unittest.TestCase):
         self.assertEqual([], matcher.detect("alice uses host-a and ab with alice@example.com"))
         self.assertEqual([join("realbox", "-42")], matcher.detect("machine=" + join("realbox", "-42")))
 
-        # Linear-time guarantee (no ReDoS): 50k chars across 100 tokens finishes well under 50ms.
+        # Linear-time guarantee (no ReDoS) on a million characters across 100 tokens.
         many_tokens = frozenset(f"identtoken{i:03d}" for i in range(100))
         big_matcher = ident.IdentityMatcher(many_tokens)
-        big_line = ("identtoken " * 4500) + "clean"
-        t0 = time.perf_counter()
-        self.assertEqual([], big_matcher.detect(big_line))
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        self.assertLess(elapsed_ms, 50.0, f"IdentityMatcher took {elapsed_ms:.1f}ms on 50k line")
+        big_line = ("identtoken " * (scan_deadline.LARGE_INPUT // 11)) + "clean"
+        scan_deadline.assert_finishes(
+            self,
+            "IdentityMatcher.detect(100 tokens)",
+            lambda: self.assertEqual([], big_matcher.detect(big_line)),
+        )
 
 
 class LocalIdentityFailClosedTests(unittest.TestCase):
@@ -1613,30 +1615,26 @@ class Round1ReviewRegressionTests(unittest.TestCase):
         )
         self.assertIn(join("tsnode", "-1"), profile_app.tokens)
 
-    def test_m4_linear_time_on_100k_char_adversarial_inputs(self) -> None:
+    def test_m4_linear_time_on_large_adversarial_inputs(self) -> None:
         ident = self._identity_mod()
         keyed = self._keyed_mod()
 
-        # 1) Exemption approval line with 100,000 trailing spaces must stay O(n) (< 50ms).
-        padded_approved = '  "approved_by": "@owner"' + (" " * 100_000) + "x"
-        t0 = time.perf_counter()
-        _ = ident._mask_public_identifier_contexts(padded_approved, path="tests/public_scan_exemptions.json")
-        elapsed_ident_ms = (time.perf_counter() - t0) * 1000.0
-        self.assertLess(
-            elapsed_ident_ms,
-            50.0,
-            f"identity exemption masking took {elapsed_ident_ms:.1f}ms on 100k spaces (expected < 50ms)",
+        # 1) Exemption approval line with a million trailing spaces.
+        padded_approved = '  "approved_by": "@owner"' + (" " * scan_deadline.LARGE_INPUT) + "x"
+        scan_deadline.assert_finishes(
+            self,
+            "identity exemption masking (trailing spaces)",
+            lambda: ident._mask_public_identifier_contexts(
+                padded_approved, path="tests/public_scan_exemptions.json"
+            ),
         )
 
-        # 2) Long uppercase identifier ending in a digit (100,000 'A's + '1') must stay O(n) (< 50ms).
-        long_upper = ("A" * 100_000) + "1"
-        t1 = time.perf_counter()
-        _ = keyed.extract_candidates_from_normalized(long_upper)
-        elapsed_keyed_ms = (time.perf_counter() - t1) * 1000.0
-        self.assertLess(
-            elapsed_keyed_ms,
-            50.0,
-            f"keyed candidate extraction took {elapsed_keyed_ms:.1f}ms on 100k upper+digit (expected < 50ms)",
+        # 2) Long uppercase identifier ending in a digit.
+        long_upper = ("A" * scan_deadline.LARGE_INPUT) + "1"
+        scan_deadline.assert_finishes(
+            self,
+            "keyed candidate extraction (upper+digit)",
+            lambda: keyed.extract_candidates_from_normalized(long_upper),
         )
 
     def test_m5_keyed_list_codeowners_off_mode_validation_and_prose_matching(self) -> None:
@@ -2923,6 +2921,233 @@ class Round4ReviewRegressionTests(unittest.TestCase):
                     self.assertIn("--help probe failed", combined)
                     self.assertFalse(sentinel.exists(), "probe guard must stop before invoking the scan")
                     self.assertEqual("", gh_out.read_text(encoding="utf-8").strip())
+
+
+
+class RegistryIssuerAllowanceTests(unittest.TestCase):
+    """The CodeFlow id registry ref may carry its issuer line; nothing else is relaxed."""
+
+    HANDLE = "alice"
+
+    def _identity_mod(self):
+        return _load_module("public_scan_identity_registry", "tests/public_scan_identity.py")
+
+    def _issuer_email(self) -> str:
+        return join("12345+", self.HANDLE, "@", "users", ".noreply", ".github.com")
+
+    def _record(self, issuer_line: str, *, title: str = "Fixture task") -> str:
+        return (
+            'id = "TSK-001"\n'
+            'uid = "00000000-0000-4000-8000-000000000001"\n'
+            'kind = "TSK"\n'
+            f'title = "{title}"\n'
+            f"{issuer_line}\n"
+            'created = "2026-01-01T00:00:00Z"\n'
+        )
+
+    def _issuer_line(self) -> str:
+        return f'issuer = "{self._issuer_email()}"'
+
+    def _profile(self, extra: tuple[tuple[str, str], ...] = ()):
+        ident = self._identity_mod()
+        return ident.IdentityProfile(
+            source_kind="local",
+            tokens=ident.derive_identity_tokens(
+                [("git-email", self._issuer_email()), *extra],
+                normalize_fn=scan.normalize_text,
+            ),
+            notes=(),
+        )
+
+    def _repo(self, root: Path, **configs: object) -> None:
+        write_scan_configs(root, **configs)
+        git(root, "init", "-q", "-b", "main")
+        (root / "README.md").write_text("clean base\n", encoding="utf-8")
+        git(root, "add", "-A")
+        git(root, "commit", "-q", "-m", "chore: base")
+
+    def _registry_commit(
+        self, root: Path, files: dict[str, str], *, message: str = "issue: TSK-001"
+    ) -> str:
+        """Commit `files` on an orphan registry-shaped branch and return the SHA."""
+        git(root, "checkout", "-q", "--orphan", "codeflow/registry")
+        git(root, "rm", "-rq", "--cached", ".")
+        for rel, content in files.items():
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        git(root, "add", "--", *files)
+        git(root, "commit", "-q", "-m", message)
+        return git(root, "rev-parse", "HEAD").stdout.strip()
+
+    def _scan(
+        self,
+        root: Path,
+        argv: list[str],
+        *,
+        extra_identity: tuple[tuple[str, str], ...] = (),
+        env: dict[str, str] | None = None,
+    ) -> tuple[int, str]:
+        profile = self._profile(extra_identity)
+        with mock.patch.object(scan, "_collect_identity_profile", return_value=profile):
+            code, out, err = run_main(
+                ["--root", str(root), *argv, "--identity-source", "local"], env=env
+            )
+        combined = out + err
+        self.assertNotIn(self._issuer_email().casefold(), combined.casefold())
+        return code, combined
+
+    def test_registry_issuer_line_passes_on_the_registry_ref(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._repo(root)
+            sha = self._registry_commit(root, {"ids/TSK/001.toml": self._record(self._issuer_line())})
+            code, out = self._scan(root, ["--commits", sha, "--registry-commits", sha])
+            self.assertEqual(0, code, out)
+            self.assertIn(scan.SCAN_VERIFIED_MARKER, out)
+
+    def test_registry_issuer_line_is_flagged_on_any_other_ref(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._repo(root)
+            sha = self._registry_commit(root, {"ids/TSK/001.toml": self._record(self._issuer_line())})
+            code, out = self._scan(root, ["--commits", sha])
+            self.assertEqual(1, code, out)
+            self.assertIn("ids/TSK/001.toml:5: matched rule 'email'", out)
+            self.assertIn("ids/TSK/001.toml:5: matched rule 'identity'", out)
+            self.assertNotIn(scan.SCAN_VERIFIED_MARKER, out)
+
+    def test_registry_ref_still_flags_the_issuer_line_at_other_paths(self) -> None:
+        record = self._record(self._issuer_line())
+        paths = (
+            "docs/ids/TSK/001.toml",
+            "ids/TSK/001.md",
+            "ids/001.toml",
+            "ids/TSK/sub/001.toml",
+            "ids/T/001.toml",
+            "ids/TSK/notes.toml",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._repo(root)
+            sha = self._registry_commit(root, {path: record for path in paths})
+            code, out = self._scan(root, ["--commits", sha, "--registry-commits", sha])
+            self.assertEqual(1, code, out)
+            for path in paths:
+                self.assertIn(f"{path}:5: matched rule 'email'", out)
+
+    def test_registry_ref_still_flags_other_lines_and_altered_issuer_lines(self) -> None:
+        other_email = join("bhaldorsen", "@", "northwind-lab", ".test")
+        cases = {
+            "ids/TSK/001.toml": self._record(f'issuer = "{other_email}"'),
+            "ids/TSK/002.toml": self._record(self._issuer_line() + " # " + other_email),
+            "ids/TSK/003.toml": self._record(f'owner = "{self._issuer_email()}"'),
+            "ids/TSK/004.toml": self._record(self._issuer_line(), title=self._issuer_email()),
+            "ids/TSK/005.toml": self._record(" " + self._issuer_line()),
+        }
+        expected_lines = {
+            "ids/TSK/001.toml": 5,
+            "ids/TSK/002.toml": 5,
+            "ids/TSK/003.toml": 5,
+            "ids/TSK/004.toml": 4,
+            "ids/TSK/005.toml": 5,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._repo(root)
+            sha = self._registry_commit(root, cases)
+            code, out = self._scan(root, ["--commits", sha, "--registry-commits", sha])
+            self.assertEqual(1, code, out)
+            for path, line in expected_lines.items():
+                self.assertIn(f"{path}:{line}: matched rule 'email'", out)
+            # The allowed issuer line of 004 is still allowed; only its title line fails.
+            self.assertNotIn("ids/TSK/004.toml:5:", out)
+
+    def test_registry_commits_must_be_a_subset_of_the_scanned_commits(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._repo(root)
+            base = git(root, "rev-parse", "HEAD").stdout.strip()
+            sha = self._registry_commit(root, {"ids/TSK/001.toml": self._record(self._issuer_line())})
+            code, out = self._scan(root, ["--commits", base, "--registry-commits", sha])
+            self.assertEqual(1, code, out)
+            self.assertIn("--registry-commits", out)
+            code, out = self._scan(root, ["--tree", sha, "--registry-commits", sha])
+            self.assertEqual(1, code, out)
+            self.assertIn("--registry-commits", out)
+            # (d) A symbolic name is refused even when --commits names it too;
+            # otherwise "HEAD" would carry the allowance onto whatever it resolves to.
+            for name in ("HEAD", "codeflow/registry", sha[:12]):
+                with self.subTest(name=name):
+                    code, out = self._scan(root, ["--commits", name, "--registry-commits", name])
+                    self.assertEqual(1, code, out)
+                    self.assertIn("--registry-commits must name full commit SHAs", out)
+                    self.assertNotIn(scan.SCAN_VERIFIED_MARKER, out)
+
+    def test_registry_ref_still_flags_what_the_allowance_does_not_cover(self) -> None:
+        record = self._record(self._issuer_line())
+        file_path = "ids/TSK/001.toml"
+
+        with self.subTest("(a) issuer address in the registry commit message"):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self._repo(root)
+                sha = self._registry_commit(
+                    root, {file_path: record}, message=f"issue: TSK-001\n\nby {self._issuer_email()}"
+                )
+                code, out = self._scan(root, ["--commits", sha, "--registry-commits", sha])
+                self.assertEqual(1, code, out)
+                self.assertIn(f"commit:{sha[:12]}:message:3: matched rule 'email'", out)
+                self.assertIn(f"commit:{sha[:12]}:message:3: matched rule 'identity'", out)
+                self.assertNotIn(f"{file_path}:5:", out)
+
+        with self.subTest("(b) wrapped identity match that starts on the issuer line"):
+            # A synthetic identity token that begins at the end of the issuer
+            # line and continues on the next line: only the wrapped pass sees it,
+            # and it is reported at the issuer line number.
+            wrapped_name = join("Kestrel", "vane")
+            wrapped_record = record.replace("created = ", f"{wrapped_name} = ", 1)
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self._repo(root)
+                sha = self._registry_commit(root, {file_path: wrapped_record})
+                code, out = self._scan(
+                    root,
+                    ["--commits", sha, "--registry-commits", sha],
+                    extra_identity=(("account-gecos", join('com"', " ", wrapped_name)),),
+                )
+                self.assertEqual(1, code, out)
+                self.assertIn(f"{file_path}:5: matched rule 'identity'", out)
+                self.assertNotIn(f"{file_path}:5: matched rule 'email'", out)
+                self.assertNotIn(wrapped_name.casefold(), out.casefold())
+
+        with self.subTest("(c) another rule (keyed list) on the issuer line"):
+            key_hex = bytes(range(40, 72)).hex()
+            keyed = _load_module("public_scan_keyed_registry", "tests/public_scan_keyed.py")
+            digest = keyed.compute_keyed_digest(
+                bytes.fromhex(key_hex), self.HANDLE, normalize_fn=scan.normalize_text
+            )
+            modes_on = dict(scan.DEFAULT_MODES)
+            modes_on["keyed-list"] = "block"
+            clean_env = {k: v for k, v in os.environ.items() if "HMAC" not in k}
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self._repo(
+                    root,
+                    modes=modes_on,
+                    keyed_list={"schema_version": 1, "algorithm": "hmac-sha256", "digests": [digest]},
+                )
+                sha = self._registry_commit(root, {file_path: record})
+                code, out = self._scan(
+                    root,
+                    ["--commits", sha, "--registry-commits", sha],
+                    env={**clean_env, "PUBLIC_SCAN_HMAC_KEY": key_hex},
+                )
+                self.assertEqual(1, code, out)
+                self.assertIn(f"{file_path}:5: matched rule 'keyed-list'", out)
+                self.assertNotIn(f"{file_path}:5: matched rule 'email'", out)
+                self.assertNotIn(f"{file_path}:5: matched rule 'identity'", out)
+                self.assertNotIn(key_hex, out)
 
 
 if __name__ == "__main__":
