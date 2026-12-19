@@ -31,6 +31,15 @@
     "digest": {
       "$ref": "#/$defs/digest"
     },
+    "input_hashes": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/digest"
+      }
+    },
+    "inputs_digest": {
+      "$ref": "#/$defs/digest"
+    },
     "changes": {
       "type": "array",
       "items": {

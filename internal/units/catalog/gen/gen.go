@@ -62,10 +62,12 @@ type UnitSpec struct {
 }
 
 type presetsDoc struct {
-	SchemaVersion int                      `toml:"schema_version"`
-	Tier          map[string]tierPreset    `toml:"tier"`
-	Purpose       map[string]purposePreset `toml:"purpose"`
-	Defaults      presetDefaults           `toml:"defaults"`
+	DefaultPurpose string                   `toml:"default_purpose"`
+	DefaultTier    string                   `toml:"default_tier"`
+	SchemaVersion  int                      `toml:"schema_version"`
+	Tier           map[string]tierPreset    `toml:"tier"`
+	Purpose        map[string]purposePreset `toml:"purpose"`
+	Defaults       presetDefaults           `toml:"defaults"`
 }
 
 type tierPreset struct {
@@ -99,11 +101,12 @@ type resourceDefaults struct {
 }
 
 type formFactorDefaults struct {
-	RemoteAccess     *bool  `toml:"remote_access"`
-	ZramPercent      *int   `toml:"zram_percent"`
-	DiskEncryption   string `toml:"disk_encryption"`
-	AlwaysOnServices *bool  `toml:"always_on_services"`
-	RoamingFirewall  *bool  `toml:"roaming_firewall"`
+	SleepAwareBackups *bool  `toml:"sleep_aware_backups"`
+	RemoteAccess      *bool  `toml:"remote_access"`
+	ZramPercent       *int   `toml:"zram_percent"`
+	DiskEncryption    string `toml:"disk_encryption"`
+	AlwaysOnServices  *bool  `toml:"always_on_services"`
+	RoamingFirewall   *bool  `toml:"roaming_firewall"`
 }
 
 type indexingDefaults struct {
