@@ -152,13 +152,30 @@ func (s *strictRemoveGroupManager) Delete(ctx context.Context, name string) erro
 	return s.inner.Delete(ctx, name)
 }
 
+type rootedHost struct {
+	*accounts.OSHost
+	root string
+}
+
+func (h *rootedHost) ReadFile(ctx context.Context, path string) (accounts.FileState, error) {
+	return h.OSHost.ReadFile(ctx, filepath.Join(h.root, path))
+}
+
 type revertTx struct {
+	root           string
 	declared       map[string]bool
 	backups        map[contract.BackupRef][]byte
 	failWriteOnce  bool
 	failRemoveOnce bool
 	events         []contract.Event
 	ranCmds        [][]string
+}
+
+func (r *revertTx) resolve(path string) string {
+	if r.root == "" {
+		return path
+	}
+	return filepath.Join(r.root, path)
 }
 
 var (
@@ -182,7 +199,7 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 		r.failWriteOnce = false
 		return errors.New("injected write interruption")
 	}
-	if err := os.WriteFile(path, data, perm); err != nil {
+	if err := os.WriteFile(r.resolve(path), data, perm); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
 	return nil
@@ -196,7 +213,7 @@ func (r *revertTx) Remove(_ context.Context, path string) error {
 		r.failRemoveOnce = false
 		return errors.New("injected remove interruption")
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(r.resolve(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
 	return nil
@@ -795,31 +812,58 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 
 	// AC-2/AC-4: When CreateAccount fails inside real engine.Engine.Apply,
 	// accounts-state.json was already written first and is rolled back by the engine.
+	// Use a test Root with ScopeUser per Wave 1 root-admission contract (a9c4087)
+	// while the unit itself keeps Describe().Scope == ScopeRoot.
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	engStateRel := "/var/lib/wskit/accounts"
+	engStateReal := filepath.Join(fsRoot, engStateRel)
+	if err := os.MkdirAll(engStateReal, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", engStateReal, err)
+	}
+	mgr.onCreateManifest = filepath.Join(engStateReal, accounts.ManifestFilename)
+	mgr.manifestExisted = false
+	engHost := &rootedHost{
+		OSHost: accounts.NewOSHost(accounts.OSMacOS,
+			accounts.WithStateDir(engStateRel),
+			accounts.WithArchiveDir(archiveDir),
+			accounts.WithAccountManager(mgr),
+			accounts.WithActiveSignInUsers([]string{"lab_admin"}),
+		),
+		root: fsRoot,
+	}
+	engUnit := accounts.New(engHost)
 	table := platformtest.NewProcessTable("boot-epc014-acct")
 	eng, err := engine.New(engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Containment: platformtest.NewContainment(table),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-acct"}},
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
 	}
-	if err := eng.Apply(ctx, u, plan); err == nil {
+	engPlan, err := eng.Plan(ctx, engUnit, in)
+	if err != nil {
+		t.Fatalf("engine.Plan: %v", err)
+	}
+	if err := eng.Apply(ctx, engUnit, engPlan); err == nil {
 		t.Fatal("expected engine.Apply to fail when CreateAccount fails")
+	} else if errors.Is(err, engine.ErrRootApprovalRequired) {
+		t.Fatalf("unexpected root approval error in test-root harness: %v", err)
 	}
 	if !mgr.manifestExisted {
 		t.Fatal("expected accounts-state.json written BEFORE CreateAccount ran")
 	}
-	if _, err := os.Stat(filepath.Join(stateDir, accounts.ManifestFilename)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(engStateReal, accounts.ManifestFilename)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected real engine to roll back accounts-state.json on CreateAccount failure, got err=%v", err)
 	}
 
 	// Now succeed through the real engine and verify full Apply + Revert!
 	mgr.failCreate = nil
 	mgr.manifestExisted = false
-	if err := eng.Apply(ctx, u, plan); err != nil {
+	if err := eng.Apply(ctx, engUnit, engPlan); err != nil {
 		t.Fatalf("engine.Apply: %v", err)
 	}
 	if !mgr.manifestExisted {
@@ -856,8 +900,8 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 	if !foundVerified {
 		t.Fatalf("no verified receipt found in %v", receiptEntries)
 	}
-	if receipt.Changes[0].After != plan.Changes[0].After {
-		t.Fatalf("plan After %q != receipt After %q", plan.Changes[0].After, receipt.Changes[0].After)
+	if receipt.Changes[0].After != engPlan.Changes[0].After {
+		t.Fatalf("plan After %q != receipt After %q", engPlan.Changes[0].After, receipt.Changes[0].After)
 	}
 
 	// Attach created homeDir on fake account, then prove Revert:
@@ -869,12 +913,12 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 	mgr.accts["lab_agent"] = st
 	mgr.mu.Unlock()
 
-	desc, _ := u.Describe(ctx)
-	rtx := &revertTx{declared: map[string]bool{}, failRemoveOnce: true}
+	desc, _ := engUnit.Describe(ctx)
+	rtx := &revertTx{root: fsRoot, declared: map[string]bool{}, failRemoveOnce: true}
 	for _, p := range desc.OwnedPaths {
 		rtx.declared[p] = true
 	}
-	freshUnit := accounts.New(host)
+	freshUnit := accounts.New(engHost)
 	if err := freshUnit.Revert(ctx, rtx, receipt); !errors.Is(err, accounts.ErrArchiveRequired) {
 		t.Fatalf("Revert before archiving home = %v, want ErrArchiveRequired", err)
 	}
@@ -892,7 +936,7 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 
 	// Archive bound to the applied manifest digest via ArchiveWorkingHome unlocks Revert!
 	var appliedM accounts.StateManifest
-	rawManifest, err := os.ReadFile(filepath.Join(stateDir, accounts.ManifestFilename)) //nolint:gosec // temp manifest
+	rawManifest, err := os.ReadFile(filepath.Join(engStateReal, accounts.ManifestFilename)) //nolint:gosec // temp manifest
 	if err != nil {
 		t.Fatalf("read applied manifest: %v", err)
 	}
@@ -911,7 +955,7 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 	if err := freshUnit.Revert(ctx, rtx, receipt); err != nil {
 		t.Fatalf("retry Revert after account deletion: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(stateDir, accounts.ManifestFilename)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(engStateReal, accounts.ManifestFilename)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected accounts-state.json removed on Revert, got err=%v", err)
 	}
 	if err := freshUnit.Revert(ctx, rtx, receipt); err != nil {
