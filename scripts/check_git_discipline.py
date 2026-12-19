@@ -525,23 +525,10 @@ def _pushed_commits(
 ) -> list[str]:
     """Return every new commit being pushed to the destination remote."""
     commit_oid = _peel_commit(local_oid, ref_label)
-    trusted_tracking = _destination_has_tracking_refs(remote_name, remote_location)
     if not _is_zero_oid(remote_oid):
         remote_commit = _peel_commit(remote_oid, ref_label)
-        if trusted_tracking:
-            # Commits already on the destination, such as a merged main squash
-            # commit, were scanned when they reached it.
-            raw = git(
-                "rev-list",
-                "--reverse",
-                commit_oid,
-                "--not",
-                remote_commit,
-                f"--remotes={remote_name}",
-            )
-        else:
-            raw = git("rev-list", "--reverse", f"{remote_commit}..{commit_oid}")
-    elif trusted_tracking:
+        raw = git("rev-list", "--reverse", f"{remote_commit}..{commit_oid}")
+    elif _destination_has_tracking_refs(remote_name, remote_location):
         raw = git("rev-list", "--reverse", commit_oid, "--not", f"--remotes={remote_name}")
     else:
         raw = git("rev-list", "--reverse", commit_oid)
