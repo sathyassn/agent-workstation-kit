@@ -775,6 +775,7 @@ class TestEscalationDryRunAndRedactedLogging(unittest.TestCase):
                 pid_alive=lambda _pid: True,
                 inspect_write_fds=lambda _pid: raw_fds,
                 sleep_fn=lambda _s: None,
+                verify_identity=lambda _act: True,
             )
             # Order: SIGSTOP -> SIGTERM -> SIGCONT -> SIGKILL
             sigs = [s for _, s, _ in sent]
@@ -818,6 +819,7 @@ class TestEscalationDryRunAndRedactedLogging(unittest.TestCase):
             send_signal=fake_send,
             pid_alive=lambda _pid: alive_state["alive"],
             sleep_fn=lambda _s: None,
+            verify_identity=lambda _act: True,
         )
         self.assertEqual(sent, [signal.SIGTERM])
         self.assertEqual(rec["signals"], ["SIGTERM"])
@@ -904,6 +906,159 @@ class TestEscalationDryRunAndRedactedLogging(unittest.TestCase):
                 action, cfg, send_signal=raise_perm, proc_root=proc_root, sleep_fn=lambda _s: None
             )
             self.assertEqual(rec_perm["signals"], [])
+
+    def test_darwin_ps_extended_lstart_and_identity_verification_fail_closed(self) -> None:
+        cfg = _darwin_config(enforce=True, grace_sec=0.01)
+
+        # 1. Extended `state=,lstart=,comm=` parsing captures state and normalized start_lstart
+        ps_comm = (
+            "  500     1   500   501  102400  1.0 S    Tue Dec  1 12:13:55 2026 /Applications/Orca.app/Contents/MacOS/Orca Helper\n"
+            "  502   500   502   501 6500000 10.0 R    Fri Dec 18 21:51:54 2026 /opt/homebrew/bin/node\n"
+            "  503   500   503   501  204800  0.0 ZN   Fri Dec 18 21:51:54 2026 /opt/homebrew/bin/node\n"
+        )
+        ps_args = (
+            "  500 /Applications/Orca.app/Contents/MacOS/Orca Helper --type=renderer\n"
+            "  502 /opt/homebrew/bin/node --test app.test.ts\n"
+            "  503 /opt/homebrew/bin/node --test zombie.test.ts\n"
+        )
+        procs = wd.parse_darwin_ps_output(ps_comm, ps_args, target_uid=501)
+        by_pid = {p.pid: p for p in procs}
+        self.assertEqual(by_pid[500].start_lstart, "Tue Dec 1 12:13:55 2026")
+        self.assertEqual(by_pid[502].start_lstart, "Fri Dec 18 21:51:54 2026")
+        self.assertEqual(by_pid[502].state, "R")
+        # Multi-character BSD zombie state (`ZN`) is never eligible
+        self.assertFalse(wd.is_eligible_worker(by_pid[503], cfg, by_pid))
+
+        # Engine propagates start_lstart into PlannedAction
+        engine = wd.WatchdogEngine(cfg)
+        h1 = wd.HostMetrics(platform="darwin", timestamp=10.0, mem_total_bytes=32 * GIB, mem_available_bytes=12 * GIB)
+        h2 = wd.HostMetrics(platform="darwin", timestamp=13.0, mem_total_bytes=32 * GIB, mem_available_bytes=12 * GIB)
+        self.assertEqual(engine.evaluate(wd.Snapshot(host=h1, processes=[by_pid[502]])), [])
+        acts = engine.evaluate(wd.Snapshot(host=h2, processes=[by_pid[502]]))
+        self.assertEqual(len(acts), 1)
+        self.assertEqual(acts[0].start_lstart, "Fri Dec 18 21:51:54 2026")
+
+        action = wd.PlannedAction(
+            dimension="disk",
+            pid=9001,
+            pgid=9001,
+            comm="node",
+            target_scope="pgid",
+            use_sigstop=True,
+            reason="disk_write_60s_exceeded",
+            metrics={"write_gib_60s": 11.0},
+            expected_comm="/opt/homebrew/bin/node",
+            start_lstart="Fri Dec 18 21:51:54 2026",
+        )
+        valid_ps_line = "  9001  9001   501 S    Fri Dec 18 21:51:54 2026 /opt/homebrew/bin/node\n"
+
+        # 2. Matching identity -> SIGSTOP, SIGTERM, SIGCONT, SIGKILL proceed
+        sent_ok: list[int] = []
+        rec_ok = wd.execute_action(
+            action,
+            cfg,
+            send_signal=lambda _t, sig, _s: sent_ok.append(sig),
+            inspect_write_fds=lambda _pid: [],
+            sleep_fn=lambda _s: None,
+            ps_runner=lambda _argv: valid_ps_line,
+        )
+        self.assertEqual(sent_ok, [signal.SIGSTOP, signal.SIGTERM, signal.SIGCONT, signal.SIGKILL])
+        self.assertEqual(rec_ok["signals"], ["SIGSTOP", "SIGTERM", "SIGKILL"])
+        self.assertNotIn("identity_check", rec_ok)
+
+        # 3. Missing start_lstart on PlannedAction -> fails closed, zero signals
+        action_no_lstart = wd.PlannedAction(
+            dimension="memory",
+            pid=9001,
+            pgid=9001,
+            comm="node",
+            target_scope="pid",
+            use_sigstop=False,
+            reason="single_pid_rss_cap_exceeded",
+            metrics={"rss_mib": 5000.0},
+            expected_comm="/opt/homebrew/bin/node",
+            start_lstart="",
+        )
+        sent_empty: list[int] = []
+        rec_no_lstart = wd.execute_action(
+            action_no_lstart,
+            cfg,
+            send_signal=lambda _t, sig, _s: sent_empty.append(sig),
+            sleep_fn=lambda _s: None,
+            ps_runner=lambda _argv: valid_ps_line,
+        )
+        self.assertEqual(sent_empty, [])
+        self.assertEqual(rec_no_lstart["signals"], [])
+        self.assertEqual(rec_no_lstart["identity_check"], "skipped_changed_or_dead")
+
+        # 4. ps unavailable / empty output, zombie state, lstart/pgid/comm/uid mismatch -> all fail closed
+        mismatch_cases = [
+            ("ps_empty", ""),
+            ("ps_malformed", "not a valid ps line\n"),
+            ("zombie_state", "  9001  9001   501 ZN   Fri Dec 18 21:51:54 2026 /opt/homebrew/bin/node\n"),
+            ("lstart_changed", "  9001  9001   501 S    Fri Dec 18 21:51:59 2026 /opt/homebrew/bin/node\n"),
+            ("pgid_changed", "  9001  9999   501 S    Fri Dec 18 21:51:54 2026 /opt/homebrew/bin/node\n"),
+            ("comm_changed", "  9001  9001   501 S    Fri Dec 18 21:51:54 2026 /usr/local/bin/claude\n"),
+            ("uid_changed", "  9001  9001   502 S    Fri Dec 18 21:51:54 2026 /opt/homebrew/bin/node\n"),
+        ]
+        for label, ps_out in mismatch_cases:
+            with self.subTest(case=label):
+                sent_case: list[int] = []
+                rec_case = wd.execute_action(
+                    action,
+                    cfg,
+                    send_signal=lambda _t, sig, _s, buf=sent_case: buf.append(sig),
+                    inspect_write_fds=lambda _pid: [],
+                    sleep_fn=lambda _s: None,
+                    ps_runner=lambda _argv, out=ps_out: out,
+                )
+                self.assertEqual(sent_case, [], f"expected zero signals for {label}")
+                self.assertEqual(rec_case["signals"], [])
+                self.assertEqual(rec_case["identity_check"], "skipped_changed_or_dead")
+
+        # 5. PID reused mid-grace-window (between SIGTERM and SIGKILL) -> SIGKILL skipped and logged
+        state = {"ps_out": valid_ps_line}
+        mid_sent: list[int] = []
+
+        def reuse_after_sigterm(_t: int, sig: int, _s: str) -> None:
+            mid_sent.append(sig)
+            if sig == signal.SIGTERM:
+                state["ps_out"] = "  9001  9001   501 S    Fri Dec 18 21:52:01 2026 /opt/homebrew/bin/node\n"
+
+        mem_action = wd.PlannedAction(
+            dimension="memory",
+            pid=9001,
+            pgid=9001,
+            comm="node",
+            target_scope="pid",
+            use_sigstop=False,
+            reason="single_pid_rss_cap_exceeded",
+            metrics={"rss_mib": 5000.0},
+            expected_comm="/opt/homebrew/bin/node",
+            start_lstart="Fri Dec 18 21:51:54 2026",
+        )
+        rec_mid = wd.execute_action(
+            mem_action,
+            cfg,
+            send_signal=reuse_after_sigterm,
+            sleep_fn=lambda _s: None,
+            ps_runner=lambda _argv: state["ps_out"],
+        )
+        self.assertEqual(mid_sent, [signal.SIGTERM])
+        self.assertEqual(rec_mid["signals"], ["SIGTERM"])
+        self.assertEqual(rec_mid["identity_check"], "skipped_changed_or_dead")
+
+        # 6. Default execute_action on darwin without ps_runner/verify_identity never fails open
+        sent_default: list[int] = []
+        rec_default = wd.execute_action(
+            action_no_lstart,
+            cfg,
+            send_signal=lambda _t, sig, _s: sent_default.append(sig),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(sent_default, [])
+        self.assertEqual(rec_default["signals"], [])
+        self.assertEqual(rec_default["identity_check"], "skipped_changed_or_dead")
 
 
 class TestLinuxProcFixtureAndTemplates(unittest.TestCase):

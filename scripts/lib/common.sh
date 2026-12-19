@@ -340,19 +340,39 @@ resource_slice_problems() {
   fi
 }
 
+# Succeed when the systemd-oomd binary is installed and executable under
+# optional FS_ROOT (empty for the live host).
+systemd_oomd_available() {
+  local fs_root=${1:-} candidate
+  for candidate in /usr/lib/systemd/systemd-oomd /lib/systemd/systemd-oomd; do
+    [[ -x "${fs_root}${candidate}" ]] && return 0
+  done
+  return 1
+}
+
 # Print one line per problem with the extended resource guardrails:
 # user-<uid>.slice drop-in, agent-work.slice user drop-in, orca_agents.slice
 # user drop-in, ordered ceilings (orca_agents < agent-work < user-<uid>),
 # user session.slice and agent-desktop.slice protection drop-ins,
-# oomd.conf.d drop-in, disk-only swap cap (<= 1 GiB), and optional
-# multi-user desktop-protection drop-in.
+# oomd.conf.d drop-in (when systemd-oomd is available), disk-only swap cap
+# (<= 1 GiB), and optional multi-user desktop-protection drop-in.
+# The 9th argument OOMD_AVAILABLE ("true" or "false") gates ManagedOOM* drop-in
+# lines and oomd.conf.d checks; when omitted it defaults to true if OOMD_DROPIN
+# is non-empty and false otherwise.
 # Prints nothing when all checked files are sound.
 resource_guardrail_problems() {
   local user_dropin=$1 work_dropin=$2 orca_dropin=$3 session_dropin=$4 agent_desktop_dropin=$5
-  local oomd_dropin=$6 disk_only_swap=${7:-false} desktop_dropin=${8:-}
+  local oomd_dropin=$6 disk_only_swap=${7:-false} desktop_dropin=${8:-} oomd_available=${9:-}
   local user_max='' user_high='' work_max='' work_high='' orca_max='' orca_high=''
   local high max swap tasks weight oom_press oom_limit oom_swap dur swap_limit mem_min mem_low oom_pref
   local prot_label prot_path
+  if [[ -z "$oomd_available" ]]; then
+    if [[ -n "$oomd_dropin" ]]; then
+      oomd_available=true
+    else
+      oomd_available=false
+    fi
+  fi
   if [[ ! -f "$user_dropin" || -L "$user_dropin" || -L "$(dirname -- "$user_dropin")" ]]; then
     printf 'user slice drop-in %s is missing or is a symbolic link\n' "$user_dropin"
   else
@@ -407,11 +427,13 @@ resource_guardrail_problems() {
     if [[ "$disk_only_swap" == true ]] && [[ "$swap" =~ ^[0-9]{1,12}K$ ]] && ((${swap%K} > 1048576)); then
       printf 'agent-work.slice drop-in MemorySwapMax exceeds 1 GiB on disk-only swap (%s)\n' "$swap"
     fi
-    [[ "$oom_press" == kill ]] || printf 'agent-work.slice drop-in lacks ManagedOOMMemoryPressure=kill (%s)\n' "${oom_press:-unset}"
-    if [[ ! "$oom_limit" =~ ^[0-9]{1,2}%$ ]] || ((${oom_limit%\%} < 10 || ${oom_limit%\%} > 99)); then
-      printf 'agent-work.slice drop-in ManagedOOMMemoryPressureLimit is missing or out of range (%s)\n' "${oom_limit:-unset}"
+    if [[ "$oomd_available" == true ]]; then
+      [[ "$oom_press" == kill ]] || printf 'agent-work.slice drop-in lacks ManagedOOMMemoryPressure=kill (%s)\n' "${oom_press:-unset}"
+      if [[ ! "$oom_limit" =~ ^[0-9]{1,2}%$ ]] || ((${oom_limit%\%} < 10 || ${oom_limit%\%} > 99)); then
+        printf 'agent-work.slice drop-in ManagedOOMMemoryPressureLimit is missing or out of range (%s)\n' "${oom_limit:-unset}"
+      fi
+      [[ "$oom_swap" == kill ]] || printf 'agent-work.slice drop-in lacks ManagedOOMSwap=kill (%s)\n' "${oom_swap:-unset}"
     fi
-    [[ "$oom_swap" == kill ]] || printf 'agent-work.slice drop-in lacks ManagedOOMSwap=kill (%s)\n' "${oom_swap:-unset}"
   fi
   if [[ "$orca_dropin" != */etc/systemd/user/orca_agents.slice.d/* ]]; then
     printf 'orca_agents.slice drop-in %s must live under /etc/systemd/user/orca_agents.slice.d/\n' "$orca_dropin"
@@ -446,11 +468,13 @@ resource_guardrail_problems() {
     if [[ ! "$weight" =~ ^[1-9][0-9]{0,4}$ ]] || ((weight > 10000)); then
       printf 'orca_agents.slice drop-in CPUWeight is missing or outside 1-10000 (%s)\n' "${weight:-unset}"
     fi
-    [[ "$oom_press" == kill ]] || printf 'orca_agents.slice drop-in lacks ManagedOOMMemoryPressure=kill (%s)\n' "${oom_press:-unset}"
-    if [[ ! "$oom_limit" =~ ^[0-9]{1,2}%$ ]] || ((${oom_limit%\%} < 10 || ${oom_limit%\%} > 99)); then
-      printf 'orca_agents.slice drop-in ManagedOOMMemoryPressureLimit is missing or out of range (%s)\n' "${oom_limit:-unset}"
+    if [[ "$oomd_available" == true ]]; then
+      [[ "$oom_press" == kill ]] || printf 'orca_agents.slice drop-in lacks ManagedOOMMemoryPressure=kill (%s)\n' "${oom_press:-unset}"
+      if [[ ! "$oom_limit" =~ ^[0-9]{1,2}%$ ]] || ((${oom_limit%\%} < 10 || ${oom_limit%\%} > 99)); then
+        printf 'orca_agents.slice drop-in ManagedOOMMemoryPressureLimit is missing or out of range (%s)\n' "${oom_limit:-unset}"
+      fi
+      [[ "$oom_swap" == kill ]] || printf 'orca_agents.slice drop-in lacks ManagedOOMSwap=kill (%s)\n' "${oom_swap:-unset}"
     fi
-    [[ "$oom_swap" == kill ]] || printf 'orca_agents.slice drop-in lacks ManagedOOMSwap=kill (%s)\n' "${oom_swap:-unset}"
   fi
   if [[ -n "$orca_max" && -n "$work_max" && -n "$user_max" ]]; then
     if ((orca_max >= work_max || work_max >= user_max)); then
@@ -477,9 +501,9 @@ resource_guardrail_problems() {
       [[ "$oom_pref" == omit ]] || printf 'user %s protection drop-in ManagedOOMPreference is not omit (%s)\n' "$prot_label" "${oom_pref:-unset}"
     fi
   done
-  if [[ -n "$oomd_dropin" ]]; then
-    if [[ ! -f "$oomd_dropin" || -L "$oomd_dropin" || -L "$(dirname -- "$oomd_dropin")" ]]; then
-      printf 'oomd config drop-in %s is missing or is a symbolic link\n' "$oomd_dropin"
+  if [[ "$oomd_available" == true ]]; then
+    if [[ -z "$oomd_dropin" || ! -f "$oomd_dropin" || -L "$oomd_dropin" || -L "$(dirname -- "$oomd_dropin")" ]]; then
+      printf 'oomd config drop-in %s is missing or is a symbolic link\n' "${oomd_dropin:-unset}"
     else
       dur=$(unit_value "$oomd_dropin" DefaultMemoryPressureDurationSec)
       swap_limit=$(unit_value "$oomd_dropin" SwapUsedLimit)

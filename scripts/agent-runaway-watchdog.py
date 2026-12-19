@@ -195,6 +195,7 @@ class ProcessInfo:
     write_bytes: int = 0
     start_time: int = 0
     state: str = ""
+    start_lstart: str = ""
 
 
 @dataclass(frozen=True)
@@ -281,6 +282,7 @@ class PlannedAction:
     metrics: dict[str, float | int | str]
     start_time: int = 0
     expected_comm: str = ""
+    start_lstart: str = ""
 
 
 def normalize_platform(raw: str) -> str:
@@ -347,7 +349,7 @@ def is_eligible_worker(
     by_pid: dict[int, ProcessInfo] | None = None,
 ) -> bool:
     """Return True iff proc is non-protected and matches the worker allowlist."""
-    if proc.state in ("Z", "X", "x"):
+    if proc.state and proc.state[0] in ("Z", "X", "x"):
         return False
     if is_protected_process(proc, config):
         return False
@@ -521,6 +523,7 @@ class WatchdogEngine:
                             },
                             start_time=proc.start_time,
                             expected_comm=proc.comm,
+                            start_lstart=proc.start_lstart,
                         )
                     )
             else:
@@ -599,6 +602,7 @@ class WatchdogEngine:
                         },
                         start_time=top.start_time,
                         expected_comm=top.comm,
+                        start_lstart=top.start_lstart,
                     )
                 )
 
@@ -670,6 +674,7 @@ class WatchdogEngine:
                     },
                     start_time=target.start_time,
                     expected_comm=target.comm,
+                    start_lstart=target.start_lstart,
                 )
             ]
 
@@ -725,6 +730,7 @@ class WatchdogEngine:
                 },
                 start_time=target.start_time,
                 expected_comm=target.comm,
+                start_lstart=target.start_lstart,
             )
         ]
 
@@ -768,6 +774,7 @@ class WatchdogEngine:
                         },
                         start_time=leader.start_time,
                         expected_comm=leader.comm,
+                        start_lstart=leader.start_lstart,
                     )
                 )
 
@@ -807,6 +814,7 @@ class WatchdogEngine:
                             },
                             start_time=proc.start_time,
                             expected_comm=proc.comm,
+                            start_lstart=proc.start_lstart,
                         )
                     )
             else:
@@ -857,6 +865,7 @@ class WatchdogEngine:
                         },
                         start_time=proc.start_time,
                         expected_comm=proc.comm,
+                        start_lstart=proc.start_lstart,
                     )
                 )
                 continue
@@ -888,6 +897,7 @@ class WatchdogEngine:
                                 },
                                 start_time=proc.start_time,
                                 expected_comm=proc.comm,
+                                start_lstart=proc.start_lstart,
                             )
                         )
                 else:
@@ -953,6 +963,7 @@ class WatchdogEngine:
                         },
                         start_time=top_writer.start_time,
                         expected_comm=top_writer.comm,
+                        start_lstart=top_writer.start_lstart,
                     )
                 )
 
@@ -1099,6 +1110,122 @@ def verify_target_identity(
     return True
 
 
+_LSTART_DOW = frozenset({"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"})
+_LSTART_MON = frozenset(
+    {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
+)
+_LSTART_TIME_RE = re.compile(r"^\d{2}:\d{2}:\d{2}$")
+_LSTART_YEAR_RE = re.compile(r"^\d{4}$")
+
+
+def _normalize_lstart(tokens: Sequence[str]) -> str | None:
+    """Validate and canonicalize a 5-token `LC_ALL=C ps` `lstart` timestamp."""
+    if len(tokens) != 5:
+        return None
+    dow, mon, day, hms, year = tokens
+    if (
+        dow not in _LSTART_DOW
+        or mon not in _LSTART_MON
+        or not day.isdigit()
+        or not (1 <= int(day) <= 31)
+        or not _LSTART_TIME_RE.match(hms)
+        or not _LSTART_YEAR_RE.match(year)
+    ):
+        return None
+    return f"{dow} {mon} {int(day)} {hms} {year}"
+
+
+def parse_ps_identity_output(
+    output: str,
+    expected_pid: int,
+) -> tuple[int, int, int, str, str, str] | None:
+    """Parse `LC_ALL=C ps -o pid=,pgid=,uid=,state=,lstart=,comm= -p <pid>`.
+
+    Returns (pid, pgid, uid, state, normalized_lstart, comm), or None if missing/malformed.
+    """
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 9)
+        if len(parts) < 10:
+            continue
+        try:
+            pid = int(parts[0])
+            pgid = int(parts[1])
+            uid = int(parts[2])
+        except ValueError:
+            continue
+        if pid != expected_pid:
+            continue
+        state = parts[3].strip()
+        lstart = _normalize_lstart(parts[4:9])
+        comm = parts[9].strip()
+        if not state or not lstart or not comm:
+            return None
+        return (pid, pgid, uid, state, lstart, comm)
+    return None
+
+
+def read_ps_identity(
+    pid: int,
+    *,
+    run_cmd: Callable[[Sequence[str]], str] | None = None,
+) -> tuple[int, int, int, str, str, str] | None:
+    """Query live (pid, pgid, uid, state, lstart, comm) via `ps`, or None if unreadable."""
+    runner = run_cmd if run_cmd is not None else _run_short_cmd
+    output = runner(["ps", "-o", "pid=,pgid=,uid=,state=,lstart=,comm=", "-p", str(pid)])
+    if not output:
+        return None
+    return parse_ps_identity_output(output, pid)
+
+
+def verify_ps_target_identity(
+    action: PlannedAction,
+    *,
+    target_uid: int | None = None,
+    run_cmd: Callable[[Sequence[str]], str] | None = None,
+) -> bool:
+    """Re-validate process identity via `ps` before signaling on darwin/non-linux.
+
+    Fails closed (returns False) if `ps` fails, the process has exited or is in
+    a zombie/dead state, `start_lstart` was not captured, or `lstart`, `pgid`,
+    `uid`, or `comm` no longer match the PlannedAction snapshot.
+    """
+    if not action.start_lstart:
+        return False
+    expected_lstart = _normalize_lstart(action.start_lstart.split())
+    if expected_lstart is None:
+        return False
+    ident = read_ps_identity(action.pid, run_cmd=run_cmd)
+    if ident is None:
+        return False
+    pid, pgid, uid, state, lstart, comm = ident
+    if pid != action.pid:
+        return False
+    if not state or state[0] in ("Z", "X", "x"):
+        return False
+    if target_uid is not None and uid != target_uid:
+        return False
+    if lstart != expected_lstart:
+        return False
+    if action.pgid > 0 and pgid != action.pgid:
+        return False
+    expected = action.expected_comm or action.comm
+    if not expected:
+        return False
+    actual_base = os.path.basename(comm.strip())
+    expected_base = os.path.basename(expected.strip())
+    if (
+        comm.strip() != expected.strip()
+        and actual_base != expected_base
+        and actual_base != expected_base[:15]
+        and redact_comm(actual_base) != redact_comm(expected_base)
+    ):
+        return False
+    return True
+
+
 def _default_pid_alive(pid: int, *, proc_root: Path = Path("/proc")) -> bool:
     stat_path = proc_root / str(pid) / "stat"
     if stat_path.is_file():
@@ -1139,9 +1266,9 @@ def execute_action(
     sleep_fn: Callable[[float], None] = time.sleep,
     verify_identity: Callable[[PlannedAction], bool] | None = None,
     proc_root: Path | None = None,
+    ps_runner: Callable[[Sequence[str]], str] | None = None,
 ) -> dict[str, object]:
     """Execute or preview a PlannedAction and append a redacted incident record."""
-    using_real_send = send_signal is None
     if send_signal is None:
         def _real_send(target_id: int, sig: int, scope: str) -> None:
             try:
@@ -1157,10 +1284,17 @@ def execute_action(
         if proc_root is not None:
             effective_proc_root = proc_root
             verify_identity = lambda act: verify_target_identity(act, proc_root=effective_proc_root)
-        elif using_real_send and config.platform == "linux":
+        elif ps_runner is not None:
+            effective_ps_runner = ps_runner
+            verify_identity = lambda act: verify_ps_target_identity(
+                act, target_uid=config.target_uid, run_cmd=effective_ps_runner
+            )
+        elif config.platform == "linux":
             verify_identity = lambda act: verify_target_identity(act, proc_root=Path("/proc"))
         else:
-            verify_identity = lambda _act: True
+            verify_identity = lambda act: verify_ps_target_identity(
+                act, target_uid=config.target_uid
+            )
 
     if pid_alive is None:
         if proc_root is not None:
@@ -1170,12 +1304,30 @@ def execute_action(
                 if pid == action.pid
                 else _default_pid_alive(pid, proc_root=effective_proc_root)
             )
+        elif ps_runner is not None:
+            effective_ps_runner = ps_runner
+
+            def _ps_pid_alive(pid: int) -> bool:
+                ident = read_ps_identity(pid, run_cmd=effective_ps_runner)
+                if ident is None:
+                    return False
+                return bool(ident[3]) and ident[3][0] not in ("Z", "X", "x")
+
+            pid_alive = _ps_pid_alive
         elif config.platform == "linux":
             pid_alive = lambda pid: _default_pid_alive(pid) and (
                 verify_identity(action) if pid == action.pid else True
             )
         else:
-            pid_alive = _default_pid_alive
+            def _darwin_pid_alive(pid: int) -> bool:
+                if not _default_pid_alive(pid):
+                    return False
+                ident = read_ps_identity(pid)
+                if ident is None:
+                    return False
+                return bool(ident[3]) and ident[3][0] not in ("Z", "X", "x")
+
+            pid_alive = _darwin_pid_alive
 
     if inspect_write_fds is None:
         inspect_write_fds = (
@@ -1608,12 +1760,17 @@ def parse_darwin_ps_output(
     target_uid: int | None = None,
     write_bytes_fn: Callable[[int], int] | None = None,
 ) -> list[ProcessInfo]:
-    """Parse macOS `ps -axo pid=,ppid=,pgid=,uid=,rss=,pcpu=,comm=` + `ps -axo pid=,args=`.
+    """Parse macOS `ps` output (`state=,lstart=,comm=` or legacy `comm=`) + `args=`.
+
+    Supports both:
+    - `ps -axo pid=,ppid=,pgid=,uid=,rss=,pcpu=,state=,lstart=,comm=`
+    - legacy 7-column `ps -axo pid=,ppid=,pgid=,uid=,rss=,pcpu=,comm=`
 
     Joining `comm=` (full executable path, preserving spaces in .app bundles)
     with `args=` (full argv) ensures both basename protection matching (e.g.
     `Orca Helper`) and argv-based matching (`agent-runaway-watchdog.py`,
-    `is_node_test_runner`) work reliably on macOS.
+    `is_node_test_runner`) work reliably on macOS, while capturing `state` and
+    `lstart` for pre-signal PID-reuse verification.
     """
     args_by_pid: dict[int, str] = {}
     for line in ps_args_out.splitlines():
@@ -1623,19 +1780,39 @@ def parse_darwin_ps_output(
 
     processes: list[ProcessInfo] = []
     for line in ps_comm_out.splitlines():
-        parts = line.strip().split(None, 6)
-        if len(parts) < 7:
+        stripped = line.strip()
+        if not stripped:
             continue
-        try:
-            pid = int(parts[0])
-            ppid = int(parts[1])
-            pgid = int(parts[2])
-            uid = int(parts[3])
-            rss_bytes = int(parts[4]) * 1024
-            cpu_pct = float(parts[5])
-            comm = parts[6].strip()
-        except ValueError:
-            continue
+        ext_parts = stripped.split(None, 12)
+        state = ""
+        start_lstart = ""
+        if len(ext_parts) >= 13 and _normalize_lstart(ext_parts[7:12]) is not None:
+            try:
+                pid = int(ext_parts[0])
+                ppid = int(ext_parts[1])
+                pgid = int(ext_parts[2])
+                uid = int(ext_parts[3])
+                rss_bytes = int(ext_parts[4]) * 1024
+                cpu_pct = float(ext_parts[5])
+                state = ext_parts[6].strip()
+                start_lstart = _normalize_lstart(ext_parts[7:12]) or ""
+                comm = ext_parts[12].strip()
+            except ValueError:
+                continue
+        else:
+            parts = stripped.split(None, 6)
+            if len(parts) < 7:
+                continue
+            try:
+                pid = int(parts[0])
+                ppid = int(parts[1])
+                pgid = int(parts[2])
+                uid = int(parts[3])
+                rss_bytes = int(parts[4]) * 1024
+                cpu_pct = float(parts[5])
+                comm = parts[6].strip()
+            except ValueError:
+                continue
         cmdline = args_by_pid.get(pid, comm)
         write_bytes = (
             write_bytes_fn(pid)
@@ -1654,6 +1831,8 @@ def parse_darwin_ps_output(
                 cpu_pct=cpu_pct,
                 threads=1,
                 write_bytes=write_bytes,
+                state=state,
+                start_lstart=start_lstart,
             )
         )
     return processes
@@ -1663,8 +1842,9 @@ def collect_darwin_snapshot(config: WatchdogConfig) -> Snapshot:
     """Collect a macOS host and process snapshot.
 
     macOS-only behavioral differences relative to Linux:
-    - Process identity combines `ps -axo ... comm=` (full executable path,
-      matched by basename) with `ps -axo pid=,args=` (full argv for script and
+    - Process identity combines `ps -axo ... state=,lstart=,comm=` (full
+      executable path, matched by basename, plus start timestamp for PID-reuse
+      verification) with `ps -axo pid=,args=` (full argv for script and
       test-runner detection).
     - Per-process swap (VmSwap) is unavailable; swap pressure relies on
       `sysctl -n vm.swapusage` and `memory_pressure -Q`, targeting the top RSS
@@ -1673,8 +1853,8 @@ def collect_darwin_snapshot(config: WatchdogConfig) -> Snapshot:
       counts distinct processes (PIDs) per PGID, matching Linux.
     - Single-PID Node test runner 4 GiB cap is Linux-specific; macOS uses the
       role cap (4 GiB desktop / 6 GiB worker).
-    - Pre-signal `/proc/<pid>/stat` TOCTOU re-validation is Linux-only; macOS
-      uses `kill(pid, 0)` liveness polling.
+    - Pre-signal TOCTOU re-validation uses `ps -o pid=,pgid=,uid=,state=,lstart=,comm= -p <pid>`
+      and fails closed if identity cannot be verified or changed.
     """
     now = time.monotonic()
     mem_total = 0
@@ -1706,7 +1886,9 @@ def collect_darwin_snapshot(config: WatchdogConfig) -> Snapshot:
     except OSError:
         libproc = None
 
-    ps_comm_out = _run_short_cmd(["ps", "-axo", "pid=,ppid=,pgid=,uid=,rss=,pcpu=,comm="])
+    ps_comm_out = _run_short_cmd(
+        ["ps", "-axo", "pid=,ppid=,pgid=,uid=,rss=,pcpu=,state=,lstart=,comm="]
+    )
     ps_args_out = _run_short_cmd(["ps", "-axo", "pid=,args="])
     processes = parse_darwin_ps_output(
         ps_comm_out,

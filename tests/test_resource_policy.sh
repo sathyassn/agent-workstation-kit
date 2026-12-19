@@ -843,8 +843,11 @@ for swap_target in \
   "$host/etc/systemd/user/orca_agents.slice.d/50-agent-workstation.conf"; do
   grep -Fxq 'MemorySwapMax=1048576K' "$swap_target" || fail "disk-only swap was not capped at 1 GiB in $swap_target"
 done
-# Validate resource_guardrail_problems passes on the applied fixture, and fails on misplaced/unordered configs.
-guardrail_out=$(bash -c 'source "$1"; resource_guardrail_problems "$2" "$3" "$4" "$5" "$6" "$7" true "$8"' _ \
+# Validate systemd_oomd_available and resource_guardrail_problems pass on the oomd-present applied fixture,
+# and fail on misplaced/unordered configs or missing ManagedOOM*/oomd.conf.d when oomd is present.
+bash -c 'source "$1"; systemd_oomd_available "$2"' _ "$repo_dir/scripts/lib/common.sh" "$host" ||
+  fail 'systemd_oomd_available returned false when systemd-oomd binary exists'
+guardrail_out=$(bash -c 'source "$1"; resource_guardrail_problems "$2" "$3" "$4" "$5" "$6" "$7" true "$8" true' _ \
   "$repo_dir/scripts/lib/common.sh" \
   "$host/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf" \
   "$host/etc/systemd/user/agent-work.slice.d/50-agent-workstation.conf" \
@@ -854,6 +857,18 @@ guardrail_out=$(bash -c 'source "$1"; resource_guardrail_problems "$2" "$3" "$4"
   "$host/etc/systemd/oomd.conf.d/50-agent-workstation.conf" \
   "$dp_conf")
 [[ -z "$guardrail_out" ]] || fail "resource_guardrail_problems reported unexpected issues: $guardrail_out"
+# Missing oomd.conf.d must fail when oomd_available=true.
+missing_oomd_out=$(bash -c 'source "$1"; resource_guardrail_problems "$2" "$3" "$4" "$5" "$6" "$7" true "$8" true' _ \
+  "$repo_dir/scripts/lib/common.sh" \
+  "$host/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/agent-work.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/orca_agents.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/session.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/agent-desktop.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/oomd.conf.d/nonexistent.conf" \
+  "$dp_conf")
+grep -Fq 'oomd config drop-in' <<<"$missing_oomd_out" ||
+  fail "resource_guardrail_problems did not fail on missing oomd.conf.d when oomd_available=true: $missing_oomd_out"
 # Misplaced PID-1 orca_agents.slice drop-in must be rejected.
 bad_orca_out=$(bash -c 'source "$1"; resource_guardrail_problems "$2" "$3" "$4" "$5" "$6" "$7" true "$8"' _ \
   "$repo_dir/scripts/lib/common.sh" \
@@ -913,14 +928,56 @@ if output=$(policy "$host" --protect-desktop-uid 1001 --apply 2>&1); then
 fi
 grep -Fq 'must not match the agent account UID' <<<"$output" || fail "same desktop UID printed: $output"
 
-# Without oomd, the slice carries no ManagedOOM keys and the preview says why.
+# Without oomd, the slice carries no ManagedOOM keys, no oomd.conf.d file is written,
+# the preview says why, and resource_guardrail_problems passes when oomd_available=false
+# (or omitted oomd_dropin) while failing if oomd_available=true.
 host=$(new_host no-oomd 64)
 rm "$host/usr/lib/systemd/systemd-oomd"
+if bash -c 'source "$1"; systemd_oomd_available "$2"' _ "$repo_dir/scripts/lib/common.sh" "$host"; then
+  fail 'systemd_oomd_available returned true when systemd-oomd binary is absent'
+fi
 no_oomd=$(policy "$host" --apply)
 grep -Fq 'kernel OOM killer inside the slice only' <<<"$no_oomd" || fail 'missing oomd fallback note'
 if grep -q '^ManagedOOM' "$host/etc/systemd/user/agent-work.slice"; then
   fail 'ManagedOOM keys written without oomd'
 fi
+if [[ -e "$host/etc/systemd/oomd.conf.d/50-agent-workstation.conf" ]]; then
+  fail 'oomd.conf.d drop-in written without oomd'
+fi
+no_oomd_guardrail_explicit=$(bash -c 'source "$1"; resource_guardrail_problems "$2" "$3" "$4" "$5" "$6" "$7" true "" false' _ \
+  "$repo_dir/scripts/lib/common.sh" \
+  "$host/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/agent-work.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/orca_agents.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/session.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/agent-desktop.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/oomd.conf.d/50-agent-workstation.conf")
+[[ -z "$no_oomd_guardrail_explicit" ]] ||
+  fail "resource_guardrail_problems failed on oomd-absent fixture with oomd_available=false: $no_oomd_guardrail_explicit"
+no_oomd_guardrail_empty=$(bash -c 'source "$1"; resource_guardrail_problems "$2" "$3" "$4" "$5" "$6" "" true ""' _ \
+  "$repo_dir/scripts/lib/common.sh" \
+  "$host/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/agent-work.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/orca_agents.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/session.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/agent-desktop.slice.d/50-agent-workstation.conf")
+[[ -z "$no_oomd_guardrail_empty" ]] ||
+  fail "resource_guardrail_problems failed on oomd-absent fixture with empty oomd_dropin: $no_oomd_guardrail_empty"
+no_oomd_forced_true=$(bash -c 'source "$1"; resource_guardrail_problems "$2" "$3" "$4" "$5" "$6" "$7" true "" true' _ \
+  "$repo_dir/scripts/lib/common.sh" \
+  "$host/etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/agent-work.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/orca_agents.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/session.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/user/agent-desktop.slice.d/50-agent-workstation.conf" \
+  "$host/etc/systemd/oomd.conf.d/50-agent-workstation.conf")
+for expected in \
+  'agent-work.slice drop-in lacks ManagedOOMMemoryPressure=kill' \
+  'orca_agents.slice drop-in lacks ManagedOOMMemoryPressure=kill' \
+  'oomd config drop-in'; do
+  grep -Fq "$expected" <<<"$no_oomd_forced_true" ||
+    fail "resource_guardrail_problems with oomd_available=true did not flag missing oomd ($expected): $no_oomd_forced_true"
+done
 
 # 7. Refusal paths.
 refuses() {

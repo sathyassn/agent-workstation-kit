@@ -202,12 +202,24 @@ if [[ $(uname -s) == Linux ]]; then
           break
         fi
       done
+      oomd_available=false
+      if systemd_oomd_available; then
+        oomd_available=true
+      fi
+      guardrail_oomd_conf=''
+      if [[ "$oomd_available" == true ]]; then
+        guardrail_oomd_conf=$resource_oomd_conf
+      fi
       guardrail_problems=$(resource_guardrail_problems \
         "$resource_user_dropin" "$resource_work_dropin" "$resource_orca" \
         "$resource_session_dropin" "$resource_agent_desktop_dropin" \
-        "$resource_oomd_conf" "$disk_only_swap" "$desktop_protect_dropin")
+        "$guardrail_oomd_conf" "$disk_only_swap" "$desktop_protect_dropin" "$oomd_available")
       if [[ -z "$guardrail_problems" ]]; then
-        pass "extended resource guardrails active (user-$uid.slice, agent-work.slice.d, orca_agents.slice.d, session.slice.d, agent-desktop.slice.d, oomd.conf.d)"
+        if [[ "$oomd_available" == true ]]; then
+          pass "extended resource guardrails active (user-$uid.slice, agent-work.slice.d, orca_agents.slice.d, session.slice.d, agent-desktop.slice.d, oomd.conf.d)"
+        else
+          pass "extended resource guardrails active (user-$uid.slice, agent-work.slice.d, orca_agents.slice.d, session.slice.d, agent-desktop.slice.d; systemd-oomd absent)"
+        fi
       else
         while IFS= read -r problem; do
           fail "$problem"
