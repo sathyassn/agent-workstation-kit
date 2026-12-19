@@ -68,9 +68,10 @@ into the public kit.
    wskit fleet check --host acme-ws-001
    ```
 
-3. Confirm `wskit config explain --config machines/acme-ws-001.toml` shows every
-   effective setting with its source layer (preset, fleet, host, or CLI) and no
-   unexpected defaults.
+3. Confirm `wskit config get --config machines/acme-ws-001.toml` shows every
+   effective setting with its source layer and no unexpected defaults, and use
+   `wskit config explain KEY --config machines/acme-ws-001.toml` to trace how
+   an individual setting resolves across layers.
 
 ## Step 3: Converge canary hosts through remote access and disarm first
 
