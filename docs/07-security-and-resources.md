@@ -134,10 +134,10 @@ Set it as the agent manager's terminal shell in the agent account. Because Orca 
 
 1. Open Orca in the agent account's graphical session (for example `agent-01`).
 2. Open **Settings -> Terminal -> Terminal shell** (`terminalDefaultShell`).
-3. Enter the exact value `/opt/agent-workstation-kit/bin/agent-work-shell` (the macOS agent-work wrapper, which by default starts the login shell at `utility` QoS with `nice 5` via `/usr/sbin/taskpolicy -c utility /usr/bin/nice -n 5`; setting `resources.macos_nice = 0` omits `/usr/bin/nice`) and save.
+3. Enter the exact value `/usr/local/libexec/agent-workstation-kit/agent-work-shell` (the unit-owned macOS agent-work wrapper installed outside `/opt/agent-workstation-kit`, which by default starts the login shell at `utility` QoS with `nice 5` via `/usr/sbin/taskpolicy -c utility /usr/bin/nice -n 5`; setting `resources.macos_qos = default` omits `taskpolicy -c` while keeping `nice`, and setting `resources.macos_nice = 0` omits `/usr/bin/nice`) and save.
 4. Open a new terminal in Orca so the shell starts through the wrapper.
 
-- **Verify:** in the new Orca terminal, run `wskit resource-limits verify-terminal --os darwin` (or the verify command printed by the hand-over, which includes `--qos` and `--min-nice` when defaults are overridden). It inspects the process's effective QoS clamp (`taskinfo`) and nice value (`ps -o ni=`), passing at the configured QoS (default `utility`, or stricter) and minimum nice (default `5`), and failing on an unset terminal.
+- **Verify:** in the new Orca terminal, run `wskit resource-limits verify-terminal --os darwin` (or the verify command printed by the hand-over, which includes `--qos` and `--min-nice` when defaults are overridden). It inspects the process's effective QoS clamp (`taskinfo`) and nice value (`ps -o ni=`), passing at the configured QoS (default `utility`, or stricter) and minimum nice (default `5`), and failing on an unset terminal. Live macOS 26 `taskinfo` output capture remains pending Mac qualification; current parser tests use synthetic fixtures.
 - **Undo:** open **Settings -> Terminal -> Terminal shell** (`terminalDefaultShell`), clear the custom value so Orca falls back to `/bin/zsh`, save, and open a new terminal.
 
 - Another agent manager: set its terminal shell or shell command to the matching OS wrapper path above, then run the same verify command.
@@ -311,9 +311,9 @@ macOS has no per-group memory ceiling or CPU quota equivalent to Linux cgroups a
 | Open-file limit | `launchctl limit maxfiles` + `/Library/LaunchDaemons/dev.agent-workstation-kit.resource-limits.plist` | `65536` soft / `524288` hard | Prevents `EMFILE` errors during concurrent builds and watchers |
 | Process limit | `launchctl limit maxproc` + boot LaunchDaemon plist | `2048` soft / `4096` hard | Bounds runaway fork storms where macOS lacks `TasksMax` |
 | Service priority | `/Library/Application Support/agent-workstation-kit/agent-service-policy.plist` | `ProcessType = Background`, `Nice = 5` | Lowers CPU and I/O priority for agent launchd services |
-| Agent terminal shell | `/opt/agent-workstation-kit/bin/agent-work-shell` | `taskpolicy -c utility` + `nice -n 5` | Set in Orca via the [macOS manual step](#macos-manual-step) and verified with `wskit resource-limits verify-terminal --os darwin` |
+| Agent terminal shell | `/usr/local/libexec/agent-workstation-kit/agent-work-shell` | `taskpolicy -c utility` + `nice -n 5` | Unit-owned wrapper outside `/opt/agent-workstation-kit`; set in Orca via the [macOS manual step](#macos-manual-step) and verified with `wskit resource-limits verify-terminal --os darwin` |
 | Memory-pressure policy | `wskit resource-limits check-pressure` reading `kern.memorystatus_vm_pressure_level` | `warn = defer-heavy`, `critical = stop-newest-heavy` | Reports admission and stop decisions (`warn` defers heavy jobs; `critical` directs the runner to stop the newest heavy job; unreadable pressure is treated conservatively as `warn`) |
-| Reserve baseline | `footprint` (root) or `ps` RSS (non-root) | 8 GiB desktop / 2 GiB headless + 2% of RAM | Labelled approximate on macOS because no cgroup baseline exists |
+| Reserve baseline | `footprint -a -f bytes` (root) or `ps` RSS excluding the agent account (non-root) | 8 GiB desktop / 2 GiB headless + 2% of RAM | Single-point snapshots are labelled approximate and informational (not applied as p95) until a real p95 baseline is recorded; `footprint` parsing is fixture-verified pending live Mac capture |
 | `/tmp` | Already disk-backed on macOS | Report only | No tmpfs mount change needed |
 
 **Inspecting defaults, planning, applying and verifying.** Every resource default lives in `registry/presets.toml` with curated primary references in `registry/sources.toml`, and overrides live under `[resources]` in `schema/profile.toml` or `--set`:

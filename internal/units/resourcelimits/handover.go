@@ -13,8 +13,9 @@ import (
 const (
 	// LinuxWrapperPath is the staged agent-work terminal shell wrapper on Linux.
 	LinuxWrapperPath = "/opt/agent-workstation-kit/scripts/agent-work-shell"
-	// MacOSWrapperPath is the staged agent-work terminal shell wrapper on macOS.
-	MacOSWrapperPath = "/opt/agent-workstation-kit/bin/agent-work-shell"
+	// MacOSWrapperPath is the unit-owned agent-work terminal shell wrapper on
+	// macOS, installed outside the staged /opt/agent-workstation-kit tree.
+	MacOSWrapperPath = darwin.DefaultAgentWorkWrapperPath
 
 	osNameLinux  = "linux"
 	osNameDarwin = "darwin"
@@ -115,7 +116,14 @@ func AgentManagerShellHandover(opts HandoverOptions) (contract.Handover, error) 
 	}
 	policySummary := fmt.Sprintf("%s QoS with nice %d", qos, nice)
 	toolSummary := "taskpolicy and nice"
-	if nice == 0 {
+	switch {
+	case !qos.IsTaskpolicyClamp() && nice == 0:
+		policySummary = "default QoS (clamping disabled) with nice 0 (renicing disabled)"
+		toolSummary = "the login shell"
+	case !qos.IsTaskpolicyClamp():
+		policySummary = fmt.Sprintf("default QoS (clamping disabled) with nice %d", nice)
+		toolSummary = "nice"
+	case nice == 0:
 		policySummary = fmt.Sprintf("%s QoS with nice 0 (renicing disabled)", qos)
 		toolSummary = capTaskpolicy
 	}

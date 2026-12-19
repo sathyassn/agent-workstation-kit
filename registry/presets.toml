@@ -290,9 +290,9 @@ key = "macos_qos"
 setting = "resources.macos_qos"
 what = "macOS Quality of Service (QoS) class applied to agent terminals via taskpolicy."
 reason = "Keeps the macOS desktop, Screen Sharing and SSH responsive while allowing agent builds good throughput on Apple silicon (utility default per ADR 0005 section 8a)."
-options = ["utility (recommended)", "background", "default", "user-initiated"]
-how_to_change = "Set resources.macos_qos in the machine profile or pass --set resources.macos_qos=VALUE; set default to opt out of QoS clamping."
-risk = "Setting default or user-initiated removes QoS throttling for agent terminals; background may restrict work to efficiency cores."
+options = ["utility (recommended; taskpolicy -c utility)", "background (taskpolicy -c background)", "maintenance (taskpolicy -c maintenance)", "default (opt out of QoS clamping; omits taskpolicy -c and keeps nice if non-zero)"]
+how_to_change = "Set resources.macos_qos in the machine profile or pass --set resources.macos_qos=VALUE; valid taskpolicy -c classes are utility, background and maintenance, or set default to opt out of QoS clamping."
+risk = "Setting default omits taskpolicy -c QoS clamping for agent terminals; background or maintenance may restrict work to efficiency cores."
 undo = "Remove resources.macos_qos from the profile and re-apply resource-limits."
 manual_equivalent = "Start agent terminals through /usr/sbin/taskpolicy -c utility."
 varies_by = ["OS (macOS only)"]

@@ -76,7 +76,7 @@ resource defaults (run `wskit explain SETTING` for full detail):
     sources:       systemd-resource-control
   - resources.macos_qos = utility
     reason:        Keeps the macOS desktop, Screen Sharing and SSH responsive while allowing agent builds good throughput on Apple silicon (utility default per ADR 0005 section 8a).
-    how to change: Set resources.macos_qos in the machine profile or pass --set resources.macos_qos=VALUE; set default to opt out of QoS clamping.
+    how to change: Set resources.macos_qos in the machine profile or pass --set resources.macos_qos=VALUE; valid taskpolicy -c classes are utility, background and maintenance, or set default to opt out of QoS clamping.
     sources:       apple-qos-classes
   - resources.macos_nice = 5
     reason:        Lowers CPU scheduling priority of agent shells relative to interactive user apps without starving builds.

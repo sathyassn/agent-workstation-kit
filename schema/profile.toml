@@ -103,8 +103,8 @@ values = ["measured-balanced"]
 
 [[enum]]
 name = "MacOSQoS"
-doc = "MacOSQoS selects the taskpolicy Quality of Service class for macOS agent shells."
-values = ["utility", "background", "default", "user-initiated"]
+doc = "MacOSQoS selects a valid taskpolicy -c Quality of Service clamp tier (utility, background, maintenance) or default to opt out of QoS clamping."
+values = ["utility", "background", "maintenance", "default"]
 
 [[enum]]
 name = "MacOSLaunchdProcessType"
@@ -1232,9 +1232,9 @@ default = "utility"
 stage = "resources"
 what = "macOS Quality of Service (QoS) class applied to agent terminals via taskpolicy."
 why = "Keeps the macOS desktop, Screen Sharing and SSH responsive while giving agent builds good throughput."
-options = ["utility", "background", "default", "user-initiated"]
+options = ["utility", "background", "maintenance", "default"]
 recommended = "utility"
-risk = "Setting default or user-initiated removes QoS clamping for agent terminals."
+risk = "Setting default omits taskpolicy -c QoS clamping for agent terminals; background or maintenance may restrict work to efficiency cores."
 undo = "Remove macos_qos and re-apply resource-limits."
 requires = []
 manual_equivalent = "Run agent shells through /usr/sbin/taskpolicy -c utility."

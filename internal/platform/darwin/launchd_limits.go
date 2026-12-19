@@ -44,37 +44,50 @@ var ErrInvalidResourceConfig = errors.New("invalid macOS resource configuration"
 
 var validPolicyLabel = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 
-// QoSClass names a macOS taskpolicy(8) Quality of Service tier.
+// QoSClass names a macOS taskpolicy(8) Quality of Service tier or the default
+// opt-out mode.
 type QoSClass string
 
-// Supported macOS taskpolicy QoS classes.
+// Supported macOS QoS settings: taskpolicy -c clamp tiers (maintenance,
+// background, utility) plus default (opt out of QoS clamping).
 const (
-	QoSBackground    QoSClass = "background"
-	QoSUtility       QoSClass = "utility"
-	QoSDefault       QoSClass = "default"
-	QoSUserInitiated QoSClass = "user-initiated"
+	QoSMaintenance QoSClass = "maintenance"
+	QoSBackground  QoSClass = "background"
+	QoSUtility     QoSClass = "utility"
+	QoSDefault     QoSClass = "default"
 )
 
 // AllQoSClasses returns every supported QoSClass in a stable order.
 func AllQoSClasses() []QoSClass {
-	return []QoSClass{QoSUtility, QoSBackground, QoSDefault, QoSUserInitiated}
+	return []QoSClass{QoSUtility, QoSBackground, QoSMaintenance, QoSDefault}
 }
 
-// Valid reports whether q is a known macOS taskpolicy QoS class.
+// Valid reports whether q is a known macOS QoS setting.
 func (q QoSClass) Valid() bool {
 	switch q {
-	case QoSBackground, QoSUtility, QoSDefault, QoSUserInitiated:
+	case QoSMaintenance, QoSBackground, QoSUtility, QoSDefault:
 		return true
 	default:
 		return false
 	}
 }
 
-// String returns the taskpolicy(8) flag argument for q.
+// IsTaskpolicyClamp reports whether q is a valid `taskpolicy -c` clamp tier.
+// QoSDefault opts out of QoS clamping and must not be passed to `taskpolicy -c`.
+func (q QoSClass) IsTaskpolicyClamp() bool {
+	switch q {
+	case QoSMaintenance, QoSBackground, QoSUtility:
+		return true
+	default:
+		return false
+	}
+}
+
+// String returns the configuration/flag token for q.
 func (q QoSClass) String() string { return string(q) }
 
 // AtLeastAsConstrained reports whether q enforces a priority ceiling that is
-// at least as constrained as want (background >= utility >= default >= user-initiated).
+// at least as constrained as want (maintenance >= background >= utility >= default).
 func (q QoSClass) AtLeastAsConstrained(want QoSClass) bool {
 	if !q.Valid() || !want.Valid() {
 		return false
@@ -84,14 +97,14 @@ func (q QoSClass) AtLeastAsConstrained(want QoSClass) bool {
 
 func (q QoSClass) constraintRank() int {
 	switch q {
+	case QoSMaintenance:
+		return 4
 	case QoSBackground:
 		return 3
 	case QoSUtility:
 		return 2
 	case QoSDefault:
 		return 1
-	case QoSUserInitiated:
-		return 0
 	default:
 		return -1
 	}

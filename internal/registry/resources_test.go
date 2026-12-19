@@ -62,4 +62,20 @@ func TestLoadEmbeddedResourceCatalogCoversDefaultsAndSources(t *testing.T) {
 	if len(unitSources) < 8 {
 		t.Fatalf("expected Linux + macOS + Orca sources for resource-limits, got %d", len(unitSources))
 	}
+
+	// M2: resources.macos_qos options must align strictly with valid taskpolicy -c
+	// classes (utility, background, maintenance) plus default opt-out, never user-initiated.
+	qosEntry, ok := cat.LookupSetting("resources.macos_qos")
+	if !ok {
+		t.Fatal("missing resources.macos_qos entry")
+	}
+	joinedOpts := strings.Join(qosEntry.Info.Options, " | ")
+	if strings.Contains(joinedOpts, "user-initiated") {
+		t.Errorf("resources.macos_qos options must not include unsupported user-initiated: %v", qosEntry.Info.Options)
+	}
+	for _, want := range []string{"utility", "background", "maintenance", "default"} {
+		if !strings.Contains(joinedOpts, want) {
+			t.Errorf("resources.macos_qos options missing %q: %v", want, qosEntry.Info.Options)
+		}
+	}
 }

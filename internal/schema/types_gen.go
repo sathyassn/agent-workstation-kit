@@ -1645,7 +1645,7 @@ func AllResourcePolicyValues() []ResourcePolicy {
 	}
 }
 
-// MacOSQoS selects the taskpolicy Quality of Service class for macOS agent shells.
+// MacOSQoS selects a valid taskpolicy -c Quality of Service clamp tier (utility, background, maintenance) or default to opt out of QoS clamping.
 type MacOSQoS string
 
 // MacOSQoS values generated from schema/profile.toml.
@@ -1654,10 +1654,10 @@ const (
 	MacOSQoSUtility MacOSQoS = "utility"
 	// MacOSQoSBackground is the "background" MacOSQoS.
 	MacOSQoSBackground MacOSQoS = "background"
+	// MacOSQoSMaintenance is the "maintenance" MacOSQoS.
+	MacOSQoSMaintenance MacOSQoS = "maintenance"
 	// MacOSQoSDefault is the "default" MacOSQoS.
 	MacOSQoSDefault MacOSQoS = "default"
-	// MacOSQoSUserInitiated is the "user-initiated" MacOSQoS.
-	MacOSQoSUserInitiated MacOSQoS = "user-initiated"
 )
 
 // String returns the canonical string value of v.
@@ -1666,7 +1666,7 @@ func (v MacOSQoS) String() string { return string(v) }
 // Valid reports whether v is a known MacOSQoS value.
 func (v MacOSQoS) Valid() bool {
 	switch v {
-	case MacOSQoSUtility, MacOSQoSBackground, MacOSQoSDefault, MacOSQoSUserInitiated:
+	case MacOSQoSUtility, MacOSQoSBackground, MacOSQoSMaintenance, MacOSQoSDefault:
 		return true
 	default:
 		return false
@@ -1700,8 +1700,8 @@ func AllMacOSQoSValues() []MacOSQoS {
 	return []MacOSQoS{
 		MacOSQoSUtility,
 		MacOSQoSBackground,
+		MacOSQoSMaintenance,
 		MacOSQoSDefault,
-		MacOSQoSUserInitiated,
 	}
 }
 
@@ -3001,15 +3001,15 @@ func FieldSpecs() []FieldSpec {
 			Name:             "macos_qos",
 			Type:             FieldEnum,
 			EnumType:         "MacOSQoS",
-			EnumValues:       []string{"utility", "background", "default", "user-initiated"},
+			EnumValues:       []string{"utility", "background", "maintenance", "default"},
 			HasDefault:       true,
 			Default:          "utility",
 			Stage:            "resources",
 			What:             "macOS Quality of Service (QoS) class applied to agent terminals via taskpolicy.",
 			Why:              "Keeps the macOS desktop, Screen Sharing and SSH responsive while giving agent builds good throughput.",
-			Options:          []string{"utility", "background", "default", "user-initiated"},
+			Options:          []string{"utility", "background", "maintenance", "default"},
 			Recommended:      "utility",
-			Risk:             "Setting default or user-initiated removes QoS clamping for agent terminals.",
+			Risk:             "Setting default omits taskpolicy -c QoS clamping for agent terminals; background or maintenance may restrict work to efficiency cores.",
 			Undo:             "Remove macos_qos and re-apply resource-limits.",
 			ManualEquivalent: "Run agent shells through /usr/sbin/taskpolicy -c utility.",
 		},

@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -110,7 +111,10 @@ type PlanDetail struct {
 // Options configures a resource-limits Unit.
 type Options struct {
 	// Root prefixes managed file reads when testing against a temporary tree.
-	Root           string
+	Root string
+	// HostOS overrides runtime.GOOS when deciding whether live host probes may
+	// execute for a target platform; empty uses runtime.GOOS.
+	HostOS         string
 	Runner         platform.CommandRunner
 	Launchd        *darwin.LaunchdLimitsProvider
 	HardwareReader *darwin.HostHardwareReader
@@ -145,14 +149,15 @@ type resolvedMacOSConfig struct {
 }
 
 type cachedPlan struct {
-	osName      string
-	cfg         resolvedMacOSConfig
-	limitsPlist []byte
-	policyPlist []byte
-	wrapperData []byte
-	beforeFiles map[string]fileSnapshot
-	beforeState map[contract.StateKey]string
-	detail      PlanDetail
+	osName         string
+	offlinePreview bool
+	cfg            resolvedMacOSConfig
+	limitsPlist    []byte
+	policyPlist    []byte
+	wrapperData    []byte
+	beforeFiles    map[string]fileSnapshot
+	beforeState    map[contract.StateKey]string
+	detail         PlanDetail
 }
 
 type fileSnapshot struct {
@@ -333,6 +338,9 @@ func (u *Unit) planDarwin(ctx context.Context, cat *registry.ResourceCatalog, cf
 		return contract.Plan{}, PlanDetail{}, fmt.Errorf("render macOS agent-work wrapper: %w", err)
 	}
 
+	liveProbe := u.canProbeDarwinLive()
+	offlinePreview := !liveProbe
+
 	beforeFiles := make(map[string]fileSnapshot, 3)
 	fileSpecs := []struct {
 		path string
@@ -344,12 +352,16 @@ func (u *Unit) planDarwin(ctx context.Context, cat *registry.ResourceCatalog, cf
 	}
 	changes := make([]contract.Change, 0, 5)
 	for _, fsSpec := range fileSpecs {
-		snap, readErr := u.readManagedFile(fsSpec.path)
-		if readErr != nil {
-			return contract.Plan{}, PlanDetail{}, fmt.Errorf("inspect %s: %w", fsSpec.path, readErr)
-		}
-		if snap.exists && (snap.symlink || !snap.regular) {
-			return contract.Plan{}, PlanDetail{}, fmt.Errorf("%w: %s is a symlink or non-regular file", ErrInvalidInput, fsSpec.path)
+		var snap fileSnapshot
+		if liveProbe || u.opts.Root != "" {
+			var readErr error
+			snap, readErr = u.readManagedFile(fsSpec.path)
+			if readErr != nil {
+				return contract.Plan{}, PlanDetail{}, fmt.Errorf("inspect %s: %w", fsSpec.path, readErr)
+			}
+			if snap.exists && (snap.symlink || !snap.regular) {
+				return contract.Plan{}, PlanDetail{}, fmt.Errorf("%w: %s is a symlink or non-regular file", ErrInvalidInput, fsSpec.path)
+			}
 		}
 		beforeFiles[fsSpec.path] = snap
 		changes = append(changes, buildFileChange(fsSpec.path, snap, fsSpec.data))
@@ -364,6 +376,15 @@ func (u *Unit) planDarwin(ctx context.Context, cat *registry.ResourceCatalog, cf
 		{darwin.LaunchdLimitKeyMaxProc, cfg.maxProc.FormatState()},
 	}
 	for _, stSpec := range stateSpecs {
+		if offlinePreview {
+			changes = append(changes, contract.Change{
+				Target: string(stSpec.key),
+				Action: contract.ActionSet,
+				After:  digestBytes([]byte(stSpec.want)),
+				Risk:   contract.RiskMedium,
+			})
+			continue
+		}
 		cur, readErr := u.launchd.Read(ctx, stSpec.key)
 		if readErr != nil {
 			return contract.Plan{}, PlanDetail{}, fmt.Errorf("read %s: %w", stSpec.key, readErr)
@@ -372,7 +393,7 @@ func (u *Unit) planDarwin(ctx context.Context, cat *registry.ResourceCatalog, cf
 		changes = append(changes, buildStateChange(string(stSpec.key), cur.Value, stSpec.want))
 	}
 
-	derivations := u.buildDarwinDerivations(ctx, cfg)
+	derivations := u.buildDarwinDerivations(ctx, cfg, liveProbe)
 	appliedLimits := buildDarwinAppliedLimits(cat, cfg)
 	gaps := darwinCapabilityGaps()
 	ho, err := AgentManagerShellHandover(HandoverOptions{
@@ -395,14 +416,15 @@ func (u *Unit) planDarwin(ctx context.Context, cat *registry.ResourceCatalog, cf
 	}
 
 	cp := cachedPlan{
-		osName:      osNameDarwin,
-		cfg:         cfg,
-		limitsPlist: limitsPlist,
-		policyPlist: policyPlist,
-		wrapperData: wrapperData,
-		beforeFiles: beforeFiles,
-		beforeState: beforeState,
-		detail:      detail,
+		osName:         osNameDarwin,
+		offlinePreview: offlinePreview,
+		cfg:            cfg,
+		limitsPlist:    limitsPlist,
+		policyPlist:    policyPlist,
+		wrapperData:    wrapperData,
+		beforeFiles:    beforeFiles,
+		beforeState:    beforeState,
+		detail:         detail,
 	}
 	planID, planDigest := computeDarwinPlanID(cp, changes)
 	u.cachePlan(planID, cp)
@@ -431,6 +453,9 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	}
 	if cp.osName != osNameDarwin {
 		return fmt.Errorf("apply %s: %w: %s", u.ID(), ErrUnsupportedOS, cp.osName)
+	}
+	if cp.offlinePreview {
+		return fmt.Errorf("apply %s: %w: cannot apply off-Mac preview plan on host OS %s", u.ID(), ErrUnsupportedOS, u.hostOS())
 	}
 
 	// Pre-apply drift check before mutating anything.
@@ -507,6 +532,9 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 	cp, err := u.lookupPlan(p.ID)
 	if err != nil {
 		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
+	}
+	if cp.offlinePreview {
+		return contract.Result{}, fmt.Errorf("verify %s: %w: cannot verify off-Mac preview plan on host OS %s", u.ID(), ErrUnsupportedOS, u.hostOS())
 	}
 
 	checks := make([]contract.CheckResult, 0, 5)
@@ -835,7 +863,26 @@ func (u *Unit) readManagedFile(path string) (fileSnapshot, error) {
 	return snap, nil
 }
 
-func (u *Unit) buildDarwinDerivations(ctx context.Context, cfg resolvedMacOSConfig) []string {
+func (u *Unit) hostOS() string {
+	if strings.TrimSpace(u.opts.HostOS) != "" {
+		return strings.ToLower(strings.TrimSpace(u.opts.HostOS))
+	}
+	return runtime.GOOS
+}
+
+func (u *Unit) canProbeDarwinLive() bool {
+	if u.hostOS() == osNameDarwin {
+		return true
+	}
+	return u.opts.Runner != nil || u.opts.Launchd != nil
+}
+
+func (u *Unit) buildDarwinDerivations(ctx context.Context, cfg resolvedMacOSConfig, liveProbe bool) []string {
+	if !liveProbe && u.opts.HardwareReader == nil {
+		return []string{
+			fmt.Sprintf("Off-Mac preview (host OS is %s): skipped live macOS sysctl and launchctl probes; planned file and launchd changes cannot be applied from this host.", u.hostOS()),
+		}
+	}
 	hw, err := u.hardware.ReadHardware(ctx)
 	if err != nil {
 		return []string{"Reserve sizing unavailable (hardware sysctl unreadable); using macOS priority and launchd limits."}
@@ -844,12 +891,16 @@ func (u *Unit) buildDarwinDerivations(ctx context.Context, cfg resolvedMacOSConf
 	if u.opts.Desktop != nil {
 		desktop = *u.opts.Desktop
 	}
-	baselineBytes := u.opts.BaselineBytes
-	baselineSource := u.opts.BaselineSource
-	if baselineBytes == 0 && u.opts.Runner != nil {
-		if est, baseErr := u.hardware.ReadBaselineEstimate(ctx, u.opts.AsRoot); baseErr == nil {
-			baselineBytes = est.Bytes
-			baselineSource = est.Source
+	var snapshotBytes int64
+	var snapshotSource string
+	if u.opts.BaselineBytes == 0 {
+		excludeUser := cfg.account
+		if excludeUser == "" {
+			excludeUser = defaultAccountLabel
+		}
+		if est, baseErr := u.hardware.ReadBaselineEstimateExcluding(ctx, u.opts.AsRoot, excludeUser); baseErr == nil {
+			snapshotBytes = est.Bytes
+			snapshotSource = est.Source
 		}
 	}
 	sizing, err := ComputeSizing(SizingInputs{
@@ -857,8 +908,10 @@ func (u *Unit) buildDarwinDerivations(ctx context.Context, cfg resolvedMacOSConf
 		LogicalCPUs:            hw.LogicalCPUs,
 		Desktop:                desktop,
 		Approximate:            true,
-		BaselineSource:         baselineSource,
-		MeasuredP95Bytes:       baselineBytes,
+		BaselineSource:         u.opts.BaselineSource,
+		MeasuredP95Bytes:       u.opts.BaselineBytes,
+		SnapshotBytes:          snapshotBytes,
+		SnapshotSource:         snapshotSource,
 		OverrideReserveFixed:   cfg.reserveFixed,
 		OverrideReservePercent: cfg.reservePct,
 		OverrideReserveCores:   cfg.reserveCores,
@@ -893,7 +946,12 @@ func buildDarwinAppliedLimits(cat *registry.ResourceCatalog, cfg resolvedMacOSCo
 	critSrc, critOv := srcFor(configKeyMacOSCriticalAction)
 
 	shellDesc := fmt.Sprintf("taskpolicy -c %s with nice %d (%s)", cfg.qos, cfg.nice, MacOSAgentWorkShellPath)
-	if cfg.nice == 0 {
+	switch {
+	case !cfg.qos.IsTaskpolicyClamp() && cfg.nice == 0:
+		shellDesc = fmt.Sprintf("QoS clamping disabled (default) with nice 0 (renicing disabled) (%s)", MacOSAgentWorkShellPath)
+	case !cfg.qos.IsTaskpolicyClamp():
+		shellDesc = fmt.Sprintf("QoS clamping disabled (default) with nice %d (%s)", cfg.nice, MacOSAgentWorkShellPath)
+	case cfg.nice == 0:
 		shellDesc = fmt.Sprintf("taskpolicy -c %s with nice 0 (renicing disabled) (%s)", cfg.qos, MacOSAgentWorkShellPath)
 	}
 
@@ -958,7 +1016,7 @@ func darwinCapabilityGaps() []CapabilityGap {
 		{
 			Capability: "Reserve baseline",
 			Gap:        "macOS has no cgroup baseline; process memory readings are approximate.",
-			Mitigation: "Uses footprint in root audits and ps RSS for user estimates, both labelled approximate.",
+			Mitigation: "Uses footprint in root audits and ps RSS (excluding the agent account) for user snapshots, both labelled approximate and informational until a p95 baseline is recorded.",
 		},
 		{
 			Capability: "/tmp",

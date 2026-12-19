@@ -269,7 +269,7 @@ Before production use, capture evidence for:
   the Orca terminal-shell hand-over) are verified as documented in
   [Agent work equivalents on macOS](07-security-and-resources.md#agent-work-equivalents-on-macos).
 
-The repository path is implemented and testable, but live Mac evidence remains
+The repository path is implemented and testable, but live Mac evidence (including capturing live macOS 26 `taskinfo` and `footprint` outputs to validate the fixture-verified parsers) remains
 pending until these checks are exercised on the selected Mac mini or Mac Studio.
 Record results in the private fleet evidence, not this public repository.
 

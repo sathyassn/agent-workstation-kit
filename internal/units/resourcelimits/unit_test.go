@@ -516,3 +516,122 @@ func TestDocsRecordSettingsCLIGapAndManualSteps(t *testing.T) {
 		}
 	}
 }
+
+func TestMacOSPlanOffHostDoesNotInvokeLaunchctl(t *testing.T) {
+	t.Parallel()
+
+	// M1: planning darwin with no injected Runner on a non-Mac host must succeed
+	// without executing /bin/launchctl, and Apply must refuse the off-Mac plan.
+	u := resourcelimits.New(resourcelimits.Options{HostOS: "linux"})
+	plan, detail, err := u.PlanDetailed(t.Context(), contract.Inputs{
+		Platform: contract.PlatformFacts{OS: "darwin", Arch: "arm64"},
+		Config:   map[contract.ConfigKey]string{},
+	})
+	if err != nil {
+		t.Fatalf("off-Mac PlanDetailed(darwin) failed: %v", err)
+	}
+	if len(plan.Changes) != 5 {
+		t.Fatalf("len(plan.Changes) = %d, want 5", len(plan.Changes))
+	}
+	if detail.Handover == nil {
+		t.Fatal("expected hand-over in off-Mac darwin preview")
+	}
+	if err := u.Apply(t.Context(), newFakeTx(t.TempDir()), plan); !errors.Is(err, resourcelimits.ErrUnsupportedOS) {
+		t.Fatalf("Apply(off-Mac preview) = %v, want ErrUnsupportedOS", err)
+	}
+	if _, err := u.Verify(t.Context(), plan); !errors.Is(err, resourcelimits.ErrUnsupportedOS) {
+		t.Fatalf("Verify(off-Mac preview) = %v, want ErrUnsupportedOS", err)
+	}
+}
+
+func TestMacOSPlanBaselineSnapshotIsInformationalNotP95(t *testing.T) {
+	t.Parallel()
+
+	// M3: a single RSS snapshot must not be labelled "p95" and must not be fed
+	// into max(role default, x 1.5) (especially when summed RSS exceeds RAM).
+	const gib = int64(1024 * 1024 * 1024)
+	runner := funcRunner(func(_ context.Context, spec platform.ExecSpec) (platform.ExecResult, error) {
+		switch spec.Argv[0] {
+		case "/bin/launchctl":
+			if spec.Argv[2] == "maxfiles" {
+				return platform.ExecResult{Stdout: "\tmaxfiles    256            unlimited\n"}, nil
+			}
+			return platform.ExecResult{Stdout: "\tmaxproc     2666           4000\n"}, nil
+		case "/usr/sbin/sysctl":
+			if spec.Argv[len(spec.Argv)-1] == "hw.memsize" {
+				return platform.ExecResult{Stdout: "17179869184\n"}, nil // 16 GiB
+			}
+			return platform.ExecResult{Stdout: "8\n"}, nil
+		case "/bin/ps":
+			// Simulate 20 GiB summed RSS (exceeding 16 GiB RAM due to shared pages)
+			// plus agent-01 processes.
+			if strings.Contains(strings.Join(spec.Argv, " "), "user=") {
+				return platform.ExecResult{Stdout: "root 10485760\nalice 10485760\nagent-01 8388608\n"}, nil
+			}
+			return platform.ExecResult{Stdout: "10485760\n10485760\n8388608\n"}, nil
+		}
+		return platform.ExecResult{ExitCode: 1}, nil
+	})
+	_ = gib
+	u := resourcelimits.New(resourcelimits.Options{
+		Root:   t.TempDir(),
+		Runner: runner,
+	})
+	plan, detail, err := u.PlanDetailed(t.Context(), contract.Inputs{
+		Platform: contract.PlatformFacts{OS: "darwin", Arch: "arm64"},
+		Config:   map[contract.ConfigKey]string{"accounts.agent": "agent-01"},
+	})
+	if err != nil {
+		t.Fatalf("PlanDetailed: %v", err)
+	}
+	plain := resourcelimits.FormatPlanPlain(plan, detail)
+	if strings.Contains(plain, "Reserve sizing skipped") {
+		t.Fatalf("single RSS snapshot must not break sizing:\n%s", plain)
+	}
+	if strings.Contains(strings.ToLower(plain), "ps rss (approximate) p95") || strings.Contains(strings.ToLower(plain), "snapshot p95") {
+		t.Fatalf("single RSS snapshot must not be labelled p95:\n%s", plain)
+	}
+	if !strings.Contains(strings.ToLower(plain), "informational") {
+		t.Fatalf("expected informational label for single snapshot:\n%s", plain)
+	}
+	if !strings.Contains(plain, "excluding agent-01") {
+		t.Fatalf("expected agent-01 exclusion noted in snapshot source:\n%s", plain)
+	}
+	// Verify that an explicit doctor-recorded p95 baseline DOES participate in max().
+	p95Unit := resourcelimits.New(resourcelimits.Options{
+		Root:           t.TempDir(),
+		Runner:         runner,
+		BaselineBytes:  6 * 1024 * 1024 * 1024, // 6 GiB * 1.5 = 9 GiB > 8 GiB desktop default
+		BaselineSource: "doctor non-reclaimable",
+	})
+	p95Plan, p95Detail, err := p95Unit.PlanDetailed(t.Context(), contract.Inputs{
+		Platform: contract.PlatformFacts{OS: "darwin", Arch: "arm64"},
+		Config:   map[contract.ConfigKey]string{},
+	})
+	if err != nil {
+		t.Fatalf("PlanDetailed with p95 baseline: %v", err)
+	}
+	p95Plain := resourcelimits.FormatPlanPlain(p95Plan, p95Detail)
+	if !strings.Contains(p95Plain, "doctor non-reclaimable p95 x 1.5 = 9.00 GiB") {
+		t.Fatalf("expected explicit p95 baseline to scale fixed reserve:\n%s", p95Plain)
+	}
+}
+
+func TestMacOSWrapperInstalledOutsideStagedKitTree(t *testing.T) {
+	t.Parallel()
+
+	// M4: unit-owned macOS wrapper must live outside /opt/agent-workstation-kit.
+	if strings.HasPrefix(resourcelimits.MacOSWrapperPath, "/opt/agent-workstation-kit") {
+		t.Fatalf("MacOSWrapperPath = %q must be outside /opt/agent-workstation-kit", resourcelimits.MacOSWrapperPath)
+	}
+	u := resourcelimits.New(resourcelimits.Options{})
+	desc, err := u.Describe(t.Context())
+	if err != nil {
+		t.Fatalf("Describe: %v", err)
+	}
+	for _, p := range desc.OwnedPaths {
+		if strings.HasPrefix(p, "/opt/agent-workstation-kit") {
+			t.Errorf("OwnedPaths entry %q must not live inside staged /opt/agent-workstation-kit tree", p)
+		}
+	}
+}

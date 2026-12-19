@@ -34,12 +34,20 @@ const (
 // SizingInputs captures the host readings and optional overrides used by the
 // reserve-based sizing formula (ADR 0005 section 7a, EPC-010 AC-1, AC-6..AC-9).
 type SizingInputs struct {
-	TotalRAMBytes          int64
-	LogicalCPUs            int
-	Desktop                bool
-	Approximate            bool
-	BaselineSource         string
-	MeasuredP95Bytes       int64
+	TotalRAMBytes  int64
+	LogicalCPUs    int
+	Desktop        bool
+	Approximate    bool
+	BaselineSource string
+	// MeasuredP95Bytes is a real multi-sample non-reclaimable p95 baseline
+	// recorded over time by doctor; only non-zero values participate in
+	// max(role default, measured p95 x 1.5).
+	MeasuredP95Bytes int64
+	// SnapshotBytes is an informational point-in-time memory reading (such as
+	// macOS footprint or ps RSS) shown side-by-side with the role default
+	// without modifying the reserve or claiming a p95 baseline (EPC-010 AC-8).
+	SnapshotBytes          int64
+	SnapshotSource         string
 	OverrideReserveFixed   *float64
 	OverrideReservePercent *int
 	OverrideReserveCores   *int
@@ -189,6 +197,16 @@ func ComputeSizing(in SizingInputs) (SizingResult, error) {
 		fmt.Sprintf("MemoryMax: %s (RAM %s - reserve %s)%s", formatGiB(memMax), formatGiB(in.TotalRAMBytes), formatGiB(totalReserve), approxTag),
 		fmt.Sprintf("MemoryHigh: %s (MemoryMax %s - min(10%%, 8 GiB) = %s)%s", formatGiB(memHigh), formatGiB(memMax), formatGiB(headroom), approxTag),
 		cpuBreakdown,
+	}
+	if in.MeasuredP95Bytes == 0 && in.SnapshotBytes > 0 {
+		snapScaled := int64(math.Round(float64(in.SnapshotBytes) * DefaultMeasuredSafetyMultiplier))
+		snapSrc := in.SnapshotSource
+		if snapSrc == "" {
+			snapSrc = "point-in-time snapshot (informational)"
+		}
+		derivations = append(derivations, fmt.Sprintf(
+			"Informational memory snapshot: %s (x 1.5 = %s; %s, not applied to reserve until a p95 baseline is recorded)%s",
+			formatGiB(in.SnapshotBytes), formatGiB(snapScaled), snapSrc, approxTag))
 	}
 
 	return SizingResult{

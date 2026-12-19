@@ -229,3 +229,19 @@ func TestResourceLimitsCLIMacOSPlanSetupAndVerifyTerminal(t *testing.T) {
 		t.Fatalf("unexpected pressure decision: %+v", dec)
 	}
 }
+
+func TestResourceLimitsPlanDarwinOffHostCLI(t *testing.T) {
+	t.Parallel()
+
+	// M1: running `wskit resource-limits plan --os darwin` without fake runners on
+	// a non-Mac host must succeed cleanly instead of failing on /bin/launchctl.
+	r := execute(t, "resource-limits", "plan", "--os", "darwin")
+	if r.err != nil {
+		t.Fatalf("resource-limits plan --os darwin failed off-host: err=%v stderr=%q", r.err, r.stderr)
+	}
+	for _, want := range []string{"launchd.limit.maxfiles", "no per-group memory ceiling", "HAND-OVER", resourcelimits.MacOSWrapperPath} {
+		if !strings.Contains(r.stdout, want) {
+			t.Errorf("off-host darwin plan stdout missing %q:\n%s", want, r.stdout)
+		}
+	}
+}

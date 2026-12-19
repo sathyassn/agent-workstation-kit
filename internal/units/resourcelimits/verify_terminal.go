@@ -44,6 +44,8 @@ type VerifyTerminalResult struct {
 
 // VerifyTerminal checks that a new agent terminal runs inside agent-work.slice
 // on Linux or at the configured taskpolicy QoS and nice level on macOS (TSK-032 AC-3).
+// On macOS, taskinfo output parsing is currently verified against synthetic
+// fixtures pending live macOS 26 output capture.
 func VerifyTerminal(ctx context.Context, opts VerifyTerminalOptions) (VerifyTerminalResult, error) {
 	if err := ctx.Err(); err != nil {
 		return VerifyTerminalResult{}, fmt.Errorf("verify terminal: %w", err)

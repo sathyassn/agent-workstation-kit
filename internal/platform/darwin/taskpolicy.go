@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -11,6 +12,11 @@ import (
 )
 
 const (
+	// DefaultAgentWorkWrapperPath is the unit-owned macOS agent-work terminal
+	// wrapper installed outside the staged /opt/agent-workstation-kit tree so
+	// re-staging the kit never removes or disrupts Orca terminals.
+	DefaultAgentWorkWrapperPath = "/usr/local/libexec/agent-workstation-kit/agent-work-shell"
+
 	defaultTaskpolicyBin = "/usr/sbin/taskpolicy"
 	defaultNiceBin       = "/usr/bin/nice"
 	defaultTaskinfoBin   = "/usr/bin/taskinfo"
@@ -26,13 +32,16 @@ const (
 	pressureCodeWarn     = 2
 	pressureCodeCritical = 4
 
-	kibBytes = int64(1024)
+	kibBytes  = int64(1024)
+	unitBytes = "bytes"
 )
 
 // RenderAgentWorkWrapper renders the macOS agent-work terminal shell wrapper
 // script that launches the account's login shell under taskpolicy(8) QoS and
-// nice(1). If taskpolicy cannot be applied, it warns on stderr and falls back
-// to the plain login shell so a terminal never closes immediately.
+// nice(1). When qos is QoSDefault, taskpolicy -c is omitted while nice is
+// still applied if non-zero. If policy tools cannot be applied, the wrapper
+// warns on stderr and falls back to the plain login shell so a terminal never
+// closes immediately.
 func RenderAgentWorkWrapper(qos QoSClass, nice int) ([]byte, error) {
 	if !qos.Valid() {
 		return nil, fmt.Errorf("%w: unsupported macOS QoS tier %q", ErrInvalidResourceConfig, qos)
@@ -44,20 +53,79 @@ func RenderAgentWorkWrapper(qos QoSClass, nice int) ([]byte, error) {
 	var b bytes.Buffer
 	b.WriteString("#!/bin/sh\n")
 	b.WriteString("# Managed by wskit resource-limits (macOS).\n")
-	b.WriteString("# Start the agent login shell at " + qos.String() + " QoS with nice " + strconv.Itoa(nice) + ".\n")
+	if qos.IsTaskpolicyClamp() {
+		b.WriteString("# Start the agent login shell at " + qos.String() + " QoS with nice " + strconv.Itoa(nice) + ".\n")
+	} else {
+		b.WriteString("# Start the agent login shell without QoS clamping (default) and nice " + strconv.Itoa(nice) + ".\n")
+	}
 	b.WriteString("# Set this path as the agent manager's terminal shell so new agent terminals\n")
 	b.WriteString("# run inside the macOS priority policy.\n\n")
 	b.WriteString("set -u\n\n")
+	b.WriteString("installed_wrapper=" + DefaultAgentWorkWrapperPath + "\n")
 	b.WriteString("shell=${SHELL:-/bin/zsh}\n")
-	b.WriteString("self=$0\n")
-	b.WriteString("if [ ! -x \"$shell\" ] || [ \"$shell\" = \"$self\" ]; then\n")
+	b.WriteString("self=${0#-}\n\n")
+	b.WriteString("resolve_path() {\n")
+	b.WriteString("  p=$1\n")
+	b.WriteString("  case \"$p\" in\n")
+	b.WriteString("    */*)\n")
+	b.WriteString("      dir=$(dirname \"$p\")\n")
+	b.WriteString("      base=$(basename \"$p\")\n")
+	b.WriteString("      if [ -d \"$dir\" ]; then\n")
+	b.WriteString("        resolved_dir=$(CDPATH='' cd -- \"$dir\" 2>/dev/null && pwd -P) || resolved_dir=$dir\n")
+	b.WriteString("        printf '%s/%s\\n' \"$resolved_dir\" \"$base\"\n")
+	b.WriteString("        return\n")
+	b.WriteString("      fi\n")
+	b.WriteString("      ;;\n")
+	b.WriteString("  esac\n")
+	b.WriteString("  printf '%s\\n' \"$p\"\n")
+	b.WriteString("}\n\n")
+	b.WriteString("is_self_shell() {\n")
+	b.WriteString("  cand=$1\n")
+	b.WriteString("  [ -n \"$cand\" ] || return 0\n")
+	b.WriteString("  [ \"$cand\" = \"$installed_wrapper\" ] && return 0\n")
+	b.WriteString("  [ \"$cand\" = \"$self\" ] && return 0\n")
+	b.WriteString("  cand_base=$(basename \"$cand\")\n")
+	b.WriteString("  self_base=$(basename \"$self\")\n")
+	b.WriteString("  [ \"$cand_base\" = \"agent-work-shell\" ] && return 0\n")
+	b.WriteString("  [ \"$cand_base\" = \"$self_base\" ] && return 0\n")
+	b.WriteString("  if [ -e \"$cand\" ] && [ -e \"$self\" ] && [ \"$cand\" -ef \"$self\" ] 2>/dev/null; then\n")
+	b.WriteString("    return 0\n")
+	b.WriteString("  fi\n")
+	b.WriteString("  if [ -e \"$cand\" ] && [ -e \"$installed_wrapper\" ] && [ \"$cand\" -ef \"$installed_wrapper\" ] 2>/dev/null; then\n")
+	b.WriteString("    return 0\n")
+	b.WriteString("  fi\n")
+	b.WriteString("  cand_real=$(resolve_path \"$cand\")\n")
+	b.WriteString("  self_real=$(resolve_path \"$self\")\n")
+	b.WriteString("  [ \"$cand_real\" = \"$installed_wrapper\" ] && return 0\n")
+	b.WriteString("  [ \"$cand_real\" = \"$self_real\" ] && return 0\n")
+	b.WriteString("  return 1\n")
+	b.WriteString("}\n\n")
+	b.WriteString("if [ ! -x \"$shell\" ] || is_self_shell \"$shell\"; then\n")
 	b.WriteString("  shell=/bin/zsh\n")
+	b.WriteString("fi\n")
+	b.WriteString("if [ ! -x \"$shell\" ]; then\n")
+	b.WriteString("  shell=/bin/sh\n")
 	b.WriteString("fi\n\n")
 	b.WriteString("if [ \"${AGENT_WORK_WRAPPED:-0}\" = \"1\" ]; then\n")
 	b.WriteString("  exec \"$shell\" -l \"$@\"\n")
 	b.WriteString("fi\n\n")
-	b.WriteString("taskpolicy_bin=" + defaultTaskpolicyBin + "\n")
-	if nice == 0 {
+
+	switch {
+	case !qos.IsTaskpolicyClamp() && nice == 0:
+		b.WriteString("export AGENT_WORK_WRAPPED=1\n")
+	case !qos.IsTaskpolicyClamp() && nice > 0:
+		b.WriteString("nice_bin=" + defaultNiceBin + "\n")
+		b.WriteString("if [ -x \"$nice_bin\" ]; then\n")
+		b.WriteString("  if \"$nice_bin\" -n " + strconv.Itoa(nice) + " /usr/bin/true >/dev/null 2>&1; then\n")
+		b.WriteString("    export AGENT_WORK_WRAPPED=1\n")
+		b.WriteString("    exec \"$nice_bin\" -n " + strconv.Itoa(nice) + " \"$shell\" -l \"$@\"\n")
+		b.WriteString("  fi\n")
+		b.WriteString("  printf 'agent-work-shell: cannot apply nice " + strconv.Itoa(nice) + "; this shell runs outside the agent-work priority policy\\n' >&2\n")
+		b.WriteString("else\n")
+		b.WriteString("  printf 'agent-work-shell: nice unavailable; this shell runs outside the agent-work priority policy\\n' >&2\n")
+		b.WriteString("fi\n")
+	case nice == 0:
+		b.WriteString("taskpolicy_bin=" + defaultTaskpolicyBin + "\n")
 		b.WriteString("if [ -x \"$taskpolicy_bin\" ]; then\n")
 		b.WriteString("  if \"$taskpolicy_bin\" -c " + qos.String() + " /usr/bin/true >/dev/null 2>&1; then\n")
 		b.WriteString("    export AGENT_WORK_WRAPPED=1\n")
@@ -67,7 +135,8 @@ func RenderAgentWorkWrapper(qos QoSClass, nice int) ([]byte, error) {
 		b.WriteString("else\n")
 		b.WriteString("  printf 'agent-work-shell: taskpolicy unavailable; this shell runs outside the agent-work priority policy\\n' >&2\n")
 		b.WriteString("fi\n")
-	} else {
+	default:
+		b.WriteString("taskpolicy_bin=" + defaultTaskpolicyBin + "\n")
 		b.WriteString("nice_bin=" + defaultNiceBin + "\n")
 		b.WriteString("if [ -x \"$taskpolicy_bin\" ] && [ -x \"$nice_bin\" ]; then\n")
 		b.WriteString("  if \"$taskpolicy_bin\" -c " + qos.String() + " \"$nice_bin\" -n " + strconv.Itoa(nice) + " /usr/bin/true >/dev/null 2>&1; then\n")
@@ -155,7 +224,10 @@ func (i *ProcessPolicyInspector) InspectPID(ctx context.Context, pid int) (Proce
 		return ProcessPolicy{}, fmt.Errorf("%w: taskinfo %d exited %d: %s",
 			platform.ErrProviderCommandFailed, pid, tiRes.ExitCode, strings.TrimSpace(tiRes.Stderr))
 	}
-	qos, hasClamp := parseTaskinfoQoSClamp(tiRes.Stdout)
+	qos, hasClamp, recognised := parseTaskinfoQoSClamp(tiRes.Stdout)
+	if !recognised {
+		return ProcessPolicy{}, fmt.Errorf("%w: taskinfo %d produced unrecognised policy output", platform.ErrProviderCommandFailed, pid)
+	}
 
 	psRes, err := i.runner().Run(ctx, platform.ExecSpec{
 		Argv: []string{i.psBin(), "-o", "ni=", "-p", pidStr},
@@ -182,56 +254,128 @@ func (i *ProcessPolicyInspector) InspectPID(ctx context.Context, pid int) (Proce
 }
 
 // parseTaskinfoQoSClamp extracts the effective QoS clamp from `taskinfo <pid>`.
-// It prefers the "effective policy:" section when present and ignores "none".
-func parseTaskinfoQoSClamp(out string) (QoSClass, bool) {
+//
+// Fixture-only assumption note (H1): this parser has been validated only against
+// synthetic fixtures on Linux and awaits live macOS 26 `taskinfo` capture
+// (tracked under pending live-Mac qualification in docs/03-macos-setup.md).
+// It handles documented Apple policy section headers ("Effective policy:",
+// "Requested policy:", "Live policy:"), resets section state on any new
+// top-level header, accepts "qos clamp" or "qos_clamp" with ":" or "=", and
+// recognises plain tier names, "tier <name>", "QOS_CLASS_*", and "THREAD_QOS_*"
+// tokens with optional parenthetical suffixes (for example "THREAD_QOS_UTILITY (2)").
+// When an Effective policy section is present, its verdict (including explicit
+// "none"/"unspecified" or an omitted clamp line) is authoritative and never
+// falls back to Requested policy.
+func parseTaskinfoQoSClamp(out string) (QoSClass, bool, bool) {
 	inEffective := false
+	sawEffectiveSection := false
+	sawEffectiveClampLine := false
+	var effectiveQoS QoSClass
+	effectiveHasClamp := false
+
+	sawRecognised := false
 	var fallback QoSClass
 	hasFallback := false
 
-	for line := range strings.Lines(out) {
-		lower := strings.ToLower(strings.TrimSpace(line))
-		if strings.HasPrefix(lower, "effective policy") {
-			inEffective = true
+	for rawLine := range strings.Lines(out) {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" {
 			continue
 		}
-		if strings.HasPrefix(lower, "requested policy") || strings.HasPrefix(lower, "live policy") {
-			inEffective = false
+		lower := strings.ToLower(trimmed)
+		isIndented := strings.HasPrefix(rawLine, " ") || strings.HasPrefix(rawLine, "\t")
+
+		if !isIndented && strings.HasSuffix(lower, ":") {
+			switch {
+			case strings.HasPrefix(lower, "effective policy"):
+				inEffective = true
+				sawEffectiveSection = true
+				sawRecognised = true
+			case strings.HasPrefix(lower, "requested policy"), strings.HasPrefix(lower, "live policy"):
+				inEffective = false
+				sawRecognised = true
+			default:
+				inEffective = false
+			}
 			continue
 		}
-		if !strings.Contains(lower, "qos clamp") {
-			continue
-		}
-		_, val, ok := strings.Cut(lower, ":")
+
+		val, ok := extractQoSClampValue(lower)
 		if !ok {
 			continue
 		}
-		q, valid := parseQoSLabel(strings.TrimSpace(val))
-		if !valid {
+		sawRecognised = true
+		q, clamped, validToken := parseQoSLabel(val)
+		if !validToken {
 			continue
 		}
 		if inEffective {
-			return q, true
+			sawEffectiveClampLine = true
+			effectiveQoS = q
+			effectiveHasClamp = clamped
+			continue
 		}
-		if !hasFallback {
+		if !sawEffectiveSection && clamped && !hasFallback {
 			fallback = q
 			hasFallback = true
 		}
 	}
-	return fallback, hasFallback
+
+	if sawEffectiveSection {
+		if sawEffectiveClampLine {
+			return effectiveQoS, effectiveHasClamp, true
+		}
+		return "", false, true
+	}
+	return fallback, hasFallback, sawRecognised
 }
 
-func parseQoSLabel(raw string) (QoSClass, bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "background", "tier background", "qos_class_background":
-		return QoSBackground, true
-	case "utility", "tier utility", "qos_class_utility":
-		return QoSUtility, true
-	case "default", "tier default", "qos_class_default":
-		return QoSDefault, true
-	case "user-initiated", "user initiated", "qos_class_user_initiated":
-		return QoSUserInitiated, true
+func extractQoSClampValue(lowerLine string) (string, bool) {
+	var key, val string
+	var ok bool
+	switch {
+	case strings.Contains(lowerLine, ":"):
+		key, val, ok = strings.Cut(lowerLine, ":")
+	case strings.Contains(lowerLine, "="):
+		key, val, ok = strings.Cut(lowerLine, "=")
 	default:
 		return "", false
+	}
+	if !ok {
+		return "", false
+	}
+	normKey := strings.ReplaceAll(strings.TrimSpace(key), "_", " ")
+	if !strings.Contains(normKey, "qos clamp") {
+		return "", false
+	}
+	return strings.TrimSpace(val), true
+}
+
+// parseQoSLabel parses a macOS taskinfo QoS clamp token and reports
+// (qosClass, hasDownwardClamp, recognisedToken).
+// Fixture-only assumption note (H1): token aliases cover known Apple XNU
+// taskinfo / THREAD_QOS_* / QOS_CLASS_* spellings pending live macOS 26 capture.
+func parseQoSLabel(raw string) (QoSClass, bool, bool) {
+	cleaned := strings.ToLower(strings.TrimSpace(raw))
+	if idx := strings.IndexByte(cleaned, '('); idx >= 0 {
+		cleaned = strings.TrimSpace(cleaned[:idx])
+	}
+	cleaned = strings.Trim(cleaned, ",;")
+	switch cleaned {
+	case "maintenance", "tier maintenance", "qos_class_maintenance", "thread_qos_maintenance", "bg_maintenance":
+		return QoSMaintenance, true, true
+	case "background", "tier background", "qos_class_background", "thread_qos_background":
+		return QoSBackground, true, true
+	case "utility", "tier utility", "qos_class_utility", "thread_qos_utility":
+		return QoSUtility, true, true
+	case "default", "tier default", "qos_class_default", "thread_qos_default":
+		return QoSDefault, false, true
+	case "none", "unspecified", "thread_qos_unspecified", "0", "disabled", "off",
+		"user-initiated", "user initiated", "qos_class_user_initiated", "thread_qos_user_initiated",
+		"user-interactive", "user interactive", "qos_class_user_interactive", "thread_qos_user_interactive":
+		return "", false, true
+	default:
+		return "", false, false
 	}
 }
 
@@ -346,12 +490,15 @@ type HostHardware struct {
 	LogicalCPUs   int
 }
 
-// BaselineEstimate holds an approximate macOS non-agent memory baseline
-// collected from `footprint` (root) or `ps` RSS (non-root) per EPC-010 AC-9.
+// BaselineEstimate holds a point-in-time approximate macOS memory snapshot
+// collected from `footprint` (root) or `ps` RSS (non-root) per EPC-010 AC-8/AC-9.
+// Single snapshots are informational only and must not be treated as a
+// multi-sample p95 baseline.
 type BaselineEstimate struct {
-	Bytes       int64
-	Source      string
-	Approximate bool
+	Bytes         int64
+	Source        string
+	Approximate   bool
+	Informational bool
 }
 
 // HostHardwareReader reads RAM, logical CPUs, and approximate memory baseline
@@ -428,15 +575,27 @@ func (r *HostHardwareReader) ReadHardware(ctx context.Context) (HostHardware, er
 	return HostHardware{TotalRAMBytes: ramBytes, LogicalCPUs: cpus}, nil
 }
 
-// ReadBaselineEstimate collects an approximate memory baseline using
-// `footprint -a` when asRoot is true, or `ps -axo rss=` otherwise (EPC-010 AC-9).
+// ReadBaselineEstimate collects an informational, approximate point-in-time
+// memory snapshot using `footprint -a -f bytes` when asRoot is true, or
+// `ps -axo user=,rss=` otherwise (EPC-010 AC-8, AC-9).
 func (r *HostHardwareReader) ReadBaselineEstimate(ctx context.Context, asRoot bool) (BaselineEstimate, error) {
+	return r.ReadBaselineEstimateExcluding(ctx, asRoot, "")
+}
+
+// ReadBaselineEstimateExcluding collects an informational, approximate
+// point-in-time memory snapshot, excluding processes owned by excludeUser when
+// non-empty in non-root `ps` RSS mode (EPC-010 AC-8, AC-9).
+//
+// Fixture-only assumption note (H1): the `footprint -a -f bytes` flag and
+// parser have been verified only against synthetic fixtures on Linux and await
+// live macOS 26 capture (tracked in docs/03-macos-setup.md).
+func (r *HostHardwareReader) ReadBaselineEstimateExcluding(ctx context.Context, asRoot bool, excludeUser string) (BaselineEstimate, error) {
 	if err := ctx.Err(); err != nil {
 		return BaselineEstimate{}, fmt.Errorf("read macOS baseline: %w", err)
 	}
 	if asRoot {
 		res, err := r.runner().Run(ctx, platform.ExecSpec{
-			Argv: []string{r.footprintBin(), "-a", "--bytes"},
+			Argv: []string{r.footprintBin(), "-a", "-f", unitBytes},
 			Env:  launchctlEnv(),
 		})
 		if err != nil {
@@ -450,14 +609,15 @@ func (r *HostHardwareReader) ReadBaselineEstimate(ctx context.Context, asRoot bo
 			return BaselineEstimate{}, fmt.Errorf("%w: cannot parse footprint output", platform.ErrProviderCommandFailed)
 		}
 		return BaselineEstimate{
-			Bytes:       total,
-			Source:      "footprint (approximate)",
-			Approximate: true,
+			Bytes:         total,
+			Source:        "footprint snapshot (approximate, informational)",
+			Approximate:   true,
+			Informational: true,
 		}, nil
 	}
 
 	res, err := r.runner().Run(ctx, platform.ExecSpec{
-		Argv: []string{r.psBin(), "-axo", "rss="},
+		Argv: []string{r.psBin(), "-axo", "user=,rss="},
 		Env:  launchctlEnv(),
 	})
 	if err != nil {
@@ -466,42 +626,189 @@ func (r *HostHardwareReader) ReadBaselineEstimate(ctx context.Context, asRoot bo
 	if res.ExitCode != 0 {
 		return BaselineEstimate{}, fmt.Errorf("%w: ps rss exited %d", platform.ErrProviderCommandFailed, res.ExitCode)
 	}
+	trimmedExclude := strings.TrimSpace(excludeUser)
+	totalKiB, found, err := parsePSUserRSSKiB(res.Stdout, trimmedExclude)
+	if err != nil {
+		return BaselineEstimate{}, err
+	}
+	if !found {
+		return BaselineEstimate{}, fmt.Errorf("%w: ps rss output had no non-excluded processes", platform.ErrProviderCommandFailed)
+	}
+	source := "ps RSS snapshot (approximate, informational)"
+	if trimmedExclude != "" {
+		source = fmt.Sprintf("ps RSS snapshot excluding %s (approximate, informational)", trimmedExclude)
+	}
+	return BaselineEstimate{
+		Bytes:         totalKiB * kibBytes,
+		Source:        source,
+		Approximate:   true,
+		Informational: true,
+	}, nil
+}
+
+func parsePSUserRSSKiB(out, excludeUser string) (int64, bool, error) {
 	var totalKiB int64
 	found := false
-	for line := range strings.Lines(res.Stdout) {
+	for line := range strings.Lines(out) {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue
 		}
-		v, parseErr := strconv.ParseInt(trimmed, 10, 64)
+		fields := strings.Fields(trimmed)
+		if len(fields) != 2 {
+			return 0, false, fmt.Errorf("%w: invalid ps user/rss line %q", platform.ErrProviderCommandFailed, trimmed)
+		}
+		user := fields[0]
+		v, parseErr := strconv.ParseInt(fields[1], 10, 64)
 		if parseErr != nil || v < 0 {
-			return BaselineEstimate{}, fmt.Errorf("%w: invalid ps rss line %q", platform.ErrProviderCommandFailed, trimmed)
+			return 0, false, fmt.Errorf("%w: invalid ps rss line %q", platform.ErrProviderCommandFailed, trimmed)
+		}
+		if excludeUser != "" && user == excludeUser {
+			continue
 		}
 		totalKiB += v
 		found = true
 	}
-	if !found {
-		return BaselineEstimate{}, fmt.Errorf("%w: ps rss output was empty", platform.ErrProviderCommandFailed)
-	}
-	return BaselineEstimate{
-		Bytes:       totalKiB * kibBytes,
-		Source:      "ps RSS (approximate)",
-		Approximate: true,
-	}, nil
+	return totalKiB, found, nil
 }
 
+// parseFootprintTotalBytes parses total physical memory footprint in bytes from
+// macOS `footprint -a [-f bytes]` output.
+//
+// Fixture-only assumption note (H1): verified against synthetic fixtures on
+// Linux pending live macOS 26 `footprint` output capture. It prefers the final
+// explicit grand-total / phys_footprint summary line (ignoring metadata lines
+// such as "Total processes:" and per-process table "TOTAL" rows), and falls
+// back to summing per-process "Footprint: <size>" headers when no summary line
+// is present.
 func parseFootprintTotalBytes(out string) (int64, bool) {
-	for line := range strings.Lines(out) {
-		lower := strings.ToLower(strings.TrimSpace(line))
-		if !strings.HasPrefix(lower, "total") && !strings.Contains(lower, "phys_footprint:") {
+	var lastSummary int64
+	hasSummary := false
+	var summedProcs int64
+	hasProc := false
+
+	for rawLine := range strings.Lines(out) {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" {
 			continue
 		}
-		for _, tok := range strings.Fields(line) {
-			clean := strings.Trim(tok, ",:;")
-			if v, err := strconv.ParseInt(clean, 10, 64); err == nil && v > 0 {
-				return v, true
-			}
+		lower := strings.ToLower(trimmed)
+
+		if v, ok := parseFootprintSummaryLine(trimmed, lower); ok {
+			lastSummary = v
+			hasSummary = true
+			continue
+		}
+		if v, ok := parseFootprintProcessHeader(trimmed, lower); ok {
+			summedProcs += v
+			hasProc = true
 		}
 	}
+
+	if hasSummary {
+		return lastSummary, true
+	}
+	if hasProc {
+		return summedProcs, true
+	}
 	return 0, false
+}
+
+func parseFootprintSummaryLine(line, lower string) (int64, bool) {
+	if strings.Contains(lower, "processes") || strings.Contains(lower, "regions") {
+		return 0, false
+	}
+	var valPart string
+	switch {
+	case strings.Contains(lower, "phys_footprint:"):
+		_, valPart, _ = strings.Cut(line, ":")
+	case strings.Contains(lower, "grand total") && strings.Contains(lower, ":"):
+		_, valPart, _ = strings.Cut(line, ":")
+	case strings.HasPrefix(lower, "total footprint") && strings.Contains(lower, ":"):
+		_, valPart, _ = strings.Cut(line, ":")
+	case strings.HasPrefix(lower, "total phys_footprint") && strings.Contains(lower, ":"):
+		_, valPart, _ = strings.Cut(line, ":")
+	default:
+		return 0, false
+	}
+	return parseMemorySizeBytes(valPart)
+}
+
+func parseFootprintProcessHeader(line, lower string) (int64, bool) {
+	idx := strings.Index(lower, "footprint:")
+	if idx < 0 {
+		return 0, false
+	}
+	// Avoid re-matching summary lines handled above.
+	prefix := strings.TrimSpace(lower[:idx])
+	if strings.HasSuffix(prefix, "total") || strings.HasSuffix(prefix, "phys_") {
+		return 0, false
+	}
+	valPart := line[idx+len("footprint:"):]
+	return parseMemorySizeBytes(valPart)
+}
+
+// parseMemorySizeBytes parses a leading byte size token (with optional unit
+// suffix such as B, KB/KiB, MB/MiB, GB/GiB, TB/TiB) from raw, ignoring any
+// trailing parenthetical annotation such as "(16384 bytes per page)".
+func parseMemorySizeBytes(raw string) (int64, bool) {
+	cleaned := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(cleaned, '('); idx >= 0 {
+		cleaned = strings.TrimSpace(cleaned[:idx])
+	}
+	fields := strings.Fields(cleaned)
+	if len(fields) == 0 {
+		return 0, false
+	}
+	numToken := strings.Trim(fields[0], ",:;")
+	unitToken := ""
+	if len(fields) >= 2 {
+		unitToken = strings.Trim(fields[1], ",:;")
+	}
+
+	// Split inline suffix such as "6144MB" or "6.0GB".
+	splitIdx := len(numToken)
+	for i := len(numToken) - 1; i >= 0; i-- {
+		c := numToken[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			splitIdx = i
+			continue
+		}
+		break
+	}
+	if splitIdx < len(numToken) {
+		unitToken = numToken[splitIdx:]
+		numToken = numToken[:splitIdx]
+	}
+
+	val, err := strconv.ParseFloat(numToken, 64)
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
+		return 0, false
+	}
+	mult, ok := memoryUnitMultiplier(unitToken)
+	if !ok {
+		return 0, false
+	}
+	bytesVal := math.Round(val * mult)
+	if bytesVal <= 0 || bytesVal > float64(math.MaxInt64) {
+		return 0, false
+	}
+	return int64(bytesVal), true
+}
+
+func memoryUnitMultiplier(unit string) (float64, bool) {
+	switch strings.ToLower(strings.TrimSpace(unit)) {
+	case "", "b", "byte", unitBytes:
+		return 1, true
+	case "k", "kb", "kib":
+		return 1024, true
+	case "m", "mb", "mib":
+		return 1024 * 1024, true
+	case "g", "gb", "gib":
+		return 1024 * 1024 * 1024, true
+	case "t", "tb", "tib":
+		return 1024 * 1024 * 1024 * 1024, true
+	default:
+		return 0, false
+	}
 }

@@ -189,6 +189,8 @@ func TestVerifyTerminalFakeProcessDataBothOSes(t *testing.T) {
 		{name: "stricter background nice 10 passes utility default", pid: 5003, wantOK: true},
 		{name: "utility nice 0 fails default min-nice 5", pid: 5004, wantOK: false},
 		{name: "utility nice 0 passes explicit min-nice 0", pid: 5004, minNice: resourcelimits.IntPtr(0), wantOK: true},
+		{name: "default qos opt-out passes when nice >= 5 without qos clamp", pid: 5002, wantQoS: darwin.QoSDefault, minNice: resourcelimits.IntPtr(0), wantOK: true},
+		{name: "default qos opt-out fails when nice < 5", pid: 5002, wantQoS: darwin.QoSDefault, minNice: resourcelimits.IntPtr(5), wantOK: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
