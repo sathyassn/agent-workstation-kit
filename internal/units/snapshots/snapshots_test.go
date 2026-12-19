@@ -34,11 +34,19 @@ func (f fakeInspector) Alive(context.Context, platform.ProcessIdentity) (bool, e
 
 type fakeHost struct {
 	*snapshots.OSHost
+	root            string
 	detected        snapshots.Backend
 	resolvedDataset string
 	createErr       error
 	createCalls     int
 	detectCalls     int
+}
+
+func (f *fakeHost) ReadFile(ctx context.Context, path string) (snapshots.FileState, error) {
+	if f.root != "" {
+		path = filepath.Join(f.root, path)
+	}
+	return f.OSHost.ReadFile(ctx, path)
 }
 
 func (f *fakeHost) DetectBackend(context.Context, string) (snapshots.Backend, error) {
@@ -71,6 +79,7 @@ func (f *fakeHost) CreateSnapshot(_ context.Context, tx contract.Tx, backend sna
 }
 
 type revertTx struct {
+	root       string
 	declared   map[string]bool
 	backups    map[contract.BackupRef][]byte
 	backupMeta map[contract.BackupRef]snapshots.FileMetadata
@@ -78,6 +87,13 @@ type revertTx struct {
 	failedOnce map[string]bool
 	events     []contract.Event
 	ranCmds    []contract.Command
+}
+
+func (r *revertTx) resolve(path string) string {
+	if r.root == "" {
+		return path
+	}
+	return filepath.Join(r.root, path)
 }
 
 var (
@@ -120,10 +136,11 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 	if r.shouldFail(path) {
 		return errors.New("injected mid-revert write interruption")
 	}
-	if err := os.WriteFile(path, data, perm); err != nil {
+	realPath := r.resolve(path)
+	if err := os.WriteFile(realPath, data, perm); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
-	return os.Chmod(path, perm)
+	return os.Chmod(realPath, perm)
 }
 
 func (r *revertTx) Remove(_ context.Context, path string) error {
@@ -133,7 +150,7 @@ func (r *revertTx) Remove(_ context.Context, path string) error {
 	if r.shouldFail(path) {
 		return errors.New("injected mid-revert remove interruption")
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(r.resolve(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
 	return nil
@@ -246,17 +263,19 @@ func TestAC1SnapshotOutcomesNeverChangeExitCodeAndRevertNeverDependsOnSnapshots(
 			if err != nil {
 				t.Fatalf("EvalSymlinks: %v", err)
 			}
-			etcDir := filepath.Join(realTmp, "etc-wskit")
+			fsRoot := filepath.Join(realTmp, "fsroot")
+			configRel := "/etc/wskit/snapshots.toml"
+			configPath := filepath.Join(fsRoot, configRel)
 			journalDir := filepath.Join(realTmp, "journal")
 			lockPath := filepath.Join(realTmp, "host.lock")
-			for _, d := range []string{etcDir, journalDir} {
+			for _, d := range []string{filepath.Dir(configPath), journalDir} {
 				if err := os.MkdirAll(d, 0o700); err != nil {
 					t.Fatalf("mkdir %s: %v", d, err)
 				}
 			}
-			configPath := filepath.Join(etcDir, "snapshots.toml")
 			fh := &fakeHost{
-				OSHost:    snapshots.NewOSHost(snapshots.WithConfigPath(configPath), snapshots.WithOS("linux")),
+				OSHost:    snapshots.NewOSHost(snapshots.WithConfigPath(configRel), snapshots.WithOS("linux")),
+				root:      fsRoot,
 				detected:  tc.detected,
 				createErr: tc.createErr,
 			}
@@ -265,10 +284,13 @@ func TestAC1SnapshotOutcomesNeverChangeExitCodeAndRevertNeverDependsOnSnapshots(
 			if err != nil || len(desc.Irreversible) == 0 {
 				t.Fatalf("Describe.Irreversible must declare non-deleted snapshots, got (%+v, %v)", desc, err)
 			}
+			// Use a test Root with ScopeUser per Wave 1 root-admission contract (a9c4087)
+			// while the unit itself keeps Describe().Scope == ScopeRoot.
 			eng, err := engine.New(engine.Options{
 				JournalDir:  journalDir,
 				HostLock:    lockPath,
-				Scope:       contract.ScopeRoot,
+				Root:        fsRoot,
+				Scope:       contract.ScopeUser,
 				Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc020-" + tc.name)),
 				Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc020-" + tc.name}},
 			})
@@ -347,7 +369,7 @@ func TestAC1SnapshotOutcomesNeverChangeExitCodeAndRevertNeverDependsOnSnapshots(
 			if receipt.RunID == "" {
 				t.Fatalf("did not find verified receipt with changes")
 			}
-			rtx := &revertTx{declared: map[string]bool{}, failPath: configPath}
+			rtx := &revertTx{root: fsRoot, declared: map[string]bool{}, failPath: configRel}
 			for _, p := range desc.OwnedPaths {
 				rtx.declared[p] = true
 			}
