@@ -1212,3 +1212,434 @@ func writeRawRecord(t *testing.T, journalDir string, rec engine.Record) {
 		t.Fatalf("write unfinished record: %v", err)
 	}
 }
+
+// TestApplyRefusedWhenUnmanagedAndSucceedsAfterAdopt covers M1: Engine.Apply
+// (and ApplyRoot) must refuse tombstoned/unmanaged units before mutating state
+// or writing receipts, leaving the tombstone and unit index intact, and after
+// Adopt succeeds, Apply succeeds cleanly and the unit can be unmanaged again.
+func TestApplyRefusedWhenUnmanagedAndSucceedsAfterAdopt(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("apply after unmanage refused, then adopt-apply-unmanage cycle succeeds", func(t *testing.T) {
+		t.Parallel()
+		w, eng, reopen := newSymlinkedFixtureWorld(t, contract.ScopeUser, false)
+		const shellFile = "/srv/accounts/agent/.config/shell.conf"
+		if err := os.MkdirAll(filepath.Join(w.root, "srv", "accounts", "agent", ".config"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		collect := makeFileStateCollector(w.root, []string{shellFile})
+		baseState, err := collect(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.RecordBaselinePoint(ctx, engine.BaselinePointSpec{
+			Record:     &contract.BaselineRecord{Label: contract.BaselineLabelPreKit, Scope: contract.ScopeUser, State: baseState},
+			KitVersion: "1.0.0-alpha.1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		payload := []byte("shell-v1\n")
+		uShell := &fixtureUnit{
+			id:         contract.UnitShell,
+			scope:      contract.ScopeUser,
+			ownedPaths: []string{shellFile},
+			applyFn: func(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+				return tx.WriteFile(ctx, shellFile, payload, 0o600, testOwner())
+			},
+		}
+		resolver := mapResolver(map[contract.UnitID]*fixtureUnit{contract.UnitShell: uShell})
+
+		if err := eng.Apply(ctx, uShell, uShell.plan()); err != nil {
+			t.Fatalf("initial Apply: %v", err)
+		}
+		unmRes, err := eng.Unmanage(ctx, contract.UnitShell, resolver, engine.UnmanageOptions{
+			Reason:       "operator managed",
+			CollectState: collect,
+		})
+		if err != nil {
+			t.Fatalf("Unmanage: %v", err)
+		}
+		receiptsBefore, err := os.ReadDir(filepath.Join(w.journal, "receipts"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Apply after Unmanage must be refused with ErrUnitUnmanaged pointing to adopt.
+		payload = []byte("shell-v2-blocked\n")
+		applyErr := eng.Apply(ctx, uShell, uShell.plan())
+		if !errors.Is(applyErr, engine.ErrUnitUnmanaged) || engine.ExitCode(applyErr) != contract.ExitRefused {
+			t.Fatalf("Apply after Unmanage err = %v (exit %d), want ErrUnitUnmanaged (exit 2)", applyErr, engine.ExitCode(applyErr))
+		}
+		if !strings.Contains(strings.ToLower(applyErr.Error()), "adopt") {
+			t.Fatalf("Apply refusal error %q must point to adopt", applyErr.Error())
+		}
+		if uShell.applyCalls != 1 {
+			t.Fatalf("refused Apply must not invoke unit.Apply: applyCalls=%d, want 1", uShell.applyCalls)
+		}
+		gotDisk, err := os.ReadFile(filepath.Join(w.root, shellFile)) //nolint:gosec // test temp root
+		if err != nil || string(gotDisk) != "shell-v1\n" {
+			t.Fatalf("refused Apply modified disk file: got=%q err=%v", string(gotDisk), err)
+		}
+		receiptsAfter, err := os.ReadDir(filepath.Join(w.journal, "receipts"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(receiptsAfter) != len(receiptsBefore) {
+			t.Fatalf("refused Apply wrote a receipt: before=%d after=%d", len(receiptsBefore), len(receiptsAfter))
+		}
+		// Tombstone and unit index remain intact.
+		fresh := reopen()
+		tb, err := fresh.Tombstone(ctx, contract.UnitShell)
+		if err != nil || tb == nil || !slices.Equal(tb.Receipts, unmRes.Tombstone.Receipts) {
+			t.Fatalf("tombstone altered by refused Apply: tb=%+v err=%v", tb, err)
+		}
+		if applied, err := fresh.AppliedUnits(ctx); err != nil || len(applied) != 0 {
+			t.Fatalf("unit index altered by refused Apply: applied=%+v err=%v", applied, err)
+		}
+
+		// Adopt brings unit back under management and clears the tombstone.
+		if _, err := fresh.Adopt(ctx, contract.UnitShell, resolver, engine.AdoptOptions{}); err != nil {
+			t.Fatalf("Adopt after Unmanage: %v", err)
+		}
+		// Apply now succeeds cleanly.
+		payload = []byte("shell-v2-after-adopt\n")
+		if err := fresh.Apply(ctx, uShell, uShell.plan()); err != nil {
+			t.Fatalf("Apply after Adopt failed: %v", err)
+		}
+		if uShell.applyCalls != 2 {
+			t.Fatalf("Apply after Adopt applyCalls=%d, want 2", uShell.applyCalls)
+		}
+		gotDisk2, err := os.ReadFile(filepath.Join(w.root, shellFile)) //nolint:gosec // test temp root
+		if err != nil || string(gotDisk2) != "shell-v2-after-adopt\n" {
+			t.Fatalf("Apply after Adopt disk = %q (err=%v), want shell-v2-after-adopt", string(gotDisk2), err)
+		}
+		// Can be unmanaged again later without ErrUnitAlreadyUnmanaged.
+		if _, err := fresh.Unmanage(ctx, contract.UnitShell, resolver, engine.UnmanageOptions{
+			Reason:       "unmanaged second time",
+			CollectState: collect,
+		}); err != nil {
+			t.Fatalf("second Unmanage after Adopt+Apply failed: %v", err)
+		}
+		revRes, err := reopen().RevertTo(ctx, engine.PointBaseline, resolver, engine.RevertOptions{
+			CollectState: collect,
+		})
+		if err != nil {
+			t.Fatalf("RevertTo baseline after second Unmanage: %v", err)
+		}
+		if revRes.MatchReport == nil || !revRes.MatchReport.Matched {
+			t.Fatalf("baseline match failed after second Unmanage: %+v", revRes.MatchReport)
+		}
+	})
+
+	t.Run("apply refused when only tombstone exists on disk or only index flag is set", func(t *testing.T) {
+		t.Parallel()
+		w, eng, _ := newSymlinkedFixtureWorld(t, contract.ScopeUser, false)
+		const shellFile = "/srv/accounts/agent/.config/shell.conf"
+		if err := os.MkdirAll(filepath.Join(w.root, "srv", "accounts", "agent", ".config"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		uShell := &fixtureUnit{
+			id:         contract.UnitShell,
+			scope:      contract.ScopeUser,
+			ownedPaths: []string{shellFile},
+			applyFn: func(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+				return tx.WriteFile(ctx, shellFile, []byte("v1\n"), 0o600, testOwner())
+			},
+		}
+		resolver := mapResolver(map[contract.UnitID]*fixtureUnit{contract.UnitShell: uShell})
+		if err := eng.Apply(ctx, uShell, uShell.plan()); err != nil {
+			t.Fatal(err)
+		}
+		idxPath := filepath.Join(w.journal, "unit-index.json")
+		preUnmIndex, err := os.ReadFile(idxPath) //nolint:gosec // test temp journal
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.Unmanage(ctx, contract.UnitShell, resolver, engine.UnmanageOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		postUnmIndex, err := os.ReadFile(idxPath) //nolint:gosec // test temp journal
+		if err != nil {
+			t.Fatal(err)
+		}
+		tbPath := filepath.Join(w.journal, "tombstones", string(contract.UnitShell)+".json")
+		tbBytes, err := os.ReadFile(tbPath) //nolint:gosec // test temp journal
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 1: Tombstone exists on disk, but index Unmanaged flag is false.
+		if err := os.WriteFile(idxPath, preUnmIndex, 0o600); err != nil { //nolint:gosec // test temp journal
+			t.Fatal(err)
+		}
+		if err := eng.Apply(ctx, uShell, uShell.plan()); !errors.Is(err, engine.ErrUnitUnmanaged) {
+			t.Fatalf("Apply with tombstone-only err = %v, want ErrUnitUnmanaged", err)
+		}
+
+		// Case 2: Index Unmanaged flag is true, but tombstone file is absent.
+		if err := os.WriteFile(idxPath, postUnmIndex, 0o600); err != nil { //nolint:gosec // test temp journal
+			t.Fatal(err)
+		}
+		if err := os.Remove(tbPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Apply(ctx, uShell, uShell.plan()); !errors.Is(err, engine.ErrUnitUnmanaged) {
+			t.Fatalf("Apply with index-flag-only err = %v, want ErrUnitUnmanaged", err)
+		}
+		if err := os.WriteFile(tbPath, tbBytes, 0o600); err != nil { //nolint:gosec // test temp journal
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("ApplyRoot after root unmanage is refused with ErrUnitUnmanaged", func(t *testing.T) {
+		t.Parallel()
+		w, eng, _ := newSymlinkedFixtureWorld(t, contract.ScopeRoot, true)
+		const sshFile = "/etc/ssh/sshd_config.d/99-wskit.conf"
+		if err := os.MkdirAll(filepath.Join(w.root, "etc", "ssh", "sshd_config.d"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		uSSH := &rootFixtureUnit{fixtureUnit: &fixtureUnit{
+			id:         contract.UnitSSH,
+			scope:      contract.ScopeRoot,
+			ownedPaths: []string{sshFile},
+			applyFn: func(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+				return tx.WriteFile(ctx, sshFile, []byte("PermitRootLogin no\n"), 0o600, testOwner())
+			},
+		}}
+		staged, err := eng.StageRootPlan(ctx, uSSH, contract.Inputs{Files: map[string][]byte{"cfg": []byte("ok")}}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.ApplyRoot(ctx, uSSH, staged, engine.ApprovalPhrase(staged.Digest)); err != nil {
+			t.Fatal(err)
+		}
+		resolver := mapResolver(map[contract.UnitID]*fixtureUnit{contract.UnitSSH: uSSH.fixtureUnit})
+		unmPlan, err := eng.PlanUnmanage(ctx, contract.UnitSSH, resolver, engine.UnmanageOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.Unmanage(ctx, contract.UnitSSH, resolver, engine.UnmanageOptions{
+			ApprovePlan: engine.ApprovalPhrase(unmPlan.Digest),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.ApplyRoot(ctx, uSSH, staged, engine.ApprovalPhrase(staged.Digest)); !errors.Is(err, engine.ErrUnitUnmanaged) || engine.ExitCode(err) != contract.ExitRefused {
+			t.Fatalf("ApplyRoot after Unmanage err = %v (exit %d), want ErrUnitUnmanaged (2)", err, engine.ExitCode(err))
+		}
+		if uSSH.applyCalls != 1 {
+			t.Fatalf("refused ApplyRoot invoked unit.Apply: applyCalls=%d", uSSH.applyCalls)
+		}
+	})
+}
+
+// TestUnmanageAndAdoptCrashRetryIdempotency covers L1: retrying Unmanage when
+// a crash occurred between writing the tombstone and marking unit-index.json
+// completes marking the index cleanly, and retrying Adopt when a crash
+// occurred between clearing unit-index.json and removing the tombstone removes
+// the leftover tombstone cleanly without duplicating receipts.
+func TestUnmanageAndAdoptCrashRetryIdempotency(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("Unmanage completes marking index when tombstone exists from prior crash", func(t *testing.T) {
+		t.Parallel()
+		w, eng, reopen := newSymlinkedFixtureWorld(t, contract.ScopeUser, false)
+		const shellFile = "/srv/accounts/agent/.config/shell.conf"
+		if err := os.MkdirAll(filepath.Join(w.root, "srv", "accounts", "agent", ".config"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		uShell := &fixtureUnit{
+			id:         contract.UnitShell,
+			scope:      contract.ScopeUser,
+			ownedPaths: []string{shellFile},
+			applyFn: func(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+				return tx.WriteFile(ctx, shellFile, []byte("shell-v1\n"), 0o600, testOwner())
+			},
+		}
+		resolver := mapResolver(map[contract.UnitID]*fixtureUnit{contract.UnitShell: uShell})
+		if err := eng.Apply(ctx, uShell, uShell.plan()); err != nil {
+			t.Fatal(err)
+		}
+
+		idxPath := filepath.Join(w.journal, "unit-index.json")
+		preUnmIndex, err := os.ReadFile(idxPath) //nolint:gosec // test temp journal
+		if err != nil {
+			t.Fatal(err)
+		}
+		origRes, err := eng.Unmanage(ctx, contract.UnitShell, resolver, engine.UnmanageOptions{
+			Reason:   "initial unmanage",
+			Operator: "ops",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate crash after writing tombstones/shell.json and before updating unit-index.json.
+		if err := os.WriteFile(idxPath, preUnmIndex, 0o600); err != nil { //nolint:gosec // test temp journal
+			t.Fatal(err)
+		}
+
+		// Retry on a fresh Engine completes marking the index and preserves the original tombstone.
+		fresh := reopen()
+		retryRes, err := fresh.Unmanage(ctx, contract.UnitShell, resolver, engine.UnmanageOptions{
+			Reason: "retry unmanage",
+		})
+		if err != nil {
+			t.Fatalf("Unmanage crash-retry failed: %v", err)
+		}
+		if retryRes.Tombstone.Reason != origRes.Tombstone.Reason || !retryRes.Tombstone.UnmanagedAt.Equal(origRes.Tombstone.UnmanagedAt) {
+			t.Fatalf("Unmanage retry overwrote original tombstone: got=%+v want=%+v", retryRes.Tombstone, origRes.Tombstone)
+		}
+		if applied, err := fresh.AppliedUnits(ctx); err != nil || len(applied) != 0 {
+			t.Fatalf("Unmanage retry did not clear active membership: applied=%+v err=%v", applied, err)
+		}
+		// Now that both tombstone and index are committed, another Unmanage is refused.
+		if _, err := fresh.Unmanage(ctx, contract.UnitShell, resolver, engine.UnmanageOptions{}); !errors.Is(err, engine.ErrUnitAlreadyUnmanaged) {
+			t.Fatalf("subsequent Unmanage err = %v, want ErrUnitAlreadyUnmanaged", err)
+		}
+	})
+
+	t.Run("Adopt removes leftover tombstone idempotently after crash between index write and tombstone unlink", func(t *testing.T) {
+		t.Parallel()
+		w, eng, reopen := newSymlinkedFixtureWorld(t, contract.ScopeUser, false)
+		const shellFile = "/srv/accounts/agent/.config/shell.conf"
+		if err := os.MkdirAll(filepath.Join(w.root, "srv", "accounts", "agent", ".config"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		uShell := &fixtureUnit{
+			id:         contract.UnitShell,
+			scope:      contract.ScopeUser,
+			ownedPaths: []string{shellFile},
+			applyFn: func(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+				return tx.WriteFile(ctx, shellFile, []byte("shell-v1\n"), 0o600, testOwner())
+			},
+		}
+		resolver := mapResolver(map[contract.UnitID]*fixtureUnit{contract.UnitShell: uShell})
+		if err := eng.Apply(ctx, uShell, uShell.plan()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.Unmanage(ctx, contract.UnitShell, resolver, engine.UnmanageOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		tbPath := filepath.Join(w.journal, "tombstones", string(contract.UnitShell)+".json")
+		tbBytes, err := os.ReadFile(tbPath) //nolint:gosec // test temp journal
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Run Adopt, then restore the tombstone file to simulate a crash right
+		// after unit-index.json was written and before tombstones/shell.json was removed.
+		adoptRes, err := eng.Adopt(ctx, contract.UnitShell, resolver, engine.AdoptOptions{})
+		if err != nil {
+			t.Fatalf("initial Adopt: %v", err)
+		}
+		if err := os.WriteFile(tbPath, tbBytes, 0o600); err != nil { //nolint:gosec // test temp journal
+			t.Fatal(err)
+		}
+
+		// Retry on a fresh Engine removes the leftover tombstone without duplicating the receipt.
+		fresh := reopen()
+		retryRes, err := fresh.Adopt(ctx, contract.UnitShell, resolver, engine.AdoptOptions{})
+		if err != nil {
+			t.Fatalf("Adopt crash-retry failed: %v", err)
+		}
+		if !retryRes.Applied || !retryRes.WasTombstoned || retryRes.RunID != adoptRes.RunID {
+			t.Fatalf("unexpected Adopt crash-retry result: got=%+v want RunID=%s", retryRes, adoptRes.RunID)
+		}
+		if tb, err := fresh.Tombstone(ctx, contract.UnitShell); err != nil || tb != nil {
+			t.Fatalf("leftover tombstone still present after Adopt retry: tb=%+v err=%v", tb, err)
+		}
+		applied, err := fresh.AppliedUnits(ctx)
+		if err != nil || len(applied) != 1 || len(applied[0].Receipts) != 2 {
+			t.Fatalf("Adopt retry duplicated receipts: applied=%+v err=%v", applied, err)
+		}
+	})
+
+	t.Run("Adopt cleans up leftover tombstone when index was cleared without new adopt receipt", func(t *testing.T) {
+		t.Parallel()
+		w, eng, reopen := newSymlinkedFixtureWorld(t, contract.ScopeUser, false)
+		const shellFile = "/srv/accounts/agent/.config/shell.conf"
+		if err := os.MkdirAll(filepath.Join(w.root, "srv", "accounts", "agent", ".config"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		uShell := &fixtureUnit{
+			id:         contract.UnitShell,
+			scope:      contract.ScopeUser,
+			ownedPaths: []string{shellFile},
+			applyFn: func(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+				return tx.WriteFile(ctx, shellFile, []byte("shell-v1\n"), 0o600, testOwner())
+			},
+		}
+		resolver := mapResolver(map[contract.UnitID]*fixtureUnit{contract.UnitShell: uShell})
+		if err := eng.Apply(ctx, uShell, uShell.plan()); err != nil {
+			t.Fatal(err)
+		}
+		idxPath := filepath.Join(w.journal, "unit-index.json")
+		preUnmIndex, err := os.ReadFile(idxPath) //nolint:gosec // test temp journal
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.Unmanage(ctx, contract.UnitShell, resolver, engine.UnmanageOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		// Index already cleared (Unmanaged: false), tombstone file still on disk.
+		if err := os.WriteFile(idxPath, preUnmIndex, 0o600); err != nil { //nolint:gosec // test temp journal
+			t.Fatal(err)
+		}
+
+		fresh := reopen()
+		res, err := fresh.Adopt(ctx, contract.UnitShell, resolver, engine.AdoptOptions{})
+		if err != nil {
+			t.Fatalf("Adopt with leftover tombstone failed: %v", err)
+		}
+		if !res.Applied || !res.WasTombstoned {
+			t.Fatalf("unexpected AdoptResult: %+v", res)
+		}
+		if tb, err := fresh.Tombstone(ctx, contract.UnitShell); err != nil || tb != nil {
+			t.Fatalf("leftover tombstone still present: tb=%+v err=%v", tb, err)
+		}
+	})
+}
+
+// TestAdoptRefusesUserUnitOnRootEngineWithRootSet covers L2: a root-scope
+// Engine with Root set must refuse adopting a user-scope unit via
+// admitRootOperation, matching Unmanage's root-admission guard.
+func TestAdoptRefusesUserUnitOnRootEngineWithRootSet(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	w, rootEng, reopen := newSymlinkedFixtureWorld(t, contract.ScopeRoot, true)
+	const shellFile = "/srv/accounts/agent/.config/shell.conf"
+	if err := os.MkdirAll(filepath.Join(w.root, "srv", "accounts", "agent", ".config"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(w.root, shellFile), []byte("shell-v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	uShell := &fixtureUnit{
+		id:         contract.UnitShell,
+		scope:      contract.ScopeUser,
+		ownedPaths: []string{shellFile},
+	}
+	resolver := mapResolver(map[contract.UnitID]*fixtureUnit{contract.UnitShell: uShell})
+
+	// Non-fleet user-scope unit on a root-scope engine with Root set must be refused.
+	if _, err := rootEng.Adopt(ctx, contract.UnitShell, resolver, engine.AdoptOptions{}); !errors.Is(err, engine.ErrInvalidOptions) {
+		t.Fatalf("root-engine Adopt of user unit err = %v, want ErrInvalidOptions", err)
+	}
+
+	// Fleet-flagged user-scope unit on a root-scope engine with Root set must also be refused (not drafted).
+	if _, err := rootEng.Adopt(ctx, contract.UnitShell, resolver, engine.AdoptOptions{FleetConfig: true}); !errors.Is(err, engine.ErrInvalidOptions) {
+		t.Fatalf("root-engine fleet Adopt of user unit err = %v, want ErrInvalidOptions", err)
+	}
+
+	fresh := reopen()
+	if applied, err := fresh.AppliedUnits(ctx); err != nil || len(applied) != 0 {
+		t.Fatalf("refused Adopt mutated applied units: %+v (err=%v)", applied, err)
+	}
+	if drafts, err := fresh.AdoptDrafts(ctx); err != nil || len(drafts) != 0 {
+		t.Fatalf("refused Adopt wrote a draft: %+v (err=%v)", drafts, err)
+	}
+}

@@ -290,7 +290,7 @@ func PlanUnmanageFromJournal(journalDir, rootDir string, unitID contract.UnitID,
 		}
 	}
 	ro := &Engine{opts: Options{JournalDir: resolvedJournal, Root: resolvedRoot, Now: time.Now}}
-	plan, _, err := ro.planUnmanage(context.Background(), unitID, nil, o, false)
+	plan, _, _, err := ro.planUnmanage(context.Background(), unitID, nil, o, false)
 	return plan, err
 }
 
@@ -307,7 +307,7 @@ func (e *Engine) PlanUnmanage(ctx context.Context, unitID contract.UnitID, resol
 	var plan UnmanagePlan
 	err := l.withJournal(ctx, func() error {
 		var perr error
-		plan, _, perr = e.planUnmanage(ctx, unitID, resolve, o, false)
+		plan, _, _, perr = e.planUnmanage(ctx, unitID, resolve, o, false)
 		return perr
 	})
 	return plan, err
@@ -334,6 +334,7 @@ func (e *Engine) Unmanage(ctx context.Context, unitID contract.UnitID, resolve R
 	var rec *Record
 	var plan UnmanagePlan
 	var tb UnitTombstone
+	var tombstoneExists bool
 	if err := l.withJournal(ctx, func() error {
 		if err := e.prepareJournal(); err != nil {
 			return err
@@ -342,7 +343,7 @@ func (e *Engine) Unmanage(ctx context.Context, unitID contract.UnitID, resolve R
 		if rec, rerr = e.readRecord(); rerr != nil || rec.unfinished() {
 			return rerr
 		}
-		plan, tb, rerr = e.planUnmanage(ctx, unitID, resolve, o, true)
+		plan, tb, tombstoneExists, rerr = e.planUnmanage(ctx, unitID, resolve, o, true)
 		return rerr
 	}); err != nil {
 		return UnmanageResult{}, err
@@ -367,8 +368,10 @@ func (e *Engine) Unmanage(ctx context.Context, unitID contract.UnitID, resolve R
 				return rerr
 			}
 		}
-		if err := e.writeJSON(e.tombstonePath(unitID), tb); err != nil {
-			return err
+		if !tombstoneExists {
+			if err := e.writeJSON(e.tombstonePath(unitID), tb); err != nil {
+				return err
+			}
 		}
 		idx, err := e.readUnitIndex()
 		if err != nil {
@@ -408,32 +411,82 @@ func validateExplicitUnmanageExceptions(unitID contract.UnitID, excs []AcceptedE
 	return nil
 }
 
+func (e *Engine) checkUnmanagedApplyLocked(unit contract.UnitID) error {
+	idx, err := e.readUnitIndex()
+	if err != nil {
+		return err
+	}
+	tb, err := e.readTombstoneLocked(unit)
+	if err != nil {
+		return err
+	}
+	if en := idx.find(unit); (en != nil && en.Unmanaged) || tb != nil {
+		return fmt.Errorf("%w: %s (run `wskit adopt %s` first)", ErrUnitUnmanaged, unit, unit)
+	}
+	return nil
+}
+
+func unmanagePlanFromTombstone(tb UnitTombstone, engineScope contract.Scope) (UnmanagePlan, error) {
+	plan := UnmanagePlan{
+		Unit:               tb.Unit,
+		Scope:              tb.Scope,
+		Stage:              tb.Stage,
+		Receipts:           slices.Clone(tb.Receipts),
+		PointRefs:          slices.Clone(tb.PointRefs),
+		OwnedPaths:         slices.Clone(tb.OwnedPaths),
+		AcceptedExceptions: slices.Clone(tb.AcceptedExceptions),
+		Reason:             tb.Reason,
+		RequiresApproval:   tb.Scope == contract.ScopeRoot || engineScope == contract.ScopeRoot,
+	}
+	dig, err := unmanagePlanDigest(plan)
+	if err != nil {
+		return UnmanagePlan{}, err
+	}
+	plan.Digest = dig
+	return plan, nil
+}
+
 func (e *Engine) planUnmanage(
 	ctx context.Context,
 	unitID contract.UnitID,
 	resolve Resolver,
 	o UnmanageOptions,
 	stampTime bool,
-) (UnmanagePlan, UnitTombstone, error) {
+) (UnmanagePlan, UnitTombstone, bool, error) {
 	if err := validateUnmanageUnitID(unitID); err != nil {
-		return UnmanagePlan{}, UnitTombstone{}, err
+		return UnmanagePlan{}, UnitTombstone{}, false, err
 	}
 	if err := validateExplicitUnmanageExceptions(unitID, o.Exceptions); err != nil {
-		return UnmanagePlan{}, UnitTombstone{}, err
+		return UnmanagePlan{}, UnitTombstone{}, false, err
 	}
 
 	idx, err := e.readUnitIndex()
 	if err != nil {
-		return UnmanagePlan{}, UnitTombstone{}, err
+		return UnmanagePlan{}, UnitTombstone{}, false, err
 	}
 	en := idx.find(unitID)
-	if existing, terr := e.readTombstoneLocked(unitID); terr != nil {
-		return UnmanagePlan{}, UnitTombstone{}, terr
-	} else if existing != nil || (en != nil && en.Unmanaged) {
-		return UnmanagePlan{}, UnitTombstone{}, fmt.Errorf("%w: %s", ErrUnitAlreadyUnmanaged, unitID)
+	existing, terr := e.readTombstoneLocked(unitID)
+	if terr != nil {
+		return UnmanagePlan{}, UnitTombstone{}, false, terr
+	}
+	if existing != nil {
+		// Idempotent crash recovery: if a prior Unmanage wrote the tombstone
+		// file and crashed before marking unit-index.json Unmanaged, resume
+		// and complete marking the index without rewriting the tombstone.
+		if en != nil && !en.Unmanaged && slices.Equal(en.Receipts, existing.Receipts) {
+			plan, perr := unmanagePlanFromTombstone(*existing, e.opts.Scope)
+			if perr != nil {
+				return UnmanagePlan{}, UnitTombstone{}, false, perr
+			}
+			return plan, *existing, true, nil
+		}
+		return UnmanagePlan{}, UnitTombstone{}, false, fmt.Errorf("%w: %s", ErrUnitAlreadyUnmanaged, unitID)
+	}
+	if en != nil && en.Unmanaged {
+		return UnmanagePlan{}, UnitTombstone{}, false, fmt.Errorf("%w: %s", ErrUnitAlreadyUnmanaged, unitID)
 	}
 	if en == nil || !en.applied() {
-		return UnmanagePlan{}, UnitTombstone{}, fmt.Errorf("%w: %s", ErrUnitNotManaged, unitID)
+		return UnmanagePlan{}, UnitTombstone{}, false, fmt.Errorf("%w: %s", ErrUnitNotManaged, unitID)
 	}
 
 	catalog := e.catalogGraph(o.PlatformOS)
@@ -441,14 +494,14 @@ func (e *Engine) planUnmanage(
 	if resolve != nil {
 		u, _, rerr := resolve(ctx, unitID)
 		if rerr != nil {
-			return UnmanagePlan{}, UnitTombstone{}, fmt.Errorf("resolve %s for unmanage: %w", unitID, rerr)
+			return UnmanagePlan{}, UnitTombstone{}, false, fmt.Errorf("resolve %s for unmanage: %w", unitID, rerr)
 		}
 		d, derr := u.Describe(ctx)
 		if derr != nil {
-			return UnmanagePlan{}, UnitTombstone{}, fmt.Errorf("describe %s for unmanage: %w", unitID, derr)
+			return UnmanagePlan{}, UnitTombstone{}, false, fmt.Errorf("describe %s for unmanage: %w", unitID, derr)
 		}
 		if u.ID() != unitID || d.Unit != unitID {
-			return UnmanagePlan{}, UnitTombstone{}, fmt.Errorf("%w: resolver returned %q for %q", ErrUnitMismatch, u.ID(), unitID)
+			return UnmanagePlan{}, UnitTombstone{}, false, fmt.Errorf("%w: resolver returned %q for %q", ErrUnitMismatch, u.ID(), unitID)
 		}
 		desc = &d
 	}
@@ -462,7 +515,7 @@ func (e *Engine) planUnmanage(
 	// Collect all restore points referencing unitID (preserved untouched).
 	points, err := e.readPointsLocked()
 	if err != nil {
-		return UnmanagePlan{}, UnitTombstone{}, err
+		return UnmanagePlan{}, UnitTombstone{}, false, err
 	}
 	pointRefs := make([]PointID, 0)
 	for _, pt := range points {
@@ -476,7 +529,7 @@ func (e *Engine) planUnmanage(
 	// description, receipts, manifests and ledger entries.
 	ownedPaths, ownedKeys, receiptTargets, err := e.collectUnitOwnedTargets(unitID, en.Receipts, desc)
 	if err != nil {
-		return UnmanagePlan{}, UnitTombstone{}, err
+		return UnmanagePlan{}, UnitTombstone{}, false, err
 	}
 
 	reason := strings.TrimSpace(o.Reason)
@@ -487,7 +540,7 @@ func (e *Engine) planUnmanage(
 
 	exceptions, err := e.buildUnmanageExceptions(ctx, unitID, ownedPaths, ownedKeys, receiptTargets, reason, now, stampTime, o)
 	if err != nil {
-		return UnmanagePlan{}, UnitTombstone{}, err
+		return UnmanagePlan{}, UnitTombstone{}, false, err
 	}
 
 	deps := slices.Clone(en.DependsOn)
@@ -510,7 +563,7 @@ func (e *Engine) planUnmanage(
 	}
 	dig, err := unmanagePlanDigest(plan)
 	if err != nil {
-		return UnmanagePlan{}, UnitTombstone{}, err
+		return UnmanagePlan{}, UnitTombstone{}, false, err
 	}
 	plan.Digest = dig
 
@@ -537,9 +590,9 @@ func (e *Engine) planUnmanage(
 		UnmanagedAt:        now,
 	}
 	if err := tb.validate(); err != nil {
-		return UnmanagePlan{}, UnitTombstone{}, err
+		return UnmanagePlan{}, UnitTombstone{}, false, err
 	}
-	return plan, tb, nil
+	return plan, tb, false, nil
 }
 
 func (e *Engine) nowUTC() time.Time {

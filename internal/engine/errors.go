@@ -167,6 +167,10 @@ var (
 	// ErrUnitAlreadyUnmanaged reports an unmanage request for a unit that
 	// already has an active tombstone in this journal.
 	ErrUnitAlreadyUnmanaged = errors.New("unit is already unmanaged")
+	// ErrUnitUnmanaged reports an apply request for a unit that is unmanaged
+	// (tombstoned); the operator must run `wskit adopt` to bring it back under
+	// active management first.
+	ErrUnitUnmanaged = errors.New("unit is unmanaged; run adopt before apply")
 	// ErrAdoptDrafted reports that adopt for a root unit or fleet config
 	// drafted the proposed change and stopped for operator approval or fleet
 	// review (ADR 0005 section 2e, TSK-025 AC-3). Exit 3.
@@ -227,6 +231,7 @@ func ExitCode(err error) contract.ExitCode {
 		errors.Is(err, ErrDebNotFound),
 		errors.Is(err, ErrUnitNotManaged),
 		errors.Is(err, ErrUnitAlreadyUnmanaged),
+		errors.Is(err, ErrUnitUnmanaged),
 		errors.Is(err, ErrDraftNotFound),
 		errors.Is(err, platform.ErrForbiddenEnv):
 		return contract.ExitRefused

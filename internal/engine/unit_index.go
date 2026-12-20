@@ -270,10 +270,16 @@ func (idx *unitIndex) addReceipt(id contract.UnitID, stage contract.Stage, deps 
 	if !slices.Contains(en.Receipts, run) {
 		en.Receipts = append(en.Receipts, run)
 	}
-	// A freshly verified apply or adopt restores active membership and clears
-	// any prior stale mark on this unit.
-	en.Unmanaged = false
+	// A freshly verified apply clears any prior stale mark on this unit.
+	// Active membership for an unmanaged unit is restored only via Adopt.
 	en.Stale = nil
+}
+
+func (idx *unitIndex) addAdoptedReceipt(id contract.UnitID, stage contract.Stage, deps []contract.UnitID, run contract.RunID) {
+	idx.addReceipt(id, stage, deps, run)
+	if en := idx.find(id); en != nil {
+		en.Unmanaged = false
+	}
 }
 
 func (idx *unitIndex) markUnmanaged(id contract.UnitID) {
@@ -686,6 +692,11 @@ func (e *Engine) reverifyUnitsLocked(
 			return results, err
 		}
 		if err := e.CheckBaselineGate(u.ID(), desc.Scope); err != nil {
+			return results, err
+		}
+		if err := l.withJournal(ctx, func() error {
+			return e.checkUnmanagedApplyLocked(id)
+		}); err != nil {
 			return results, err
 		}
 		if err := e.runApply(ctx, l, self, u, desc, p, nil); err != nil {

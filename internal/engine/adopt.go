@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -317,7 +315,7 @@ func (e *Engine) PlanAdopt(ctx context.Context, unitID contract.UnitID, resolve 
 	var plan AdoptPlan
 	err := l.withJournal(ctx, func() error {
 		var perr error
-		plan, _, perr = e.planAdoptLocked(ctx, unitID, resolve, o)
+		plan, _, _, perr = e.planAdoptLocked(ctx, unitID, resolve, o)
 		return perr
 	})
 	return plan, err
@@ -348,6 +346,7 @@ func (e *Engine) Adopt(ctx context.Context, unitID contract.UnitID, resolve Reso
 	var rec *Record
 	var plan AdoptPlan
 	var desc contract.Description
+	var completedRunID contract.RunID
 	if err := l.withJournal(ctx, func() error {
 		if err := e.prepareJournal(); err != nil {
 			return err
@@ -356,7 +355,7 @@ func (e *Engine) Adopt(ctx context.Context, unitID contract.UnitID, resolve Reso
 		if rec, rerr = e.readRecord(); rerr != nil || rec.unfinished() {
 			return rerr
 		}
-		plan, desc, rerr = e.planAdoptLocked(ctx, unitID, resolve, o)
+		plan, desc, completedRunID, rerr = e.planAdoptLocked(ctx, unitID, resolve, o)
 		return rerr
 	}); err != nil {
 		return AdoptResult{}, err
@@ -365,9 +364,13 @@ func (e *Engine) Adopt(ctx context.Context, unitID contract.UnitID, resolve Reso
 		return AdoptResult{}, e.blockedBy(ctx, rec)
 	}
 
-	// Root cannot run user-scope units.
-	if errors.Is(e.rootAdmissionError(plan.Scope), errRootUserScope) {
-		return AdoptResult{}, errRootUserScope
+	// Enforce root admission for non-root units (refuses root running
+	// user-scope units both with empty Root via errRootUserScope and on a
+	// root-scope engine with Root set via ErrInvalidOptions).
+	if plan.Scope != contract.ScopeRoot {
+		if _, err := e.admitRootOperation(plan.Unit, plan.Scope, plan.Digest, o.ApprovePlan); err != nil {
+			return AdoptResult{}, err
+		}
 	}
 
 	// Fleet configs ALWAYS draft and stop (ADR 0005 section 2e, TSK-025 AC-3).
@@ -394,10 +397,41 @@ func (e *Engine) Adopt(ctx context.Context, unitID contract.UnitID, resolve Reso
 		return AdoptResult{}, err
 	}
 
+	// Idempotent crash recovery: if a prior Adopt already wrote its verified
+	// receipt and cleared Unmanaged in unit-index.json before crashing prior
+	// to deleting the leftover tombstone (and root draft), finish the cleanup
+	// without duplicating receipts or re-running config writes.
+	bk := context.WithoutCancel(ctx)
+	if completedRunID != "" {
+		if err := l.withJournal(bk, func() error {
+			if err := e.removeJournalFile(filepath.Join(e.opts.JournalDir, tombstonesDir), string(unitID)+jsonExt); err != nil {
+				return err
+			}
+			if consumedDraftID != "" {
+				if err := e.removeJournalFile(filepath.Join(e.opts.JournalDir, draftsDir), string(consumedDraftID)+jsonExt); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return AdoptResult{}, err
+		}
+		return AdoptResult{
+			Unit:             unitID,
+			Scope:            plan.Scope,
+			Applied:          true,
+			Drafted:          false,
+			RunID:            completedRunID,
+			WasTombstoned:    true,
+			PreservedHistory: plan.PreservedHistory,
+			ConfigUpdated:    false,
+			ConfigPath:       plan.ConfigPath,
+		}, nil
+	}
+
 	// Snapshot the current live state into the journal backup folder (read-only
 	// on the machine) and write a verified adopt receipt whose target digests
 	// match disk, so a later revert to baseline undoes cleanly with no drift.
-	bk := context.WithoutCancel(ctx)
 	runID, err := newRunID()
 	if err != nil {
 		return AdoptResult{}, err
@@ -445,7 +479,7 @@ func (e *Engine) Adopt(ctx context.Context, unitID contract.UnitID, resolve Reso
 				stage = s
 			}
 		}
-		idx.addReceipt(desc.Unit, stage, desc.DependsOn, runID)
+		idx.addAdoptedReceipt(desc.Unit, stage, desc.DependsOn, runID)
 		if err := e.writeUnitIndex(idx); err != nil {
 			return err
 		}
@@ -492,20 +526,20 @@ func (e *Engine) planAdoptLocked(
 	unitID contract.UnitID,
 	resolve Resolver,
 	o AdoptOptions,
-) (AdoptPlan, contract.Description, error) {
+) (AdoptPlan, contract.Description, contract.RunID, error) {
 	catalog := e.catalogGraph(o.PlatformOS)
 	var desc contract.Description
 	if resolve != nil {
 		u, _, rerr := resolve(ctx, unitID)
 		if rerr != nil {
-			return AdoptPlan{}, contract.Description{}, fmt.Errorf("resolve %s for adopt: %w", unitID, rerr)
+			return AdoptPlan{}, contract.Description{}, "", fmt.Errorf("resolve %s for adopt: %w", unitID, rerr)
 		}
 		d, derr := u.Describe(ctx)
 		if derr != nil {
-			return AdoptPlan{}, contract.Description{}, fmt.Errorf("describe %s for adopt: %w", unitID, derr)
+			return AdoptPlan{}, contract.Description{}, "", fmt.Errorf("describe %s for adopt: %w", unitID, derr)
 		}
 		if u.ID() != unitID || d.Unit != unitID {
-			return AdoptPlan{}, contract.Description{}, fmt.Errorf("%w: resolver returned %q for %q", ErrUnitMismatch, u.ID(), unitID)
+			return AdoptPlan{}, contract.Description{}, "", fmt.Errorf("%w: resolver returned %q for %q", ErrUnitMismatch, u.ID(), unitID)
 		}
 		desc = d
 	} else {
@@ -523,7 +557,7 @@ func (e *Engine) planAdoptLocked(
 
 	idx, err := e.readUnitIndex()
 	if err != nil {
-		return AdoptPlan{}, contract.Description{}, err
+		return AdoptPlan{}, contract.Description{}, "", err
 	}
 	stage := idx.effectiveStage(unitID, catalog)
 	if e.opts.UnitStage != nil {
@@ -534,11 +568,12 @@ func (e *Engine) planAdoptLocked(
 
 	tb, err := e.readTombstoneLocked(unitID)
 	if err != nil {
-		return AdoptPlan{}, contract.Description{}, err
+		return AdoptPlan{}, contract.Description{}, "", err
 	}
 	var history []contract.RunID
 	wasTombstoned := false
-	if en := idx.find(unitID); en != nil {
+	en := idx.find(unitID)
+	if en != nil {
 		history = slices.Clone(en.Receipts)
 		wasTombstoned = en.Unmanaged
 	}
@@ -553,7 +588,7 @@ func (e *Engine) planAdoptLocked(
 	if cfgPath != "" {
 		abs, aerr := filepath.Abs(cfgPath)
 		if aerr != nil {
-			return AdoptPlan{}, contract.Description{}, fmt.Errorf("resolve config path %q: %w", cfgPath, aerr)
+			return AdoptPlan{}, contract.Description{}, "", fmt.Errorf("resolve config path %q: %w", cfgPath, aerr)
 		}
 		if canon, cerr := canonicalPathOrAncestor(abs); cerr == nil {
 			cfgPath = canon
@@ -581,7 +616,7 @@ func (e *Engine) planAdoptLocked(
 	if draftTOML == "" && len(o.ConfigValues) > 0 {
 		rendered, rerr := renderAdoptTOML(unitID, cfgPath, o.ConfigValues)
 		if rerr != nil {
-			return AdoptPlan{}, contract.Description{}, rerr
+			return AdoptPlan{}, contract.Description{}, "", rerr
 		}
 		draftTOML = rendered
 	}
@@ -604,13 +639,37 @@ func (e *Engine) planAdoptLocked(
 		ConfigValues:     maps.Clone(o.ConfigValues),
 		DraftTOML:        draftTOML,
 	}
+
+	// Detect an interrupted Adopt that already cleared Unmanaged and appended
+	// its verified receipt to unit-index.json before crashing prior to
+	// removing the leftover tombstone file.
+	if tb != nil && en != nil && !en.Unmanaged && len(en.Receipts) > 0 {
+		lastRun := en.Receipts[len(en.Receipts)-1]
+		if !slices.Contains(tb.Receipts, lastRun) {
+			rcpt, rerr := e.readReceipt(lastRun)
+			if rerr != nil {
+				return AdoptPlan{}, contract.Description{}, "", rerr
+			}
+			if rcpt != nil && rcpt.Unit == unitID && rcpt.Outcome == contract.OutcomeVerified {
+				resumed := plan
+				resumed.WasTombstoned = true
+				resumed.PreservedHistory = slices.Clone(en.Receipts[:len(en.Receipts)-1])
+				if rdig, derr := adoptPlanDigest(resumed); derr == nil && rdig == rcpt.PlanDigest {
+					resumed.Digest = rdig
+					resumed.ApprovalPhrase = ApprovalPhrase(rdig)
+					return resumed, desc, lastRun, nil
+				}
+			}
+		}
+	}
+
 	dig, err := adoptPlanDigest(plan)
 	if err != nil {
-		return AdoptPlan{}, contract.Description{}, err
+		return AdoptPlan{}, contract.Description{}, "", err
 	}
 	plan.Digest = dig
 	plan.ApprovalPhrase = ApprovalPhrase(dig)
-	return plan, desc, nil
+	return plan, desc, "", nil
 }
 
 func (e *Engine) writeAdoptDraftAndStop(ctx context.Context, l *locks, plan AdoptPlan) (AdoptResult, error) {
@@ -672,16 +731,9 @@ func (e *Engine) admitApprovedRootAdopt(
 	plan AdoptPlan,
 	phrase string,
 ) (contract.RunID, *rootApproval, error) {
-	if e.opts.Scope != contract.ScopeRoot {
-		return "", nil, ErrRootApprovalRequired
-	}
-	if !e.opts.isRoot() {
-		return "", nil, e.recordBlockedRootStep(plan.Unit, plan.Digest, reasonRootPrivilegesRequired)
-	}
-	short := ApprovalPhrase(plan.Digest)
-	if !validDigest(plan.Digest) || short == "" ||
-		subtle.ConstantTimeCompare([]byte(short), []byte(phrase)) != 1 {
-		return "", nil, e.BlockRootStep(plan.Unit, plan.Digest, false)
+	approval, err := e.admitRootOperation(plan.Unit, plan.Scope, plan.Digest, phrase)
+	if err != nil {
+		return "", nil, err
 	}
 	var matchedID contract.RunID
 	if err := l.withJournal(ctx, func() error {
@@ -699,16 +751,7 @@ func (e *Engine) admitApprovedRootAdopt(
 	}); err != nil {
 		return "", nil, err
 	}
-	uidText, _ := e.opts.LookupEnv("SUDO_UID")
-	uid, err := strconv.ParseUint(uidText, 10, 32)
-	if err != nil {
-		uid = uint64(os.Getuid()) //nolint:gosec // OS user IDs are non-negative uint32 values.
-	}
-	return matchedID, &rootApproval{
-		PlanDigest: plan.Digest,
-		AccountUID: uint32(uid),
-		Time:       e.nowUTC(),
-	}, nil
+	return matchedID, approval, nil
 }
 
 func (e *Engine) buildAdoptReceiptChanges(desc contract.Description, m *Manifest) ([]contract.AppliedChange, error) {

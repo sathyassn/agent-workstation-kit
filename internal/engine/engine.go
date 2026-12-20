@@ -650,6 +650,9 @@ func (e *Engine) apply(ctx context.Context, u contract.Unit, desc contract.Descr
 		if err := e.CheckBaselineGate(u.ID(), desc.Scope); err != nil {
 			return err
 		}
+		if err := e.checkUnmanagedApplyLocked(desc.Unit); err != nil {
+			return err
+		}
 		if err := e.checkStaleBlockersLocked(desc.Unit, desc.DependsOn); err != nil {
 			return err
 		}
