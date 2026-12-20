@@ -73,6 +73,7 @@ def _load_sibling_module(filename: str, module_name: str):
 
 _identity_mod = _load_sibling_module("public_scan_identity.py", "_public_scan_identity")
 _keyed_mod = _load_sibling_module("public_scan_keyed.py", "_public_scan_keyed")
+_person_name_mod = _load_sibling_module("public_scan_person_name.py", "_public_scan_person_name")
 SEMVER = re.compile(
     r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
 )
@@ -108,6 +109,7 @@ REQUIRED = (
     "tests/public_scan_binary_exceptions.json",
     "tests/public_scan_identity.py",
     "tests/public_scan_keyed.py",
+    "tests/public_scan_person_name.py",
 )
 CONDUCT_CONTACT_PLACEHOLDER = "owner must add a monitored private conduct-report"
 DEPENDABOT_COMMIT_POLICY = (
@@ -168,12 +170,14 @@ DETECTOR_IDS = (
 )
 IDENTITY_RULE_ID = _identity_mod.IDENTITY_RULE_ID
 KEYED_LIST_RULE_ID = _keyed_mod.KEYED_LIST_RULE_ID
-ALL_RULE_IDS = (*DETECTOR_IDS, IDENTITY_RULE_ID, KEYED_LIST_RULE_ID)
+PERSON_NAME_RULE_ID = _person_name_mod.PERSON_NAME_RULE_ID
+ALL_RULE_IDS = (*DETECTOR_IDS, IDENTITY_RULE_ID, KEYED_LIST_RULE_ID, PERSON_NAME_RULE_ID)
 VALID_MODES = frozenset({"block", "warn", "off"})
 DEFAULT_MODES: Mapping[str, str] = {
     **{rule_id: "block" for rule_id in DETECTOR_IDS},
     IDENTITY_RULE_ID: "block",
     KEYED_LIST_RULE_ID: "off",
+    PERSON_NAME_RULE_ID: _person_name_mod.DEFAULT_MODE,
 }
 
 # --- decoding and folding tables --------------------------------------------
@@ -1276,6 +1280,8 @@ def load_modes(path: Path) -> dict[str, str]:
         mode = raw_modes[rule_id]
         if not isinstance(mode, str) or mode not in VALID_MODES:
             raise ScanConfigError(f"invalid detector mode for rule '{rule_id}'")
+        if rule_id == PERSON_NAME_RULE_ID and mode not in _person_name_mod.ALLOWED_MODES:
+            raise ScanConfigError(f"rule '{PERSON_NAME_RULE_ID}' only supports 'warn' or 'off'")
         modes[rule_id] = mode
     return modes
 
@@ -3275,6 +3281,29 @@ def _run(args: argparse.Namespace) -> int:
             )
             failures.extend(tree_failures)
             warnings.extend(tree_warnings)
+
+        pn_commits = commits_to_scan if (args.commits is not None or args.range is not None) else ()
+        pn_result = _person_name_mod.run_person_name_check(
+            root,
+            configured_mode=(
+                modes[PERSON_NAME_RULE_ID]
+                if modes is not None
+                else _person_name_mod.DEFAULT_MODE
+            ),
+            cli_mode=args.person_name_mode,
+            commits=pn_commits,
+            pr_body_file=args.pr_body_file,
+            exemptions=exemptions,
+            budget_seconds=args.person_name_budget,
+            python_executable=args.person_name_python,
+            display_path_fn=lambda p: display_path(
+                p, extra_detectors=extra_detectors, redact_all=redact_all_paths
+            ),
+        )
+        notes.extend(pn_result.notes)
+        warnings.extend(pn_result.warnings)
+        applied_exemptions = frozenset(applied_exemptions | pn_result.applied_exemptions)
+
         label = (
             f"Deterministic public-safety scan of {len(commits_to_scan)} commit(s) passed."
             if (args.range is not None or args.commits is not None or args.tag_objects is not None)
@@ -3371,6 +3400,27 @@ def _run(args: argparse.Namespace) -> int:
             failures.extend(result.failures)
             warnings.extend(result.warnings)
             applied_exemptions = result.applied_exemptions
+
+    pn_result = _person_name_mod.run_person_name_check(
+        root,
+        configured_mode=(
+            modes[PERSON_NAME_RULE_ID]
+            if modes is not None
+            else _person_name_mod.DEFAULT_MODE
+        ),
+        cli_mode=args.person_name_mode,
+        commits=(),
+        pr_body_file=args.pr_body_file,
+        exemptions=exemptions,
+        budget_seconds=args.person_name_budget,
+        python_executable=args.person_name_python,
+        display_path_fn=lambda p: display_path(
+            p, extra_detectors=extra_detectors, redact_all=redact_all_paths
+        ),
+    )
+    notes.extend(pn_result.notes)
+    warnings.extend(pn_result.warnings)
+    applied_exemptions = frozenset(applied_exemptions | pn_result.applied_exemptions)
 
     qualifier = "draft " if args.allow_missing_license else ""
     passed_message = (
@@ -3485,6 +3535,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         metavar="RULE_ID",
         help="compute exemption digests (SHA-256, or keyed HMAC for keyed-list) for one value per line from stdin",
+    )
+    parser.add_argument(
+        "--person-name-mode",
+        choices=("warn", "off"),
+        default=None,
+        help="override the optional local person-name warning mode (warn or off; never runs in CI)",
+    )
+    parser.add_argument(
+        "--person-name-budget",
+        type=float,
+        default=None,
+        help="wall-clock time budget in seconds for the optional local person-name check (default 2.5)",
+    )
+    parser.add_argument(
+        "--person-name-python",
+        default=None,
+        help="Python interpreter path for the optional local person-name check (defaults to current Python)",
+    )
+    parser.add_argument(
+        "--pr-body-file",
+        type=Path,
+        default=None,
+        help="optional pull-request body file to include in the local person-name prose check",
     )
     args = parser.parse_args(argv)
     try:

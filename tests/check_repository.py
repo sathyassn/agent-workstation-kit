@@ -595,6 +595,7 @@ CODEOWNERS_REQUIRED_PATHS = (
     "tests/public_scan_identity.py",
     "tests/public_scan_keyed.py",
     "tests/public_scan_keyed_list.json",
+    "tests/public_scan_person_name.py",
     "tests/public_scan_modes.json",
     "tests/public_scan_exemptions.json",
     "tests/public_scan_binary_exceptions.json",

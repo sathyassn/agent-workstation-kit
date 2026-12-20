@@ -22,6 +22,8 @@ const (
 	KindGoLibrary Kind = "go-library"
 	// KindGoTool is a tool directive in go.mod.
 	KindGoTool Kind = "go-tool"
+	// KindPythonPackage is a pinned Python wheel or source distribution.
+	KindPythonPackage Kind = "python-package"
 )
 
 // Tools is the decoded registry/tools.toml.
@@ -30,12 +32,13 @@ type Tools struct {
 	Entries       []Entry `toml:"tool"`
 }
 
-// Entry is one pinned library or build tool.
+// Entry is one pinned library, build tool, or Python package.
 type Entry struct {
 	ID         string `toml:"id"`
 	Kind       Kind   `toml:"kind"`
 	Module     string `toml:"module"`
 	ToolPath   string `toml:"tool_path"`
+	Package    string `toml:"package"`
 	Version    string `toml:"version"`
 	Sum        string `toml:"sum"`
 	Source     string `toml:"source"`
@@ -46,10 +49,13 @@ type Entry struct {
 }
 
 var (
-	exactGoVersion  = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
-	exactToolchain  = regexp.MustCompile(`^go\d+\.\d+\.\d+$`)
-	exactModVersion = regexp.MustCompile(`^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+incompatible)?$`)
-	h1Sum           = regexp.MustCompile(`^h1:[A-Za-z0-9+/]{43}=$`)
+	exactGoVersion     = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+	exactToolchain     = regexp.MustCompile(`^go\d+\.\d+\.\d+$`)
+	exactModVersion    = regexp.MustCompile(`^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+incompatible)?$`)
+	exactPythonVersion = regexp.MustCompile(`^\d+\.\d+\.\d+(?:(?:a|b|rc)\d+|\.post\d+|\.dev\d+)?$`)
+	pythonPackageName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	h1Sum              = regexp.MustCompile(`^h1:[A-Za-z0-9+/]{43}=$`)
+	sha256Sum          = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 )
 
 // CheckGoModules checks that go.mod is strictly parseable and exactly pinned,
@@ -201,18 +207,46 @@ func checkEntry(e Entry, ids map[string]bool) []error {
 		if e.ToolPath != "" {
 			add("go-library %q must not set tool_path", e.ID)
 		}
+		if e.Package != "" {
+			add("go-library %q must not set package", e.ID)
+		}
+		if !exactModVersion.MatchString(e.Version) {
+			add("registry entry %q has non-exact version %q", e.ID, e.Version)
+		}
+		if !h1Sum.MatchString(e.Sum) {
+			add("registry entry %q has no valid h1 sum", e.ID)
+		}
 	case KindGoTool:
 		if e.ToolPath == "" {
 			add("go-tool %q has no tool_path", e.ID)
 		}
+		if e.Package != "" {
+			add("go-tool %q must not set package", e.ID)
+		}
+		if !exactModVersion.MatchString(e.Version) {
+			add("registry entry %q has non-exact version %q", e.ID, e.Version)
+		}
+		if !h1Sum.MatchString(e.Sum) {
+			add("registry entry %q has no valid h1 sum", e.ID)
+		}
+	case KindPythonPackage:
+		if e.Module != "" {
+			add("python-package %q must not set module", e.ID)
+		}
+		if e.ToolPath != "" {
+			add("python-package %q must not set tool_path", e.ID)
+		}
+		if !pythonPackageName.MatchString(e.Package) {
+			add("python-package %q has invalid package name %q", e.ID, e.Package)
+		}
+		if !exactPythonVersion.MatchString(e.Version) {
+			add("python-package %q has non-exact version %q", e.ID, e.Version)
+		}
+		if !sha256Sum.MatchString(e.Sum) {
+			add("python-package %q has no valid sha256 sum", e.ID)
+		}
 	default:
 		add("registry entry %q has unsupported kind %q", e.ID, e.Kind)
-	}
-	if !exactModVersion.MatchString(e.Version) {
-		add("registry entry %q has non-exact version %q", e.ID, e.Version)
-	}
-	if !h1Sum.MatchString(e.Sum) {
-		add("registry entry %q has no valid h1 sum", e.ID)
 	}
 	if !strings.HasPrefix(e.Source, "https://") {
 		add("registry entry %q has non-https source %q", e.ID, e.Source)

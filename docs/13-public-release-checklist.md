@@ -142,9 +142,48 @@ or finding caps).
 
 `tests/public_scan_modes.json` assigns every rule one of `block`, `warn`, or
 `off`. All ten deterministic detectors and `identity` default to `block`;
-`keyed-list` defaults to `off`. Any rule set away from its default is printed on
-every run under `Non-default detector modes:`, so a weakened or enabled optional
-rule never runs silently.
+`keyed-list` defaults to `off`; `person-name` defaults to `warn` and accepts
+only `warn` or `off`. Any rule set away from its default is printed on every
+run under `Non-default detector modes:`, and `person-name` always prints its
+active mode (`Person-name check mode: warn` or `off`) so it never runs
+silently.
+
+### Optional local person-name warning (`person-name`)
+
+`tests/public_scan_person_name.py` (invoked by `tests/check_public_release.py`
+during local pre-push commit scans and optional `--pr-body-file` checks) warns
+a contributor when changed prose looks like it contains a person's name:
+
+- **Local only, warn-only, never in CI**: when any CI environment variable
+  (`CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `CIRCLECI`, `TRAVIS`,
+  `JENKINS_URL`, `TF_BUILD`, `TEAMCITY_VERSION`, `BITBUCKET_BUILD_NUMBER`, or
+  `CODEBUILD_BUILD_ID`) is set, the check exits at once with a single note and
+  never imports or runs the analyzer. It never blocks or fails a push.
+- **Changed prose only**: scans only added or modified prose lines in the
+  pushed commits (Markdown and text docs outside fenced code blocks, `#` and
+  `//`/`/* ... */` code comments, commit messages, and an optional PR body file
+  via `--pr-body-file` or `PUBLIC_SCAN_PR_BODY_FILE`). Unchanged lines, code,
+  and data files are not scanned.
+- **Pinned NLP stack**: uses Microsoft Presidio (`presidio-analyzer`) backed by
+  spaCy (`spacy`) and its small English model (`en_core_web_sm`, never
+  `en_core_web_lg` by default). All three are pinned with exact versions,
+  sources, and SHA-256 checksums in `registry/tools.toml`.
+- **Bounded time budget and graceful fallback**: runs in an isolated child
+  process bounded by a 2.5-second wall-clock budget (configurable via
+  `--person-name-budget` or `PUBLIC_SCAN_PERSON_NAME_BUDGET`). Over budget,
+  when the optional packages are not installed, or if the analyzer crashes, it
+  prints one concise note naming the reason (never the prose it was reading)
+  and the push continues.
+- **Redacted output and tracked exemptions**: warnings print only the file,
+  line, and `matched rule 'person-name'`, never the matched text. Tracked
+  exemptions in `tests/public_scan_exemptions.json` apply to `person-name`
+  using the same SHA-256 digest helper
+  (`printf '%s\n' '<name>' | python3 tests/check_public_release.py --exemption-digest person-name`).
+- **Configuration**: set `"person-name": "off"` in `tests/public_scan_modes.json`,
+  export `PUBLIC_SCAN_PERSON_NAME_MODE=off`, or pass `--person-name-mode off`
+  to disable locally. Set `PUBLIC_SCAN_PERSON_NAME_PYTHON` (or pass
+  `--person-name-python`) when the optional NLP packages live in a dedicated
+  virtual environment.
 
 ### Contributor identity check (`identity`)
 
