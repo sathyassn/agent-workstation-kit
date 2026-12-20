@@ -226,7 +226,7 @@ func (c *Checker) checkLink(ctx context.Context, link Link) Result {
 		case schemeHTTP:
 			return res.unsafe(resp.status, RulePlainHTTP, fmt.Sprintf("redirect %d to plain http", resp.status))
 		default:
-			return res.unsafe(resp.status, RuleOtherScheme, fmt.Sprintf("redirect %d to %q, which is not https", resp.status, next.Scheme))
+			return res.unsafe(resp.status, RuleOtherScheme, fmt.Sprintf("redirect %d to a scheme other than https", resp.status))
 		}
 		if next.User != nil {
 			return res.broken(fmt.Sprintf("redirect %d to a URL with credentials", resp.status))
@@ -373,37 +373,19 @@ func (r Result) failed(err error) Result {
 	return r.broken("request failed: " + redactError(err))
 }
 
-// requestError pairs a failed request's method and redacted URL (without
-// userinfo, query or fragment) with its underlying error.
+// requestError pairs a failed request's method with its underlying error. It
+// omits the request URL so error reasons never echo redirect Location hosts,
+// paths, credentials, query parameters, or fragments.
 type requestError struct {
 	method string
-	url    string
 	err    error
 }
 
 func (e *requestError) Error() string {
-	return fmt.Sprintf("%s %s: %s", e.method, e.url, classifyTransportError(e.err))
+	return fmt.Sprintf("%s request: %s", e.method, classifyTransportError(e.err))
 }
 
 func (e *requestError) Unwrap() error { return e.err }
-
-// redactURL returns u without userinfo, query parameters or fragment so
-// error reasons never echo credentials or sensitive redirect parameters.
-func redactURL(u *url.URL) string {
-	if u == nil {
-		return ""
-	}
-	clean := *u
-	clean.User = nil
-	if strings.Contains(clean.Opaque, "@") {
-		clean.Opaque = afterLastAt(clean.Opaque, "")
-	}
-	clean.RawQuery = ""
-	clean.ForceQuery = false
-	clean.Fragment = ""
-	clean.RawFragment = ""
-	return clean.String()
-}
 
 var errEmptyResponse = errors.New(reasonEmptyResponse)
 
@@ -670,10 +652,10 @@ func (c *Checker) send(ctx context.Context, method string, u *url.URL) (response
 		} else {
 			status = obs.status()
 		}
-		return response{status: status}, &requestError{method: method, url: redactURL(u), err: err}
+		return response{status: status}, &requestError{method: method, err: err}
 	}
 	if resp == nil {
-		return response{}, &requestError{method: method, url: redactURL(u), err: errEmptyResponse}
+		return response{}, &requestError{method: method, err: errEmptyResponse}
 	}
 	if resp.Body != nil {
 		defer func() { _ = resp.Body.Close() }()

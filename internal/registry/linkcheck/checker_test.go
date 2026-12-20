@@ -867,6 +867,138 @@ func TestCheckRealClientRedirectErrors(t *testing.T) {
 	})
 }
 
+// nilResponseDoer returns a nil response and nil error on the second request,
+// exercising the empty-response path after following a redirect.
+type nilResponseDoer struct {
+	target string
+}
+
+func (d nilResponseDoer) Do(req *http.Request) (*http.Response, error) {
+	if req.URL.String() == d.target {
+		return nil, nil
+	}
+	return &http.Response{
+		StatusCode: http.StatusFound,
+		Header:     http.Header{"Location": {d.target}},
+		Body:       io.NopCloser(strings.NewReader("")),
+		Request:    req,
+	}, nil
+}
+
+// Redirect Location values must never leak custom schemes, hosts, or paths
+// into Result.Reason.
+func TestCheckNeverLeaksRedirectLocationIntoReason(t *testing.T) {
+	t.Parallel()
+
+	const (
+		customScheme = "custom-secret-scheme"
+		secretHost   = "private-target.example.org"
+		secretPath   = "/secret-redirect-path"
+	)
+
+	t.Run("redirect to custom scheme omits scheme text", func(t *testing.T) {
+		t.Parallel()
+
+		loc := customScheme + "://" + secretHost + secretPath
+		fake := newFake(map[string][]reply{"HEAD " + base + "/r": {{status: http.StatusFound, location: loc}}})
+		got := checkOne(t, testChecker(fake), base+"/r")
+		if got.Status != StatusBroken || got.Rule != RuleOtherScheme {
+			t.Fatalf("got %q rule %q, want broken rule %q (reason %q)", got.Status, got.Rule, RuleOtherScheme, got.Reason)
+		}
+		if got.HTTPStatus != http.StatusFound {
+			t.Errorf("HTTPStatus = %d, want %d", got.HTTPStatus, http.StatusFound)
+		}
+		if !strings.Contains(got.Reason, string(RuleOtherScheme)) {
+			t.Errorf("reason = %q, want it to mention rule %q", got.Reason, RuleOtherScheme)
+		}
+		for _, leaked := range []string{customScheme, secretHost, secretPath} {
+			if strings.Contains(got.Reason, leaked) {
+				t.Errorf("reason = %q, leaked %q from redirect Location", got.Reason, leaked)
+			}
+		}
+	})
+
+	t.Run("transport failure after redirect omits redirected URL", func(t *testing.T) {
+		t.Parallel()
+
+		loc := "https://" + secretHost + secretPath
+		fake := newFake(map[string][]reply{
+			"HEAD " + base + "/r": {{status: http.StatusFound, location: loc}},
+			"HEAD " + loc:         {{err: errors.New("connection reset")}},
+		})
+		got := checkOne(t, testChecker(fake), base+"/r")
+		if got.Status != StatusBroken {
+			t.Fatalf("status = %q, want broken (reason %q)", got.Status, got.Reason)
+		}
+		if got.HTTPStatus != http.StatusFound {
+			t.Errorf("HTTPStatus = %d, want %d", got.HTTPStatus, http.StatusFound)
+		}
+		if !strings.Contains(got.Reason, reasonConnectionReset) {
+			t.Errorf("reason = %q, want it to mention %q", got.Reason, reasonConnectionReset)
+		}
+		for _, leaked := range []string{secretHost, secretPath} {
+			if strings.Contains(got.Reason, leaked) {
+				t.Errorf("reason = %q, leaked %q from redirect Location", got.Reason, leaked)
+			}
+		}
+	})
+
+	t.Run("empty response after redirect omits redirected URL", func(t *testing.T) {
+		t.Parallel()
+
+		loc := "https://" + secretHost + secretPath
+		got := checkOne(t, testChecker(nilResponseDoer{target: loc}), base+"/r")
+		if got.Status != StatusBroken {
+			t.Fatalf("status = %q, want broken (reason %q)", got.Status, got.Reason)
+		}
+		if got.HTTPStatus != http.StatusFound {
+			t.Errorf("HTTPStatus = %d, want %d", got.HTTPStatus, http.StatusFound)
+		}
+		if !strings.Contains(got.Reason, reasonEmptyResponse) {
+			t.Errorf("reason = %q, want it to mention %q", got.Reason, reasonEmptyResponse)
+		}
+		for _, leaked := range []string{secretHost, secretPath} {
+			if strings.Contains(got.Reason, leaked) {
+				t.Errorf("reason = %q, leaked %q from redirect Location", got.Reason, leaked)
+			}
+		}
+	})
+
+	t.Run("production client drop after redirect omits redirected path", func(t *testing.T) {
+		t.Parallel()
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("/start", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", "https://example.com"+secretPath)
+			w.WriteHeader(http.StatusFound)
+		})
+		mux.HandleFunc(secretPath, func(w http.ResponseWriter, _ *http.Request) {
+			if hj, ok := w.(http.Hijacker); ok {
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		})
+		srv, pool := tlsServer(t, mux, tls.VersionTLS12, 0)
+		client := newClient(clientConfig{rootCAs: pool, dialTo: srv.Listener.Addr().String(), unguarded: true})
+		t.Cleanup(client.CloseIdleConnections)
+
+		got := checkOne(t, testChecker(client), "https://example.com/start")
+		if got.Status != StatusBroken {
+			t.Fatalf("status = %q, want broken (reason %q)", got.Status, got.Reason)
+		}
+		if got.HTTPStatus != http.StatusFound {
+			t.Errorf("HTTPStatus = %d, want %d", got.HTTPStatus, http.StatusFound)
+		}
+		if strings.Contains(got.Reason, secretPath) {
+			t.Errorf("reason = %q, leaked %q from redirect Location", got.Reason, secretPath)
+		}
+	})
+}
+
 // Wrapped HTTP transport errors never leak raw header text, URLs with
 // sensitive queries/fragments, or credentials into Result.Reason.
 func TestCheckRedactsWrappedTransportErrors(t *testing.T) {
