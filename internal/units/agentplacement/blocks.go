@@ -51,26 +51,36 @@ func hookBody(kind shellKind, wrapper string) string {
 			"  fi\n" +
 			"fi\n"
 	}
+	// GNU bash invoked as sh (such as macOS /bin/sh) sets BASH_VERSION and
+	// does not enter POSIX mode until after reading .profile, so skip when
+	// invoked as sh or already in POSIX mode.
 	return head +
-		"if [ -n \"${BASH_VERSION:-}\" ] && [ -z \"${" + guardVar + ":-}\" ] && [ -x " + w + " ]; then\n" +
-		"  case $- in\n" +
-		"    *i*)\n" +
-		"      if " + w + " --inside; then\n" +
-		"        " + guardVar + "=1; export " + guardVar + "\n" +
-		"      else\n" +
+		"if [ -n \"${BASH_VERSION:-}\" ] && [ -z \"${POSIXLY_CORRECT+x}\" ] && [ -z \"${" + guardVar + ":-}\" ] && [ -x " + w + " ]; then\n" +
+		"  case ${0#-} in\n" +
+		"    sh|*/sh) ;;\n" +
+		"    *)\n" +
+		"      case $- in\n" +
+		"        *i*)\n" +
+		"          if ! shopt -qo posix 2>/dev/null; then\n" +
+		"            if " + w + " --inside; then\n" +
+		"              " + guardVar + "=1; export " + guardVar + "\n" +
+		"            else\n" +
 		// $BASH names the passwd shell for a login shell started as -bash,
 		// so the running shell is found from $0.
-		"        _wskit_bash=${0#-}\n" +
-		"        case $_wskit_bash in\n" +
-		"          /*) ;;\n" +
-		"          *) _wskit_bash=$(command -v -- \"$_wskit_bash\" 2>/dev/null) ;;\n" +
-		"        esac\n" +
-		"        case $_wskit_bash in /*) ;; *) _wskit_bash=$BASH ;; esac\n" +
-		"        if shopt -q login_shell; then\n" +
-		"          exec " + w + " \"$_wskit_bash\" -il\n" +
-		"        fi\n" +
-		"        exec " + w + " \"$_wskit_bash\" -i\n" +
-		"      fi\n" +
+		"              _wskit_bash=${0#-}\n" +
+		"              case $_wskit_bash in\n" +
+		"                /*) ;;\n" +
+		"                *) _wskit_bash=$(command -v -- \"$_wskit_bash\" 2>/dev/null) ;;\n" +
+		"              esac\n" +
+		"              case $_wskit_bash in /*) ;; *) _wskit_bash=$BASH ;; esac\n" +
+		"              if shopt -q login_shell; then\n" +
+		"                exec " + w + " \"$_wskit_bash\" -il\n" +
+		"              fi\n" +
+		"              exec " + w + " \"$_wskit_bash\" -i\n" +
+		"            fi\n" +
+		"          fi\n" +
+		"          ;;\n" +
+		"      esac\n" +
 		"      ;;\n" +
 		"  esac\n" +
 		"fi\n"

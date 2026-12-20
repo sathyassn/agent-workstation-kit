@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -298,23 +299,24 @@ func fakeProcs(ps ...Process) func(context.Context) ([]Process, error) {
 }
 
 func TestOutsideAndMoveLinux(t *testing.T) {
-	const (
-		session = "/user.slice/user-1001.slice/session-3.scope"
-		term    = "/user.slice/user-1001.slice/user@1001.service/app.slice/app-term.scope"
-		inside  = "/user.slice/user-1001.slice/user@1001.service/agent.slice/agent-work.slice/run-u1.scope"
-		manager = "/user.slice/user-1001.slice/user@1001.service/init.scope"
-	)
+	uid := os.Getuid()
+	otherUID := uid + 1
+	uidStr := strconv.Itoa(uid)
+	otherUIDStr := strconv.Itoa(otherUID)
+	session := "/user.slice/user-" + uidStr + ".slice/session-3.scope"
+	term := "/user.slice/user-" + uidStr + ".slice/user@" + uidStr + ".service/app.slice/app-term.scope"
+	inside := "/user.slice/user-" + uidStr + ".slice/user@" + uidStr + ".service/agent.slice/agent-work.slice/run-u1.scope"
+	manager := "/user.slice/user-" + uidStr + ".slice/user@" + uidStr + ".service/init.scope"
 	procs := fakeProcs(
 		Process{PID: 1, PPID: 0, UID: 0, Command: "systemd", Cgroup: "/init.scope"},
-		Process{PID: 10, PPID: 1, UID: 1001, Command: "systemd", Cgroup: manager},
-		Process{PID: 20, PPID: 1, UID: 1001, Command: "zsh", Cgroup: session},
-		Process{PID: 21, PPID: 20, UID: 1001, Command: "claude", Cgroup: session},
-		Process{PID: 22, PPID: 21, UID: 1001, Command: "node", Cgroup: session},
-		Process{PID: 30, PPID: 1, UID: 1001, Command: "bash", Cgroup: term},
-		Process{PID: 40, PPID: 1, UID: 1001, Command: "codex", Cgroup: inside},
-		Process{PID: 50, PPID: 1, UID: 2000, Command: "claude", Cgroup: "/user.slice/user-2000.slice/session-9.scope"},
+		Process{PID: 10, PPID: 1, UID: uid, Command: "systemd", Cgroup: manager},
+		Process{PID: 20, PPID: 1, UID: uid, Command: "zsh", Cgroup: session},
+		Process{PID: 21, PPID: 20, UID: uid, Command: "claude", Cgroup: session},
+		Process{PID: 22, PPID: 21, UID: uid, Command: "node", Cgroup: session},
+		Process{PID: 30, PPID: 1, UID: uid, Command: "bash", Cgroup: term},
+		Process{PID: 40, PPID: 1, UID: uid, Command: "codex", Cgroup: inside},
+		Process{PID: 50, PPID: 1, UID: otherUID, Command: "claude", Cgroup: "/user.slice/user-" + otherUIDStr + ".slice/session-9.scope"},
 	)
-	uid := 1001
 	var m moves
 	opts := Options{
 		Home: t.TempDir(), OS: linuxOS, UID: &uid, Processes: procs,

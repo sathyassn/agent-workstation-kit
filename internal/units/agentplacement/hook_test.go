@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
@@ -75,6 +76,9 @@ func (j *journey) shell(argv0, path string, args []string, extraEnv ...string) (
 	cmd.Args[0] = argv0
 	cmd.Env = append(append([]string{}, j.env...), extraEnv...)
 	cmd.Stdin = strings.NewReader("")
+	// Detach from any controlling terminal so interactive shells (such as
+	// zsh -i) read EOF from stdin instead of opening /dev/tty and hanging.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -149,14 +153,26 @@ func testDedicatedAccountJourney(t *testing.T, osName string) {
 	// The stated gap: a shell that skips its startup files is not reached.
 	log, _ = j.shell("bash", "/bin/bash", []string{"--norc", "-i"})
 	j.wantOutside("bash --norc", log)
-	// .profile also runs under sh, which skips the bash block cleanly.
+	// .profile also runs under sh (including macOS /bin/sh, which is bash in
+	// POSIX mode), which skips the bash block cleanly.
 	if _, err := os.Stat("/bin/sh"); err == nil {
-		log, stderr := j.shell("-sh", "/bin/sh", []string{"-i"})
-		j.wantOutside("sh login", log)
-		if strings.Contains(stderr, "rror") {
-			t.Fatalf("sh could not parse .profile: %s", stderr)
+		for _, tc := range []struct {
+			name  string
+			argv0 string
+			args  []string
+		}{
+			{"sh login", "-sh", []string{"-i"}},
+			{"sh -il", "/bin/sh", []string{"-il"}},
+		} {
+			log, stderr := j.shell(tc.argv0, "/bin/sh", tc.args)
+			j.wantOutside(tc.name, log)
+			if strings.Contains(stderr, "rror") {
+				t.Fatalf("%s could not parse .profile: %s", tc.name, stderr)
+			}
 		}
 	}
+	log, _ = j.shell("bash", "/bin/bash", []string{"--posix", "-il"})
+	j.wantOutside("bash --posix", log)
 
 	zsh := zshPath(t)
 	log, _ = j.shell("-zsh", zsh, []string{"-i"})
