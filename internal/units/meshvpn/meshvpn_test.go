@@ -35,12 +35,21 @@ func (s *recordingSink) Deliver(e contract.Event) { s.events = append(s.events, 
 
 type fakeHost struct {
 	*meshvpn.OSHost
+	root           string
 	daemonActive   bool
 	status         meshvpn.TailscaleStatus
 	prefsApplied   int
 	failStart      bool
 	failStopOnce   bool
 	stopFailedOnce bool
+}
+
+// ReadFile reads declared paths under the test root, as the engine does.
+func (f *fakeHost) ReadFile(ctx context.Context, path string) (meshvpn.FileState, error) {
+	if f.root != "" {
+		path = filepath.Join(f.root, path)
+	}
+	return f.OSHost.ReadFile(ctx, path)
 }
 
 func (f *fakeHost) DaemonActive(context.Context) (bool, error) { return f.daemonActive, nil }
@@ -71,6 +80,7 @@ func (f *fakeHost) ApplyPrefs(_ context.Context, _ meshvpn.Config) error {
 }
 
 type revertTx struct {
+	root          string
 	declared      map[string]bool
 	declaredKeys  map[contract.StateKey]bool
 	backups       map[contract.BackupRef][]byte
@@ -114,6 +124,13 @@ func (r *revertTx) shouldFail(path string) bool {
 	return true
 }
 
+func (r *revertTx) resolve(path string) string {
+	if r.root == "" {
+		return path
+	}
+	return filepath.Join(r.root, path)
+}
+
 func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm fs.FileMode, _ contract.Owner) error {
 	if !r.declared[path] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
@@ -121,10 +138,11 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 	if r.shouldFail(path) {
 		return errors.New("injected mid-revert write interruption")
 	}
-	if err := os.WriteFile(path, data, perm); err != nil {
+	realPath := r.resolve(path)
+	if err := os.WriteFile(realPath, data, perm); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
-	return os.Chmod(path, perm)
+	return os.Chmod(realPath, perm)
 }
 
 func (r *revertTx) Remove(_ context.Context, path string) error {
@@ -134,7 +152,7 @@ func (r *revertTx) Remove(_ context.Context, path string) error {
 	if r.shouldFail(path) {
 		return errors.New("injected mid-revert remove interruption")
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(r.resolve(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
 	return nil
@@ -245,10 +263,12 @@ func TestApplyHandoverVerifyAndEveryBoundaryInterruptedRevertThroughRealEngine(t
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	etcDir := filepath.Join(realTmp, "etc-wskit")
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	configRel := "/etc/wskit/mesh-vpn.toml"
+	configPath := filepath.Join(fsRoot, configRel)
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
-	for _, d := range []string{etcDir, journalDir} {
+	for _, d := range []string{filepath.Dir(configPath), journalDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
@@ -256,19 +276,22 @@ func TestApplyHandoverVerifyAndEveryBoundaryInterruptedRevertThroughRealEngine(t
 
 	const syntheticTailnet = "acme-lab.example.invalid"
 	syntheticIP := netip.AddrFrom4([4]byte{198, 51, 100, 10}).String()
-	configPath := filepath.Join(etcDir, "mesh-vpn.toml")
 
 	fh := &fakeHost{
-		OSHost:       meshvpn.NewOSHost(meshvpn.WithConfigPath(configPath), meshvpn.WithOS("linux")),
+		OSHost:       meshvpn.NewOSHost(meshvpn.WithConfigPath(configRel), meshvpn.WithOS("linux")),
+		root:         fsRoot,
 		daemonActive: false,
 		status:       meshvpn.TailscaleStatus{BackendState: "NeedsLogin"},
 	}
 	u := meshvpn.New(fh)
 	sink := &recordingSink{}
+	// A test Root with ScopeUser passes the Wave 1 root admission check; the
+	// unit still describes its own scope.
 	eng, err := engine.New(engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Sink:        sink,
 		Providers:   map[contract.StateProviderName]contract.StateProvider{meshvpn.ProviderName: u.Provider()},
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc016-mv")),
@@ -340,7 +363,7 @@ func TestApplyHandoverVerifyAndEveryBoundaryInterruptedRevertThroughRealEngine(t
 		t.Fatalf("unmarshal receipt: %v", err)
 	}
 	desc, _ := u.Describe(ctx)
-	rtx := &revertTx{declared: map[string]bool{}, declaredKeys: map[contract.StateKey]bool{}}
+	rtx := &revertTx{root: fsRoot, declared: map[string]bool{}, declaredKeys: map[contract.StateKey]bool{}}
 	for _, p := range desc.OwnedPaths {
 		rtx.declared[p] = true
 	}
@@ -358,7 +381,7 @@ func TestApplyHandoverVerifyAndEveryBoundaryInterruptedRevertThroughRealEngine(t
 	}
 
 	// Boundary 2: daemon stops cleanly, interrupt on removing configPath.
-	rtx.failPath = configPath
+	rtx.failPath = configRel
 	if err := meshvpn.New(fh).Revert(ctx, rtx, receipt); err == nil {
 		t.Fatalf("expected injected config remove interruption")
 	}
@@ -390,10 +413,12 @@ func TestDaemonRollbackApplyPrefsVerifyMismatchesAndReplaceRevert(t *testing.T) 
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	etcDir := filepath.Join(realTmp, "etc-wskit")
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	configRel := "/etc/wskit/mesh-vpn.toml"
+	configPath := filepath.Join(fsRoot, configRel)
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
-	for _, d := range []string{etcDir, journalDir} {
+	for _, d := range []string{filepath.Dir(configPath), journalDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
@@ -401,19 +426,22 @@ func TestDaemonRollbackApplyPrefsVerifyMismatchesAndReplaceRevert(t *testing.T) 
 
 	const syntheticTailnet = "acme-lab.example.invalid"
 	syntheticIP := netip.AddrFrom4([4]byte{198, 51, 100, 10}).String()
-	configPath := filepath.Join(etcDir, "mesh-vpn.toml")
 
 	// 1. Failed daemon start MUST fail Apply cleanly and leave configPath absent.
 	failHost := &fakeHost{
-		OSHost:       meshvpn.NewOSHost(meshvpn.WithConfigPath(configPath), meshvpn.WithOS("linux")),
+		OSHost:       meshvpn.NewOSHost(meshvpn.WithConfigPath(configRel), meshvpn.WithOS("linux")),
+		root:         fsRoot,
 		daemonActive: false,
 		failStart:    true,
 	}
 	uFail := meshvpn.New(failHost)
+	// A test Root with ScopeUser passes the Wave 1 root admission check; the
+	// unit still describes its own scope.
 	engFail, err := engine.New(engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Providers:   map[contract.StateProviderName]contract.StateProvider{meshvpn.ProviderName: uFail.Provider()},
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc016-fail")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc016-fail"}},
@@ -453,7 +481,8 @@ func TestDaemonRollbackApplyPrefsVerifyMismatchesAndReplaceRevert(t *testing.T) 
 	}
 
 	runningHost := &fakeHost{
-		OSHost:       meshvpn.NewOSHost(meshvpn.WithConfigPath(configPath), meshvpn.WithOS("linux")),
+		OSHost:       meshvpn.NewOSHost(meshvpn.WithConfigPath(configRel), meshvpn.WithOS("linux")),
+		root:         fsRoot,
 		daemonActive: true,
 		status: meshvpn.TailscaleStatus{
 			BackendState:   "Running",
@@ -468,7 +497,8 @@ func TestDaemonRollbackApplyPrefsVerifyMismatchesAndReplaceRevert(t *testing.T) 
 	engRun, err := engine.New(engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Sink:        sink,
 		Providers:   map[contract.StateProviderName]contract.StateProvider{meshvpn.ProviderName: uRun.Provider()},
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc016-run")),
@@ -526,7 +556,7 @@ func TestDaemonRollbackApplyPrefsVerifyMismatchesAndReplaceRevert(t *testing.T) 
 		var cand contract.Receipt
 		if err := json.Unmarshal(raw, &cand); err == nil {
 			for _, ch := range cand.Changes {
-				if ch.Target == configPath && ch.Action == contract.ActionReplace {
+				if ch.Target == configRel && ch.Action == contract.ActionReplace {
 					replaceReceipt = cand
 				}
 			}
@@ -536,7 +566,7 @@ func TestDaemonRollbackApplyPrefsVerifyMismatchesAndReplaceRevert(t *testing.T) 
 		t.Fatalf("expected ActionReplace receipt")
 	}
 
-	emptyTx := &revertTx{declared: map[string]bool{configPath: true}, declaredKeys: map[contract.StateKey]bool{meshvpn.StateKeyDaemon: true}}
+	emptyTx := &revertTx{root: fsRoot, declared: map[string]bool{configRel: true}, declaredKeys: map[contract.StateKey]bool{meshvpn.StateKeyDaemon: true}}
 	if err := meshvpn.New(runningHost).Revert(ctx, emptyTx, replaceReceipt); !errors.Is(err, meshvpn.ErrBackupMissing) {
 		t.Fatalf("Revert(missing backup) = %v, want ErrBackupMissing", err)
 	}
@@ -546,15 +576,16 @@ func TestDaemonRollbackApplyPrefsVerifyMismatchesAndReplaceRevert(t *testing.T) 
 	var engMan engine.Manifest
 	_ = json.Unmarshal(rawMan, &engMan)
 	rtx := &revertTx{
-		declared:     map[string]bool{configPath: true},
+		root:         fsRoot,
+		declared:     map[string]bool{configRel: true},
 		declaredKeys: map[contract.StateKey]bool{meshvpn.StateKeyDaemon: true},
 		backups:      map[contract.BackupRef][]byte{},
 		backupMeta:   map[contract.BackupRef]meshvpn.FileMetadata{},
 	}
 	for _, ch := range replaceReceipt.Changes {
-		if ch.Action == contract.ActionReplace && ch.Target == configPath {
+		if ch.Action == contract.ActionReplace && ch.Target == configRel {
 			for _, en := range engMan.Entries {
-				if en.Kind == engine.KindFile && en.Path == configPath {
+				if en.Kind == engine.KindFile && en.Path == configRel {
 					b, _ := os.ReadFile(filepath.Join(backupDir, en.Data)) //nolint:gosec // temp backup
 					rtx.backups[ch.Backup] = b
 					rtx.backupMeta[ch.Backup] = meshvpn.FileMetadata{
