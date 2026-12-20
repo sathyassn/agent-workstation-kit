@@ -77,6 +77,9 @@ type Options struct {
 	// ResolveRootStep loads the staged preview and unit for a root apply.
 	// A nil result leaves the request to the command's normal implementation.
 	ResolveRootStep func(context.Context, RootSelection) (*RootStep, error)
+	// AgentPlacement overrides runtime hooks for the agent-placement unit in
+	// tests. Nil uses real OS defaults.
+	AgentPlacement  *AgentPlacementHooks
 	checkExecutable func() error
 }
 
@@ -333,7 +336,14 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 	setup := newStubCommand(contract.CmdSetup.String(), "Run setup by stage (previews unless --apply is given)")
 	all := setup.Flags().Bool(flagAll, false, "run every stage in order")
 	units := addUnitFlag(setup)
-	setup.Flags().String(flagPlanFile, "", "use an exported setup plan")
+	planFile := setup.Flags().String(flagPlanFile, "", "use an exported setup plan")
+	setupStub := setup.RunE
+	setup.RunE = runE(func(cmd *cobra.Command, args []string) error {
+		if !*all && flags.stage.stage == "" && len(units.units) == 1 && units.units[0] == contract.UnitAgentPlacement {
+			return runAgentPlacementApply(cmd, opts, flags, "", *planFile)
+		}
+		return setupStub(cmd, args)
+	})
 	wireRootApply(setup, opts, flags, func() RootSelection {
 		return RootSelection{Stage: flags.stage.stage, Units: units.units, All: *all, Config: flags.config}
 	})
@@ -389,6 +399,10 @@ func addUnitCommands(root *cobra.Command, opts Options, flags *sharedFlags) {
 			unit = newGroupCommand(name, fmt.Sprintf("The %s unit (%s)", name, entry.Domain))
 			unit.GroupID = groupUnits
 			root.AddCommand(unit)
+		}
+		if entry.ID == contract.UnitAgentPlacement {
+			wireAgentPlacementUnit(unit, opts, flags)
+			continue
 		}
 		for _, v := range unitVerbs() {
 			cmd := newStubCommand(v.String(), fmt.Sprintf("%s the %s unit", v, name))

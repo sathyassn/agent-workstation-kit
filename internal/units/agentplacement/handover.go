@@ -21,8 +21,8 @@ func (u *Unit) AgentManagerSteps() []string {
 	verify := "Open a new terminal in the agent manager and run: cat /proc/self/cgroup. " +
 		"The path contains agent-work.slice."
 	if u.os == darwinOS {
-		verify = "Open a new terminal in the agent manager and run: ps -o nice= -p $$. " +
-			"It prints 5; the wrapper starts the shell at nice 5 and the utility QoS together."
+		verify = "Open a new terminal in the agent manager and run: ps -o nice=,pri= -p $$. " +
+			"It prints 5 and 20 (nice 5 and utility QoS)."
 	}
 	return []string{
 		"Open the agent manager's settings and find the terminal section.",

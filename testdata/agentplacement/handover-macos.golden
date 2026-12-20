@@ -3,12 +3,12 @@ HAND-OVER
   Account:  agent
   Step:     Set the agent manager's terminal shell to /srv/accounts/agent/.local/bin/agent-work-shell.
   Command:  Agent manager > Settings > Terminal > Shell: /srv/accounts/agent/.local/bin/agent-work-shell
-  Verify:   Open a new terminal in the agent manager and run: ps -o nice= -p $$. It prints 5; the wrapper starts the shell at nice 5 and the utility QoS together.
+  Verify:   Open a new terminal in the agent manager and run: ps -o nice=,pri= -p $$. It prints 5 and 20 (nice 5 and utility QoS).
   Undo:     Clear the agent manager's terminal shell setting.
   Why:      The agent manager starts its terminals with this shell, so terminals it opens run at the utility QoS and nice 5.
 Steps:
   1. Open the agent manager's settings and find the terminal section.
   2. Set the terminal shell to /srv/accounts/agent/.local/bin/agent-work-shell (no arguments).
   3. Close the settings. Terminals that are already open keep their old shell.
-  4. Open a new terminal in the agent manager and run: ps -o nice= -p $$. It prints 5; the wrapper starts the shell at nice 5 and the utility QoS together.
+  4. Open a new terminal in the agent manager and run: ps -o nice=,pri= -p $$. It prints 5 and 20 (nice 5 and utility QoS).
   5. To undo, clear the terminal shell setting so the agent manager uses your login shell again.

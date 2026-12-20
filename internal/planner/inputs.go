@@ -20,6 +20,13 @@ const (
 	EncryptionWarn     EncryptionPolicy = "warn"
 )
 
+// AgentPlacementConfig holds optional agent-placement settings in a planning
+// configuration file.
+type AgentPlacementConfig struct {
+	ShellHook *bool    `toml:"shell_hook"`
+	Launchers []string `toml:"launchers"`
+}
+
 // Config contains the planning inputs used before the layered profile loader
 // is available. An unset value takes its default from the presets.
 type Config struct {
@@ -28,11 +35,12 @@ type Config struct {
 	Topology          contract.Topology
 	Add               []contract.UnitID
 	Remove            []contract.UnitID
-	AlwaysOnServices  *bool            `toml:"always_on_services"`
-	RoamingFirewall   *bool            `toml:"roaming_firewall"`
-	RemoteAccess      *bool            `toml:"remote_access"`
-	DiskEncryption    EncryptionPolicy `toml:"disk_encryption"`
-	SleepAwareBackups *bool            `toml:"sleep_aware_backups"`
+	AlwaysOnServices  *bool                `toml:"always_on_services"`
+	RoamingFirewall   *bool                `toml:"roaming_firewall"`
+	RemoteAccess      *bool                `toml:"remote_access"`
+	DiskEncryption    EncryptionPolicy     `toml:"disk_encryption"`
+	SleepAwareBackups *bool                `toml:"sleep_aware_backups"`
+	AgentPlacement    AgentPlacementConfig `toml:"agent_placement"`
 	Accounts          AccountNames
 	digest            contract.Digest
 }

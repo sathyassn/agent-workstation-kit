@@ -216,9 +216,11 @@ func DefaultWrapperPaths() WrapperPaths {
 // RenderShellWrapper renders agent-work-shell: a POSIX sh script that runs
 // its arguments (by default the account's login shell) in a new scope in the
 // agent-work slice. With --inside it only reports whether the caller is
-// already in the slice. When the user manager is not reachable it starts the
-// shell anyway and says so, so a terminal or SSH login never fails because
-// of placement.
+// already in the slice. When the user manager is not reachable or scope
+// startup fails before the command starts, it starts the shell anyway and
+// says so, so a terminal or SSH login never fails because of placement. A
+// marker directory removed by the placed trampoline ensures a command that
+// already started and exited non-zero is never relaunched.
 func RenderShellWrapper(p WrapperPaths) []byte {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
@@ -238,9 +240,21 @@ func RenderShellWrapper(p WrapperPaths) []byte {
 	b.WriteString("if inside; then exec \"$@\"; fi\n")
 	b.WriteString(": \"${XDG_RUNTIME_DIR:=/run/user/$(id -u)}\"; export XDG_RUNTIME_DIR\n")
 	b.WriteString("if [ -x " + shellQuote(p.SystemdRun) + " ] && [ -S \"$XDG_RUNTIME_DIR/bus\" ]; then\n")
-	b.WriteString("  exec " + shellQuote(p.SystemdRun) + " --user --scope --quiet --slice=" + AgentWorkSlice + " -- \"$@\"\n")
+	b.WriteString("  _wskit_mark=\"$XDG_RUNTIME_DIR/.wskit-place.$$\"\n")
+	b.WriteString("  if mkdir \"$_wskit_mark\" 2>/dev/null; then\n")
+	b.WriteString("    " + shellQuote(p.SystemdRun) + " --user --scope --quiet --slice=" + AgentWorkSlice +
+		" -- /bin/sh -c 'rmdir -- \"$1\" 2>/dev/null; shift; exec \"$@\"' _ \"$_wskit_mark\" \"$@\"\n")
+	b.WriteString("    _wskit_rc=$?\n")
+	b.WriteString("    if [ ! -d \"$_wskit_mark\" ]; then\n")
+	b.WriteString("      exit \"$_wskit_rc\"\n")
+	b.WriteString("    fi\n")
+	b.WriteString("    rmdir -- \"$_wskit_mark\" 2>/dev/null || :\n")
+	b.WriteString("  elif " + shellQuote(p.SystemdRun) + " --user --scope --quiet --slice=" + AgentWorkSlice +
+		" -- /bin/sh -c 'exit 0' 2>/dev/null; then\n")
+	b.WriteString("    exec " + shellQuote(p.SystemdRun) + " --user --scope --quiet --slice=" + AgentWorkSlice + " -- \"$@\"\n")
+	b.WriteString("  fi\n")
 	b.WriteString("fi\n")
-	b.WriteString("echo 'agent-work-shell: the user service manager is not reachable, so this shell runs outside the agent-work ceiling.' >&2\n")
+	b.WriteString("echo 'agent-work-shell: the user service manager is not reachable or refused scope placement, so this shell runs outside the agent-work ceiling.' >&2\n")
 	b.WriteString("exec \"$@\"\n")
 	return []byte(b.String())
 }

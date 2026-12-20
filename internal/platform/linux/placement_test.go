@@ -186,7 +186,12 @@ func TestShellWrapper(t *testing.T) {
 	dir := t.TempDir()
 	log := filepath.Join(dir, "log")
 	fakeRun := filepath.Join(dir, "systemd-run")
-	writeExec(t, fakeRun, "#!/bin/sh\nprintf 'systemd-run %s\\n' \"$*\" >>"+log+"\n")
+	writeExec(t, fakeRun, "#!/bin/sh\n"+
+		"printf 'systemd-run %s\\n' \"$*\" >>"+log+"\n"+
+		"if [ \"${FAKE_SYSTEMD_FAIL:-}\" = 1 ]; then echo 'Failed to connect to bus' >&2; exit 1; fi\n"+
+		"while [ \"$1\" != -- ]; do shift; done\n"+
+		"shift\n"+
+		"exec \"$@\"\n")
 	cgroup := filepath.Join(dir, "cgroup")
 	runtimeDir := filepath.Join(dir, "run")
 	if err := os.Mkdir(runtimeDir, 0o700); err != nil {
@@ -195,13 +200,17 @@ func TestShellWrapper(t *testing.T) {
 	wrapper := filepath.Join(dir, "agent-work-shell")
 	writeExec(t, wrapper, string(linux.RenderShellWrapper(linux.WrapperPaths{SystemdRun: fakeRun, CgroupFile: cgroup})))
 	shell := filepath.Join(dir, "fake-shell")
-	writeExec(t, shell, "#!/bin/sh\nprintf 'shell %s placed=%s\\n' \"$*\" \"$WSKIT_AGENT_PLACED\" >>"+log+"\n")
+	writeExec(t, shell, "#!/bin/sh\n"+
+		"printf 'shell %s placed=%s\\n' \"$*\" \"$WSKIT_AGENT_PLACED\" >>"+log+"\n"+
+		"exit \"${FAKE_SHELL_EXIT:-0}\"\n")
 
-	run := func(args ...string) (string, int) {
+	run := func(extraEnv []string, args ...string) (string, string, int) {
 		t.Helper()
 		_ = os.Remove(log)
 		cmd := exec.CommandContext(t.Context(), wrapper, args...) // #nosec G204 -- test-owned script
-		cmd.Env = []string{"PATH=/usr/bin:/bin", "XDG_RUNTIME_DIR=" + runtimeDir, "SHELL=" + shell}
+		cmd.Env = append([]string{"PATH=/usr/bin:/bin", "XDG_RUNTIME_DIR=" + runtimeDir, "SHELL=" + shell}, extraEnv...)
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
 		err := cmd.Run()
 		code := 0
 		var exit *exec.ExitError
@@ -211,23 +220,23 @@ func TestShellWrapper(t *testing.T) {
 			t.Fatal(err)
 		}
 		data, _ := os.ReadFile(log) //nolint:gosec // test file
-		return string(data), code
+		return string(data), stderr.String(), code
 	}
 
 	writeFile(t, cgroup, "0::/user.slice/user-1001.slice/session-3.scope\n")
-	if _, code := run("--inside"); code == 0 {
+	if _, _, code := run(nil, "--inside"); code == 0 {
 		t.Fatal("--inside reported a session scope as inside")
 	}
 	// Without a user bus the wrapper must still start the shell.
-	if out, _ := run(shell, "-il"); out != "shell -il placed=1\n" {
-		t.Fatalf("no bus: %q", out)
+	if out, stderr, code := run(nil, shell, "-il"); code != 0 || out != "shell -il placed=1\n" || !strings.Contains(stderr, "outside the agent-work ceiling") {
+		t.Fatalf("no bus: code=%d out=%q stderr=%q", code, out, stderr)
 	}
 	writeFile(t, cgroup, "0::/user.slice/user-1001.slice/user@1001.service/agent.slice/agent-work.slice/run-u9.scope\n")
-	if _, code := run("--inside"); code != 0 {
+	if _, _, code := run(nil, "--inside"); code != 0 {
 		t.Fatal("--inside missed the agent-work slice")
 	}
-	if out, _ := run(shell, "-i"); out != "shell -i placed=1\n" {
-		t.Fatalf("already inside: %q", out)
+	if out, _, code := run(nil, shell, "-i"); code != 0 || out != "shell -i placed=1\n" {
+		t.Fatalf("already inside: code=%d out=%q", code, out)
 	}
 	writeFile(t, cgroup, "0::/user.slice/user-1001.slice/session-3.scope\n")
 	// The sandbox used for local runs refuses unix sockets; CI creates one.
@@ -236,11 +245,54 @@ func TestShellWrapper(t *testing.T) {
 		t.Skipf("unix socket: %v", err)
 	}
 	defer func() { _ = l.Close() }()
-	if out, _ := run(shell, "-il"); out != "systemd-run --user --scope --quiet --slice=agent-work.slice -- "+shell+" -il\n" {
-		t.Fatalf("placement: %q", out)
+
+	// Successful placement starts systemd-run once and runs the target shell once.
+	out, stderr, code := run(nil, shell, "-il")
+	if code != 0 || stderr != "" || !strings.Contains(out, "systemd-run --user --scope --quiet --slice=agent-work.slice -- ") ||
+		!strings.Contains(out, "shell -il placed=1\n") {
+		t.Fatalf("placement: code=%d out=%q stderr=%q", code, out, stderr)
 	}
-	if out, _ := run(); out != "systemd-run --user --scope --quiet --slice=agent-work.slice -- "+shell+" -l\n" {
-		t.Fatalf("default shell: %q", out)
+	out, stderr, code = run(nil)
+	if code != 0 || stderr != "" || !strings.Contains(out, "systemd-run --user --scope --quiet --slice=agent-work.slice -- ") ||
+		!strings.Contains(out, "shell -l placed=1\n") {
+		t.Fatalf("default shell: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+
+	// H3: if the placed shell already started and exited non-zero, it must NOT
+	// be relaunched and its exit code must be preserved.
+	out, stderr, code = run([]string{"FAKE_SHELL_EXIT=7"}, shell, "-il")
+	if code != 7 || stderr != "" || strings.Count(out, "shell -il placed=1\n") != 1 {
+		t.Fatalf("non-zero placed shell: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+
+	// H3: if the bus socket exists but systemd-run fails before starting the
+	// shell, the wrapper must fall back to a usable shell and clean up its marker.
+	out, stderr, code = run([]string{"FAKE_SYSTEMD_FAIL=1"}, shell, "-il")
+	if code != 0 || !strings.Contains(stderr, "outside the agent-work ceiling") ||
+		strings.Count(out, "shell -il placed=1\n") != 1 {
+		t.Fatalf("failed systemd-run fallback: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	// Ensure no marker directory leaked in runtimeDir.
+	entries, err := os.ReadDir(runtimeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".wskit-place.") {
+			t.Fatalf("leaked marker directory %s", e.Name())
+		}
+	}
+
+	// H3: even when runtimeDir is read-only (marker cannot be created) and
+	// systemd-run fails, the probe branch still falls back to a usable shell.
+	if err := os.Chmod(runtimeDir, 0o500); err != nil { // #nosec G302 -- test directory permissions
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(runtimeDir, 0o700) }) // #nosec G302 -- restore test directory permissions
+	out, stderr, code = run([]string{"FAKE_SYSTEMD_FAIL=1"}, shell, "-il")
+	if code != 0 || !strings.Contains(stderr, "outside the agent-work ceiling") ||
+		strings.Count(out, "shell -il placed=1\n") != 1 {
+		t.Fatalf("read-only runtimeDir fallback: code=%d out=%q stderr=%q", code, out, stderr)
 	}
 }
 

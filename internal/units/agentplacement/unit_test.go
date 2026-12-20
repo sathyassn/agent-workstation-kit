@@ -167,7 +167,7 @@ func TestApplyAndRevertKeepTheirOwnLines(t *testing.T) {
 	}
 
 	// Lines the person adds after apply survive revert.
-	later := "export PATH=$HOME/bin:$PATH\n"
+	later := "export PATH=/usr/local/bin:$PATH\n"
 	appendFile(t, filepath.Join(home, ".zshrc"), later)
 	undo(t, e, u, receipt)
 	assertFile(t, filepath.Join(home, ".zshrc"), userZshrc+later)
@@ -281,7 +281,7 @@ func TestMacLauncherAndWrapper(t *testing.T) {
 	agent := filepath.Join(home, "Library/LaunchAgents/wskit.agent-placement.editor.plist")
 	assertFile(t, agent, string(want))
 	assertFile(t, u.wrapper(), string(darwin.RenderShellWrapper(darwin.DefaultWrapperPaths())))
-	if steps := u.AgentManagerSteps(); !strings.Contains(steps[3], "ps -o nice= -p $$") {
+	if steps := u.AgentManagerSteps(); !strings.Contains(steps[3], "ps -o nice=,pri= -p $$") {
 		t.Fatalf("macOS verify step %q", steps[3])
 	}
 	undo(t, e, u, e.receipt())
@@ -390,27 +390,103 @@ func TestOutsideAndMoveMac(t *testing.T) {
 	u := newUnit(t, Options{
 		Home: t.TempDir(), OS: darwinOS, Topology: contract.TopologySingle, UID: &uid,
 		Processes: fakeProcs(
-			Process{PID: 100, PPID: 1, UID: 501, Command: "zsh", Nice: 0},
-			Process{PID: 101, PPID: 100, UID: 501, Command: "codex", Nice: 0},
-			Process{PID: 102, PPID: 101, UID: 501, Command: "git", Nice: 0},
-			Process{PID: 110, PPID: 1, UID: 501, Command: "claude", Nice: 5},
+			Process{PID: 100, PPID: 1, UID: 501, Command: "zsh", Nice: 0, Priority: 31},
+			Process{PID: 101, PPID: 100, UID: 501, Command: "codex", Nice: 0, Priority: 31},
+			Process{PID: 102, PPID: 101, UID: 501, Command: "git", Nice: 0, Priority: 31},
+			// Nice 5 alone without QoS clamping (pri 31) is still outside.
+			Process{PID: 105, PPID: 1, UID: 501, Command: "grok", Nice: 5, Priority: 31},
+			// Utility QoS (pri 20) + nice 5 and background (pri 4) + nice 5 are placed.
+			Process{PID: 110, PPID: 1, UID: 501, Command: "claude", Nice: 5, Priority: 20},
+			Process{PID: 111, PPID: 1, UID: 501, Command: "codex", Nice: 5, Priority: 4},
 		),
 		MoveProcess: func(_ context.Context, pid int) error { m.pids = append(m.pids, pid); return nil },
 	})
 	r, err := u.Outside(t.Context())
 	must(t, err)
-	if len(r.Groups) != 1 || r.Groups[0].Where != "nice 0" || !slices.Equal(r.Groups[0].PIDs, []int{101, 102}) {
+	if len(r.Groups) != 2 ||
+		r.Groups[0].Where != "nice 0, pri 31" || !slices.Equal(r.Groups[0].PIDs, []int{101, 102}) ||
+		r.Groups[1].Where != "nice 5, pri 31" || !slices.Equal(r.Groups[1].PIDs, []int{105}) {
 		t.Fatalf("report %+v", r)
 	}
 	if strings.Contains(r.Summary(), MemoryNote) || !strings.Contains(r.Summary(), "below the agent QoS") {
 		t.Fatalf("summary %q", r.Summary())
 	}
-	if _, err := u.Move(t.Context(), r); err != nil || !slices.Equal(m.pids, []int{101, 102}) {
+	if _, err := u.Move(t.Context(), r); err != nil || !slices.Equal(m.pids, []int{101, 102, 105}) {
 		t.Fatalf("move %v %v", err, m.pids)
 	}
 	if _, err := u.Move(t.Context(), Report{OS: linuxOS}); !errors.Is(err, ErrConfig) {
 		t.Fatalf("cross-platform report: %v", err)
 	}
+}
+
+// M1: reapply detects and repairs permission drift on an existing wrapper,
+// both when content is identical (ActionSet) and when content also differs
+// (ActionReplace).
+func TestReapplyRepairsNonExecutableWrapper(t *testing.T) {
+	t.Run("same content non-executable mode", func(t *testing.T) {
+		home, e := setupEngine(t)
+		u := newUnit(t, Options{Home: home, OS: linuxOS, Topology: contract.TopologySingle})
+		p := plan(t, e, u, contract.TopologySingle)
+		run(t, e, u, p)
+
+		// Corrupt wrapper permissions to 0644 while keeping exact content.
+		must(t, os.Chmod(u.wrapper(), 0o644)) // #nosec G302 -- testing non-executable 0644 permission drift
+
+		// Verify detects the non-executable wrapper as stale.
+		res, err := u.Verify(t.Context(), p)
+		must(t, err)
+		if res.Outcome != contract.OutcomeStale {
+			t.Fatalf("verify after chmod 0644 = %s, want stale", res.Outcome)
+		}
+
+		// Status reports drift on the wrapper.
+		status, err := u.Status(t.Context())
+		must(t, err)
+		if status.Applied || !slices.Contains(status.Drift, u.wrapper()) {
+			t.Fatalf("status after chmod 0644 = %+v, want drift on wrapper", status)
+		}
+
+		// Plan detects mode drift as ActionSet.
+		repairPlan := plan(t, e, u, contract.TopologySingle)
+		if repairPlan.Changes[0].Target != u.wrapper() || repairPlan.Changes[0].Action != contract.ActionSet {
+			t.Fatalf("repair plan wrapper change = %+v, want ActionSet", repairPlan.Changes[0])
+		}
+
+		// Apply repairs the wrapper mode back to 0755 and verifies clean.
+		run(t, e, u, repairPlan)
+		info, err := os.Stat(u.wrapper())
+		must(t, err)
+		if info.Mode().Perm() != wrapperMode {
+			t.Fatalf("repaired wrapper mode = %o, want %o", info.Mode().Perm(), wrapperMode)
+		}
+
+		// Subsequent plan is clean ActionNone.
+		again := plan(t, e, u, contract.TopologySingle)
+		for _, ch := range again.Changes {
+			if ch.Action != contract.ActionNone {
+				t.Fatalf("repeat plan after repair has change %+v", ch)
+			}
+		}
+	})
+
+	t.Run("existing file different content non-executable mode", func(t *testing.T) {
+		home, e := setupEngine(t)
+		u := newUnit(t, Options{Home: home, OS: darwinOS, Topology: contract.TopologySingle})
+		must(t, os.MkdirAll(filepath.Dir(u.wrapper()), 0o700))
+		must(t, os.WriteFile(u.wrapper(), []byte("#!/bin/sh\n# old wrapper\n"), 0o644)) // #nosec G306 -- testing non-executable 0644 existing wrapper
+
+		p := plan(t, e, u, contract.TopologySingle)
+		if p.Changes[0].Target != u.wrapper() || p.Changes[0].Action != contract.ActionReplace {
+			t.Fatalf("replace plan wrapper change = %+v, want ActionReplace", p.Changes[0])
+		}
+		run(t, e, u, p)
+		info, err := os.Stat(u.wrapper())
+		must(t, err)
+		if info.Mode().Perm() != wrapperMode {
+			t.Fatalf("replaced wrapper mode = %o, want %o", info.Mode().Perm(), wrapperMode)
+		}
+		assertFile(t, u.wrapper(), string(darwin.RenderShellWrapper(darwin.DefaultWrapperPaths())))
+	})
 }
 
 func TestAgentManagerHandoverGolden(t *testing.T) {

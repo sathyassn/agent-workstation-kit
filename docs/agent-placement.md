@@ -42,11 +42,13 @@ ceiling:
 
 It sets `WSKIT_AGENT_PLACED=1` so the shell it starts does not place itself
 again. `agent-work-shell --inside` only reports whether the caller is already
-inside: by its cgroup path on Linux, by a nice level of 5 or more on macOS
-(`ps` does not show the QoS clamp). When the Linux user manager is not
-reachable, or `taskpolicy` is missing on macOS, the wrapper still starts the
-shell and prints that it runs outside the ceiling, so a terminal or an SSH
-login never fails because of placement.
+inside: by its cgroup path on Linux, by both a nice level of 5 or more and a
+lowered Mach priority of 20 or lower (utility or background QoS via `ps -o
+nice=,pri= -p $$`) on macOS. When the Linux user manager is not reachable or
+refuses scope startup before the shell starts, or `taskpolicy` is missing on
+macOS, the wrapper still starts the shell and prints that it runs outside the
+ceiling, so a terminal or an SSH login never fails because of placement. A
+placed shell that already ran and exited non-zero is never relaunched.
 
 ## The shell hook
 
@@ -120,21 +122,21 @@ hand-over. Screenshots for both platforms come with TSK-049.
 2. Set the terminal shell to the full path of `~/.local/bin/agent-work-shell`
    with no arguments. The setup hand-over prints that path for your account.
 3. Close the settings. Terminals that are already open keep their old shell.
-4. Open a new terminal in the agent manager and run `ps -o nice= -p $$`. It
-   prints `5`; the wrapper starts the shell at nice 5 and the utility QoS
-   together.
+4. Open a new terminal in the agent manager and run `ps -o nice=,pri= -p $$`.
+   It prints `5` and `20` (nice 5 and utility QoS).
 5. To undo, clear the terminal shell setting so the agent manager uses your
    login shell again.
 
 ## Moving running agent work
 
 `verify` lists the account's agent processes still outside the ceiling: by
-cgroup path on Linux, by nice level on macOS. Agent processes are the
-baseline agent CLIs and everything they started; on a dedicated agent
+cgroup path on Linux, by nice level and Mach priority on macOS. Agent processes
+are the baseline agent CLIs and everything they started; on a dedicated agent
 account, its shells count too. In the `single` topology your own shells and
 terminals are never listed.
 
-Nothing moves unless you choose to. When you do:
+Nothing moves unless you choose to (`wskit agent-placement verify --move`).
+When you do:
 
 - Linux: the processes of each listed cgroup go into one new scope in
   `agent-work.slice` through the user manager's `StartTransientUnit`. Memory
@@ -143,8 +145,10 @@ Nothing moves unless you choose to. When you do:
   processes in an SSH or console login session (`session-N.scope`) stay
   where they are and the move says so; start a new shell instead, which the
   hook places.
-- macOS: each listed process gets `taskpolicy -c utility -p PID` and
-  `renice 5 -p PID`.
+- macOS: Apple's `taskpolicy -p` does not support `-c utility`, so each listed
+  process gets `taskpolicy -b -p PID` (`PRIO_DARWIN_BG`, Mach priority 4) and
+  `renice 5 -p PID`. Newly started terminals and LaunchAgents use
+  `taskpolicy -c utility` (Mach priority 20) and nice 5.
 
 ## Revert
 

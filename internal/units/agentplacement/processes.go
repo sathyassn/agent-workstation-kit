@@ -24,7 +24,7 @@ var shells = []string{"bash", "zsh", "sh", "dash", "fish"}
 // Group is agent work outside the ceiling that moves together: on Linux the
 // processes of one cgroup, on macOS one process tree.
 type Group struct {
-	// Where is the cgroup path on Linux, or "nice N" on macOS.
+	// Where is the cgroup path on Linux, or "nice N, pri P" on macOS.
 	Where    string
 	PIDs     []int
 	Commands []string
@@ -71,10 +71,9 @@ func (u *Unit) isAgent(command string) bool {
 }
 
 // Outside lists this account's agent processes outside the ceiling: by
-// cgroup path on Linux, by nice level on macOS (ps does not show the QoS
-// clamp). An agent process's descendants count with it. In the single
-// topology only agent CLIs and their descendants count, so the person's own
-// terminals are never listed.
+// cgroup path on Linux, by nice level and Mach priority on macOS. An agent
+// process's descendants count with it. In the single topology only agent CLIs
+// and their descendants count, so the person's own terminals are never listed.
 func (u *Unit) Outside(ctx context.Context) (Report, error) {
 	r := Report{OS: u.os}
 	all, err := u.processes(ctx)
@@ -92,7 +91,7 @@ func (u *Unit) Outside(ctx context.Context) (Report, error) {
 	}
 	outside := func(p Process) bool {
 		if u.os == darwinOS {
-			return !darwin.Placed(p.Nice)
+			return !darwin.Placed(p.Nice, p.Priority)
 		}
 		return p.Cgroup != "" && !linux.InAgentWork(p.Cgroup) && !userManager(p.Cgroup)
 	}
@@ -120,7 +119,7 @@ func (u *Unit) Outside(ctx context.Context) (Report, error) {
 		}
 		key := p.Cgroup
 		if u.os == darwinOS {
-			key = "nice " + strconv.Itoa(p.Nice)
+			key = "nice " + strconv.Itoa(p.Nice) + ", pri " + strconv.Itoa(p.Priority)
 		}
 		g, ok := byWhere[key]
 		if !ok {
@@ -163,8 +162,10 @@ type MoveResult struct {
 // Move moves the reported groups into the ceiling. It runs only when the
 // person chooses it, never from Verify. On Linux each group's processes go
 // into one new scope in the agent-work slice through StartTransientUnit
-// (MemoryNote applies); on macOS each process gets the utility QoS and nice
-// 5. One group failing does not stop the others.
+// (MemoryNote applies); on macOS each process gets Darwin background policy
+// (taskpolicy -b -p, PRIO_DARWIN_BG) and nice 5 because Apple's taskpolicy
+// does not support -c utility in -p PID mode. One group failing does not
+// stop the others.
 func (u *Unit) Move(ctx context.Context, r Report) ([]MoveResult, error) {
 	if r.OS != u.os {
 		return nil, fmt.Errorf("%w: the report is for a different platform", ErrConfig)

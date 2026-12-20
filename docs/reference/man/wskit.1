@@ -116,6 +116,12 @@ Adopt existing machine state into a unit
 .PP
 The agent-placement unit (ops)
 
+.PP
+\fB--topology string\fR
+
+.PP
+select single or separate accounts
+
 .SS wskit agent-placement apply
 \fBwskit agent-placement apply\fR
 
@@ -147,10 +153,16 @@ revert the agent-placement unit
 status the agent-placement unit
 
 .SS wskit agent-placement verify
-\fBwskit agent-placement verify\fR
+\fBwskit agent-placement verify [flags]\fR
 
 .PP
 verify the agent-placement unit
+
+.PP
+\fB--move\fR
+
+.PP
+move listed running agent processes into the agent-work ceiling
 
 .SS wskit agent-settings
 \fBwskit agent-settings\fR

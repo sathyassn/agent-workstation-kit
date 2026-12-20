@@ -15,10 +15,12 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/linux"
 )
 
-// These tests are the TSK-046 journey run on real shells: after apply, the
-// hook in the startup files and the generated wrapper start shells inside
-// the ceiling. The placement tools are fakes that log the call and then run
-// the shell, so the inner shell's own hook (and its loop guard) runs too.
+// These cross-platform unit tests exercise the generated shell hooks and
+// wrappers on real bash/zsh shells with fake placement tools so they run on
+// any Unix host. See journey_live_darwin_test.go for the real macOS host
+// journey (exercising real /usr/sbin/taskpolicy, /usr/bin/nice, /bin/ps and
+// /usr/bin/renice without fakes). Real Linux cgroup-v2 / systemd-run host
+// verification requires a Linux host with an active systemd user manager.
 
 type journey struct {
 	t     *testing.T
@@ -44,7 +46,7 @@ func newJourney(t *testing.T, osName string, topology contract.Topology, hook *b
 		writeExec(t, filepath.Join(tools, "taskpolicy"), "#!/bin/sh\nprintf 'placed %s\\n' \"$*\" >>"+j.log+"\nshift 2\nexec \"$@\"\n")
 		writeExec(t, filepath.Join(tools, "nice"), "#!/bin/sh\nshift 2\nexec \"$@\"\n")
 		writeExec(t, filepath.Join(tools, "ps"), "#!/bin/sh\ncat "+j.state+"\n")
-		write(t, j.state, "  0\n")
+		write(t, j.state, "  0  31\n")
 		opts.DarwinWrapper = &darwin.WrapperPaths{
 			Taskpolicy: filepath.Join(tools, "taskpolicy"), Nice: filepath.Join(tools, "nice"), PS: filepath.Join(tools, "ps"),
 		}
@@ -184,7 +186,7 @@ func testDedicatedAccountJourney(t *testing.T, osName string) {
 
 	// A shell already inside the ceiling is not re-executed.
 	if osName == darwinOS {
-		write(t, j.state, "  5\n")
+		write(t, j.state, "  5  20\n")
 	} else {
 		write(t, j.state, "0::/user.slice/user-1001.slice/user@1001.service/agent.slice/agent-work.slice/run-u3.scope\n")
 	}

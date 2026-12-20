@@ -72,7 +72,7 @@ func newPlanCommand(opts Options, f *sharedFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return printPlan(configRenderer(cmd, f.json), p)
+			return printPlan(configRenderer(cmd, f.json), p, planner.AgentPlacementConfig{}, opts)
 		}
 		c, err := readPlanningConfig(f.config)
 		if err != nil {
@@ -103,7 +103,7 @@ func newPlanCommand(opts Options, f *sharedFlags) *cobra.Command {
 				return err
 			}
 		}
-		return printPlan(configRenderer(cmd, f.json), p)
+		return printPlan(configRenderer(cmd, f.json), p, c.AgentPlacement, opts)
 	})
 	return cmd
 }
@@ -207,7 +207,7 @@ func readPlan(path string) (planner.Plan, error) {
 	return p, planningError(err)
 }
 
-func printPlan(out ui.Renderer, p planner.Plan) error {
+func printPlan(out ui.Renderer, p planner.Plan, apCfg planner.AgentPlacementConfig, opts Options) error {
 	text := make([]byte, 0, 4096)
 	text = fmt.Appendf(text, "Plan %s\nPlatform %s/%s (%s)\nPreset %s/%s (%s accounts)\n",
 		p.Digest, p.Target.ID, p.Target.Arch, p.FormFactor, p.Purpose, p.Tier, p.Topology)
@@ -223,6 +223,11 @@ func printPlan(out ui.Renderer, p planner.Plan) error {
 	} {
 		text = fmt.Appendf(text, "%s = %v. %s\n", item.setting, item.value, p.Settings.Reasons[item.setting])
 	}
+	apText, err := renderWorkflowAgentPlacement(p, apCfg, opts)
+	if err != nil {
+		return err
+	}
+	text = append(text, apText...)
 	text = fmt.Appendf(text, "Accounts admin=%s people=%v agent=%s package-owner=%s\n",
 		p.Accounts.Admin, p.Accounts.People, p.Accounts.Agent, p.Accounts.PackageOwner)
 	text = fmt.Appendf(text, "Conductor %s to %s. Resource boundary %s. Account removal %s.\n",

@@ -66,14 +66,15 @@ var bashLogins = [...]string{".bash_profile", ".bash_login", ".profile"}
 var validLinuxLauncher = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}\.(service|desktop)$`)
 
 // Process is one process as placement sees it: by cgroup path on Linux, by
-// nice level on macOS.
+// nice level and Mach priority on macOS.
 type Process struct {
-	PID     int
-	PPID    int
-	UID     int
-	Command string
-	Cgroup  string
-	Nice    int
+	PID      int
+	PPID     int
+	UID      int
+	Command  string
+	Cgroup   string
+	Nice     int
+	Priority int
 }
 
 // Options specifies one account's placement. Topology is required; an empty
@@ -242,7 +243,7 @@ func (u *Unit) defaultPlatform() {
 				}
 				out := make([]Process, 0, len(ps))
 				for _, p := range ps {
-					out = append(out, Process{PID: p.PID, PPID: p.PPID, UID: p.UID, Command: p.Command, Nice: p.Nice})
+					out = append(out, Process{PID: p.PID, PPID: p.PPID, UID: p.UID, Command: p.Command, Nice: p.Nice, Priority: p.Priority})
 				}
 				return out, nil
 			}
@@ -411,11 +412,10 @@ func (u *Unit) edits(ctx context.Context) ([]fileEdit, error) {
 	if u.os == darwinOS {
 		wrapper = darwin.RenderShellWrapper(u.darwinWrapper)
 	}
-	e, err := planEdit(ctx, u.wrapper(), func([]byte) ([]byte, error) { return wrapper, nil })
+	e, err := planEditMode(ctx, u.wrapper(), wrapperMode, func([]byte) ([]byte, error) { return wrapper, nil })
 	if err != nil {
 		return nil, err
 	}
-	e.mode = wrapperMode
 	edits = append(edits, e)
 	for _, f := range u.startupFiles() {
 		body := hookBody(f.kind, u.wrapper())
@@ -484,7 +484,11 @@ func (u *Unit) renderLauncher(ctx context.Context, l launcher, cur []byte) ([]by
 }
 
 func planEdit(ctx context.Context, path string, edit func([]byte) ([]byte, error)) (fileEdit, error) {
-	before, err := readFile(ctx, path)
+	return planEditMode(ctx, path, 0, edit)
+}
+
+func planEditMode(ctx context.Context, path string, wantMode fs.FileMode, edit func([]byte) ([]byte, error)) (fileEdit, error) {
+	before, beforeMode, err := readFileStat(ctx, path)
 	if err != nil {
 		return fileEdit{}, err
 	}
@@ -492,7 +496,12 @@ func planEdit(ctx context.Context, path string, edit func([]byte) ([]byte, error
 	if err != nil {
 		return fileEdit{}, err
 	}
-	return newEdit(path, before, after), nil
+	e := newEdit(path, before, after)
+	e.mode = wantMode
+	if wantMode != 0 && before != nil && after != nil && e.change.Action == contract.ActionNone && beforeMode.Perm() != wantMode {
+		e.change.Action = contract.ActionSet
+	}
+	return e, nil
 }
 
 func newEdit(path string, before, after []byte) fileEdit {
@@ -551,8 +560,9 @@ func (u *Unit) applyEdits(ctx context.Context, tx contract.Tx, edits []fileEdit)
 		if err := files.ReplaceFile(ctx, e.change.Target, e.change.Before, e.data); err != nil {
 			return fmt.Errorf("change %q: %w", e.change.Target, err)
 		}
-		// A new file gets the private default mode; the wrapper must run.
-		if e.mode != 0 && e.change.Action == contract.ActionCreate {
+		// Ensure the required mode (for example, the executable wrapper) on
+		// create, replace, or mode-only repair (ActionSet).
+		if e.mode != 0 && e.data != nil {
 			owner := contract.Owner{UID: u.uid, GID: os.Getgid()}
 			if err := tx.WriteFile(ctx, e.change.Target, e.data, e.mode, owner); err != nil {
 				return fmt.Errorf("set mode of %q: %w", e.change.Target, err)
@@ -590,7 +600,7 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 		}
 	}
 	info, err := os.Stat(u.wrapper())
-	exec := err == nil && info.Mode().Perm()&0o100 != 0
+	exec := err == nil && info.Mode().Perm() == wrapperMode
 	r.Checks = append(r.Checks, contract.CheckResult{Name: "agent-placement-wrapper", OK: exec, Detail: u.wrapper()})
 	if !exec {
 		r.Outcome = contract.OutcomeStale
@@ -631,41 +641,46 @@ func contextError(ctx context.Context) error {
 // readFile never follows a link or waits on a FIFO. An absent file has nil
 // bytes, which is distinct from an existing empty file.
 func readFile(ctx context.Context, path string) ([]byte, error) {
+	data, _, err := readFileStat(ctx, path)
+	return data, err
+}
+
+func readFileStat(ctx context.Context, path string) ([]byte, fs.FileMode, error) {
 	if err := contextError(ctx); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	dir, err := platform.OpenDirNoFollow(filepath.Dir(path))
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return nil, 0, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read %q: %w", path, err)
+		return nil, 0, fmt.Errorf("read %q: %w", path, err)
 	}
 	defer func() { _ = dir.Close() }()
 	fd, err := unix.Openat(int(dir.Fd()), filepath.Base(path), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return nil, 0, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read %q: %w", path, err)
+		return nil, 0, fmt.Errorf("read %q: %w", path, err)
 	}
 	f := os.NewFile(uintptr(fd), path)
 	defer func() { _ = f.Close() }()
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return nil, fmt.Errorf("stat %q: %w", path, err)
+		return nil, 0, fmt.Errorf("stat %q: %w", path, err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 {
-		return nil, fmt.Errorf("%w: %q must be a regular file with one link", ErrConfig, path)
+		return nil, 0, fmt.Errorf("%w: %q must be a regular file with one link", ErrConfig, path)
 	}
 	data, err := io.ReadAll(f)
 	if err != nil {
-		return nil, fmt.Errorf("read %q: %w", path, err)
+		return nil, 0, fmt.Errorf("read %q: %w", path, err)
 	}
 	if int64(len(data)) != st.Size {
-		return nil, fmt.Errorf("%w: %q changed during the read", ErrDrift, path)
+		return nil, 0, fmt.Errorf("%w: %q changed during the read", ErrDrift, path)
 	}
-	return data, nil
+	return data, fs.FileMode(st.Mode & 0o7777), nil
 }
 
 func shellQuote(s string) string {

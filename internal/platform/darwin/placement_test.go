@@ -15,19 +15,21 @@ import (
 )
 
 func TestParsePS(t *testing.T) {
-	out := "    1     0     0   0 /sbin/launchd\n" +
-		"  501   400   501   0 -zsh\n" +
-		"  502   501   501   0 /opt/tools/bin/claude\n" +
-		"  503   501   501   5 /bin/zsh -l\n"
+	out := "    1     0     0   0  31 /sbin/launchd\n" +
+		"  501   400   501   0  31 -zsh\n" +
+		"  502   501   501   5  31 /opt/tools/bin/claude\n" +
+		"  503   501   501   5  20 /bin/zsh -l\n" +
+		"  504   501   501   5   4 /opt/tools/bin/codex\n"
 	got, err := darwin.ParsePS(out)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []darwin.NiceProcess{
-		{PID: 1, PPID: 0, UID: 0, Nice: 0, Command: "launchd"},
-		{PID: 501, PPID: 400, UID: 501, Nice: 0, Command: "zsh"},
-		{PID: 502, PPID: 501, UID: 501, Nice: 0, Command: "claude"},
-		{PID: 503, PPID: 501, UID: 501, Nice: 5, Command: "zsh"},
+		{PID: 1, PPID: 0, UID: 0, Nice: 0, Priority: 31, Command: "launchd"},
+		{PID: 501, PPID: 400, UID: 501, Nice: 0, Priority: 31, Command: "zsh"},
+		{PID: 502, PPID: 501, UID: 501, Nice: 5, Priority: 31, Command: "claude"},
+		{PID: 503, PPID: 501, UID: 501, Nice: 5, Priority: 20, Command: "zsh"},
+		{PID: 504, PPID: 501, UID: 501, Nice: 5, Priority: 4, Command: "codex"},
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %+v\nwant %+v", got, want)
@@ -35,7 +37,8 @@ func TestParsePS(t *testing.T) {
 	if _, err := darwin.ParsePS("x y\n"); !errors.Is(err, darwin.ErrPlacement) {
 		t.Fatalf("bad line: %v", err)
 	}
-	if !darwin.Placed(5) || !darwin.Placed(10) || darwin.Placed(4) {
+	// Placed requires BOTH nice >= 5 and Mach priority <= 20 (utility or bg).
+	if !darwin.Placed(5, 20) || !darwin.Placed(10, 4) || darwin.Placed(4, 20) || darwin.Placed(5, 31) || darwin.Placed(0, 4) {
 		t.Fatal("Placed threshold")
 	}
 }
@@ -57,16 +60,18 @@ func (f *fakeRunner) Run(_ context.Context, spec platform.ExecSpec) (platform.Ex
 	return platform.ExecResult{Stdout: f.out}, nil
 }
 
-func TestProcessListerAndMover(t *testing.T) {
-	r := &fakeRunner{out: "  502   501   501   0 claude\n"}
+// Unit test with a fake command runner (see placement_live_darwin_test.go for
+// live macOS process verification).
+func TestProcessListerAndMoverUnit(t *testing.T) {
+	r := &fakeRunner{out: "  502   501   501   0  31 claude\n"}
 	got, err := darwin.ProcessLister{Runner: r}.Processes(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0].PID != 502 {
+	if len(got) != 1 || got[0].PID != 502 || got[0].Priority != 31 {
 		t.Fatalf("processes %+v", got)
 	}
-	if !slices.Equal(r.argvs[0], []string{"/bin/ps", "-axo", "pid=,ppid=,uid=,nice=,comm="}) {
+	if !slices.Equal(r.argvs[0], []string{"/bin/ps", "-axo", "pid=,ppid=,uid=,nice=,pri=,comm="}) {
 		t.Fatalf("ps argv %q", r.argvs[0])
 	}
 	r.argvs = nil
@@ -75,7 +80,7 @@ func TestProcessListerAndMover(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := [][]string{
-		{"/usr/sbin/taskpolicy", "-c", "utility", "-p", "502"},
+		{"/usr/sbin/taskpolicy", "-b", "-p", "502"},
 		{"/usr/bin/renice", "5", "-p", "502"},
 	}
 	if len(r.argvs) != 2 || !slices.Equal(r.argvs[0], want[0]) || !slices.Equal(r.argvs[1], want[1]) {
@@ -145,18 +150,18 @@ func TestLauncherLabel(t *testing.T) {
 	}
 }
 
-// The wrapper is run by the real /bin/sh with fake macOS tools, so the test
-// runs on any Unix.
-func TestShellWrapper(t *testing.T) {
+// Unit test running the wrapper under /bin/sh with fake macOS tools so it
+// runs on any Unix (see placement_live_darwin_test.go for real macOS tools).
+func TestShellWrapperUnit(t *testing.T) {
 	if _, err := os.Stat("/bin/sh"); err != nil {
 		t.Skip("needs /bin/sh")
 	}
 	dir := t.TempDir()
 	log := filepath.Join(dir, "log")
-	nice := filepath.Join(dir, "nice-level")
+	psOut := filepath.Join(dir, "ps-out")
 	writeExec(t, filepath.Join(dir, "taskpolicy"), "#!/bin/sh\nprintf 'taskpolicy %s\\n' \"$*\" >>"+log+"\n")
 	writeExec(t, filepath.Join(dir, "nice"), "#!/bin/sh\nprintf 'nice %s\\n' \"$*\" >>"+log+"\n")
-	writeExec(t, filepath.Join(dir, "ps"), "#!/bin/sh\ncat "+nice+"\n")
+	writeExec(t, filepath.Join(dir, "ps"), "#!/bin/sh\ncat "+psOut+"\n")
 	wrapper := filepath.Join(dir, "agent-work-shell")
 	writeExec(t, wrapper, string(darwin.RenderShellWrapper(darwin.WrapperPaths{
 		Taskpolicy: filepath.Join(dir, "taskpolicy"), Nice: filepath.Join(dir, "nice"), PS: filepath.Join(dir, "ps"),
@@ -179,9 +184,14 @@ func TestShellWrapper(t *testing.T) {
 		data, _ := os.ReadFile(log) //nolint:gosec // test file
 		return string(data), code
 	}
-	writeFile(t, nice, "  0\n")
+	writeFile(t, psOut, "  0  31\n")
 	if _, code := run("--inside"); code == 0 {
-		t.Fatal("--inside reported nice 0 as inside")
+		t.Fatal("--inside reported nice 0, pri 31 as inside")
+	}
+	// Nice 5 alone without QoS clamping (pri 31) must NOT count as inside.
+	writeFile(t, psOut, "  5  31\n")
+	if _, code := run("--inside"); code == 0 {
+		t.Fatal("--inside accepted unclamped nice 5, pri 31 as inside")
 	}
 	if out, _ := run(shell, "-il"); out != "taskpolicy -c utility "+filepath.Join(dir, "nice")+" -n 5 "+shell+" -il\n" {
 		t.Fatalf("placement: %q", out)
@@ -189,16 +199,22 @@ func TestShellWrapper(t *testing.T) {
 	if out, _ := run(); out != "taskpolicy -c utility "+filepath.Join(dir, "nice")+" -n 5 "+shell+" -l\n" {
 		t.Fatalf("default shell: %q", out)
 	}
-	writeFile(t, nice, "  5\n")
+	// Utility QoS (pri 20) + nice 5 counts as inside.
+	writeFile(t, psOut, "  5  20\n")
 	if _, code := run("--inside"); code != 0 {
-		t.Fatal("--inside missed nice 5")
+		t.Fatal("--inside missed nice 5, pri 20")
 	}
 	if out, _ := run(shell, "-i"); out != "shell -i placed=1\n" {
 		t.Fatalf("already inside: %q", out)
 	}
-	writeFile(t, nice, "garbage\n")
+	// Darwin background (pri 4) + nice 5 also counts as inside.
+	writeFile(t, psOut, "  5   4\n")
+	if _, code := run("--inside"); code != 0 {
+		t.Fatal("--inside missed nice 5, pri 4")
+	}
+	writeFile(t, psOut, "garbage\n")
 	if _, code := run("--inside"); code == 0 {
-		t.Fatal("--inside accepted unreadable nice output")
+		t.Fatal("--inside accepted unreadable ps output")
 	}
 }
 

@@ -15,14 +15,22 @@ import (
 )
 
 // Agent placement on macOS (TSK-046). macOS has no group memory ceiling, so
-// agent work is placed by QoS and nice only: the utility QoS clamp through
-// taskpolicy and nice 5.
+// agent work is placed by QoS and nice only: newly started shells and apps
+// get the utility QoS clamp (taskpolicy -c utility, Mach priority 20) and
+// nice 5; already-running processes moved after launch get Darwin background
+// policy (taskpolicy -b -p PID, PRIO_DARWIN_BG, Mach priority 4) and nice 5
+// because Apple's taskpolicy does not support -c clamp in -p PID mode.
 
 // ErrPlacement reports an invalid placement request or a failed move.
 var ErrPlacement = errors.New("agent placement")
 
-// AgentNice is the nice level agent work runs at.
+// AgentNice is the minimum nice level agent work runs at.
 const AgentNice = 5
+
+// AgentMaxPriority is the highest Mach scheduling priority (from ps -o pri=)
+// allowed for placed macOS agent work. Utility QoS clamps base priority from
+// 31 down to 20; PRIO_DARWIN_BG (taskpolicy -b -p) lowers it to 4.
+const AgentMaxPriority = 20
 
 const (
 	agentQoS         = "utility"
@@ -36,21 +44,24 @@ const (
 
 var validLauncherLabel = regexp.MustCompile(`^wskit\.agent-placement\.[a-z0-9][a-z0-9-]{0,62}$`)
 
-// Placed reports whether a nice level is at least the agent level. ps does
-// not show a process's QoS clamp, so nice is the observable signal.
-func Placed(nice int) bool { return nice >= AgentNice }
+// Placed reports whether a process has both the agent nice level (>= 5) and
+// a lowered Mach priority (<= 20, covering utility QoS at 20 and Darwin
+// background at 4). Checking nice alone would accept unclamped processes
+// (priority 31) that were only reniced.
+func Placed(nice, pri int) bool { return nice >= AgentNice && pri <= AgentMaxPriority }
 
 // NiceProcess is one process from ps.
 type NiceProcess struct {
-	PID     int
-	PPID    int
-	UID     int
-	Nice    int
-	Command string
+	PID      int
+	PPID     int
+	UID      int
+	Nice     int
+	Priority int
+	Command  string
 }
 
 // PSArgv lists every process with the fields ParsePS reads.
-func PSArgv() []string { return []string{defaultPS, "-axo", "pid=,ppid=,uid=,nice=,comm="} }
+func PSArgv() []string { return []string{defaultPS, "-axo", "pid=,ppid=,uid=,nice=,pri=,comm="} }
 
 // ParsePS parses PSArgv output. The command is reduced to its base name
 // without the leading dash of a login shell.
@@ -61,10 +72,10 @@ func ParsePS(out string) ([]NiceProcess, error) {
 		if len(fields) == 0 {
 			continue
 		}
-		if len(fields) < 5 {
+		if len(fields) < 6 {
 			return nil, fmt.Errorf("%w: unexpected ps line %q", ErrPlacement, line)
 		}
-		var nums [4]int
+		var nums [5]int
 		for i := range nums {
 			n, err := strconv.Atoi(fields[i])
 			if err != nil {
@@ -72,8 +83,10 @@ func ParsePS(out string) ([]NiceProcess, error) {
 			}
 			nums[i] = n
 		}
-		cmd := filepath.Base(strings.TrimPrefix(fields[4], "-"))
-		procs = append(procs, NiceProcess{PID: nums[0], PPID: nums[1], UID: nums[2], Nice: nums[3], Command: cmd})
+		cmd := filepath.Base(strings.TrimPrefix(fields[5], "-"))
+		procs = append(procs, NiceProcess{
+			PID: nums[0], PPID: nums[1], UID: nums[2], Nice: nums[3], Priority: nums[4], Command: cmd,
+		})
 	}
 	return procs, nil
 }
@@ -105,25 +118,39 @@ type QoSMover struct {
 	Runner platform.CommandRunner
 }
 
-// Move applies the utility QoS clamp and nice 5 to pid. renice can only
-// raise a nice level without root, so callers move only processes below it.
+// Move applies Darwin background policy (taskpolicy -b -p, PRIO_DARWIN_BG)
+// and nice 5 to pid. Apple's taskpolicy does not support -c utility in -p
+// PID mode, so moving an already-running process uses -b (Mach priority 4)
+// rather than -c utility (used when spawning new processes). If renice is
+// refused because the process is already at nice > 5, Move keeps that higher
+// nice level.
 func (m QoSMover) Move(ctx context.Context, pid int) error {
 	if pid <= 0 {
 		return fmt.Errorf("%w: invalid process ID %d", ErrPlacement, pid)
 	}
 	id := strconv.Itoa(pid)
-	for _, argv := range [][]string{
-		{defaultTaskpol, "-c", agentQoS, "-p", id},
-		{defaultRenice, strconv.Itoa(AgentNice), "-p", id},
-	} {
-		res, err := m.Runner.Run(ctx, platform.ExecSpec{Argv: argv, Env: launchctlEnv()})
-		if err != nil {
-			return fmt.Errorf("move process %d: %w", pid, err)
+	bgArgv := []string{defaultTaskpol, "-b", "-p", id}
+	if err := m.runStep(ctx, pid, bgArgv); err != nil {
+		return err
+	}
+	reniceArgv := []string{defaultRenice, strconv.Itoa(AgentNice), "-p", id}
+	if err := m.runStep(ctx, pid, reniceArgv); err != nil {
+		if cur, ok := processNice(pid); ok && cur >= AgentNice {
+			return nil
 		}
-		if res.ExitCode != 0 {
-			return fmt.Errorf("%w: %s refused process %d (exit %d): %s",
-				ErrPlacement, filepath.Base(argv[0]), pid, res.ExitCode, strings.TrimSpace(res.Stderr))
-		}
+		return err
+	}
+	return nil
+}
+
+func (m QoSMover) runStep(ctx context.Context, pid int, argv []string) error {
+	res, err := m.Runner.Run(ctx, platform.ExecSpec{Argv: argv, Env: launchctlEnv()})
+	if err != nil {
+		return fmt.Errorf("move process %d: %w", pid, err)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("%w: %s refused process %d (exit %d): %s",
+			ErrPlacement, filepath.Base(argv[0]), pid, res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
 	return nil
 }
@@ -142,20 +169,21 @@ func DefaultWrapperPaths() WrapperPaths {
 
 // RenderShellWrapper renders agent-work-shell for macOS: a POSIX sh script
 // that runs its arguments (by default the account's login shell) at the
-// utility QoS and nice 5. With --inside it only reports whether the caller
-// already runs at nice 5 or more.
+// utility QoS and nice 5. With --inside it reports whether the caller
+// already runs at nice 5 or more AND Mach priority 20 or lower (utility or
+// background QoS).
 func RenderShellWrapper(p WrapperPaths) []byte {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
 	b.WriteString("# agent-work-shell: starts a shell at the agent QoS (utility) and nice 5.\n")
 	b.WriteString("# Written by wskit agent-placement; revert removes it. Do not edit.\n")
 	b.WriteString("inside() {\n")
-	b.WriteString("  level=$(" + shellQuote(p.PS) + " -o nice= -p $$) || return 1\n")
-	b.WriteString("  for n in $level; do\n")
-	b.WriteString("    case $n in ''|*[!0-9-]*) return 1 ;; esac\n")
-	b.WriteString("    [ \"$n\" -ge " + strconv.Itoa(AgentNice) + " ]; return\n")
-	b.WriteString("  done\n")
-	b.WriteString("  return 1\n")
+	b.WriteString("  out=$(" + shellQuote(p.PS) + " -o nice=,pri= -p $$) || return 1\n")
+	b.WriteString("  set -- $out\n")
+	b.WriteString("  [ \"$#\" -eq 2 ] || return 1\n")
+	b.WriteString("  case $1 in ''|*[!0-9-]*) return 1 ;; esac\n")
+	b.WriteString("  case $2 in ''|*[!0-9-]*) return 1 ;; esac\n")
+	b.WriteString("  [ \"$1\" -ge " + strconv.Itoa(AgentNice) + " ] && [ \"$2\" -le " + strconv.Itoa(AgentMaxPriority) + " ]\n")
 	b.WriteString("} 2>/dev/null\n")
 	b.WriteString("if [ \"${1:-}\" = --inside ]; then inside; exit; fi\n")
 	b.WriteString("if [ \"$#\" -eq 0 ]; then set -- \"${SHELL:-/bin/zsh}\" -l; fi\n")
