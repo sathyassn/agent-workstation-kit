@@ -46,7 +46,7 @@ Use the results to select 64 GB versus 128 GB for additional nodes and to set `M
 
 ## Maintenance rhythm
 
-- Daily: capacity and failed-service checks.
+- Daily: capacity, failed-service, and `/var/crash/*.crash` backlog checks.
 - Weekly: security updates, disk/cache review, backup success, and agent/CLI update review.
 - Monthly: restore test, credential expiry review, access review, firmware check, and resource trend review.
 - Quarterly: named-user/service-identity recertification, KVM recovery exercise, branch-policy audit, and clean-machine provisioning test.
@@ -54,6 +54,12 @@ Use the results to select 64 GB versus 128 GB for additional nodes and to set `M
 Updates to agent CLIs and preview applications should be staged on one node before fleet rollout.
 
 Record `MemoryHigh`, `MemoryMax`, `TasksMax`, peak tasks, memory pressure, and responsiveness. Promote measured values through the [fleet change process](12-fleet-rollout-and-change-management.md); do not silently rewrite the formula on running nodes.
+
+## Linux crash backlog and gate-runner discipline
+
+Keep Ubuntu `apport` enabled on Linux workstations so genuine crashes remain diagnosable, and monitor `/var/crash` with the read-only doctor crash-report check, which raises an alarm naming each `*.crash` filename found.
+
+Every gate, hook, validator, and test runner on Linux must exit with a clean error message and a non-zero exit code on expected failures, never an uncaught Python or runtime traceback, because `apport` records uncaught exceptions in `/var/crash/*.crash` and triggers desktop internal error dialogs. See [Linux setup: desktop notifications and crash reporting](02-linux-setup.md#desktop-notifications-and-crash-reporting).
 
 ## Setup checkpoint evidence
 

@@ -15,6 +15,7 @@ pilot interactively before reusing its profile elsewhere.
 5. [Accounts and remote access](#phase-4-accounts-and-access)
 6. [User tooling and agents](#phase-5-user-space-tooling-and-agents)
 7. [Controls and validation](#phase-6-controls-and-validation)
+8. [Desktop notifications and crash reporting](#desktop-notifications-and-crash-reporting)
 
 ## Phase 0: human-only installation
 
@@ -187,6 +188,29 @@ Apply the balanced resource policy only after measuring the node. Run browser, c
 
 Use the [resumable setup plan](runbooks/resumable-setup.md) to bind approvals
 and checkpoint evidence to the target and exact plan before phase applies.
+
+## Desktop notifications and crash reporting
+
+### Non-root GNOME desktop notification settings
+
+On Ubuntu Desktop workstations, the agent desktop account suppresses noisy lock-screen and settings-daemon banners through non-root user-level `gsettings` (`internal/units/agentsettings/gnome_notifications.go`, `internal/platform/linux/gsettings.go`):
+
+- `org.gnome.desktop.notifications` `show-in-lock-screen` = `false`
+- `org.gnome.desktop.notifications.application:/org/gnome/desktop/notifications/application/gnome-settings-daemon/` `enable` = `false`
+
+The unit runs only as the non-root desktop user (never as root), previews changes without side effects by default, detects drift on `Check`, applies idempotently through state transactions, and reverts to the prior recorded value (or GNOME's default `true`). On headless Linux hosts without `gsettings` or the GNOME notification schemas, and on non-Linux hosts, it skips cleanly without error.
+
+### Keep apport enabled and monitor `/var/crash`
+
+Do not disable Ubuntu `apport` crash collection on Linux workstations. Keeping `apport` enabled preserves crash reports when genuine OS, desktop, or runtime crashes happen, so faults can be diagnosed instead of disappearing silently.
+
+Instead, run the read-only doctor crash-report check (`internal/units/doctor/crash.go`), which scans `/var/crash` for `*.crash` files without reading or modifying them. If any `.crash` file is present, the check raises an alarm naming every `.crash` filename found so a crash backlog cannot accumulate unnoticed. Missing `/var/crash` directories and non-Linux hosts skip cleanly.
+
+### Gate and test runner clean-exit rule on Linux
+
+Every gate, Git hook, validator, and test runner on Linux must report expected failures with a clean diagnostic message on standard error and a non-zero exit code, never an uncaught Python or runtime traceback.
+
+Ubuntu `apport` intercepts uncaught Python exceptions and native runtime crashes, writes a `/var/crash/*.crash` report, and pops up desktop "System program problem detected" internal error dialogs. Catch expected validation failures, missing prerequisites, policy refusals, and failed checks explicitly so they exit non-zero cleanly without creating crash reports.
 
 ## Installer and native-driver qualification
 

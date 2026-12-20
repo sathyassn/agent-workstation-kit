@@ -438,6 +438,7 @@ The final handoff happens only after:
   under `agent-NN`.
 - Approved work/provider identities are authenticated under `agent-NN`.
 - Audit, resource observation and a recovery path pass.
+- On Ubuntu Desktop hosts, non-root GNOME notification settings are applied for `agent-NN`, `apport` remains enabled with `/var/crash` free of `*.crash` reports, and local gate/test runners follow the clean-exit rule in [Linux setup](../02-linux-setup.md#desktop-notifications-and-crash-reporting).
 
 ```text
 bootstrap-admin/Codex             agent-NN/Codex-Claude-Grok

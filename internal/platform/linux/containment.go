@@ -15,12 +15,14 @@ import (
 )
 
 const (
-	flagUser       = "--user"
-	scopePrefix    = "wskit-run-"
-	scopeSuffix    = ".scope"
-	defaultRunUser = "/run/user"
-	supervisorPath = "PATH=/usr/sbin:/usr/bin:/sbin:/bin"
-	activeInactive = "inactive"
+	flagUser                 = "--user"
+	scopePrefix              = "wskit-run-"
+	scopeSuffix              = ".scope"
+	defaultRunUser           = "/run/user"
+	supervisorPath           = "PATH=/usr/sbin:/usr/bin:/sbin:/bin"
+	activeInactive           = "inactive"
+	envXDGRuntimeDir         = "XDG_RUNTIME_DIR"
+	envDBusSessionBusAddress = "DBUS_SESSION_BUS_ADDRESS"
 )
 
 // Binaries are the absolute paths the adapter executes. Nothing is looked
@@ -252,7 +254,7 @@ func (c *Containment) launchEnv(user bool, tool []string) []string {
 	pinned := map[string]bool{}
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
-		pinned[k] = user && (k == "XDG_RUNTIME_DIR" || k == "DBUS_SESSION_BUS_ADDRESS")
+		pinned[k] = user && (k == envXDGRuntimeDir || k == envDBusSessionBusAddress)
 	}
 	env := make([]string, 0, len(base)+len(tool))
 	seen := map[string]bool{}
