@@ -75,15 +75,18 @@ func (f rlRunnerFunc) Run(ctx context.Context, spec platform.ExecSpec) (platform
 
 func newRLRootHarness(t *testing.T) (*engine.Engine, string, string, *resourcelimits.OSHost, *rlOOMDState, *uint64) {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "wskit-rl-root-*")
+	rawDir, err := os.MkdirTemp("/tmp", "wskit-rl-root-*")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // private directory requires execute bit 0700
-		_ = os.RemoveAll(dir)
+	t.Cleanup(func() { _ = os.RemoveAll(rawDir) })
+	if err := os.Chmod(rawDir, 0o700); err != nil { //nolint:gosec // private directory requires execute bit 0700
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir, err := filepath.EvalSymlinks(rawDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	root := filepath.Join(dir, "root")
 	if err := os.MkdirAll(filepath.Join(root, "sys", "fs", "cgroup"), 0o750); err != nil {
