@@ -439,3 +439,27 @@ func TestSeparatePackageOwnerCannotBeAgent(t *testing.T) {
 		t.Fatalf("agent can run package-owner duties: %v", err)
 	}
 }
+
+func TestIndexingDefaultOnAllTiersAndOptOut(t *testing.T) {
+	t.Parallel()
+	s := Selectors{Platform: "macos-26"}
+	for _, purpose := range []Purpose{Developer, AgentHost} {
+		for _, tier := range []Tier{Minimal, Standard, Full} {
+			t.Run(string(purpose)+"/"+string(tier), func(t *testing.T) {
+				p := build(t, Config{Purpose: purpose, Tier: tier}, s)
+				u := findUnit(t, p, contract.UnitIndexing)
+				if u.Outcome != nil {
+					t.Fatalf("indexing should be selected by default for %s/%s on macOS, got outcome=%v reason=%q", purpose, tier, *u.Outcome, u.Reason)
+				}
+				if !strings.Contains(u.Reason, "registry/presets.toml") || !strings.Contains(strings.ToLower(u.Reason), "spotlight") {
+					t.Fatalf("indexing unit Reason = %q, want default reason and source", u.Reason)
+				}
+				optedOut := build(t, Config{Purpose: purpose, Tier: tier, Remove: []contract.UnitID{contract.UnitIndexing}}, s)
+				ou := findUnit(t, optedOut, contract.UnitIndexing)
+				if ou.Outcome == nil || *ou.Outcome != contract.OutcomeSkipped {
+					t.Fatalf("indexing opt-out for %s/%s was not skipped: %+v", purpose, tier, ou)
+				}
+			})
+		}
+	}
+}

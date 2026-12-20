@@ -327,9 +327,25 @@ Exit codes of `setup-workstation.sh`:
 | 130 | Cancelled |
 
 For Go root steps, run only the staged `wskit` binary at
-`/opt/agent-workstation-kit/bin/wskit`. A root apply takes
-`--approve-plan SHORT-DIGEST` with the first 12 characters of the preview's
-digest. Go exits 5 for an unstaged root invocation.
+`/opt/agent-workstation-kit/bin/wskit`. Both root apply and root revert take
+`--approve-plan SHORT-DIGEST` with the first 12 characters of the staged
+preview's digest. Go exits 5 for an unstaged root invocation.
+
+For macOS development-volume indexing (`docs/units/indexing.md`):
+
+- `wskit explain indexing` (or `wskit indexing explain`) shows the default
+  policy, options, and primary sources.
+- `wskit indexing verify [--workspace DIR] [--control-dir DIR]` verifies live
+  indexing state from trusted root state or, when `--workspace` is passed,
+  probes Spotlight exclusion on that workspace without reading root-only state.
+- `wskit indexing status` checks APFS volume identity and drift across managed
+  settings.
+- `wskit indexing revert` previews undo by default; mutating undo requires
+  staged root approval (`sudo /opt/agent-workstation-kit/bin/wskit indexing
+  revert --apply --approve-plan SHORT-DIGEST`).
+- Durable indexing receipts and state live under
+  `/private/var/db/agent-workstation-kit/indexing/` (canonical `/private/var`
+  path, avoiding the `/var` symlink).
 
 ## 6. Hand-over format for human-only steps
 

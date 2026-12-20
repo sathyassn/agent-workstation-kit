@@ -153,7 +153,7 @@ func Build(ctx context.Context, c Config, s Selectors) (Plan, error) {
 			g.selectUnit(id)
 		}
 	}
-	p.Units = g.planUnits(entries)
+	p.Units = g.planUnits(entries, reg.presets)
 	p.Accounts, err = c.Accounts.resolve(c.Topology, g.selected[contract.UnitSSH])
 	if err != nil {
 		return Plan{}, err
@@ -300,7 +300,7 @@ func (p Plan) validateExport() error {
 			}
 			continue
 		}
-		if g.refused[u.ID] != "" || u.Reason != "" {
+		if g.refused[u.ID] != "" || u.Reason != selectedUnitReason(u.ID, reg.presets) {
 			return fmt.Errorf("%w: unsupported unit selected", ErrInput)
 		}
 		for _, dep := range u.Depends {
@@ -416,7 +416,25 @@ func (g *graph) selectUnit(id contract.UnitID) {
 	g.order = append(g.order, id)
 }
 
-func (g *graph) planUnits(entries []catalog.Entry) []Unit {
+func selectedUnitReason(id contract.UnitID, p presets) string {
+	if id != contract.UnitIndexing {
+		return ""
+	}
+	volDefault := "off"
+	if v, ok := p.Defaults.Indexing["macos_development_volumes"].(string); ok && v != "" {
+		volDefault = v
+	}
+	keepSpot := false
+	if v, ok := p.Defaults.Indexing["keep_spotlight"].(bool); ok {
+		keepSpot = v
+	}
+	return fmt.Sprintf(
+		"On by default for developer and agent-host at every tier (principle 13) so heavy file churn does not stall Spotlight and fseventsd (macos_development_volumes=%s, keep_spotlight=%t; source: registry/presets.toml [defaults.indexing], registry/sources.toml).",
+		volDefault, keepSpot,
+	)
+}
+
+func (g *graph) planUnits(entries []catalog.Entry, p presets) []Unit {
 	units := make([]Unit, 0, len(entries))
 	add := func(id contract.UnitID, outcome *contract.Outcome, reason string) {
 		u := Unit{ID: id, Depends: g.deps[id], Outcome: outcome, Reason: reason}
@@ -426,7 +444,7 @@ func (g *graph) planUnits(entries []catalog.Entry) []Unit {
 		units = append(units, u)
 	}
 	for _, id := range g.order {
-		add(id, nil, "")
+		add(id, nil, selectedUnitReason(id, p))
 	}
 	skipped := contract.OutcomeSkipped
 	for _, entry := range entries {

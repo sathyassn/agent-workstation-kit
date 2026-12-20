@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -843,4 +844,118 @@ func (t *tx) UserGroup(ctx context.Context, want contract.UserGroupState) error 
 // Check is not provided yet.
 func (t *tx) Check(_ context.Context, c contract.CheckSpec) (contract.CheckResult, error) {
 	return contract.CheckResult{Name: c.Name}, fmt.Errorf("%w: Check", ErrUnsupported)
+}
+
+// RecordCreatedFile durably records a file proven created via a no-replace
+// operation in the run's backup manifest so rollback and crash recovery only
+// ever unlink that exact file identity. When tempName is non-empty, rollback
+// also tracks that staging link in the same parent directory across a crash
+// between Linkat and temp cleanup without weakening foreign-link protection (B6, M9).
+func (t *tx) RecordCreatedFile(ctx context.Context, path, tempName string, parentDev, parentIno, fileDev, fileIno uint64, size int64, sum contract.Digest) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("record created file %q: %w", path, err)
+	}
+	clean := filepath.Clean(path)
+	if !filepath.IsAbs(clean) {
+		return fmt.Errorf("%w: created file path %q must be absolute", ErrInvalidOptions, path)
+	}
+	if !validCreatedTempName(tempName, filepath.Base(clean)) {
+		return fmt.Errorf("%w: invalid created file temp name %q", ErrInvalidOptions, tempName)
+	}
+	if isPackageDBPath(clean) {
+		return fmt.Errorf("%w: %q", ErrPackageDBPath, clean)
+	}
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
+	if err := t.sinkErr(); err != nil {
+		return err
+	}
+	en := ManifestEntry{
+		Path:      clean,
+		Kind:      KindCreated,
+		ParentDev: parentDev,
+		ParentIno: parentIno,
+		FileDev:   fileDev,
+		FileIno:   fileIno,
+		Size:      size,
+		Digest:    sum,
+		TempName:  tempName,
+	}
+	replaced := false
+	for i := range t.m.Entries {
+		if t.m.Entries[i].Path == clean && t.m.Entries[i].Kind == KindCreated {
+			t.m.Entries[i] = en
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		t.m.Entries = append(t.m.Entries, en)
+	}
+	dir := t.e.backupDir(t.m.RunID)
+	return t.e.writeJSON(filepath.Join(dir, manifestFile), t.m)
+}
+
+// UnrecordCreatedFile removes a previously recorded KindCreated entry from the
+// manifest when a no-replace link lost a race (EEXIST) and did not create path.
+func (t *tx) UnrecordCreatedFile(ctx context.Context, path string, fileDev, fileIno uint64) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("unrecord created file %q: %w", path, err)
+	}
+	clean := filepath.Clean(path)
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
+	filtered := t.m.Entries[:0]
+	changed := false
+	for _, en := range t.m.Entries {
+		if en.Path == clean && en.Kind == KindCreated && en.FileDev == fileDev && en.FileIno == fileIno {
+			changed = true
+			continue
+		}
+		filtered = append(filtered, en)
+	}
+	t.m.Entries = filtered
+	if !changed {
+		return nil
+	}
+	dir := t.e.backupDir(t.m.RunID)
+	return t.e.writeJSON(filepath.Join(dir, manifestFile), t.m)
+}
+
+// CompletedSteps returns a copy of the durable completed step names recorded on
+// the active journal record (SPC-001 lines 192-198).
+func (t *tx) CompletedSteps() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Clone(t.rec.CompletedSteps)
+}
+
+// CompleteStep durably appends step to the journal record's completed steps
+// under the journal lock so an interrupted revert resumes at the first
+// incomplete step (SPC-001 lines 192-198).
+func (t *tx) CompleteStep(ctx context.Context, step string) error {
+	if step == "" {
+		return nil
+	}
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
+	if err := t.sinkErr(); err != nil {
+		return err
+	}
+	t.mu.Lock()
+	if slices.Contains(t.rec.CompletedSteps, step) {
+		t.mu.Unlock()
+		return nil
+	}
+	t.rec.CompletedSteps = append(t.rec.CompletedSteps, step)
+	snap := *t.rec
+	snap.CompletedSteps = slices.Clone(t.rec.CompletedSteps)
+	t.mu.Unlock()
+	bk := context.WithoutCancel(ctx)
+	if err := t.l.withJournal(bk, func() error { return t.e.writeRecord(&snap) }); err != nil {
+		t.fail(err)
+		return err
+	}
+	t.e.fault(PointMutation)
+	return nil
 }

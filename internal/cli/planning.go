@@ -248,8 +248,12 @@ func printPlan(out ui.Renderer, p planner.Plan) error {
 		switch {
 		case unit.Outcome != nil:
 			text = fmt.Appendf(text, "  %s %s. %s\n", unit.ID, *unit.Outcome, unit.Reason)
+		case len(unit.Depends) != 0 && unit.Reason != "":
+			text = fmt.Appendf(text, "  %s depends on %v. %s\n", unit.ID, unit.Depends, unit.Reason)
 		case len(unit.Depends) != 0:
 			text = fmt.Appendf(text, "  %s depends on %v\n", unit.ID, unit.Depends)
+		case unit.Reason != "":
+			text = fmt.Appendf(text, "  %s. %s\n", unit.ID, unit.Reason)
 		}
 	}
 	for _, gap := range p.Gaps {

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 
 	"github.com/spf13/cobra"
 
@@ -47,16 +48,24 @@ func checkRootExecutable(uid int, executable func() (string, error), trusted fun
 
 // RootSelection identifies the setup stage or unit requested by the user.
 type RootSelection struct {
-	Stage  contract.Stage
-	Units  []contract.UnitID
-	All    bool
-	Config string
+	Stage       contract.Stage
+	Units       []contract.UnitID
+	All         bool
+	Config      string
+	ApprovePlan string
 }
 
 // RootStep is a resolved root unit and its staged preview.
 type RootStep struct {
 	Engine *engine.Engine
 	Unit   engine.RootUnit
+	Plan   contract.Plan
+}
+
+// RootRevertStep is a resolved root unit and its staged revert preview.
+type RootRevertStep struct {
+	Engine *engine.Engine
+	Unit   engine.RootRevertUnit
 	Plan   contract.Plan
 }
 
@@ -101,5 +110,29 @@ func wireRootApply(cmd *cobra.Command, opts Options, flags *sharedFlags, selecti
 			return NewError(ClassFailed, errors.New("root step is missing its engine or unit"))
 		}
 		return rootStepError(step.Engine.ApplyRoot(cmd.Context(), step.Unit, step.Plan, flags.approvePlan))
+	})
+}
+
+func wireRootRevert(cmd *cobra.Command, opts Options, flags *sharedFlags, selection func() RootSelection) {
+	stub := cmd.RunE
+	cmd.RunE = runE(func(cmd *cobra.Command, args []string) error {
+		if !flags.apply || opts.ResolveRootRevertStep == nil {
+			return stub(cmd, args)
+		}
+		sel := selection()
+		step, err := opts.ResolveRootRevertStep(cmd.Context(), sel)
+		if err != nil {
+			return err
+		}
+		if step == nil {
+			return stub(cmd, args)
+		}
+		if step.Engine == nil || step.Unit == nil {
+			return NewError(ClassFailed, errors.New("root revert step is missing its engine or unit"))
+		}
+		if len(sel.Units) > 0 && !slices.Contains(sel.Units, step.Unit.ID()) {
+			return NewError(ClassFailed, fmt.Errorf("root revert step unit %s does not match requested %v", step.Unit.ID(), sel.Units))
+		}
+		return rootStepError(step.Engine.RevertRoot(cmd.Context(), step.Unit, step.Plan, flags.approvePlan))
 	})
 }

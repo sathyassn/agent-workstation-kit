@@ -31,6 +31,10 @@ const (
 	KindAbsent  EntryKind = "absent"
 	KindFile    EntryKind = "file"
 	KindSymlink EntryKind = "symlink"
+	// KindCreated marks a file proven created by this run via a no-replace
+	// operation; rollback unlinks it ONLY when live parent and file identity,
+	// size, and content digest still match.
+	KindCreated EntryKind = "created"
 )
 
 const (
@@ -55,6 +59,12 @@ type ManifestEntry struct {
 	DroppedXattrs []string        `json:"dropped_xattrs,omitempty"`
 	ACLStatus     MetadataSupport `json:"acl_status,omitempty"`
 	ACL           *FileACL        `json:"acl,omitempty"`
+	ParentDev     uint64          `json:"parent_dev,omitempty"`
+	ParentIno     uint64          `json:"parent_ino,omitempty"`
+	FileDev       uint64          `json:"file_dev,omitempty"`
+	FileIno       uint64          `json:"file_ino,omitempty"`
+	Size          int64           `json:"size,omitempty"`
+	TempName      string          `json:"temp_name,omitempty"`
 }
 
 func (en ManifestEntry) fileMetadata() FileMetadata {
@@ -129,6 +139,12 @@ func (m *Manifest) UnmarshalJSON(data []byte) error {
 		DroppedXattrs []string          `json:"dropped_xattrs,omitempty"`
 		ACLStatus     MetadataSupport   `json:"acl_status,omitempty"`
 		ACL           *FileACL          `json:"acl,omitempty"`
+		ParentDev     uint64            `json:"parent_dev,omitempty"`
+		ParentIno     uint64            `json:"parent_ino,omitempty"`
+		FileDev       uint64            `json:"file_dev,omitempty"`
+		FileIno       uint64            `json:"file_ino,omitempty"`
+		Size          int64             `json:"size,omitempty"`
+		TempName      string            `json:"temp_name,omitempty"`
 	}
 	type rawManifest struct {
 		Version int             `json:"version,omitempty"`
@@ -170,6 +186,12 @@ func (m *Manifest) UnmarshalJSON(data []byte) error {
 			DroppedXattrs: re.DroppedXattrs,
 			ACLStatus:     re.ACLStatus,
 			ACL:           re.ACL,
+			ParentDev:     re.ParentDev,
+			ParentIno:     re.ParentIno,
+			FileDev:       re.FileDev,
+			FileIno:       re.FileIno,
+			Size:          re.Size,
+			TempName:      re.TempName,
 		}
 	}
 	if ver == 0 {
@@ -303,6 +325,14 @@ func digest(data []byte) contract.Digest {
 	return contract.Digest(hex.EncodeToString(sum[:]))
 }
 
+// deferredSnapshotProvider lets a state provider defer its initial pre-apply
+// snapshot until its target resource (such as a newly created APFS volume) is
+// created during Apply; Tx.SetState then captures the first snapshot before
+// mutating state.
+type deferredSnapshotProvider interface {
+	DeferInitialSnapshot() bool
+}
+
 // backup copies every declared path (with owner, mode, xattrs, ACLs and
 // digest) and snapshots every matching registered state provider into the
 // run's backup folder, then writes and fsyncs manifest.json last.
@@ -332,6 +362,9 @@ func (e *Engine) backup(ctx context.Context, runID contract.RunID, desc contract
 			return nil, fmt.Errorf("backup state %s: %w", name, err)
 		}
 		p := e.opts.Providers[name]
+		if dp, ok := p.(deferredSnapshotProvider); ok && dp.DeferInitialSnapshot() {
+			continue
+		}
 		snap, err := p.Snapshot(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("snapshot state %s: %w", name, err)
@@ -572,6 +605,13 @@ func (e *Engine) validateManifestForRestore(dir string, m *Manifest) error {
 		}
 		switch en.Kind {
 		case KindAbsent, KindSymlink:
+		case KindCreated:
+			if en.ParentIno == 0 || en.FileIno == 0 || en.Size < 0 || en.Digest == "" {
+				return fmt.Errorf("%w: created entry %q lacks file identity", ErrCorruptRecord, en.Path)
+			}
+			if !validCreatedTempName(en.TempName, filepath.Base(en.Path)) {
+				return fmt.Errorf("%w: created entry %q has invalid temp name %q", ErrCorruptRecord, en.Path, en.TempName)
+			}
 		case KindFile:
 			data, err := readFileAt(filepath.Join(dir, en.Data))
 			if err != nil {
@@ -606,13 +646,43 @@ func (e *Engine) validateManifestForRestore(dir string, m *Manifest) error {
 // modifying anything on disk.
 func (e *Engine) validateTargetRestorable(en ManifestEntry) error {
 	p, err := e.openParent(e.real(en.Path))
-	if en.Kind == KindAbsent && errors.Is(err, fs.ErrNotExist) {
+	if (en.Kind == KindAbsent || en.Kind == KindCreated) && errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
 	defer p.close()
+	if en.Kind == KindCreated {
+		var pst unix.Stat_t
+		if err := unix.Fstat(p.fd(), &pst); err != nil {
+			return fmt.Errorf("fstat parent of %q: %w", en.Path, err)
+		}
+		pid := platform.FileIDFromStat(pst)
+		if pid.Dev != en.ParentDev || pid.Ino != en.ParentIno || pst.Mode&0o022 != 0 {
+			return nil
+		}
+		targetSt, tmpSt, targetMatches, tmpMatches, expectedNlink, statErr := inspectCreatedPair(p, en)
+		if statErr != nil {
+			return statErr
+		}
+		if targetMatches {
+			if err := e.checkPackageDBStat(targetSt, en.Path); err != nil {
+				return err
+			}
+		}
+		if tmpMatches {
+			if err := e.checkPackageDBStat(tmpSt, filepath.Join(filepath.Dir(en.Path), en.TempName)); err != nil {
+				return err
+			}
+		}
+		if expectedNlink > 0 &&
+			(!targetMatches || uint64(targetSt.Nlink) == expectedNlink) &&
+			(!tmpMatches || uint64(tmpSt.Nlink) == expectedNlink) {
+			return p.checkWritable()
+		}
+		return nil
+	}
 	st, statErr := p.lstat()
 	exists := false
 	switch {
@@ -690,11 +760,13 @@ func (e *Engine) restoreState(ctx context.Context, l *locks, rec *Record, dir st
 
 func (e *Engine) restoreOne(dir string, en ManifestEntry) error {
 	real := e.real(en.Path)
-	if err := e.removeTemps(real); err != nil {
-		return err
+	if en.Kind != KindCreated {
+		if err := e.removeTemps(real); err != nil {
+			return err
+		}
 	}
 	p, err := e.openParent(real)
-	if en.Kind == KindAbsent && errors.Is(err, fs.ErrNotExist) {
+	if (en.Kind == KindAbsent || en.Kind == KindCreated) && errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
@@ -702,6 +774,8 @@ func (e *Engine) restoreOne(dir string, en ManifestEntry) error {
 	}
 	defer p.close()
 	switch en.Kind {
+	case KindCreated:
+		return e.restoreCreated(p, en)
 	case KindAbsent:
 		st, err := p.lstat()
 		if errors.Is(err, fs.ErrNotExist) {
@@ -749,12 +823,145 @@ func (e *Engine) restoreOne(dir string, en ManifestEntry) error {
 	}
 }
 
+func validCreatedTempName(tempName, targetBase string) bool {
+	if tempName == "" {
+		return true
+	}
+	return tempName != "." && tempName != ".." && tempName != targetBase &&
+		!strings.ContainsAny(tempName, "/\\") && filepath.Base(tempName) == tempName
+}
+
+func createdMatchesStat(st unix.Stat_t, en ManifestEntry) bool {
+	fid := platform.FileIDFromStat(st)
+	return st.Mode&unix.S_IFMT == unix.S_IFREG && fid.Dev == en.FileDev && fid.Ino == en.FileIno && st.Size == en.Size
+}
+
+func inspectCreatedPair(p parent, en ManifestEntry) (targetSt, tmpSt unix.Stat_t, targetMatches, tmpMatches bool, expectedNlink uint64, err error) {
+	st, statErr := p.lstat()
+	if statErr == nil {
+		if createdMatchesStat(st, en) {
+			targetSt = st
+			targetMatches = true
+			expectedNlink++
+		}
+	} else if !errors.Is(statErr, fs.ErrNotExist) {
+		return unix.Stat_t{}, unix.Stat_t{}, false, false, 0, statErr
+	}
+	if en.TempName != "" {
+		tp := parent{dir: p.dir, name: en.TempName}
+		tst, tErr := tp.lstat()
+		if tErr == nil {
+			if createdMatchesStat(tst, en) {
+				tmpSt = tst
+				tmpMatches = true
+				expectedNlink++
+			}
+		} else if !errors.Is(tErr, fs.ErrNotExist) {
+			return unix.Stat_t{}, unix.Stat_t{}, false, false, 0, tErr
+		}
+	}
+	return targetSt, tmpSt, targetMatches, tmpMatches, expectedNlink, nil
+}
+
+// restoreCreated removes a file proven created by this run ONLY if the live
+// parent directory is unchanged and non-group/world-writable, and the live file
+// still has the exact recorded device, inode, regular-file type, expected link
+// count (1 for target/temp alone, or 2 when both target and its recorded temp
+// staging name point to the same inode after an interrupted link), size and
+// content digest. Unowned, concurrently created, foreign-linked, or modified
+// files are left untouched (B6, M9).
+func (e *Engine) restoreCreated(p parent, en ManifestEntry) error {
+	var pst unix.Stat_t
+	if err := unix.Fstat(p.fd(), &pst); err != nil {
+		return fmt.Errorf("fstat parent of %q: %w", en.Path, err)
+	}
+	pid := platform.FileIDFromStat(pst)
+	if pid.Dev != en.ParentDev || pid.Ino != en.ParentIno || pst.Mode&0o022 != 0 {
+		return nil
+	}
+	targetSt, tmpSt, targetMatches, tmpMatches, expectedNlink, err := inspectCreatedPair(p, en)
+	if err != nil {
+		return err
+	}
+	if expectedNlink == 0 {
+		return nil
+	}
+	if (targetMatches && uint64(targetSt.Nlink) != expectedNlink) ||
+		(tmpMatches && uint64(tmpSt.Nlink) != expectedNlink) {
+		return nil
+	}
+	openP, openSt := p, targetSt
+	if tmpMatches {
+		openP, openSt = parent{dir: p.dir, name: en.TempName}, tmpSt
+	}
+	f, fst, err := openP.openChecked(openSt)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrTargetChanged) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	if !createdMatchesStat(fst, en) || uint64(fst.Nlink) != expectedNlink {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, en.Size+1))
+	if err != nil {
+		return fmt.Errorf("read %q before rollback unlink: %w", en.Path, err)
+	}
+	if int64(len(data)) != en.Size || digest(data) != en.Digest {
+		return nil
+	}
+	// Re-check directory entries while f keeps the inode pinned.
+	targetSt, tmpSt, targetMatches, tmpMatches, expectedNlink, err = inspectCreatedPair(p, en)
+	if err != nil {
+		return err
+	}
+	if expectedNlink == 0 ||
+		(targetMatches && uint64(targetSt.Nlink) != expectedNlink) ||
+		(tmpMatches && uint64(tmpSt.Nlink) != expectedNlink) {
+		return nil
+	}
+	if tmpMatches {
+		if err := unix.Unlinkat(p.fd(), en.TempName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("remove temp link %q: %w", filepath.Join(filepath.Dir(en.Path), en.TempName), err)
+		}
+		if targetMatches {
+			// Verify Nlink dropped to strictly 1 before unlinking the published name
+			// so a concurrent foreign hard link can never be bypassed (M9).
+			var afterFst unix.Stat_t
+			if err := unix.Fstat(int(f.Fd()), &afterFst); err != nil {
+				return fmt.Errorf("re-fstat %q after temp unlink: %w", en.Path, err)
+			}
+			stNow, statErr := p.lstat()
+			if errors.Is(statErr, fs.ErrNotExist) {
+				return e.syncDir(p)
+			}
+			if statErr != nil {
+				return statErr
+			}
+			if !createdMatchesStat(afterFst, en) || afterFst.Nlink != 1 ||
+				!createdMatchesStat(stNow, en) || stNow.Nlink != 1 {
+				return e.syncDir(p)
+			}
+			if err := unix.Unlinkat(p.fd(), p.name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+				return fmt.Errorf("remove %q: %w", en.Path, err)
+			}
+		}
+		return e.syncDir(p)
+	}
+	if err := unix.Unlinkat(p.fd(), p.name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("remove %q: %w", en.Path, err)
+	}
+	return e.syncDir(p)
+}
+
 // verifyRestoredEntry re-reads the restored target from disk without
 // following links and verifies its type, content digest, owner, mode,
 // extended attributes and ACLs against en.
 func (e *Engine) verifyRestoredEntry(en ManifestEntry) error {
 	p, err := e.openParent(e.real(en.Path))
-	if en.Kind == KindAbsent && errors.Is(err, fs.ErrNotExist) {
+	if (en.Kind == KindAbsent || en.Kind == KindCreated) && errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
@@ -762,6 +969,40 @@ func (e *Engine) verifyRestoredEntry(en ManifestEntry) error {
 	}
 	defer p.close()
 	switch en.Kind {
+	case KindCreated:
+		var pst unix.Stat_t
+		if err := unix.Fstat(p.fd(), &pst); err != nil {
+			return fmt.Errorf("%w: fstat parent of %q: %w", ErrRestoreMismatch, en.Path, err)
+		}
+		pid := platform.FileIDFromStat(pst)
+		if pid.Dev != en.ParentDev || pid.Ino != en.ParentIno || pst.Mode&0o022 != 0 {
+			return nil
+		}
+		targetSt, tmpSt, targetMatches, tmpMatches, expectedNlink, err := inspectCreatedPair(p, en)
+		if err != nil {
+			return fmt.Errorf("%w: stat %q: %w", ErrRestoreMismatch, en.Path, err)
+		}
+		if expectedNlink == 0 {
+			return nil
+		}
+		if (targetMatches && uint64(targetSt.Nlink) != expectedNlink) ||
+			(tmpMatches && uint64(tmpSt.Nlink) != expectedNlink) {
+			return nil
+		}
+		openP, openSt := p, targetSt
+		if tmpMatches {
+			openP, openSt = parent{dir: p.dir, name: en.TempName}, tmpSt
+		}
+		f, fst, err := openP.openChecked(openSt)
+		if err != nil {
+			return nil
+		}
+		data, readErr := io.ReadAll(io.LimitReader(f, en.Size+1))
+		_ = f.Close()
+		if readErr == nil && int64(len(data)) == en.Size && fst.Size == en.Size && digest(data) == en.Digest {
+			return fmt.Errorf("%w: kit-created %q still exists after restore", ErrRestoreMismatch, en.Path)
+		}
+		return nil
 	case KindAbsent:
 		if _, err := p.lstat(); !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("%w: %q still exists after restore", ErrRestoreMismatch, en.Path)

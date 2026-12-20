@@ -34,13 +34,14 @@ type Operation string
 
 // Operations.
 const (
-	OpApply Operation = "apply"
+	OpApply  Operation = "apply"
+	OpRevert Operation = "revert"
 )
 
 // Status is where an operation stands.
 type Status string
 
-// Statuses of an apply record.
+// Statuses of an apply or revert record.
 const (
 	// StatusApplying: the record was written before any change.
 	StatusApplying Status = "applying"
@@ -48,13 +49,16 @@ const (
 	StatusRestoring Status = "restoring"
 	// StatusRestored: an interrupted run is restored and a reapply is due.
 	StatusRestored Status = "restored"
+	// StatusReverting: an approved revert is in progress and resumes toward
+	// its target without reapplying.
+	StatusReverting Status = "reverting"
 	// StatusIdle: nothing is in progress.
 	StatusIdle Status = "idle"
 )
 
 func (s Status) valid() bool {
 	switch s {
-	case StatusApplying, StatusRestoring, StatusRestored, StatusIdle:
+	case StatusApplying, StatusRestoring, StatusRestored, StatusReverting, StatusIdle:
 		return true
 	default:
 		return false
@@ -124,6 +128,7 @@ type Record struct {
 	Claim            *Claim                   `json:"claim,omitempty"`
 	RestoreOnly      bool                     `json:"restore_only,omitempty"`
 	RootApproval     *rootApproval            `json:"root_approval,omitempty"`
+	CompletedSteps   []string                 `json:"completed_steps,omitempty"`
 }
 
 func (r *Record) unfinished() bool { return r != nil && r.Status != StatusIdle }
@@ -145,7 +150,9 @@ func (e *Engine) readRecord() (*Record, error) {
 	if err != nil || !found {
 		return nil, err
 	}
-	if (r.Version != recordVersionV1 && r.Version != recordVersion) || r.Op != OpApply || !r.Status.valid() || !r.PlanDigestKind.valid() || platform.ValidateRunID(r.RunID) != nil {
+	if (r.Version != recordVersionV1 && r.Version != recordVersion) ||
+		(r.Op != OpApply && r.Op != OpRevert) ||
+		!r.Status.valid() || !r.PlanDigestKind.valid() || platform.ValidateRunID(r.RunID) != nil {
 		return nil, fmt.Errorf("%w: %q", ErrCorruptRecord, e.recordPath())
 	}
 	if a := r.RootApproval; a != nil && (r.Scope != contract.ScopeRoot ||
@@ -164,7 +171,9 @@ func (e *Engine) writeRecord(r *Record) error {
 		r.Claim.Expires = e.opts.Now().Add(e.opts.ClaimTTL).UTC()
 	}
 	r.Version = recordVersion
-	r.Op = OpApply
+	if r.Op == "" {
+		r.Op = OpApply
+	}
 	return e.writeJSON(e.recordPath(), r)
 }
 
@@ -179,6 +188,26 @@ func (e *Engine) readReceipt(id contract.RunID) (*contract.Receipt, error) {
 
 func (e *Engine) writeReceipt(r contract.Receipt) error {
 	return e.writeJSON(e.receiptPath(r.RunID), r)
+}
+
+// LatestVerifiedReceipt returns the most recent active (unreverted) verified
+// or deferred-handover apply receipt recorded for unit in this journal,
+// skipping failed runs, revert receipts, and already-reverted apply receipts.
+// Causal write-chain edges take precedence over wall-clock timestamps when
+// clocks step backward (H14).
+func (e *Engine) LatestVerifiedReceipt(unit contract.UnitID) (contract.Receipt, bool, error) {
+	infos, err := e.readUnitReceiptsChronological(unit)
+	if err != nil {
+		return contract.Receipt{}, false, err
+	}
+	reverted := markRevertedReceipts(infos)
+	for i := len(infos) - 1; i >= 0; i-- {
+		if infos[i].isRevert || reverted[i] {
+			continue
+		}
+		return infos[i].receipt, true, nil
+	}
+	return contract.Receipt{}, false, nil
 }
 
 func (e *Engine) writeJSON(path string, v any) error {
