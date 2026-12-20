@@ -973,6 +973,44 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	}, nil
 }
 
+// CheckPreconditions verifies live host facts for an approved root plan under
+// the engine's host and journal locks before Apply mutates the target.
+func (u *Unit) CheckPreconditions(ctx context.Context, p contract.Plan) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	b, err := u.lookup(p.ID)
+	if err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if p.Unit != u.ID() || !slices.Equal(p.Changes, b.changes) {
+		return fmt.Errorf("preconditions %s: %w: plan does not match approved change set", u.ID(), ErrPlanDrifted)
+	}
+	if !b.cfg.RemoteAccess {
+		consoleOnly, err := u.host.DeadManConsoleOnly(ctx)
+		if err != nil {
+			return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+		}
+		if !consoleOnly {
+			return fmt.Errorf("preconditions %s: %w: console-only mode not confirmed", u.ID(), ErrDeadManRequired)
+		}
+	}
+	earlierBoot, err := u.host.DeadManEarlierBootArmed(ctx)
+	if err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if earlierBoot {
+		return fmt.Errorf("preconditions %s: %w: earlier-boot armed step must be restored first", u.ID(), ErrDeadManRequired)
+	}
+	if err := verifyPreApplyState(ctx, u.host, b.dropInPath, b.dropInBefore); err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if u.host.ServiceStateProvider() == nil {
+		return fmt.Errorf("preconditions %s: %w: no ssh service state provider configured", u.ID(), ErrInvalidConfig)
+	}
+	return nil
+}
+
 // Apply enforces the run+boot-bound dead-man timer gate (AC-5, AC-6, AC-8),
 // writes the hardened drop-in via tx.WriteFile, validates `sshd -t` AND
 // effective `sshd -T` policy BEFORE releasing SSH via tx.SetState (so engine
