@@ -124,7 +124,7 @@ func TestB1FreshInstanceRootApplyAndDrift(t *testing.T) {
 // B2: clean install into a completely empty root with the real engine creates user-readable drop-ins and reloads managers.
 func TestB2CleanEmptyRootInstall(t *testing.T) {
 	t.Parallel()
-	emptyRoot := t.TempDir()
+	emptyRoot := realTempDir(t)
 	oomdSt, oomdProv := newFakeOOMDProvider("disabled", "inactive")
 	host := &fakeHost{
 		osName: "linux",
@@ -259,7 +259,7 @@ func TestH1MemoryLowAlignmentAndAncestors(t *testing.T) {
 		t.Errorf("SessionMemoryLowBytes=%d, want Linux 4 KiB rounded 3435970560", lim.SessionMemoryLowBytes)
 	}
 
-	root := t.TempDir()
+	root := realTempDir(t)
 	_ = os.WriteFile(filepath.Join(root, "cgroup.controllers"), []byte("cpu io memory pids\n"), 0o600)
 	userSlice := filepath.Join(root, "user.slice")
 	userUIDSlice := filepath.Join(userSlice, "user-1001.slice")
@@ -522,7 +522,7 @@ func TestH4RevertMalformedReceiptRemoved0600AndInterruptedRevert(t *testing.T) {
 // H5: redaction before disk/event sinks and tightening existing 0644 log to 0600.
 func TestH5KillLogRedactionAndPrivateMode(t *testing.T) {
 	t.Parallel()
-	logPath := filepath.Join(t.TempDir(), "kills.jsonl")
+	logPath := filepath.Join(realTempDir(t), "kills.jsonl")
 	if err := os.WriteFile(logPath, nil, 0o644); err != nil { //nolint:gosec // intentionally overly broad fixture
 		t.Fatal(err)
 	}
@@ -607,7 +607,7 @@ func TestM2DoctorBaselineFeedsMixedWorkloadIntoPlan(t *testing.T) {
 	t.Parallel()
 	// 1. macOS mixed workload (desktop + agent CLI + heavy compiler children):
 	//    agent subtree must be filtered BEFORE aggregation and feed OSHost -> Unit.Plan.
-	macStorePath := filepath.Join(t.TempDir(), "baseline-mac.jsonl")
+	macStorePath := filepath.Join(realTempDir(t), "baseline-mac.jsonl")
 	collector := NewBaselineCollector(NewBaselineStore(macStorePath))
 	clis := platform.RegisteredAgentCLIs()
 	if len(clis) == 0 {
@@ -631,7 +631,7 @@ func TestM2DoctorBaselineFeedsMixedWorkloadIntoPlan(t *testing.T) {
 	}
 
 	macHost := NewOSHost("darwin",
-		WithRoot(t.TempDir()),
+		WithRoot(realTempDir(t)),
 		WithBaselinePath(macStorePath),
 		WithMetricsReader(func(context.Context) (HostMetrics, error) {
 			return HostMetrics{

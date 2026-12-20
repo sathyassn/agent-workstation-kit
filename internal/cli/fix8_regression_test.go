@@ -145,7 +145,7 @@ func TestFix8_M15TemporaryDriftThenMatchUnconfirmedAtCLI(t *testing.T) {
 	postTermLookups := 0
 	var sigs []unix.Signal
 	var outBuf, errBuf bytes.Buffer
-	logPath := filepath.Join(t.TempDir(), "m15-fix8-cli.jsonl")
+	logPath := filepath.Join(realTempDir(t), "m15-fix8-cli.jsonl")
 	err := Execute(t.Context(), []string{
 		"resource-limits", "pressure-check", "--apply", "--approve-plan", digest, "--plain",
 		"--log-path", logPath,

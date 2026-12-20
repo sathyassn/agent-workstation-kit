@@ -33,7 +33,7 @@ func (s *nopJobStopper) Stop(_ context.Context, job darwin.TrackedJob) error {
 
 func TestKillReporterCorrelatesLinuxAndDarwinEventsAC5(t *testing.T) {
 	t.Parallel()
-	logPath := filepath.Join(t.TempDir(), "kills.jsonl")
+	logPath := filepath.Join(realTempDir(t), "kills.jsonl")
 	logger := NewKillLogger(logPath)
 	sink := contracttest.NewFakeSink(32)
 	reporter := NewKillReporter(logger, sink, "run-reporter-1")
@@ -142,7 +142,7 @@ func TestKillReporterCorrelatesLinuxAndDarwinEventsAC5(t *testing.T) {
 
 func TestKillLoggerRefusesSymlinksAndEnforcesPrivacy(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
+	dir := realTempDir(t)
 	target := filepath.Join(dir, "real.jsonl")
 	if err := os.WriteFile(target, nil, 0o600); err != nil {
 		t.Fatal(err)

@@ -46,7 +46,7 @@ func TestFix7_H8CompetingEvidenceExcludedOnCollisionReplacementAndStartError(t *
 		for _, evKind := range evidences {
 			t.Run(sc.name+"_"+evKind, func(t *testing.T) {
 				t.Parallel()
-				cgRoot := t.TempDir()
+				cgRoot := realTempDir(t)
 				scopeDir := filepath.Join(cgRoot, "user.slice", "user-1001.slice", "user@1001.service",
 					linux.AgentSliceName, linux.AgentWorkSliceName, linux.AgentJobsSliceName, scopeName)
 				if evKind == "cgroup_counter" {
@@ -58,7 +58,7 @@ func TestFix7_H8CompetingEvidenceExcludedOnCollisionReplacementAndStartError(t *
 					}
 				}
 				sink := contracttest.NewFakeSink(16)
-				logPath := filepath.Join(t.TempDir(), "h8.jsonl")
+				logPath := filepath.Join(realTempDir(t), "h8.jsonl")
 				resetCalled := false
 				scopeReads := 0
 				rt := NewJobRuntime(logPath, "", cgRoot, 1001, sink, contract.RunID("run-h8-"+sc.name+"-"+evKind))
@@ -136,7 +136,7 @@ func TestFix7_H8CompetingEvidenceExcludedOnCollisionReplacementAndStartError(t *
 		t.Parallel()
 		var launchedDesc string
 		resetCalled := false
-		rt := NewJobRuntime(filepath.Join(t.TempDir(), "h8-ctrl.jsonl"), "", t.TempDir(), 1001, contracttest.NewFakeSink(8), "run-h8-ctrl")
+		rt := NewJobRuntime(filepath.Join(realTempDir(t), "h8-ctrl.jsonl"), "", realTempDir(t), 1001, contracttest.NewFakeSink(8), "run-h8-ctrl")
 		rt.JournalLines = func(context.Context, string) ([]string, error) { return nil, nil }
 		rt.ScopeResult = func(context.Context, string) (linux.ScopeUnitResult, error) {
 			if launchedDesc == "" {
@@ -189,8 +189,8 @@ func TestFix7_H9CleanupRechecksInvocationAfterPersistenceAndBlocksReuse(t *testi
 		replaced := false
 		resetCalled := false
 		scopeReads := 0
-		logPath := filepath.Join(t.TempDir(), "h9-journal.jsonl")
-		rt := NewJobRuntime(logPath, "", t.TempDir(), 1001, contracttest.NewFakeSink(8), "run-h9-j")
+		logPath := filepath.Join(realTempDir(t), "h9-journal.jsonl")
+		rt := NewJobRuntime(logPath, "", realTempDir(t), 1001, contracttest.NewFakeSink(8), "run-h9-j")
 		rt.JournalLines = func(context.Context, string) ([]string, error) {
 			replaced = true
 			return nil, nil
@@ -256,8 +256,8 @@ func TestFix7_H9CleanupRechecksInvocationAfterPersistenceAndBlocksReuse(t *testi
 		t.Parallel()
 		var launchedDesc string
 		resetCalled := false
-		logPath := filepath.Join(t.TempDir(), "h9-persist.jsonl")
-		rt := NewJobRuntime(logPath, "", t.TempDir(), 1001, contracttest.NewFakeSink(8), "run-h9-p")
+		logPath := filepath.Join(realTempDir(t), "h9-persist.jsonl")
+		rt := NewJobRuntime(logPath, "", realTempDir(t), 1001, contracttest.NewFakeSink(8), "run-h9-p")
 		rt.JournalLines = func(context.Context, string) ([]string, error) { return nil, nil }
 		rt.ScopeResult = func(ctx context.Context, _ string) (linux.ScopeUnitResult, error) {
 			if launchedDesc == "" {
@@ -314,8 +314,8 @@ func TestFix7_H9CleanupRechecksInvocationAfterPersistenceAndBlocksReuse(t *testi
 		var launchedDesc string
 		resetCalled := false
 		sink := contracttest.NewFakeSink(16)
-		logPath := filepath.Join(t.TempDir(), "h9-uncertain.jsonl")
-		rt := NewJobRuntime(logPath, "", t.TempDir(), 1001, sink, "run-h9-unc")
+		logPath := filepath.Join(realTempDir(t), "h9-uncertain.jsonl")
+		rt := NewJobRuntime(logPath, "", realTempDir(t), 1001, sink, "run-h9-unc")
 		rt.JournalLines = func(context.Context, string) ([]string, error) { return nil, nil }
 		rt.ScopeResult = func(ctx context.Context, _ string) (linux.ScopeUnitResult, error) {
 			if launchedDesc == "" {
@@ -377,8 +377,8 @@ func TestFix7_H9CleanupRechecksInvocationAfterPersistenceAndBlocksReuse(t *testi
 		resetEntered := make(chan string, 1)
 		resetRelease := make(chan struct{})
 		resetCount := 0
-		logPath := filepath.Join(t.TempDir(), "h9-ctrl.jsonl")
-		rt := NewJobRuntime(logPath, "", t.TempDir(), 1001, contracttest.NewFakeSink(8), "run-h9-ctrl")
+		logPath := filepath.Join(realTempDir(t), "h9-ctrl.jsonl")
+		rt := NewJobRuntime(logPath, "", realTempDir(t), 1001, contracttest.NewFakeSink(8), "run-h9-ctrl")
 		rt.JournalLines = func(context.Context, string) ([]string, error) { return nil, nil }
 		rt.ScopeResult = func(_ context.Context, name string) (linux.ScopeUnitResult, error) {
 			mu.Lock()
@@ -430,7 +430,12 @@ func TestFix7_H9CleanupRechecksInvocationAfterPersistenceAndBlocksReuse(t *testi
 			})
 			done <- err
 		}()
-		activeScope := <-resetEntered
+		var activeScope string
+		select {
+		case activeScope = <-resetEntered:
+		case err := <-done:
+			t.Fatalf("unchanged owner RunJob exited before entering reset: %v", err)
+		}
 		// Concurrent RunJob attempting to reuse the same scope name during the
 		// name-only reset window MUST be refused immediately by in-flight guard
 		// with ErrScopeOccupied before even querying ScopeResult.
@@ -485,7 +490,7 @@ func TestFix7_M8UndatedAndMalformedJournalLinesRejectedWithAndWithoutCursor(t *t
 		for _, bl := range badLines {
 			t.Run(cur.name+"_"+bl.name, func(t *testing.T) {
 				t.Parallel()
-				rt := NewJobRuntime(filepath.Join(t.TempDir(), "m8.jsonl"), "", t.TempDir(), 1001, contracttest.NewFakeSink(8), contract.RunID("run-m8-"+cur.name+"-"+bl.name))
+				rt := NewJobRuntime(filepath.Join(realTempDir(t), "m8.jsonl"), "", realTempDir(t), 1001, contracttest.NewFakeSink(8), contract.RunID("run-m8-"+cur.name+"-"+bl.name))
 				rt.Now = func() time.Time { return base }
 				rt.Launcher = linux.ScopeLauncher{
 					SystemdRunBin: "/usr/bin/systemd-run",
@@ -525,7 +530,7 @@ func TestFix7_M8UndatedAndMalformedJournalLinesRejectedWithAndWithoutCursor(t *t
 		var clockMu sync.Mutex
 		clock := base
 		postLine := "2026-12-19T12:00:00.250000+00:00 host systemd[4523]: " + scopeName + ": Failed with result 'oom-kill'.\n"
-		rt := NewJobRuntime(filepath.Join(t.TempDir(), "m8-pos.jsonl"), "", t.TempDir(), 1001, contracttest.NewFakeSink(8), "run-m8-pos")
+		rt := NewJobRuntime(filepath.Join(realTempDir(t), "m8-pos.jsonl"), "", realTempDir(t), 1001, contracttest.NewFakeSink(8), "run-m8-pos")
 		rt.Now = func() time.Time {
 			clockMu.Lock()
 			defer clockMu.Unlock()
@@ -643,13 +648,13 @@ func TestFix7_M14JournalLineBufferBoundsRejectsIncompleteChunksAtAndAboveLimit(t
 		} {
 			t.Run(src.name+"_"+tc.name, func(t *testing.T) {
 				t.Parallel()
-				payloadFile := filepath.Join(t.TempDir(), "payload.txt")
+				payloadFile := filepath.Join(realTempDir(t), "payload.txt")
 				if err := os.WriteFile(payloadFile, []byte(tc.payload), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				var clockMu sync.Mutex
 				clock := launchTime
-				rt := NewJobRuntime(filepath.Join(t.TempDir(), "m14.jsonl"), "", t.TempDir(), 1001, contracttest.NewFakeSink(16), contract.RunID("run-m14-"+src.name+"-"+tc.name))
+				rt := NewJobRuntime(filepath.Join(realTempDir(t), "m14.jsonl"), "", realTempDir(t), 1001, contracttest.NewFakeSink(16), contract.RunID("run-m14-"+src.name+"-"+tc.name))
 				rt.Now = func() time.Time {
 					clockMu.Lock()
 					defer clockMu.Unlock()
@@ -729,7 +734,7 @@ func TestFix7_M16ScopeInspectionFailuresSurfacedAndConfirmedEvidencePreserved(t 
 	t.Run("manager_failure_before_launch", func(t *testing.T) {
 		t.Parallel()
 		launched := false
-		rt := NewJobRuntime(filepath.Join(t.TempDir(), "m16-pre.jsonl"), "", t.TempDir(), 1001, contracttest.NewFakeSink(8), "run-m16-pre")
+		rt := NewJobRuntime(filepath.Join(realTempDir(t), "m16-pre.jsonl"), "", realTempDir(t), 1001, contracttest.NewFakeSink(8), "run-m16-pre")
 		rt.JournalLines = func(context.Context, string) ([]string, error) { return nil, nil }
 		rt.Launcher = linux.ScopeLauncher{
 			SystemdRunBin: "/usr/bin/systemd-run",
@@ -759,7 +764,7 @@ func TestFix7_M16ScopeInspectionFailuresSurfacedAndConfirmedEvidencePreserved(t 
 		t.Parallel()
 		showCalls := 0
 		sink := contracttest.NewFakeSink(16)
-		rt := NewJobRuntime(filepath.Join(t.TempDir(), "m16-post.jsonl"), "", t.TempDir(), 1001, sink, "run-m16-post")
+		rt := NewJobRuntime(filepath.Join(realTempDir(t), "m16-post.jsonl"), "", realTempDir(t), 1001, sink, "run-m16-post")
 		rt.Now = func() time.Time { return launchTime }
 		rt.Launcher = linux.ScopeLauncher{
 			SystemdRunBin: "/usr/bin/systemd-run",
@@ -808,7 +813,7 @@ func TestFix7_M16ScopeInspectionFailuresSurfacedAndConfirmedEvidencePreserved(t 
 	t.Run("clean_disappearance_not_an_error", func(t *testing.T) {
 		t.Parallel()
 		sink := contracttest.NewFakeSink(8)
-		rt := NewJobRuntime(filepath.Join(t.TempDir(), "m16-clean.jsonl"), "", t.TempDir(), 1001, sink, "run-m16-clean")
+		rt := NewJobRuntime(filepath.Join(realTempDir(t), "m16-clean.jsonl"), "", realTempDir(t), 1001, sink, "run-m16-clean")
 		rt.Now = func() time.Time { return launchTime }
 		rt.Launcher = linux.ScopeLauncher{
 			SystemdRunBin: "/usr/bin/systemd-run",
@@ -841,8 +846,8 @@ func TestFix7_M16ScopeInspectionFailuresSurfacedAndConfirmedEvidencePreserved(t 
 		showCalls := 0
 		resetCalled := false
 		sink := contracttest.NewFakeSink(16)
-		logPath := filepath.Join(t.TempDir(), "m16-journal.jsonl")
-		rt := NewJobRuntime(logPath, "", t.TempDir(), 1001, sink, "run-m16-j")
+		logPath := filepath.Join(realTempDir(t), "m16-journal.jsonl")
+		rt := NewJobRuntime(logPath, "", realTempDir(t), 1001, sink, "run-m16-j")
 		rt.Now = func() time.Time { return launchTime }
 		rt.ResetFailedScope = func(context.Context, string) error {
 			resetCalled = true

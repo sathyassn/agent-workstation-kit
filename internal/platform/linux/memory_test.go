@@ -14,6 +14,15 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 )
 
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp dir: %v", err)
+	}
+	return dir
+}
+
 func TestParseMemoryStatNonReclaimableExcludesFileCache(t *testing.T) {
 	t.Parallel()
 	const sample = `anon 4831838208
@@ -57,7 +66,7 @@ sock 10
 
 func TestMeasureNonAgentNonReclaimableFakeCgroups(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := realTempDir(t)
 	writeCgroupStat := func(rel, body string) {
 		t.Helper()
 		dir := filepath.Join(root, rel)
@@ -88,7 +97,7 @@ func TestMeasureNonAgentNonReclaimableFakeCgroups(t *testing.T) {
 
 func TestVerifyMemoryLowProtectionFakeCgroups(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := realTempDir(t)
 	userSlice := filepath.Join(root, "user.slice")
 	userUIDSlice := filepath.Join(userSlice, "user-1001.slice")
 	userBase := filepath.Join(userUIDSlice, "user@1001.service")
@@ -133,7 +142,7 @@ func TestVerifyMemoryLowProtectionFakeCgroups(t *testing.T) {
 
 func TestVerifySessionOOMGroupOff(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
+	dir := realTempDir(t)
 	if err := os.WriteFile(filepath.Join(dir, "memory.oom.group"), []byte("0\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +229,7 @@ func TestSessionAndJobScopeArgvProperties(t *testing.T) {
 	}
 
 	// Verify actual process-level oom_score_adj reading and verification.
-	procRoot := t.TempDir()
+	procRoot := realTempDir(t)
 	for pid, score := range map[string]string{"4001": "-200\n", "4002": "0\n"} {
 		dir := filepath.Join(procRoot, pid)
 		if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -352,7 +361,7 @@ func TestOOMDVendorSectionsAndProviderRoundTrip(t *testing.T) {
 
 func TestJobFreezerFreezesLargestScopeAndThaws(t *testing.T) {
 	t.Parallel()
-	jobsDir := t.TempDir()
+	jobsDir := realTempDir(t)
 	setupScope := func(name, memBytes string) string {
 		t.Helper()
 		dir := filepath.Join(jobsDir, name)

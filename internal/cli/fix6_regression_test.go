@@ -196,7 +196,7 @@ func TestFix6_B5DarwinPressureCheckCLIDriftRefused(t *testing.T) {
 
 	live := darwin.ProcessIdentity{PID: 5151, StartedAt: t0, Command: "/usr/local/go/bin/go test"}
 	var sigs []int
-	logPath := filepath.Join(t.TempDir(), "b5-cli.jsonl")
+	logPath := filepath.Join(realTempDir(t), "b5-cli.jsonl")
 	opts := Options{
 		Version:         testVersion,
 		checkExecutable: func() error { return nil },
@@ -278,7 +278,7 @@ func TestFix6_M12DarwinPressureCheckTransitionMessagesAccurate(t *testing.T) {
 	var out1, err1 bytes.Buffer
 	applyErr1 := Execute(t.Context(), []string{
 		"resource-limits", "pressure-check", "--apply", "--plain",
-		"--log-path", filepath.Join(t.TempDir(), "m12-1.jsonl"),
+		"--log-path", filepath.Join(realTempDir(t), "m12-1.jsonl"),
 		"--job", spec,
 	}, Options{
 		Stdout:          &out1,
@@ -344,7 +344,7 @@ func TestFix6_M12DarwinPressureCheckTransitionMessagesAccurate(t *testing.T) {
 	opts2.Stdout, opts2.Stderr = &appOut2, &appErr2
 	if err := Execute(t.Context(), []string{
 		"resource-limits", "pressure-check", "--apply", "--approve-plan", m2[1], "--plain",
-		"--log-path", filepath.Join(t.TempDir(), "m12-2.jsonl"),
+		"--log-path", filepath.Join(realTempDir(t), "m12-2.jsonl"),
 		"--job", spec,
 	}, opts2); err != nil {
 		t.Fatalf("apply after recovery to normal failed: %v (stderr=%q)", err, appErr2.String())
@@ -366,7 +366,7 @@ func TestFix6_M12DarwinPressureCheckTransitionMessagesAccurate(t *testing.T) {
 	var out3, err3 bytes.Buffer
 	if err := Execute(t.Context(), []string{
 		"resource-limits", "pressure-check", "--apply", "--plain",
-		"--log-path", filepath.Join(t.TempDir(), "m12-3.jsonl"),
+		"--log-path", filepath.Join(realTempDir(t), "m12-3.jsonl"),
 		"--job", spec,
 	}, Options{
 		Stdout:          &out3,

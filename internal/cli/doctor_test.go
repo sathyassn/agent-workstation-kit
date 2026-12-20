@@ -17,10 +17,10 @@ import (
 // into the shared XDG state store that resourcelimits.NewOSHost loads by
 // default without any test-only WithBaselinePath wiring.
 func TestDoctorSamplesIntoSharedBaselineStoreConsumedByPlanner(t *testing.T) {
-	stateHome := t.TempDir()
+	stateHome := realTempDir(t)
 	t.Setenv("XDG_STATE_HOME", stateHome)
 
-	cgroupRoot := t.TempDir()
+	cgroupRoot := realTempDir(t)
 	for rel, body := range map[string]string{
 		"system.slice": "anon 2147483648\nfile 10737418240\nkernel 536870912\n", // 2.5 GiB
 		"user.slice":   "anon 8589934592\nfile 10737418240\nkernel 536870912\n", // 8.5 GiB

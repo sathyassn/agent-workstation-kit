@@ -229,7 +229,7 @@ func runLiveCgroupJourney(t *testing.T, cfg liveJourneyConfig) {
 	if err != nil {
 		t.Fatalf("LinuxAttachCommand: %v", err)
 	}
-	logPath := filepath.Join(t.TempDir(), "kills.jsonl")
+	logPath := filepath.Join(realTempDir(t), "kills.jsonl")
 	sink := contracttest.NewFakeSink(16)
 	rt := NewJobRuntime(logPath, "", "/sys/fs/cgroup", uid, sink, "journey-live-1")
 	rt.EventPollInterval = 15 * time.Millisecond
@@ -441,12 +441,12 @@ func TestJourneyH3RealCgroupRemovalWithoutJournal(t *testing.T) {
 		t.Fatalf("os.Executable: %v", err)
 	}
 	uid := os.Getuid()
-	logPath := filepath.Join(t.TempDir(), "h3-real.jsonl")
+	logPath := filepath.Join(realTempDir(t), "h3-real.jsonl")
 	sink := contracttest.NewFakeSink(8)
 	// Point CgroupRoot at an empty temporary directory and stub JournalLines so
 	// cgroup and journal paths supply no events, isolating systemd --user scope
 	// Result=oom-kill detection and owned reset-failed cleanup.
-	rt := NewJobRuntime(logPath, "", t.TempDir(), uid, sink, "journey-h3-real")
+	rt := NewJobRuntime(logPath, "", realTempDir(t), uid, sink, "journey-h3-real")
 	rt.JournalLines = func(context.Context, string) ([]string, error) { return nil, nil }
 
 	swapZero := uint64(0)

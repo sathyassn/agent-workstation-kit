@@ -100,7 +100,7 @@ func TestFix7_H7ErrorOutputOmitsSensitiveFieldsAcrossPaths(t *testing.T) {
 	var wrongOut, wrongErr bytes.Buffer
 	err = Execute(t.Context(), []string{
 		"resource-limits", "pressure-check", "--apply", "--approve-plan", altToken, "--plain",
-		"--log-path", filepath.Join(t.TempDir(), "h7-wrong.jsonl"),
+		"--log-path", filepath.Join(realTempDir(t), "h7-wrong.jsonl"),
 		"--job", specWithTokenID,
 	}, Options{
 		Stdout:          &wrongOut,
@@ -142,7 +142,7 @@ func TestFix7_H7ErrorOutputOmitsSensitiveFieldsAcrossPaths(t *testing.T) {
 	var staleOut, staleErr bytes.Buffer
 	err = Execute(t.Context(), []string{
 		"resource-limits", "pressure-check", "--apply", "--approve-plan", altToken, "--plain",
-		"--log-path", filepath.Join(t.TempDir(), "h7-stale.jsonl"),
+		"--log-path", filepath.Join(realTempDir(t), "h7-stale.jsonl"),
 		"--job", specWithTokenID,
 	}, Options{
 		Stdout:          &staleOut,
@@ -257,7 +257,7 @@ func TestFix7_M12CriticalStatusIndependentOfEnforcementOutcome(t *testing.T) {
 	var noMatchOut, noMatchErr bytes.Buffer
 	if err := Execute(t.Context(), []string{
 		"resource-limits", "pressure-check", "--apply", "--plain",
-		"--log-path", filepath.Join(t.TempDir(), "m12-nomatch.jsonl"),
+		"--log-path", filepath.Join(realTempDir(t), "m12-nomatch.jsonl"),
 		"--job", spec,
 	}, Options{
 		Stdout:          &noMatchOut,
@@ -334,7 +334,7 @@ func TestFix7_M12CriticalStatusIndependentOfEnforcementOutcome(t *testing.T) {
 	var recOut, recErr bytes.Buffer
 	if err := Execute(t.Context(), []string{
 		"resource-limits", "pressure-check", "--apply", "--approve-plan", digest, "--plain",
-		"--log-path", filepath.Join(t.TempDir(), "m12-rec.jsonl"),
+		"--log-path", filepath.Join(realTempDir(t), "m12-rec.jsonl"),
 		"--job", spec,
 	}, Options{
 		Stdout:          &recOut,
@@ -361,7 +361,7 @@ func TestFix7_M12CriticalStatusIndependentOfEnforcementOutcome(t *testing.T) {
 	alive := true
 	var enfSigs []unix.Signal
 	var enfOut, enfErr bytes.Buffer
-	enfLog := filepath.Join(t.TempDir(), "m12-enforced.jsonl")
+	enfLog := filepath.Join(realTempDir(t), "m12-enforced.jsonl")
 	if err := Execute(t.Context(), []string{
 		"resource-limits", "pressure-check", "--apply", "--approve-plan", digest, "--plain",
 		"--log-path", enfLog,
@@ -449,7 +449,7 @@ func TestFix7_M15CommandDriftAfterSIGTERMUnconfirmedAtCLI(t *testing.T) {
 	sentTerm := false
 	var driftSigs []unix.Signal
 	var driftOut, driftErr bytes.Buffer
-	driftLog := filepath.Join(t.TempDir(), "m15-drift.jsonl")
+	driftLog := filepath.Join(realTempDir(t), "m15-drift.jsonl")
 	err := Execute(t.Context(), []string{
 		"resource-limits", "pressure-check", "--apply", "--approve-plan", digest, "--plain",
 		"--log-path", driftLog,
@@ -498,7 +498,7 @@ func TestFix7_M15CommandDriftAfterSIGTERMUnconfirmedAtCLI(t *testing.T) {
 	alive := true
 	var goneSigs []unix.Signal
 	var goneOut, goneErr bytes.Buffer
-	goneLog := filepath.Join(t.TempDir(), "m15-gone.jsonl")
+	goneLog := filepath.Join(realTempDir(t), "m15-gone.jsonl")
 	if err := Execute(t.Context(), []string{
 		"resource-limits", "pressure-check", "--apply", "--approve-plan", digest, "--plain",
 		"--log-path", goneLog,

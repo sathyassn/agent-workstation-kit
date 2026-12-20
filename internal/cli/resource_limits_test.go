@@ -18,6 +18,15 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/units/resourcelimits"
 )
 
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp dir: %v", err)
+	}
+	return dir
+}
+
 type cliFakeLookup func(ctx context.Context, pid int) (darwin.ProcessIdentity, bool, error)
 
 func (f cliFakeLookup) Lookup(ctx context.Context, pid int) (darwin.ProcessIdentity, bool, error) {
@@ -49,9 +58,9 @@ func (f cliFakePressureSource) Level(context.Context) (darwin.MemoryPressureLeve
 //     the trusted root-owned system baseline store written by root `wskit doctor`
 //     (which non-root `wskit resource-limits plan` can also read).
 func TestFix3_M2CrossAccountDoctorAndConsumingPlanWithRootBoundary(t *testing.T) {
-	stateHome := t.TempDir()
-	sysStore := filepath.Join(t.TempDir(), "var-lib", "memory-baseline.jsonl")
-	cfgPath := filepath.Join(t.TempDir(), "machine.toml")
+	stateHome := realTempDir(t)
+	sysStore := filepath.Join(realTempDir(t), "var-lib", "memory-baseline.jsonl")
+	cfgPath := filepath.Join(realTempDir(t), "machine.toml")
 	cfgTOML := `
 topology = "separate"
 
@@ -64,7 +73,7 @@ agent = "agent-01"
 		t.Fatal(err)
 	}
 
-	cgroupRoot := t.TempDir()
+	cgroupRoot := realTempDir(t)
 	for rel, body := range map[string]string{
 		"system.slice": "anon 2147483648\nfile 10737418240\nkernel 536870912\n", // 2.5 GiB
 		"user.slice":   "anon 8589934592\nfile 10737418240\nkernel 536870912\n", // 8.5 GiB
@@ -226,7 +235,7 @@ agent = "agent-01"
 
 	// 5. Repeat non-root operator `plan` with NO operator XDG state: must read
 	//    the trusted system baseline store written by root `doctor --apply`.
-	emptyUserState := t.TempDir()
+	emptyUserState := realTempDir(t)
 	var outOpSysPlan, errOpSysPlan bytes.Buffer
 	if err := Execute(t.Context(), []string{"resource-limits", "plan", "--plain", "--config", cfgPath}, Options{
 		Stdout: &outOpSysPlan,
@@ -262,7 +271,7 @@ agent = "agent-01"
 // systemd-oomd, runner, and macos-critical-memory-pressure sources, keep plain
 // exit 137 clean, and still surface warnings on log write errors.
 func TestFix3_H3ShippedCLICallersRunJobAndPressureCheck(t *testing.T) {
-	stateHome := t.TempDir()
+	stateHome := realTempDir(t)
 	getenv := func(k string) string {
 		if k == "XDG_STATE_HOME" {
 			return stateHome
@@ -321,7 +330,7 @@ func TestFix3_H3ShippedCLICallersRunJobAndPressureCheck(t *testing.T) {
 	}
 
 	// 1b. Linux `wskit resource-limits run-job --apply` with kernel OOM journal kill.
-	kernLog := filepath.Join(t.TempDir(), "kern.jsonl")
+	kernLog := filepath.Join(realTempDir(t), "kern.jsonl")
 	var outKern, errKern bytes.Buffer
 	var kernKillTS string
 	kernErr := Execute(t.Context(), []string{
@@ -373,7 +382,7 @@ func TestFix3_H3ShippedCLICallersRunJobAndPressureCheck(t *testing.T) {
 
 	// 2. Linux `wskit resource-limits run-job --apply` with plain external exit 137 (no
 	//    cgroup OOM, no journal OOM/oomd, no runner stop) MUST NOT log a false kill.
-	plainLog := filepath.Join(t.TempDir(), "plain.jsonl")
+	plainLog := filepath.Join(realTempDir(t), "plain.jsonl")
 	var outPlain, errPlain bytes.Buffer
 	_ = Execute(t.Context(), []string{
 		"resource-limits", "run-job", "--apply", "--plain",
@@ -409,7 +418,7 @@ func TestFix3_H3ShippedCLICallersRunJobAndPressureCheck(t *testing.T) {
 
 	// 3. macOS `wskit resource-limits pressure-check --apply --approve-plan` at critical pressure stops
 	//    newest verified job, writes private user kill log, and surfaces warning with resume command.
-	macLog := filepath.Join(t.TempDir(), "mac-kills.jsonl")
+	macLog := filepath.Join(realTempDir(t), "mac-kills.jsonl")
 	var sigs []unix.Signal
 	var outMac, errMac bytes.Buffer
 	t0 := time.Date(2026, 12, 19, 22, 0, 0, 0, time.UTC)
@@ -466,7 +475,7 @@ func TestFix3_H3ShippedCLICallersRunJobAndPressureCheck(t *testing.T) {
 	}
 
 	// 4. Log write failure in `pressure-check --apply` STILL surfaces warning on stderr!
-	badDir := t.TempDir()
+	badDir := realTempDir(t)
 	badLog := filepath.Join(badDir, "bad-link.jsonl")
 	if err := os.Symlink(filepath.Join(badDir, "target.jsonl"), badLog); err != nil {
 		t.Fatal(err)

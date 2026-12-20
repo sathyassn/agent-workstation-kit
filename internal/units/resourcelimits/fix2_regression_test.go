@@ -25,7 +25,7 @@ import (
 // explicitly distinguishing pending activation from verified live protection.
 func TestFix2_B2CleanInstallVerifyNoActiveWorkloadAndTSK030(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := realTempDir(t)
 	cgroupRoot := filepath.Join(root, "sys", "fs", "cgroup")
 	oomdSt, oomdProv := newFakeOOMDProvider("disabled", "inactive")
 	host := &fakeHost{
@@ -123,7 +123,7 @@ func TestFix2_B2CleanInstallVerifyNoActiveWorkloadAndTSK030(t *testing.T) {
 	}
 
 	// Verify TSK-030 AC-3: user-level slice override and outside-slice agent process are caught when ResourceAdapter is wired.
-	adapterRoot := t.TempDir()
+	adapterRoot := realTempDir(t)
 	agentHome := "/home/agent-01"
 	overridePath := filepath.Join(adapterRoot, agentHome, ".config", "systemd", "user", "agent-work.slice")
 	if err := os.MkdirAll(filepath.Dir(overridePath), 0o750); err != nil {
@@ -263,7 +263,7 @@ func TestFix2_H1MemoryLowBoth4KiBAnd64KiBPageSizes(t *testing.T) {
 				t.Fatalf("MemoryLow values not aligned to %d bytes", tc.pageSize)
 			}
 
-			root := t.TempDir()
+			root := realTempDir(t)
 			cgroupRoot := filepath.Join(root, "sys", "fs", "cgroup")
 			populateFakeMemoryLowCgroups(t, cgroupRoot, 1001, lim)
 
@@ -314,7 +314,7 @@ func TestFix2_H1MemoryLowBoth4KiBAnd64KiBPageSizes(t *testing.T) {
 // catches both conflicting later drop-ins and live systemctl show overrides.
 func TestFix2_H2DefaultVendorDiscoveryAndConflictingDropInDetection(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := realTempDir(t)
 	cgroupRoot := filepath.Join(root, "sys", "fs", "cgroup")
 	vendorUserSvc := filepath.Join(root, "usr", "lib", "systemd", "system", "user@.service.d", "10-oomd-user-service-defaults.conf")
 	vendorRootSlice := filepath.Join(root, "usr", "lib", "systemd", "system", "-.slice.d", "10-oomd-root-slice-defaults.conf")
@@ -429,9 +429,9 @@ func TestFix2_H3ProductionCallersLinuxJobRuntimeAndDarwinMonitor(t *testing.T) {
 
 	// 1. Linux JobRuntime: RunJob launches scope, correlates systemd-oomd journal line,
 	//    writes 0600 JSONL kill log, and surfaces warning to contract.Sink.
-	linuxLog := filepath.Join(t.TempDir(), "linux-kills.jsonl")
+	linuxLog := filepath.Join(realTempDir(t), "linux-kills.jsonl")
 	linuxSink := contracttest.NewFakeSink(16)
-	rt := NewJobRuntime(linuxLog, "", t.TempDir(), 1001, linuxSink, "run-rt-linux")
+	rt := NewJobRuntime(linuxLog, "", realTempDir(t), 1001, linuxSink, "run-rt-linux")
 	rt.Now = func() time.Time { return now }
 	rt.Launcher = linux.ScopeLauncher{
 		SystemdRunBin: "/usr/bin/systemd-run",
@@ -482,7 +482,7 @@ func TestFix2_H3ProductionCallersLinuxJobRuntimeAndDarwinMonitor(t *testing.T) {
 	}
 
 	// 2. macOS DarwinPressureMonitor: wires SysctlPressureSource + SignalJobStopper + KillReporter.
-	macLog := filepath.Join(t.TempDir(), "darwin-kills.jsonl")
+	macLog := filepath.Join(realTempDir(t), "darwin-kills.jsonl")
 	macSink := contracttest.NewFakeSink(16)
 	var signalled []unix.Signal
 	src := darwin.SysctlPressureSource{
@@ -569,7 +569,7 @@ func TestFix2_H4RevertRefusesDroppedXattrReceipt(t *testing.T) {
 // ancestors above an existing directory before any mkdir/chmod occurs.
 func TestFix2_H5SafeCommandSummaryAndLinkedAncestorNoFollow(t *testing.T) {
 	t.Parallel()
-	logPath := filepath.Join(t.TempDir(), "kills.jsonl")
+	logPath := filepath.Join(realTempDir(t), "kills.jsonl")
 	logger := NewKillLogger(logPath)
 	sink := contracttest.NewFakeSink(8)
 	pair := "user01" + ":" + "SuperSecretPass99"
@@ -604,7 +604,7 @@ func TestFix2_H5SafeCommandSummaryAndLinkedAncestorNoFollow(t *testing.T) {
 	}
 
 	// Linked ancestor above an existing directory must fail BEFORE any mutation.
-	base := t.TempDir()
+	base := realTempDir(t)
 	outside := filepath.Join(base, "outside")
 	outsideExisting := filepath.Join(outside, "existing")
 	if err := os.MkdirAll(outsideExisting, 0o750); err != nil {
@@ -660,7 +660,7 @@ func TestFix2_M1PolicyDrivenPressureFreezeAndThawRecovery(t *testing.T) {
 		t.Fatalf("Apply freeze=true: %v", err)
 	}
 
-	jobsDir := t.TempDir()
+	jobsDir := realTempDir(t)
 	setupScope := func(name, mem string) string {
 		t.Helper()
 		dir := filepath.Join(jobsDir, name)
@@ -713,7 +713,7 @@ func TestFix2_M1PolicyDrivenPressureFreezeAndThawRecovery(t *testing.T) {
 // a default OSHost (WITHOUT WithBaselinePath) reads it automatically in Plan.
 func TestFix2_M2DoctorSampleFeedsDefaultOSHostPlan(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := realTempDir(t)
 	cgroupRoot := filepath.Join(root, "sys", "fs", "cgroup")
 	for rel, body := range map[string]string{
 		"system.slice": "anon 2147483648\nfile 10737418240\nkernel 536870912\n", // 2.5 GiB non-reclaimable

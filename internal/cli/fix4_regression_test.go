@@ -29,7 +29,7 @@ import (
 // cgroup.freeze, and never signal processes.
 func TestFix4_B4PreviewIsReadOnlyAndSideEffectFree(t *testing.T) {
 	t.Parallel()
-	stateHome := t.TempDir()
+	stateHome := realTempDir(t)
 	getenv := func(k string) string {
 		if k == "XDG_STATE_HOME" {
 			return stateHome
@@ -38,7 +38,7 @@ func TestFix4_B4PreviewIsReadOnlyAndSideEffectFree(t *testing.T) {
 	}
 
 	// 1. `wskit doctor` without --apply measures read-only and writes NOTHING.
-	cgroupRoot := t.TempDir()
+	cgroupRoot := realTempDir(t)
 	for rel, body := range map[string]string{
 		"system.slice": "anon 2147483648\nfile 0\nkernel 536870912\n",
 		"user.slice":   "anon 4294967296\nfile 0\nkernel 536870912\n",
@@ -76,7 +76,7 @@ func TestFix4_B4PreviewIsReadOnlyAndSideEffectFree(t *testing.T) {
 	// 2. `wskit resource-limits run-job` without --apply NEVER invokes runner,
 	//    NEVER creates a kill log, and NEVER touches cgroup.freeze.
 	runCalls := 0
-	runLog := filepath.Join(t.TempDir(), "should-not-exist.jsonl")
+	runLog := filepath.Join(realTempDir(t), "should-not-exist.jsonl")
 	var jobOut, jobErr bytes.Buffer
 	if err := Execute(t.Context(), []string{
 		"resource-limits", "run-job", "--plain",
@@ -119,7 +119,7 @@ func TestFix4_B4PreviewIsReadOnlyAndSideEffectFree(t *testing.T) {
 	//    any job, and NEVER writes a kill log.
 	signalCalls := 0
 	lookupCalls := 0
-	macLog := filepath.Join(t.TempDir(), "mac-should-not-exist.jsonl")
+	macLog := filepath.Join(realTempDir(t), "mac-should-not-exist.jsonl")
 	t0 := time.Date(2026, 12, 19, 22, 0, 0, 0, time.UTC)
 	var macOut, macErr bytes.Buffer
 	if err := Execute(t.Context(), []string{
@@ -225,7 +225,7 @@ func TestFix4_M1SubprocessSIGTERMThawsFrozenScopeAndSurfacesCloseError(t *testin
 	}
 	t.Parallel()
 
-	tmp := t.TempDir()
+	tmp := realTempDir(t)
 	uidStr := strconv.Itoa(os.Getuid())
 	cgRoot := filepath.Join(tmp, "cgroup")
 	jobsDir := filepath.Join(cgRoot, "user.slice", "user-"+uidStr+".slice", "user@"+uidStr+".service",
@@ -303,7 +303,7 @@ func TestFix4_M1SubprocessSIGTERMThawsFrozenScopeAndSurfacesCloseError(t *testin
 
 	// 2. Verify thaw failure during shutdown is surfaced (NOT discarded by CLI!).
 	if os.Geteuid() != 0 {
-		roTmp := t.TempDir()
+		roTmp := realTempDir(t)
 		roCg := filepath.Join(roTmp, "cgroup")
 		roJobs := filepath.Join(roCg, "user.slice", "user-"+uidStr+".slice", "user@"+uidStr+".service",
 			linux.AgentSliceName, linux.AgentWorkSliceName, linux.AgentJobsSliceName)
@@ -399,7 +399,7 @@ func TestFix4_M2DarwinSharedAccountKeepsDesktopAndUsesRealSysctlRAM(t *testing.T
 	}, "\n")
 
 	// 1. Shared macOS account (no config) -> MUST record 10.00 GiB (NOT 0.00 GiB!).
-	stateHome := t.TempDir()
+	stateHome := realTempDir(t)
 	sharedUID := 501
 	getenv := func(k string) string {
 		if k == "XDG_STATE_HOME" {
@@ -458,7 +458,7 @@ func TestFix4_M2DarwinSharedAccountKeepsDesktopAndUsesRealSysctlRAM(t *testing.T
 
 	// 3. Dedicated separate macOS account (`topology = "separate"`, setup=human uid 501,
 	//    agent=agent-01 uid 502) excludes UID 502 while keeping UID 501 desktop apps.
-	sepCfg := filepath.Join(t.TempDir(), "mac-sep.toml")
+	sepCfg := filepath.Join(realTempDir(t), "mac-sep.toml")
 	if err := os.WriteFile(sepCfg, []byte("topology = \"separate\"\n[accounts]\nsetup = \"human\"\nagent = \"agent-01\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -467,7 +467,7 @@ func TestFix4_M2DarwinSharedAccountKeepsDesktopAndUsesRealSysctlRAM(t *testing.T
 	if err := Execute(t.Context(), []string{"doctor", "--apply", "--plain", "--config", sepCfg}, Options{
 		Stdout:          &sepOut,
 		Stderr:          &sepErr,
-		Getenv:          func(k string) string { return t.TempDir() },
+		Getenv:          func(k string) string { return realTempDir(t) },
 		Version:         testVersion,
 		checkExecutable: func() error { return nil },
 		Doctor: &DoctorOptions{
@@ -573,7 +573,7 @@ func TestFix4_M6CLIRunJobStreamsStdoutAndStderrWithBoundedCapture(t *testing.T) 
 		"--unit-name", "agent-job-stream.scope",
 		"--target", "agent-01",
 		"--session", "sess-stream",
-		"--log-path", filepath.Join(t.TempDir(), "kills.jsonl"),
+		"--log-path", filepath.Join(realTempDir(t), "kills.jsonl"),
 		"--memory-high-gib", "2",
 		"--memory-max-gib", "3",
 		"--", "heavy-build",

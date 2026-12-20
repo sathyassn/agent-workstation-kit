@@ -17,6 +17,15 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/linux"
 )
 
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp dir: %v", err)
+	}
+	return dir
+}
+
 type fakeResourceSystemd struct {
 	mu             sync.Mutex
 	systemdVersion string
@@ -160,7 +169,7 @@ func (f *fakeResourceSystemd) Run(_ context.Context, spec platform.ExecSpec) (pl
 
 func seedLinuxRoot(t *testing.T, ramGiB uint64, cores int, withOOMD bool) string {
 	t.Helper()
-	root := t.TempDir()
+	root := realTempDir(t)
 	for _, dir := range []string{
 		"proc",
 		"run/systemd/system",
@@ -506,7 +515,7 @@ func TestResourceAdapterHostFactsEdgeCases(t *testing.T) {
 	}
 
 	// Missing /proc fails closed on AgentProcessesOutsideSlice.
-	emptyRoot := t.TempDir()
+	emptyRoot := realTempDir(t)
 	emptyAdapter := &linux.ResourceAdapter{Root: emptyRoot}
 	if _, err := emptyAdapter.AgentProcessesOutsideSlice(ctx, 1001); err == nil {
 		t.Fatal("expected error when /proc is unreadable")

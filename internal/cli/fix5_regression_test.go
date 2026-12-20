@@ -43,7 +43,7 @@ func TestFix5_B5DarwinPressureCheckPreviewMatchesApplyAndBindsApproval(t *testin
 	// 1. Stale newest + live older: preview must identify job-old (pid=1111), NOT job-new (pid=2222).
 	var sigs1 []int
 	olderAlive := true
-	macLog1 := filepath.Join(t.TempDir(), "b5-mixed.jsonl")
+	macLog1 := filepath.Join(realTempDir(t), "b5-mixed.jsonl")
 	opts1 := Options{
 		Version:         testVersion,
 		checkExecutable: func() error { return nil },
@@ -128,7 +128,7 @@ func TestFix5_B5DarwinPressureCheckPreviewMatchesApplyAndBindsApproval(t *testin
 
 	// 2. All stale records: preview names no job, apply sends zero signals and writes no kill log.
 	var sigs2 []int
-	macLog2 := filepath.Join(t.TempDir(), "b5-all-stale.jsonl")
+	macLog2 := filepath.Join(realTempDir(t), "b5-all-stale.jsonl")
 	opts2 := Options{
 		Version:         testVersion,
 		checkExecutable: func() error { return nil },
@@ -183,7 +183,7 @@ func TestFix5_B5DarwinPressureCheckPreviewMatchesApplyAndBindsApproval(t *testin
 	var sigs3 []int
 	newerAlive3 := true
 	olderAlive3 := true
-	macLog3 := filepath.Join(t.TempDir(), "b5-drift.jsonl")
+	macLog3 := filepath.Join(realTempDir(t), "b5-drift.jsonl")
 	opts3 := Options{
 		Version:         testVersion,
 		checkExecutable: func() error { return nil },
@@ -347,7 +347,7 @@ func TestFix5_M10SharedStdoutStderrAndMonitorSinkRaceFree(t *testing.T) {
 	}
 	t.Parallel()
 
-	tmp := t.TempDir()
+	tmp := realTempDir(t)
 	uidStr := strconv.Itoa(os.Getuid())
 	cgRoot := filepath.Join(tmp, "cgroup")
 	jobsDir := filepath.Join(cgRoot, "user.slice", "user-"+uidStr+".slice", "user@"+uidStr+".service",

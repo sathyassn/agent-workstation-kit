@@ -30,11 +30,11 @@ import (
 //  4. Apply refuses a plan whose UserManagerActive drifted since Plan.
 func TestFix4_H2LiveUserManagerStateAndProbeErrors(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := realTempDir(t)
 	if err := os.MkdirAll(filepath.Join(root, "proc"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	cgroupRoot := t.TempDir()
+	cgroupRoot := realTempDir(t)
 	seedCgroupV2Root(t, cgroupRoot, "cpu memory pids")
 
 	lim, err := ComputeLimits(SizingInputs{
@@ -180,7 +180,7 @@ func TestFix4_H2LiveUserManagerStateAndProbeErrors(t *testing.T) {
 	//    causes Apply to refuse with ErrPlanDrifted.
 	userSvcErr = nil
 	userMgrMetricActive = false
-	root2 := t.TempDir()
+	root2 := realTempDir(t)
 	if err := os.MkdirAll(filepath.Join(root2, "proc"), 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -238,8 +238,8 @@ func TestFix4_H3CursorBoundJournalAndImmediateScopeRemoval(t *testing.T) {
 	var sawAfterCursor []string
 	historicalLine := "systemd-oomd[412]: Killed /user.slice/user-1001.slice/user@1001.service/agent.slice/agent-work.slice/agent-work-jobs.slice/" + scopeName + " due to memory pressure being 80% > 60%\n"
 	sink := contracttest.NewFakeSink(16)
-	logPath := filepath.Join(t.TempDir(), "reused.jsonl")
-	rt := NewJobRuntime(logPath, "", t.TempDir(), 1001, sink, "run-h3-reused")
+	logPath := filepath.Join(realTempDir(t), "reused.jsonl")
+	rt := NewJobRuntime(logPath, "", realTempDir(t), 1001, sink, "run-h3-reused")
 	exitCode := 0
 	rt.Launcher = linux.ScopeLauncher{
 		SystemdRunBin: "/usr/bin/systemd-run",
@@ -288,8 +288,8 @@ func TestFix4_H3CursorBoundJournalAndImmediateScopeRemoval(t *testing.T) {
 
 	// 2. Same .scope basename under a DIFFERENT account (UID 2002 vs 1001) is ignored!
 	otherUserSink := contracttest.NewFakeSink(8)
-	otherUserLog := filepath.Join(t.TempDir(), "other-user.jsonl")
-	rtOther := NewJobRuntime(otherUserLog, "", t.TempDir(), 1001, otherUserSink, "run-h3-other")
+	otherUserLog := filepath.Join(realTempDir(t), "other-user.jsonl")
+	rtOther := NewJobRuntime(otherUserLog, "", realTempDir(t), 1001, otherUserSink, "run-h3-other")
 	rtOther.Launcher = linux.ScopeLauncher{
 		SystemdRunBin: "/usr/bin/systemd-run",
 		Runner: fakeCommandRunnerFunc(func(_ context.Context, spec platform.ExecSpec) (platform.ExecResult, error) {
@@ -319,8 +319,8 @@ func TestFix4_H3CursorBoundJournalAndImmediateScopeRemoval(t *testing.T) {
 	// 3. Inaccessible journal (non-zero journalctl exit) surfaces warning to sink
 	//    AND returns error on non-zero job exit.
 	inaccSink := contracttest.NewFakeSink(8)
-	inaccLog := filepath.Join(t.TempDir(), "inacc.jsonl")
-	rtInacc := NewJobRuntime(inaccLog, "", t.TempDir(), 1001, inaccSink, "run-h3-inacc")
+	inaccLog := filepath.Join(realTempDir(t), "inacc.jsonl")
+	rtInacc := NewJobRuntime(inaccLog, "", realTempDir(t), 1001, inaccSink, "run-h3-inacc")
 	rtInacc.Launcher = linux.ScopeLauncher{
 		SystemdRunBin: "/usr/bin/systemd-run",
 		Runner: fakeCommandRunnerFunc(func(_ context.Context, spec platform.ExecSpec) (platform.ExecResult, error) {
@@ -345,7 +345,7 @@ func TestFix4_H3CursorBoundJournalAndImmediateScopeRemoval(t *testing.T) {
 
 	// 4. Immediate 0ms scope removal at default poll interval: held fd catches
 	//    kernel OOM even with ZERO sleep before os.RemoveAll(scopeDir)!
-	cgRoot := t.TempDir()
+	cgRoot := realTempDir(t)
 	immScope := "agent-job-immediate.scope"
 	scopeDir := filepath.Join(cgRoot, "user.slice", "user-1001.slice", "user@1001.service",
 		linux.AgentSliceName, linux.AgentWorkSliceName, linux.AgentJobsSliceName, immScope)
@@ -356,7 +356,7 @@ func TestFix4_H3CursorBoundJournalAndImmediateScopeRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	immSink := contracttest.NewFakeSink(8)
-	immLog := filepath.Join(t.TempDir(), "immediate.jsonl")
+	immLog := filepath.Join(realTempDir(t), "immediate.jsonl")
 	rtImm := NewJobRuntime(immLog, "", cgRoot, 1001, immSink, "run-h3-imm")
 	// Note: DO NOT shrink rtImm.EventPollInterval — prove the default works!
 	rtImm.JournalLines = func(context.Context, string) ([]string, error) { return nil, nil }
@@ -402,7 +402,7 @@ func TestFix4_M5RunJobRequiresResumeMetadata(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			called := false
-			rt := NewJobRuntime(filepath.Join(t.TempDir(), "k.jsonl"), "", t.TempDir(), 1001, contracttest.NewFakeSink(4), "run-m5")
+			rt := NewJobRuntime(filepath.Join(realTempDir(t), "k.jsonl"), "", realTempDir(t), 1001, contracttest.NewFakeSink(4), "run-m5")
 			rt.Launcher = linux.ScopeLauncher{
 				SystemdRunBin: "/usr/bin/systemd-run",
 				Runner: fakeCommandRunnerFunc(func(_ context.Context, _ platform.ExecSpec) (platform.ExecResult, error) {

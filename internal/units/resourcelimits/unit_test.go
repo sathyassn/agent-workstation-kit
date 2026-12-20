@@ -20,6 +20,15 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 )
 
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp dir: %v", err)
+	}
+	return dir
+}
+
 var _ engine.RootUnit = (*Unit)(nil)
 
 type fakeOOMDState struct {
@@ -221,7 +230,7 @@ func populateFakeMemoryLowCgroups(t *testing.T, cgroupRoot string, uid int, lim 
 
 func newTestLinuxHost(t *testing.T) *fakeHost {
 	t.Helper()
-	root := t.TempDir()
+	root := realTempDir(t)
 	cgroupRoot := filepath.Join(root, "sys", "fs", "cgroup")
 	sessScope := filepath.Join(cgroupRoot, "user.slice", "user-1001.slice", "user@1001.service", "agent.slice", "agent-work.slice", "agent-session-main.scope")
 	if err := os.MkdirAll(sessScope, 0o750); err != nil {
@@ -452,7 +461,7 @@ func TestDarwinPlanStatesNonGoalAC8(t *testing.T) {
 	t.Parallel()
 	host := &fakeHost{
 		osName: "darwin",
-		root:   t.TempDir(),
+		root:   realTempDir(t),
 		metrics: HostMetrics{
 			TotalRAMBytes: 64 * giB,
 			CPUCores:      12,
@@ -575,7 +584,7 @@ func TestRepositoryResearchNoteValidatesThroughOSHost(t *testing.T) {
 				OOMDAvailable:  true,
 			}, nil
 		}),
-		WithRoot(t.TempDir()),
+		WithRoot(realTempDir(t)),
 	)
 	note, err := host.ReadResearchNote(t.Context())
 	if err != nil {

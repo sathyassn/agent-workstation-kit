@@ -142,11 +142,11 @@ func TestFix3_B2TopologyEffectiveLimitsDefaultPlacementAndCgroupUnavailable(t *t
 
 	// 1. Unavailable / missing cgroup root MUST fail with ErrCgroupUnavailable
 	//    rather than marking every slice pending and returning nil.
-	missingCgroup := filepath.Join(t.TempDir(), "does-not-exist")
+	missingCgroup := filepath.Join(realTempDir(t), "does-not-exist")
 	if _, err := linux.VerifyMemoryLowProtectionWithPageSize(t.Context(), missingCgroup, 1001, 4096, 4096, 4096); !errors.Is(err, linux.ErrCgroupUnavailable) {
 		t.Fatalf("VerifyMemoryLowProtectionWithPageSize(missing root) = %v, want ErrCgroupUnavailable", err)
 	}
-	emptyDir := t.TempDir()
+	emptyDir := realTempDir(t)
 	if _, err := linux.VerifyMemoryLowProtectionWithPageSize(t.Context(), emptyDir, 1001, 4096, 4096, 4096); !errors.Is(err, linux.ErrCgroupUnavailable) {
 		t.Fatalf("VerifyMemoryLowProtectionWithPageSize(empty dir without cgroup.controllers) = %v, want ErrCgroupUnavailable", err)
 	}
@@ -201,7 +201,7 @@ func TestFix3_B2TopologyEffectiveLimitsDefaultPlacementAndCgroupUnavailable(t *t
 	}
 
 	// 3. Ported TSK-030 effective ceiling drift + controller/delegation + default placement checks.
-	root := t.TempDir()
+	root := realTempDir(t)
 	cgroupRoot := filepath.Join(root, "sys", "fs", "cgroup")
 	seedCgroupV2Root(t, cgroupRoot, "cpu io memory pids")
 	if err := os.MkdirAll(filepath.Join(root, "proc"), 0o750); err != nil {
@@ -337,7 +337,7 @@ func TestFix3_B2TopologyEffectiveLimitsDefaultPlacementAndCgroupUnavailable(t *t
 // live mode, and runtime-only root swap kill fails CheckOOMDTargeting.
 func TestFix3_H2ExactArgvFailedQueriesAndRuntimeOnlyConflict(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := realTempDir(t)
 	cgroupRoot := filepath.Join(root, "sys", "fs", "cgroup")
 	seedCgroupV2Root(t, cgroupRoot, "cpu io memory pids")
 	if err := os.MkdirAll(filepath.Join(root, "proc"), 0o750); err != nil {
@@ -542,7 +542,7 @@ func TestFix3_B3TrustedUserManagerEnvLiveOOMFloorAndShellFallback(t *testing.T) 
 	//    - configured -200 + live /proc/4523/oom_score_adj=0 -> OK with "pending activation"
 	//    - configured -200 + live /proc/4523/oom_score_adj=-200 -> OK with "verified live"
 	//    - configured 0 (drifted) -> OutcomeFailed on CheckSessionOOMFloor
-	root := t.TempDir()
+	root := realTempDir(t)
 	cgroupRoot := filepath.Join(root, "sys", "fs", "cgroup")
 	seedCgroupV2Root(t, cgroupRoot, "cpu io memory pids")
 	procMgr := filepath.Join(root, "proc", "4523")
@@ -661,12 +661,12 @@ func TestFix3_B3TrustedUserManagerEnvLiveOOMFloorAndShellFallback(t *testing.T) 
 // removal, does NOT misclassify a plain external exit 137 as a runner kill,
 // and delivers sink warnings even when KillLogger.Log fails.
 func TestFix3_H3DefaultUserStateEvidenceRetentionPlain137AndLogFailure(t *testing.T) {
-	stateHome := t.TempDir()
+	stateHome := realTempDir(t)
 	t.Setenv("XDG_STATE_HOME", stateHome)
 
 	// 1. Default log path for non-root constructors must use writable private user state.
 	sink := contracttest.NewFakeSink(16)
-	rt := NewJobRuntime("", "", t.TempDir(), os.Getuid(), sink, "run-h3-default")
+	rt := NewJobRuntime("", "", realTempDir(t), os.Getuid(), sink, "run-h3-default")
 	wantLog := filepath.Join(stateHome, "agent-workstation-kit", "memory-kills.jsonl")
 	if os.Geteuid() != 0 {
 		if rt.Reporter.logger.path != wantLog {
@@ -684,8 +684,8 @@ func TestFix3_H3DefaultUserStateEvidenceRetentionPlain137AndLogFailure(t *testin
 	// 2. Plain external SIGKILL (exit 137) with NO cgroup OOM, NO journal OOM/oomd,
 	//    and NO runner-initiated kill MUST NOT fabricate a runner kill record!
 	plainSink := contracttest.NewFakeSink(8)
-	plainLog := filepath.Join(t.TempDir(), "plain137.jsonl")
-	rtPlain := NewJobRuntime(plainLog, "", t.TempDir(), 1001, plainSink, "run-h3-plain137")
+	plainLog := filepath.Join(realTempDir(t), "plain137.jsonl")
+	rtPlain := NewJobRuntime(plainLog, "", realTempDir(t), 1001, plainSink, "run-h3-plain137")
 	rtPlain.Launcher = linux.ScopeLauncher{
 		SystemdRunBin: "/usr/bin/systemd-run",
 		Runner: fakeCommandRunnerFunc(func(_ context.Context, spec platform.ExecSpec) (platform.ExecResult, error) {
@@ -715,7 +715,7 @@ func TestFix3_H3DefaultUserStateEvidenceRetentionPlain137AndLogFailure(t *testin
 
 	// 3. Cgroup OOM evidence retained across --collect scope removal: scopeDir
 	//    gets oom_kill 1 mid-run and is removed before LaunchJob returns.
-	cgRoot := t.TempDir()
+	cgRoot := realTempDir(t)
 	scopeName := "agent-job-collected.scope"
 	scopeDir := filepath.Join(cgRoot, "user.slice", "user-1001.slice", "user@1001.service",
 		linux.AgentSliceName, linux.AgentWorkSliceName, linux.AgentJobsSliceName, scopeName)
@@ -726,7 +726,7 @@ func TestFix3_H3DefaultUserStateEvidenceRetentionPlain137AndLogFailure(t *testin
 		t.Fatal(err)
 	}
 	colSink := contracttest.NewFakeSink(8)
-	colLog := filepath.Join(t.TempDir(), "collected.jsonl")
+	colLog := filepath.Join(realTempDir(t), "collected.jsonl")
 	rtCol := NewJobRuntime(colLog, "", cgRoot, 1001, colSink, "run-h3-col")
 	rtCol.EventPollInterval = 5 * time.Millisecond
 	rtCol.JournalLines = func(_ context.Context, _ string) ([]string, error) { return nil, nil }
@@ -758,7 +758,7 @@ func TestFix3_H3DefaultUserStateEvidenceRetentionPlain137AndLogFailure(t *testin
 	}
 
 	// 4. Log write error MUST NOT suppress warning delivery to contract.Sink!
-	badDir := t.TempDir()
+	badDir := realTempDir(t)
 	badLink := filepath.Join(badDir, "kills-link.jsonl")
 	if err := os.Symlink(filepath.Join(badDir, "target.jsonl"), badLink); err != nil {
 		t.Fatal(err)
@@ -791,7 +791,7 @@ func TestFix3_H3DefaultUserStateEvidenceRetentionPlain137AndLogFailure(t *testin
 // never stays stranded frozen; cancellation also guarantees thaw.
 func TestFix3_M1LiveTwoJobPressureFreezeAndThawBeforeSecondExits(t *testing.T) {
 	t.Parallel()
-	cgRoot := t.TempDir()
+	cgRoot := realTempDir(t)
 	jobsDir := filepath.Join(cgRoot, "user.slice", "user-1001.slice", "user@1001.service",
 		linux.AgentSliceName, linux.AgentWorkSliceName, linux.AgentJobsSliceName)
 	smallDir := filepath.Join(jobsDir, "agent-job-small.scope")
@@ -807,7 +807,7 @@ func TestFix3_M1LiveTwoJobPressureFreezeAndThawBeforeSecondExits(t *testing.T) {
 	pressurePath := filepath.Join(jobsDir, "memory.pressure")
 	_ = os.WriteFile(pressurePath, []byte("some avg10=5.00 avg60=2.00 avg300=1.00 total=10\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"), 0o600)
 
-	policyPath := filepath.Join(t.TempDir(), "resource-limits.conf")
+	policyPath := filepath.Join(realTempDir(t), "resource-limits.conf")
 	_ = os.WriteFile(policyPath, linux.RenderResourcePolicyConfig(linux.ResourcePolicyConfig{
 		DesktopMemoryLow:         true,
 		PressureFreezeLargestJob: true,
@@ -823,7 +823,7 @@ func TestFix3_M1LiveTwoJobPressureFreezeAndThawBeforeSecondExits(t *testing.T) {
 	largeStarted := make(chan struct{})
 
 	sink := contracttest.NewFakeSink(16)
-	rt := NewJobRuntime(filepath.Join(t.TempDir(), "kills.jsonl"), policyPath, cgRoot, 1001, sink, "run-m1-live")
+	rt := NewJobRuntime(filepath.Join(realTempDir(t), "kills.jsonl"), policyPath, cgRoot, 1001, sink, "run-m1-live")
 	rt.FreezePollInterval = 10 * time.Millisecond
 	rt.EventPollInterval = 10 * time.Millisecond
 	rt.JournalLines = func(_ context.Context, _ string) ([]string, error) { return nil, nil }
@@ -945,7 +945,7 @@ func TestFix3_M1LiveTwoJobPressureFreezeAndThawBeforeSecondExits(t *testing.T) {
 // of falling outside the memory ceiling.
 func TestFix3_B3AgentWorkShellStaysInSliceWhenNegativeScorePending(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
+	dir := realTempDir(t)
 	sliceFile := filepath.Join(dir, "agent-work.slice")
 	policyFile := filepath.Join(dir, "resource-limits.conf")
 	cgroupFile := filepath.Join(dir, "cgroup")
@@ -1012,7 +1012,7 @@ exit 0
 // live pressure-monitor error thaws any frozen scope and surfaces a warning.
 func TestFix3_H3RunnerStopAndM1MonitorErrorThaws(t *testing.T) {
 	t.Parallel()
-	cgRoot := t.TempDir()
+	cgRoot := realTempDir(t)
 	jobsDir := filepath.Join(cgRoot, "user.slice", "user-1001.slice", "user@1001.service",
 		linux.AgentSliceName, linux.AgentWorkSliceName, linux.AgentJobsSliceName)
 	largeDir := filepath.Join(jobsDir, "agent-job-err.scope")
@@ -1024,7 +1024,7 @@ func TestFix3_H3RunnerStopAndM1MonitorErrorThaws(t *testing.T) {
 	pressurePath := filepath.Join(jobsDir, "memory.pressure")
 	_ = os.WriteFile(pressurePath, []byte("some avg10=75.00 avg60=50.00 avg300=20.00 total=100\nfull avg10=10.00 avg60=5.00 avg300=2.00 total=10\n"), 0o600)
 
-	policyPath := filepath.Join(t.TempDir(), "resource-limits.conf")
+	policyPath := filepath.Join(realTempDir(t), "resource-limits.conf")
 	_ = os.WriteFile(policyPath, linux.RenderResourcePolicyConfig(linux.ResourcePolicyConfig{
 		DesktopMemoryLow:         true,
 		PressureFreezeLargestJob: true,
@@ -1035,7 +1035,7 @@ func TestFix3_H3RunnerStopAndM1MonitorErrorThaws(t *testing.T) {
 	}), 0o600)
 
 	sink := contracttest.NewFakeSink(16)
-	logPath := filepath.Join(t.TempDir(), "runner-stop.jsonl")
+	logPath := filepath.Join(realTempDir(t), "runner-stop.jsonl")
 	rt := NewJobRuntime(logPath, policyPath, cgRoot, 1001, sink, "run-h3-runner")
 	rt.FreezePollInterval = 10 * time.Millisecond
 	rt.EventPollInterval = 10 * time.Millisecond

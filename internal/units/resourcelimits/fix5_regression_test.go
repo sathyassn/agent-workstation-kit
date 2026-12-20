@@ -28,7 +28,7 @@ func TestFix5_M7CancellingOneJobKeepsSurvivorMonitored(t *testing.T) {
 	for _, mode := range []string{"context-cancel", "runner-stop-trigger"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
-			cgRoot := t.TempDir()
+			cgRoot := realTempDir(t)
 			jobsDir := filepath.Join(cgRoot, "user.slice", "user-1001.slice", "user@1001.service",
 				linux.AgentSliceName, linux.AgentWorkSliceName, linux.AgentJobsSliceName)
 			cancelDir := filepath.Join(jobsDir, "agent-job-cancel.scope")
@@ -52,7 +52,7 @@ func TestFix5_M7CancellingOneJobKeepsSurvivorMonitored(t *testing.T) {
 			pressurePath := filepath.Join(jobsDir, "memory.pressure")
 			writeFileAtomic(t, pressurePath, []byte("some avg10=5.00 avg60=2.00 avg300=1.00 total=10\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"))
 
-			policyPath := filepath.Join(t.TempDir(), "resource-limits.conf")
+			policyPath := filepath.Join(realTempDir(t), "resource-limits.conf")
 			if err := os.WriteFile(policyPath, linux.RenderResourcePolicyConfig(linux.ResourcePolicyConfig{
 				DesktopMemoryLow:         true,
 				PressureFreezeLargestJob: true,
@@ -68,7 +68,7 @@ func TestFix5_M7CancellingOneJobKeepsSurvivorMonitored(t *testing.T) {
 			survivorStarted := make(chan struct{})
 			survivorRelease := make(chan struct{})
 
-			rt := NewJobRuntime(filepath.Join(t.TempDir(), "kills.jsonl"), policyPath, cgRoot, 1001, contracttest.NewFakeSink(16), contract.RunID("run-m7-"+mode))
+			rt := NewJobRuntime(filepath.Join(realTempDir(t), "kills.jsonl"), policyPath, cgRoot, 1001, contracttest.NewFakeSink(16), contract.RunID("run-m7-"+mode))
 			rt.FreezePollInterval = 10 * time.Millisecond
 			rt.EventPollInterval = 10 * time.Millisecond
 			rt.JournalLines = func(_ context.Context, _ string) ([]string, error) { return nil, nil }
@@ -199,8 +199,8 @@ func TestFix5_M8SubSecondJournalFallbackRejectsPreLaunchEvents(t *testing.T) {
 				t.Parallel()
 				var sinceArgs []string
 				var outputArgs []string
-				logPath := filepath.Join(t.TempDir(), "subsec.jsonl")
-				rt := NewJobRuntime(logPath, "", t.TempDir(), 1001, contracttest.NewFakeSink(8), contract.RunID("run-m8-"+name))
+				logPath := filepath.Join(realTempDir(t), "subsec.jsonl")
+				rt := NewJobRuntime(logPath, "", realTempDir(t), 1001, contracttest.NewFakeSink(8), contract.RunID("run-m8-"+name))
 				rt.Now = func() time.Time { return launchTime }
 				rt.Launcher = linux.ScopeLauncher{
 					SystemdRunBin: "/usr/bin/systemd-run",
@@ -252,8 +252,8 @@ func TestFix5_M8SubSecondJournalFallbackRejectsPreLaunchEvents(t *testing.T) {
 		t.Parallel()
 		var clockMu sync.Mutex
 		clock := launchTime
-		logPath := filepath.Join(t.TempDir(), "subsec-pos.jsonl")
-		rt := NewJobRuntime(logPath, "", t.TempDir(), 1001, contracttest.NewFakeSink(8), "run-m8-pos")
+		logPath := filepath.Join(realTempDir(t), "subsec-pos.jsonl")
+		rt := NewJobRuntime(logPath, "", realTempDir(t), 1001, contracttest.NewFakeSink(8), "run-m8-pos")
 		rt.Now = func() time.Time {
 			clockMu.Lock()
 			defer clockMu.Unlock()
@@ -302,10 +302,10 @@ func TestFix5_M9BoundedStreamingJournalCapturesEarlyMatch(t *testing.T) {
 	t.Parallel()
 	const scopeName = "agent-job-m9.scope"
 	realRunner := platform.OSCommandRunner{}
-	logPath := filepath.Join(t.TempDir(), "m9.jsonl")
+	logPath := filepath.Join(realTempDir(t), "m9.jsonl")
 	var clockMu sync.Mutex
 	clock := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
-	rt := NewJobRuntime(logPath, "", t.TempDir(), 1001, contracttest.NewFakeSink(8), "run-m9")
+	rt := NewJobRuntime(logPath, "", realTempDir(t), 1001, contracttest.NewFakeSink(8), "run-m9")
 	rt.Now = func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
@@ -381,7 +381,7 @@ func TestFix5_H3CgroupAbsencePostLaunchCreationAndScopeResult(t *testing.T) {
 	t.Parallel()
 
 	// 1. Distinguish absent vs present-zero memory.events.
-	missingDir := filepath.Join(t.TempDir(), "does-not-exist.scope")
+	missingDir := filepath.Join(realTempDir(t), "does-not-exist.scope")
 	stMissing, err := linux.ReadCgroupMemoryState(t.Context(), missingDir)
 	if err != nil {
 		t.Fatalf("ReadCgroupMemoryState(missing): %v", err)
@@ -390,7 +390,7 @@ func TestFix5_H3CgroupAbsencePostLaunchCreationAndScopeResult(t *testing.T) {
 		t.Fatalf("ReadCgroupMemoryState(missing).HasEvents = true, want false")
 	}
 
-	presentDir := t.TempDir()
+	presentDir := realTempDir(t)
 	if err := os.WriteFile(filepath.Join(presentDir, "memory.events"), []byte("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -421,7 +421,7 @@ func TestFix5_H3CgroupAbsencePostLaunchCreationAndScopeResult(t *testing.T) {
 	// 3. Scope created AFTER launch and removed immediately between polls with
 	//    no journal result: systemd scope Result=oom-kill still reports kernel OOM
 	//    and invokes reset-failed cleanup.
-	cgRoot := t.TempDir()
+	cgRoot := realTempDir(t)
 	jobsBase := filepath.Join(cgRoot, "user.slice", "user-1001.slice", "user@1001.service",
 		linux.AgentSliceName, linux.AgentWorkSliceName, linux.AgentJobsSliceName)
 	// Ensure parent exists, but scopeDir does NOT exist before launch!
@@ -432,7 +432,7 @@ func TestFix5_H3CgroupAbsencePostLaunchCreationAndScopeResult(t *testing.T) {
 	resetCalled := false
 	var postDesc string
 	var postUnit string
-	rt := NewJobRuntime(filepath.Join(t.TempDir(), "postlaunch.jsonl"), "", cgRoot, 1001, contracttest.NewFakeSink(8), "run-h3-post")
+	rt := NewJobRuntime(filepath.Join(realTempDir(t), "postlaunch.jsonl"), "", cgRoot, 1001, contracttest.NewFakeSink(8), "run-h3-post")
 	rt.JournalLines = func(context.Context, string) ([]string, error) { return nil, nil }
 	rt.ScopeResult = func(_ context.Context, _ string) (linux.ScopeUnitResult, error) {
 		if postDesc == "" {
@@ -482,7 +482,7 @@ func TestFix5_H3CgroupAbsencePostLaunchCreationAndScopeResult(t *testing.T) {
 	}
 
 	// 4. Plain external exit 137 (Result=success, no cgroup OOM, no journal) MUST NOT report a kill.
-	rtPlain := NewJobRuntime(filepath.Join(t.TempDir(), "plain137.jsonl"), "", t.TempDir(), 1001, contracttest.NewFakeSink(8), "run-h3-plain")
+	rtPlain := NewJobRuntime(filepath.Join(realTempDir(t), "plain137.jsonl"), "", realTempDir(t), 1001, contracttest.NewFakeSink(8), "run-h3-plain")
 	rtPlain.JournalLines = func(context.Context, string) ([]string, error) { return nil, nil }
 	rtPlain.ScopeResult = func(context.Context, string) (linux.ScopeUnitResult, error) {
 		return linux.ScopeUnitResult{LoadState: "not-found", ActiveState: "inactive", SubState: "dead", Result: "success"}, nil
