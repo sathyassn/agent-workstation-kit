@@ -559,3 +559,291 @@ func TestApplyVerifyInterruptedRevertAndBackupDigestCheckThroughRealEngine(t *te
 		t.Fatalf("idempotent repeat Revert: %v", err)
 	}
 }
+
+type eventSinkFunc func(contract.Event)
+
+func (f eventSinkFunc) Deliver(ev contract.Event) { f(ev) }
+
+func TestManualEditBeforePlanWithBothMiseFilesRefusesOverwrite(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	osName := "linux"
+	if runtime.GOOS == "darwin" {
+		osName = "macos"
+	}
+
+	setupHost := func(t *testing.T) (string, string, *runtimes.OSHost, *engine.Engine, *atomic.Bool, *[]string) {
+		t.Helper()
+		realTmp, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatalf("EvalSymlinks: %v", err)
+		}
+		homeDir := filepath.Join(realTmp, "home")
+		miseDir := filepath.Join(homeDir, ".config", "mise")
+		journalDir := filepath.Join(realTmp, "journal")
+		for _, dir := range []string{miseDir, journalDir} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", dir, err)
+			}
+		}
+		miseStub := filepath.Join(realTmp, "mise")
+		if err := os.WriteFile(miseStub, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // temp stub binary
+			t.Fatalf("write mise stub: %v", err)
+		}
+		var installed atomic.Bool
+		var currentVer atomic.Value
+		currentVer.Store("22.16.0")
+		host := runtimes.NewOSHost(osName, homeDir,
+			runtimes.WithMiseBinary(miseStub),
+			runtimes.WithPinChecker(func(context.Context, runtimes.RuntimePin) error { return nil }),
+			runtimes.WithVersionProbe(func(_ context.Context, name string) (string, error) {
+				if installed.Load() && name == "node" {
+					v, _ := currentVer.Load().(string)
+					return v, nil
+				}
+				return "", nil
+			}),
+		)
+		var planWarnings []string
+		table := platformtest.NewProcessTable("boot-h1")
+		cont := platformtest.NewContainment(table)
+		cont.SetRun(func(context.Context, platform.LaunchSpec) (contract.CommandResult, error) {
+			installed.Store(true)
+			return contract.CommandResult{ExitCode: 0}, nil
+		})
+		eng, err := engine.New(engine.Options{
+			JournalDir:  journalDir,
+			HostLock:    filepath.Join(realTmp, "host.lock"),
+			Scope:       contract.ScopeUser,
+			Containment: cont,
+			Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-h1"}},
+			Sink: eventSinkFunc(func(ev contract.Event) {
+				if ev.Step == contract.StepPlan && ev.Kind == contract.EventWarning {
+					planWarnings = append(planWarnings, ev.Text)
+				}
+			}),
+		})
+		if err != nil {
+			t.Fatalf("engine.New: %v", err)
+		}
+		return homeDir, journalDir, host, eng, &installed, &planWarnings
+	}
+
+	t.Run("manual config.toml edit before plan refused across restart", func(t *testing.T) {
+		t.Parallel()
+		homeDir, journalDir, host, eng, _, planWarnings := setupHost(t)
+		unit := runtimes.New(host)
+		in := contract.Inputs{Platform: contract.PlatformFacts{OS: osName}}
+
+		// Initial apply and repeat no-op apply both succeed cleanly.
+		p1, err := eng.Plan(ctx, unit, in)
+		if err != nil {
+			t.Fatalf("Plan initial: %v", err)
+		}
+		if len(*planWarnings) != 0 {
+			t.Fatalf("fresh Plan emitted drift warnings: %v", *planWarnings)
+		}
+		if err := eng.Apply(ctx, unit, p1); err != nil {
+			t.Fatalf("Apply initial: %v", err)
+		}
+		pNoop, err := eng.Plan(ctx, unit, in)
+		if err != nil {
+			t.Fatalf("Plan noop: %v", err)
+		}
+		if err := eng.Apply(ctx, unit, pNoop); err != nil {
+			t.Fatalf("Apply noop: %v", err)
+		}
+
+		// Operator edits config.toml BEFORE planning while both files exist.
+		cfgPath := filepath.Join(homeDir, runtimes.MiseConfigRelPath)
+		manualCfg := []byte("# operator customisation\n[tools]\nnode = \"20.0.0\"\n")
+		if err := os.WriteFile(cfgPath, manualCfg, 0o600); err != nil {
+			t.Fatalf("write manual config.toml: %v", err)
+		}
+
+		// Use a fresh Unit instance to simulate a new process reading the journal.
+		freshUnit := runtimes.New(host)
+		*planWarnings = nil
+		pDrifted, err := eng.Plan(ctx, freshUnit, in)
+		if err != nil {
+			t.Fatalf("Plan after manual edit: %v", err)
+		}
+		if len(*planWarnings) == 0 || !strings.Contains((*planWarnings)[0], cfgPath) {
+			t.Fatalf("Plan did not warn about drifted %s: %v", cfgPath, *planWarnings)
+		}
+		if err := eng.Apply(ctx, freshUnit, pDrifted); !errors.Is(err, engine.ErrDriftFound) || engine.ExitCode(err) != contract.ExitDriftFound {
+			t.Fatalf("Apply after manual edit = %v (exit %d), want ErrDriftFound", err, engine.ExitCode(err))
+		}
+		got, err := os.ReadFile(cfgPath) //nolint:gosec // test file under t.TempDir
+		if err != nil || !bytes.Equal(got, manualCfg) {
+			t.Fatalf("manual edit was overwritten: got %q (%v)", got, err)
+		}
+		if err := eng.ApplyWithDrift(ctx, freshUnit, pDrifted, engine.DriftAdopt); !errors.Is(err, engine.ErrAdoptPending) {
+			t.Fatalf("ApplyWithDrift(adopt) = %v, want ErrAdoptPending", err)
+		}
+		if err := eng.ApplyWithDrift(ctx, freshUnit, pDrifted, engine.DriftIgnore); err != nil {
+			t.Fatalf("ApplyWithDrift(ignore) = %v, want nil", err)
+		}
+		got, err = os.ReadFile(cfgPath) //nolint:gosec // test file under t.TempDir
+		if err != nil || !bytes.Equal(got, manualCfg) {
+			t.Fatalf("manual edit changed on ignore: got %q (%v)", got, err)
+		}
+		if accepted, err := filepath.Glob(filepath.Join(journalDir, "accepted-drift", "*.json")); err != nil || len(accepted) != 1 {
+			t.Fatalf("accepted-drift files = %v, %v", accepted, err)
+		}
+
+		// Explicit re-apply reconciles config.toml back to managed pins.
+		if err := eng.ApplyWithDrift(ctx, freshUnit, pDrifted, engine.DriftReapply); err != nil {
+			t.Fatalf("ApplyWithDrift(re-apply) = %v, want nil", err)
+		}
+		wantCfg, err := runtimes.RenderMiseConfig(runtimes.DefaultPinSet())
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err = os.ReadFile(cfgPath) //nolint:gosec // test file under t.TempDir
+		if err != nil || !bytes.Equal(got, wantCfg) {
+			t.Fatalf("config.toml after re-apply = %q, want %q (%v)", got, wantCfg, err)
+		}
+	})
+
+	t.Run("manual mise.lock edit before plan refused", func(t *testing.T) {
+		t.Parallel()
+		homeDir, _, host, eng, _, _ := setupHost(t)
+		unit := runtimes.New(host)
+		in := contract.Inputs{Platform: contract.PlatformFacts{OS: osName}}
+		p1, err := eng.Plan(ctx, unit, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Apply(ctx, unit, p1); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(homeDir, runtimes.MiseLockfileRelPath)
+		manualLock := []byte("# operator lock edit\nlockfile_version = 1\n")
+		if err := os.WriteFile(lockPath, manualLock, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pDrifted, err := eng.Plan(ctx, unit, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Apply(ctx, unit, pDrifted); !errors.Is(err, engine.ErrDriftFound) {
+			t.Fatalf("Apply after manual mise.lock edit = %v, want ErrDriftFound", err)
+		}
+		got, err := os.ReadFile(lockPath) //nolint:gosec // test file under t.TempDir
+		if err != nil || !bytes.Equal(got, manualLock) {
+			t.Fatalf("manual mise.lock edit was overwritten: got %q (%v)", got, err)
+		}
+		if err := eng.ApplyWithDrift(ctx, unit, pDrifted, engine.DriftReapply); err != nil {
+			t.Fatalf("ApplyWithDrift(re-apply) = %v", err)
+		}
+	})
+
+	t.Run("pre-existing unmanaged config and lockfile refused before first receipt", func(t *testing.T) {
+		t.Parallel()
+		homeDir, _, host, eng, _, _ := setupHost(t)
+		cfgPath := filepath.Join(homeDir, runtimes.MiseConfigRelPath)
+		lockPath := filepath.Join(homeDir, runtimes.MiseLockfileRelPath)
+		manualCfg := []byte("# existing user config\n[tools]\nnode = \"20.0.0\"\n")
+		manualLock := []byte("# existing user lock\nlockfile_version = 1\n")
+		if err := os.WriteFile(cfgPath, manualCfg, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(lockPath, manualLock, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		unit := runtimes.New(host)
+		in := contract.Inputs{Platform: contract.PlatformFacts{OS: osName}}
+		p, err := eng.Plan(ctx, unit, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Apply(ctx, unit, p); !errors.Is(err, engine.ErrDriftFound) {
+			t.Fatalf("Apply with pre-existing unmanaged mise files = %v, want ErrDriftFound", err)
+		}
+		gotCfg, err := os.ReadFile(cfgPath) //nolint:gosec // test file under t.TempDir
+		if err != nil || !bytes.Equal(gotCfg, manualCfg) {
+			t.Fatalf("pre-existing config.toml was overwritten: %q (%v)", gotCfg, err)
+		}
+		if err := eng.ApplyWithDrift(ctx, unit, p, engine.DriftReapply); err != nil {
+			t.Fatalf("ApplyWithDrift(re-apply) = %v", err)
+		}
+	})
+
+	t.Run("intentional pin upgrade on clean verified files applies without drift", func(t *testing.T) {
+		t.Parallel()
+		realTmp, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		homeDir := filepath.Join(realTmp, "home")
+		for _, dir := range []string{filepath.Join(homeDir, ".config", "mise"), filepath.Join(realTmp, "journal")} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		miseStub := filepath.Join(realTmp, "mise")
+		if err := os.WriteFile(miseStub, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // temp stub binary
+			t.Fatal(err)
+		}
+		var installedVer atomic.Value
+		installedVer.Store("")
+		nextVer := "22.16.0"
+		host := runtimes.NewOSHost(osName, homeDir,
+			runtimes.WithMiseBinary(miseStub),
+			runtimes.WithPinChecker(func(context.Context, runtimes.RuntimePin) error { return nil }),
+			runtimes.WithVersionProbe(func(_ context.Context, name string) (string, error) {
+				if name == "node" {
+					v, _ := installedVer.Load().(string)
+					return v, nil
+				}
+				return "", nil
+			}),
+		)
+		table := platformtest.NewProcessTable("boot-h1-upgrade")
+		cont := platformtest.NewContainment(table)
+		cont.SetRun(func(context.Context, platform.LaunchSpec) (contract.CommandResult, error) {
+			installedVer.Store(nextVer)
+			return contract.CommandResult{ExitCode: 0}, nil
+		})
+		eng, err := engine.New(engine.Options{
+			JournalDir:  filepath.Join(realTmp, "journal"),
+			HostLock:    filepath.Join(realTmp, "host.lock"),
+			Scope:       contract.ScopeUser,
+			Containment: cont,
+			Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-h1-upgrade"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		u1 := runtimes.New(host)
+		p1, err := eng.Plan(ctx, u1, contract.Inputs{Platform: contract.PlatformFacts{OS: osName}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Apply(ctx, u1, p1); err != nil {
+			t.Fatal(err)
+		}
+
+		// Upgrade pins in a fresh unit instance while disk still matches the verified receipt.
+		nextVer = "22.17.0"
+		upgraded := runtimes.DefaultPinSet()
+		upgraded.Pins[0].Version = nextVer
+		rawPins, err := json.Marshal(upgraded.Pins)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u2 := runtimes.New(host)
+		in2 := contract.Inputs{
+			Platform: contract.PlatformFacts{OS: osName},
+			Config:   map[contract.ConfigKey]string{runtimes.ConfigKeyPinsJSON: string(rawPins)},
+		}
+		p2, err := eng.Plan(ctx, u2, in2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Apply(ctx, u2, p2); err != nil {
+			t.Fatalf("clean pin upgrade returned error = %v, want nil", err)
+		}
+	})
+}

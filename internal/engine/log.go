@@ -55,8 +55,23 @@ func (e *Engine) openStepLog(run contract.RunID, step contract.StepID, appendExi
 	}
 	f := os.NewFile(uintptr(fd), path)
 	var st unix.Stat_t
-	if err = unix.Fstat(fd, &st); err == nil && (st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0o7777 != 0o600 || st.Nlink != 1 || int(st.Uid) != os.Geteuid()) {
-		err = platform.ErrUnsafeDir
+	if err = unix.Fstat(fd, &st); err != nil {
+		err = fmt.Errorf("stat step log: %w", err)
+	} else {
+		switch {
+		case st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 || int(st.Uid) != os.Geteuid() || (st.Mode&0o7777)&^0o600 != 0:
+			err = platform.ErrUnsafeDir
+		case st.Mode&0o7777 != 0o600:
+			// A restrictive umask can strip owner read/write bits on create;
+			// restore exact 0600 only when no bits outside 0600 are present.
+			if err = unix.Fchmod(fd, 0o600); err != nil {
+				err = fmt.Errorf("chmod step log: %w", err)
+			} else if err = unix.Fstat(fd, &st); err != nil {
+				err = fmt.Errorf("stat step log: %w", err)
+			} else if st.Mode&0o7777 != 0o600 {
+				err = platform.ErrUnsafeDir
+			}
+		}
 	}
 	if err == nil {
 		err = e.syncDir(p)

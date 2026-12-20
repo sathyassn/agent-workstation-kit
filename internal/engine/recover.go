@@ -18,6 +18,8 @@ type Resolver func(ctx context.Context, id contract.UnitID) (contract.Unit, cont
 type ResumeOptions struct {
 	// RestoreOnly restores and stops; it never reapplies.
 	RestoreOnly bool
+	// ResolveRootUnit selects the unit without replanning from live inputs.
+	ResolveRootUnit func(context.Context, contract.UnitID) (RootUnit, error)
 }
 
 // ResumeAction is what Resume did.
@@ -59,6 +61,9 @@ type ResumeResult struct {
 //     and reapplies the unit unless RestoreOnly is set.
 func (e *Engine) Resume(ctx context.Context, resolve Resolver, o ResumeOptions) (_ ResumeResult, err error) {
 	defer redactReturnedError(&err)
+	if e.opts.Scope == contract.ScopeRoot && !e.opts.isRoot() {
+		return ResumeResult{}, ErrRootApprovalRequired
+	}
 	bk := context.WithoutCancel(ctx)
 	self, err := e.opts.Inspector.Self(ctx)
 	if err != nil {
@@ -127,6 +132,9 @@ func (e *Engine) claim(ctx context.Context, l *locks, self platform.ProcessIdent
 		r, err := e.readRecord()
 		if err != nil || !r.unfinished() {
 			return err
+		}
+		if r.Scope == contract.ScopeRoot && (e.opts.Scope != contract.ScopeRoot || !e.opts.isRoot()) {
+			return ErrRootApprovalRequired
 		}
 		if r.Executor != self {
 			if err := e.blockedBy(ctx, r); errors.Is(err, ErrActiveExecutor) {
@@ -277,9 +285,11 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 		// The durable intent and backup are the recovery authority.
 		// Supplemental diagnostics must not prevent the next start restoring.
 		reportErr := e.recordInterrupted(rec)
-		if err := e.restoreRun(bk, l, rec, m, next); err != nil {
+		restoreLogErr, restoreErr := e.restoreRun(bk, l, rec, m, next)
+		reportErr = errors.Join(reportErr, restoreLogErr)
+		if restoreErr != nil {
 			_ = k.stopRenewing()
-			return res, errors.Join(reportErr, e.failStep(rec, contract.StepRevert, err, true), e.dropClaim(bk, l, rec.RunID, self))
+			return res, errors.Join(reportErr, e.failStep(rec, contract.StepRevert, restoreErr, true), e.dropClaim(bk, l, rec.RunID, self))
 		}
 		if reportErr != nil {
 			_ = k.stopRenewing()
@@ -296,6 +306,17 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 		return res, l.withJournal(bk, func() error { return e.writeRecord(rec) })
 	}
 
+	if rec.RootApproval != nil {
+		if err := e.reapplyRoot(ctx, l, self, rec, o); err != nil {
+			return res, err
+		}
+		res.Action = ResumeReapplied
+		return res, nil
+	}
+	if err := e.rootAdmissionError(rec.Scope); err != nil {
+		rec.Status, rec.Claim = StatusIdle, nil
+		return res, errors.Join(err, l.withJournal(bk, func() error { return e.writeRecord(rec) }))
+	}
 	u, p, err := resolve(ctx, rec.Unit)
 	if err != nil {
 		return res, fmt.Errorf("resolve %s for reapply: %w", rec.Unit, err)
@@ -306,6 +327,10 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 	}
 	if desc.Unit != rec.Unit || u.ID() != rec.Unit || p.Unit != rec.Unit {
 		return res, fmt.Errorf("%w: resolver returned %q for %q", ErrUnitMismatch, u.ID(), rec.Unit)
+	}
+	if err := e.rootAdmissionError(desc.Scope); err != nil {
+		rec.Status, rec.Claim = StatusIdle, nil
+		return res, errors.Join(err, l.withJournal(bk, func() error { return e.writeRecord(rec) }))
 	}
 	// Always re-inspect declared targets for OS-protected dropped attributes
 	// (such as com.apple.macl) across every digest kind. Seeding p.CannotUndo
@@ -357,9 +382,50 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 				l.withJournal(bk, func() error { return e.writeRecord(rec) }))
 		}
 	}
-	if err := e.runApply(ctx, l, self, u, desc, p); err != nil {
+	if err := e.runApply(ctx, l, self, u, desc, p, nil); err != nil {
 		return res, err
 	}
 	res.Action = ResumeReapplied
 	return res, nil
+}
+
+// reapplyRoot reuses the durable approval after restore. Both locks protect
+// validation against another kit operation, and only the verified in-memory
+// bytes are passed to the unit.
+func (e *Engine) reapplyRoot(ctx context.Context, l *locks, self platform.ProcessIdentity, rec *Record, o ResumeOptions) error {
+	var u RootUnit
+	var p contract.Plan
+	var desc contract.Description
+	err := l.withJournal(ctx, func() error {
+		if o.ResolveRootUnit == nil {
+			return fmt.Errorf("%w: no root unit resolver for %s", ErrRecoveryPending, rec.Unit)
+		}
+		var err error
+		u, err = o.ResolveRootUnit(ctx, rec.Unit)
+		if err != nil {
+			return fmt.Errorf("resolve %s for reapply: %w", rec.Unit, err)
+		}
+		desc, err = u.Describe(ctx)
+		if err != nil {
+			return fmt.Errorf("describe %s: %w", u.ID(), err)
+		}
+		if u.ID() != rec.Unit || desc.Unit != rec.Unit {
+			return ErrUnitMismatch
+		}
+		staged, err := e.readRootBundle(rec.PlanDigest)
+		if err != nil {
+			return err
+		}
+		p = staged.Plan
+		digest, err := planDigest(p)
+		if err != nil || digest != rec.PlanDigest || p.Digest != rec.PlanDigest || p.Unit != rec.Unit {
+			return ErrRootInputsChanged
+		}
+		p, err = e.checkRootInputs(ctx, u, desc, p, staged, rec.RootApproval)
+		return err
+	})
+	if err != nil {
+		return errors.Join(err, e.dropClaim(context.WithoutCancel(ctx), l, rec.RunID, self))
+	}
+	return e.runApply(ctx, l, self, u, desc, p, rec.RootApproval)
 }

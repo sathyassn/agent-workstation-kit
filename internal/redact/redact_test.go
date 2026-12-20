@@ -69,3 +69,61 @@ func TestWriterHoldsIncompleteLinesAndBoundsMemory(t *testing.T) {
 		t.Fatalf("oversized input wrote %d bytes", len(got))
 	}
 }
+
+func TestWriterHandlesCRProgressOverMaxLine(t *testing.T) {
+	t.Parallel()
+	var out bytes.Buffer
+	w := NewWriter(&out)
+	const frames = 1600
+	const progressSecret = "progress-secret-token"
+	const afterSecret = "after-progress-secret"
+	for i := range frames {
+		frame := "downloading [##############################] 50% step\r"
+		if i == 10 {
+			frame = "downloading token=" + progressSecret + "\r"
+		}
+		if _, err := io.WriteString(w, frame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := io.WriteString(w, "\nstep finished\npassword="+afterSecret+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	if strings.Contains(got, progressSecret) || strings.Contains(got, afterSecret) {
+		t.Fatalf("redacted output leaked secret")
+	}
+	if !strings.Contains(got, "downloading token=[REDACTED]\r") {
+		t.Fatalf("missing redacted CR progress frame")
+	}
+	if !strings.HasSuffix(got, "\nstep finished\npassword=[REDACTED]\n") {
+		t.Fatalf("subsequent step log lines were dropped after CR progress output; tail=%q", got[max(0, len(got)-80):])
+	}
+}
+
+func TestWriterSplitCRLFAndCRPEM(t *testing.T) {
+	t.Parallel()
+	var out bytes.Buffer
+	w := NewWriter(&out)
+	for _, part := range []string{"Authorization: Basic payload\r", "\n continued\nready\n"} {
+		if _, err := io.WriteString(w, part); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want := "Authorization: [REDACTED]\r\n[REDACTED]\nready\n"
+	if got := out.String(); got != want {
+		t.Fatalf("split CRLF auth = %q, want %q", got, want)
+	}
+
+	pemIn := "before\r-----BEGIN " + "PRIVATE KEY-----\rbody\r-----END " + "PRIVATE KEY-----\rafter"
+	pemWant := "before\r[REDACTED]\r[REDACTED]\r[REDACTED]\rafter"
+	if got := String(pemIn); got != pemWant {
+		t.Fatalf("CR-delimited PEM = %q, want %q", got, pemWant)
+	}
+}

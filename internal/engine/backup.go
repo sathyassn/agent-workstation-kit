@@ -397,6 +397,9 @@ func (e *Engine) providerNameForKey(key contract.StateKey) contract.StateProvide
 
 func (e *Engine) backupOne(dir, name, path string) (ManifestEntry, error) {
 	p, err := e.openParent(e.real(path))
+	if errors.Is(err, fs.ErrNotExist) {
+		return ManifestEntry{Path: path, Kind: KindAbsent}, nil
+	}
 	if err != nil {
 		return ManifestEntry{}, err
 	}
@@ -603,6 +606,9 @@ func (e *Engine) validateManifestForRestore(dir string, m *Manifest) error {
 // modifying anything on disk.
 func (e *Engine) validateTargetRestorable(en ManifestEntry) error {
 	p, err := e.openParent(e.real(en.Path))
+	if en.Kind == KindAbsent && errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -688,6 +694,9 @@ func (e *Engine) restoreOne(dir string, en ManifestEntry) error {
 		return err
 	}
 	p, err := e.openParent(real)
+	if en.Kind == KindAbsent && errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -745,6 +754,9 @@ func (e *Engine) restoreOne(dir string, en ManifestEntry) error {
 // extended attributes and ACLs against en.
 func (e *Engine) verifyRestoredEntry(en ManifestEntry) error {
 	p, err := e.openParent(e.real(en.Path))
+	if en.Kind == KindAbsent && errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("%w: %q: %w", ErrRestoreMismatch, en.Path, err)
 	}
@@ -875,6 +887,51 @@ func (e *Engine) removeOrphanBackups(rec *Record) error {
 		return fmt.Errorf("fsync folder %q: %w", dir.Name(), err)
 	}
 	return nil
+}
+
+// readVerifiedBackup reads the backed-up bytes for path from a verified run
+// of unit. Nil bytes represent absence before that run.
+func (e *Engine) readVerifiedBackup(unit contract.UnitID, id contract.RunID, path string) ([]byte, error) {
+	if e.opts.JournalDir == "" {
+		return nil, fmt.Errorf("%w: journal directory is unset", ErrCorruptRecord)
+	}
+	if err := platform.ValidateRunID(id); err != nil {
+		return nil, fmt.Errorf("backup run: %w", err)
+	}
+	r, err := e.readReceipt(id)
+	if err != nil {
+		return nil, err
+	}
+	if r == nil || r.RunID != id || r.Unit != unit || r.Outcome != contract.OutcomeVerified {
+		return nil, fmt.Errorf("%w: no verified receipt for run %q", ErrCorruptRecord, id)
+	}
+	m, err := e.readManifest(id)
+	if err != nil {
+		return nil, err
+	}
+	en, ok := m.entry(path)
+	if !ok || m.Unit != r.Unit {
+		return nil, fmt.Errorf("%w: no backup for %q in run %q", ErrCorruptRecord, path, id)
+	}
+	switch en.Kind {
+	case KindAbsent:
+		return nil, nil
+	case KindFile:
+		index, err := strconv.Atoi(en.Data)
+		if err != nil || index < 0 || strconv.Itoa(index) != en.Data || index >= len(m.Entries) || m.Entries[index].Path != path {
+			return nil, fmt.Errorf("%w: invalid file backup for %q", ErrCorruptRecord, path)
+		}
+		data, err := readFileAt(filepath.Join(e.backupDir(id), en.Data))
+		if err != nil {
+			return nil, err
+		}
+		if digest(data) != en.Digest {
+			return nil, fmt.Errorf("%w: %q", ErrBackupMismatch, path)
+		}
+		return data, nil
+	default:
+		return nil, fmt.Errorf("%w: %q is not a file backup", ErrUnsupportedTarget, path)
+	}
 }
 
 // removeFlatDir removes the folder name inside parent and the files in it,

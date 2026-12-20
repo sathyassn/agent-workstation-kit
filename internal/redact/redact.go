@@ -112,11 +112,13 @@ func Line(s string) string {
 
 // Writer passes only redacted output to its destination. It separates input
 // into complete lines before inspecting them, including across Write calls.
+// Both LF and CR end a line, while CRLF is kept as one line ending.
 // Use one Writer per stream. Close flushes the last line without closing dst.
 type Writer struct {
 	dst     io.Writer
 	filter  filter
 	pending []byte
+	afterCR bool
 	stopped bool
 	err     error
 }
@@ -127,18 +129,37 @@ func NewWriter(dst io.Writer) *Writer { return &Writer{dst: dst} }
 func (w *Writer) Write(p []byte) (int, error) {
 	size := len(p)
 	for len(p) > 0 && !w.stopped && w.err == nil {
-		line, rest, end := bytes.Cut(p, []byte{'\n'})
-		if len(line) > maxLine-len(w.pending) {
+		if w.afterCR {
+			w.afterCR = false
+			if p[0] == '\n' {
+				w.write("\n")
+				p = p[1:]
+				continue
+			}
+		}
+		idx := bytes.IndexAny(p, "\r\n")
+		part := p
+		if idx >= 0 {
+			part = p[:idx]
+		}
+		if len(part) > maxLine-len(w.pending) {
 			w.pending = nil
 			w.stopped = true
 			w.write(mask + "\n")
 			break
 		}
-		w.pending = append(w.pending, line...)
-		if end {
+		w.pending = append(w.pending, part...)
+		if idx < 0 {
+			break
+		}
+		delim := p[idx]
+		p = p[idx+1:]
+		if delim == '\r' {
+			w.flush("\r")
+			w.afterCR = true
+		} else {
 			w.flush("\n")
 		}
-		p = rest
 	}
 	return size, w.err
 }
@@ -153,23 +174,9 @@ func (w *Writer) Close() error {
 }
 
 func (w *Writer) flush(suffix string) {
-	// A carriage return can delimit tool output independently of LF. Treat
-	// it as a boundary after inspecting each segment in order.
 	line := string(w.pending)
 	w.pending = w.pending[:0]
-	for {
-		part, rest, found := strings.Cut(line, "\r")
-		if !found {
-			w.write(w.filter.line(part) + suffix)
-			return
-		}
-		w.write(w.filter.line(part) + "\r")
-		if rest == "" {
-			w.write(suffix)
-			return
-		}
-		line = rest
-	}
+	w.write(w.filter.line(line) + suffix)
 }
 
 func (w *Writer) write(s string) {

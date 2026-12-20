@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
@@ -18,9 +20,17 @@ import (
 
 type observedUnit struct {
 	*testUnit
+	plan   func(context.Context, contract.Inputs) (contract.Plan, error)
 	status func() (contract.Status, error)
 	apply  func(context.Context, contract.Tx, contract.Plan) error
 	verify func(context.Context, contract.Plan) (contract.Result, error)
+}
+
+func (u observedUnit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, error) {
+	if u.plan != nil {
+		return u.plan(ctx, in)
+	}
+	return u.testUnit.Plan(ctx, in)
 }
 
 func (u observedUnit) Status(context.Context) (contract.Status, error) {
@@ -299,5 +309,279 @@ func TestApplyRequiresChoiceForLiveDrift(t *testing.T) {
 	}
 	if got := w.state(t)[pathA]; got == nil || *got != "managed" {
 		t.Fatal("explicit re-apply did not restore the configured setting")
+	}
+}
+
+func TestStatusErrorFailsClosedInPlanAndApply(t *testing.T) {
+	ctx := context.Background()
+	const sample = "status-secret-value"
+	statusErr := errors.New("probe failed: token=" + sample)
+
+	t.Run("status error", func(t *testing.T) {
+		w := newWorld(t)
+		var planWarnings []contract.Event
+		e, _ := w.engine(t, func(o *engine.Options) {
+			o.Sink = eventReceiver(func(ev contract.Event) {
+				if ev.Step == contract.StepPlan && ev.Kind == contract.EventWarning {
+					planWarnings = append(planWarnings, ev)
+				}
+			})
+		})
+		applyCalled := false
+		u := observedUnit{
+			testUnit: &testUnit{root: w.root},
+			status:   func() (contract.Status, error) { return contract.Status{}, statusErr },
+			apply: func(ctx context.Context, tx contract.Tx, p contract.Plan) error {
+				applyCalled = true
+				return (&testUnit{root: w.root}).Apply(ctx, tx, p)
+			},
+		}
+		if _, err := e.Plan(ctx, u, contract.Inputs{}); !errors.Is(err, statusErr) ||
+			strings.Contains(err.Error(), sample) || !strings.Contains(err.Error(), "[REDACTED]") ||
+			engine.ExitCode(err) != contract.ExitFailed {
+			t.Fatalf("Plan = %v, want redacted statusErr (exit %d)", err, contract.ExitFailed)
+		}
+		if len(planWarnings) != 0 {
+			t.Fatalf("Plan emitted %d warnings on status error, want 0", len(planWarnings))
+		}
+		for _, choice := range []engine.DriftChoice{"", engine.DriftReapply, engine.DriftIgnore, engine.DriftAdopt} {
+			err := e.ApplyWithDrift(ctx, u, testPlan(), choice)
+			if !errors.Is(err, statusErr) || strings.Contains(err.Error(), sample) ||
+				!strings.Contains(err.Error(), "[REDACTED]") || engine.ExitCode(err) != contract.ExitFailed {
+				t.Fatalf("ApplyWithDrift(%q) = %v, want redacted statusErr", choice, err)
+			}
+		}
+		if applyCalled {
+			t.Fatal("u.Apply was called despite Status error")
+		}
+		if rec := w.record(t); rec != nil {
+			t.Fatalf("intent record written despite Status error: %+v", rec)
+		}
+		if accepted, err := filepath.Glob(filepath.Join(w.journal, "accepted-drift", "*.json")); err != nil || len(accepted) != 0 {
+			t.Fatalf("accepted-drift files = %v, %v; want none", accepted, err)
+		}
+		w.assertState(t, originalState(), "status error must leave host untouched")
+	})
+
+	t.Run("status unit mismatch", func(t *testing.T) {
+		w := newWorld(t)
+		e, _ := w.engine(t)
+		u := observedUnit{
+			testUnit: &testUnit{root: w.root},
+			status:   func() (contract.Status, error) { return contract.Status{Unit: contract.UnitTools}, nil },
+		}
+		if _, err := e.Plan(ctx, u, contract.Inputs{}); !errors.Is(err, engine.ErrUnitMismatch) {
+			t.Fatalf("Plan = %v, want ErrUnitMismatch", err)
+		}
+		if err := e.Apply(ctx, u, testPlan()); !errors.Is(err, engine.ErrUnitMismatch) {
+			t.Fatalf("Apply = %v, want ErrUnitMismatch", err)
+		}
+		w.assertState(t, originalState(), "status unit mismatch must leave host untouched")
+	})
+}
+
+func TestBothStepLogAndFailureRecordUnavailableStillRestores(t *testing.T) {
+	ctx := context.Background()
+	cause := errors.New("fixture apply failure")
+
+	t.Run("logs dir and failures blocked", func(t *testing.T) {
+		w := newWorld(t)
+		e, _ := w.engine(t)
+		u := &testUnit{
+			root: w.root,
+			afterRun: func(context.Context) error {
+				logsPath := filepath.Join(w.journal, "logs")
+				if err := os.RemoveAll(logsPath); err != nil {
+					return err
+				}
+				if err := os.WriteFile(logsPath, nil, 0o600); err != nil {
+					return err
+				}
+				if err := os.WriteFile(filepath.Join(w.journal, "failures"), nil, 0o600); err != nil {
+					return err
+				}
+				return cause
+			},
+		}
+		err := e.Apply(ctx, u, testPlan())
+		if !errors.Is(err, cause) || !errors.Is(err, engine.ErrApplyFailed) ||
+			!errors.Is(err, engine.ErrToolLog) || !strings.Contains(err.Error(), "prepare failure records") ||
+			engine.ExitCode(err) != contract.ExitFailed {
+			t.Fatalf("Apply = %v (exit %d), want ErrApplyFailed wrapping cause, ErrToolLog and failure-record error", err, engine.ExitCode(err))
+		}
+		rec := w.record(t)
+		if rec == nil || rec.Status != engine.StatusIdle {
+			t.Fatalf("record after restore = %+v, want idle", rec)
+		}
+		rcpt := w.receipt(t, rec.RunID)
+		if rcpt == nil || rcpt.Outcome != contract.OutcomeFailed {
+			t.Fatalf("receipt after restore = %+v, want failed", rcpt)
+		}
+		w.assertState(t, originalState(), "host must be restored when both step log and failure record fail")
+	})
+
+	t.Run("apply log replaced by dir and failures blocked", func(t *testing.T) {
+		w := newWorld(t)
+		e, _ := w.engine(t)
+		u := &testUnit{
+			root: w.root,
+			afterRun: func(context.Context) error {
+				rec := w.record(t)
+				applyLog := filepath.Join(w.journal, "logs", string(rec.RunID)+"-apply.log")
+				if err := os.Remove(applyLog); err != nil {
+					return err
+				}
+				if err := os.Mkdir(applyLog, 0o700); err != nil {
+					return err
+				}
+				if err := os.WriteFile(filepath.Join(w.journal, "failures"), nil, 0o600); err != nil {
+					return err
+				}
+				return cause
+			},
+		}
+		err := e.Apply(ctx, u, testPlan())
+		if !errors.Is(err, cause) || !errors.Is(err, engine.ErrApplyFailed) ||
+			!errors.Is(err, engine.ErrToolLog) || !strings.Contains(err.Error(), "prepare failure records") {
+			t.Fatalf("Apply = %v, want ErrApplyFailed wrapping cause, ErrToolLog and failure-record error", err)
+		}
+		rec := w.record(t)
+		if rec == nil || rec.Status != engine.StatusIdle {
+			t.Fatalf("record after restore = %+v, want idle", rec)
+		}
+		w.assertState(t, originalState(), "host must be restored when apply log and failure record fail")
+	})
+}
+
+func TestApplyWithDriftIgnoreAndAdoptApplyCleanUnit(t *testing.T) {
+	ctx := context.Background()
+	for _, choice := range []engine.DriftChoice{engine.DriftIgnore, engine.DriftAdopt} {
+		t.Run(string(choice), func(t *testing.T) {
+			w := newWorld(t)
+			e, _ := w.engine(t)
+			u := &testUnit{root: w.root}
+			if err := e.ApplyWithDrift(ctx, u, testPlan(), choice); err != nil {
+				t.Fatalf("ApplyWithDrift(%q) on clean unit = %v, want nil", choice, err)
+			}
+			w.assertState(t, appliedState(), "clean unit with "+string(choice))
+			rec := w.record(t)
+			if rec == nil || rec.Status != engine.StatusIdle {
+				t.Fatalf("record = %+v, want idle", rec)
+			}
+			rcpt := w.receipt(t, rec.RunID)
+			if rcpt == nil || rcpt.Outcome != contract.OutcomeVerified {
+				t.Fatalf("receipt = %+v, want verified", rcpt)
+			}
+			if accepted, err := filepath.Glob(filepath.Join(w.journal, "accepted-drift", "*.json")); err != nil || len(accepted) != 0 {
+				t.Fatalf("accepted-drift files = %v, %v; want none", accepted, err)
+			}
+		})
+	}
+}
+
+func TestStepLogOpenToleratesRestrictiveUmask(t *testing.T) {
+	// Not parallel: unix.Umask is process-wide.
+	ctx := context.Background()
+	cause := errors.New("fixture failure under restrictive umask")
+
+	for _, tc := range []struct {
+		name  string
+		umask int
+	}{
+		{name: "0277", umask: 0o277},
+		{name: "0477", umask: 0o477},
+		{name: "0777", umask: 0o777},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t)
+			e, _ := w.engine(t)
+			// Pre-create lock files so the test isolates step-log and journal subdir
+			// creation under a restrictive umask that clears owner read/write/exec bits.
+			for _, lock := range []string{w.hostLock, filepath.Join(w.journal, "journal.lock")} {
+				if err := os.WriteFile(lock, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			oldMask := unix.Umask(tc.umask)
+			defer unix.Umask(oldMask)
+
+			u := &testUnit{
+				root:     w.root,
+				afterRun: func(context.Context) error { return cause },
+			}
+			err := e.Apply(ctx, u, testPlan())
+			unix.Umask(oldMask)
+			if !errors.Is(err, cause) || !errors.Is(err, engine.ErrApplyFailed) {
+				t.Fatalf("Apply under umask %04o = %v, want ErrApplyFailed wrapping cause", tc.umask, err)
+			}
+			if errors.Is(err, engine.ErrToolLog) || errors.Is(err, platform.ErrUnsafeDir) {
+				t.Fatalf("Apply under umask %04o returned step log error: %v", tc.umask, err)
+			}
+			rec := w.record(t)
+			if rec == nil || rec.Status != engine.StatusIdle {
+				t.Fatalf("record = %+v, want idle", rec)
+			}
+			w.assertState(t, originalState(), "restore under restrictive umask")
+			logsSt, err := os.Stat(filepath.Join(w.journal, "logs"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if logsSt.Mode().Perm() != 0o700 {
+				t.Fatalf("logs dir mode under umask %04o = %v, want 0700", tc.umask, logsSt.Mode().Perm())
+			}
+			applyLog := filepath.Join(w.journal, "logs", string(rec.RunID)+"-apply.log")
+			if data := readPrivateFile(t, applyLog); !bytes.Contains(data, []byte(cause.Error())) {
+				t.Fatalf("apply log missing failure message: %q", data)
+			}
+			readPrivateFile(t, filepath.Join(w.journal, "logs", string(rec.RunID)+"-revert.log"))
+		})
+	}
+
+	// Pre-existing overly permissive logs must still be rejected on append.
+	w2 := newWorld(t)
+	e2, _ := w2.engine(t)
+	u2 := &testUnit{
+		root: w2.root,
+		afterRun: func(context.Context) error {
+			rec2 := w2.record(t)
+			applyLog2 := filepath.Join(w2.journal, "logs", string(rec2.RunID)+"-apply.log")
+			if err := os.Chmod(applyLog2, 0o644); err != nil { //nolint:gosec // testing refusal of 0644 log mode
+				return err
+			}
+			return cause
+		},
+	}
+	err := e2.Apply(ctx, u2, testPlan())
+	if !errors.Is(err, engine.ErrToolLog) || !errors.Is(err, platform.ErrUnsafeDir) {
+		t.Fatalf("Apply with 0644 apply log = %v, want ErrToolLog wrapping ErrUnsafeDir", err)
+	}
+	w2.assertState(t, originalState(), "restore after unsafe log mode refusal")
+}
+
+func TestPlanSkippedDoesNotInspectStatus(t *testing.T) {
+	w := newWorld(t)
+	e, _ := w.engine(t)
+	statusCalls := 0
+	u := observedUnit{
+		testUnit: &testUnit{root: w.root},
+		plan: func(context.Context, contract.Inputs) (contract.Plan, error) {
+			outcome := contract.OutcomeSkipped
+			return contract.Plan{Unit: contract.UnitShell, Outcome: &outcome}, nil
+		},
+		status: func() (contract.Status, error) {
+			statusCalls++
+			return contract.Status{}, errors.New("status must not run for a skipped plan")
+		},
+	}
+	p, err := e.Plan(t.Context(), u, contract.Inputs{})
+	if err != nil {
+		t.Fatalf("Plan on skipped unit = %v, want nil", err)
+	}
+	if p.Outcome == nil || *p.Outcome != contract.OutcomeSkipped {
+		t.Fatalf("Plan outcome = %v, want skipped", p.Outcome)
+	}
+	if statusCalls != 0 {
+		t.Fatalf("Status called %d times on skipped plan, want 0", statusCalls)
 	}
 }

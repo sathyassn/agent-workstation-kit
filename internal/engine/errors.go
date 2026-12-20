@@ -10,6 +10,11 @@ import (
 
 // Sentinel errors. They are for errors.Is and are never reassigned.
 var (
+	// ErrRootApprovalRequired reports a root step waiting for the operator.
+	ErrRootApprovalRequired = errors.New("root approval required")
+	errRootUserScope        = errors.New("root cannot run user-scope units. Run as the target user")
+	// ErrRootInputsChanged reports a staged input or precondition that no longer matches.
+	ErrRootInputsChanged = errors.New("root plan inputs or preconditions changed")
 	// ErrActiveExecutor reports that the journal's record belongs to an
 	// executor that is still running, told by its boot ID, PID and start
 	// time. Exit 4.
@@ -116,6 +121,8 @@ func ExitCode(err error) contract.ExitCode {
 		return contract.ExitDriftFound
 	case errors.Is(err, ErrCancelled):
 		return contract.ExitCancelled
+	case errors.Is(err, ErrRootApprovalRequired):
+		return contract.ExitPersonMustAct
 	case errors.Is(err, ErrActiveExecutor),
 		errors.Is(err, ErrRecoveryClaimed),
 		errors.Is(err, ErrRecoveryPending),
@@ -129,6 +136,8 @@ func ExitCode(err error) contract.ExitCode {
 		return contract.ExitRecoveryBlocks
 	case errors.Is(err, ErrDriftChoice),
 		errors.Is(err, contract.ErrUndeclaredTarget),
+		errors.Is(err, errRootUserScope),
+		errors.Is(err, ErrRootInputsChanged),
 		errors.Is(err, ErrPackageDBPath),
 		errors.Is(err, ErrPackageDBScan),
 		errors.Is(err, ErrTargetChanged),

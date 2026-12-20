@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -64,7 +65,10 @@ type tx struct {
 	failed       error
 }
 
-var _ contract.Tx = (*tx)(nil)
+var (
+	_ contract.Tx     = (*tx)(nil)
+	_ contract.FileTx = (*tx)(nil)
+)
 
 func newTx(e *Engine, l *locks, rec *Record, desc contract.Description, m *Manifest) *tx {
 	t := &tx{
@@ -210,66 +214,137 @@ func (t *tx) RemoveBlock(ctx context.Context, path string, id contract.BlockID) 
 }
 
 func (t *tx) editBlock(ctx context.Context, path string, edit func(string) (string, error)) error {
+	return t.editFile(ctx, path, false, func(cur []byte, _ ManifestEntry) ([]byte, error) {
+		next, err := edit(string(cur))
+		if next == string(cur) {
+			return cur, err
+		}
+		return []byte(next), err
+	})
+}
+
+// ReplaceFile applies an approved file change while preserving existing metadata.
+func (t *tx) ReplaceFile(ctx context.Context, path string, before contract.Digest, data []byte) error {
+	return t.editFile(ctx, path, data != nil, func(cur []byte, en ManifestEntry) ([]byte, error) {
+		var live contract.Digest
+		if cur != nil {
+			live = digest(cur)
+		}
+		if before != live || before != en.Digest {
+			return nil, ErrTargetChanged
+		}
+		return data, nil
+	})
+}
+
+func (t *tx) editFile(
+	ctx context.Context, path string, createParents bool, edit func([]byte, ManifestEntry) ([]byte, error),
+) error {
 	t.opMu.Lock()
 	defer t.opMu.Unlock()
 	en, err := t.begin(ctx, path)
 	if err != nil {
 		return err
 	}
-	p, err := t.e.openParent(t.e.real(path))
+	real := t.e.real(path)
+	p, err := t.e.openParent(real)
+	if errors.Is(err, fs.ErrNotExist) {
+		next, editErr := edit(nil, en)
+		if editErr != nil {
+			return fmt.Errorf("edit %q: %w", path, editErr)
+		}
+		if next == nil {
+			return nil
+		}
+		if createParents {
+			if err := t.e.createTargetParents(filepath.Dir(real)); err != nil {
+				return err
+			}
+			p, err = t.e.openParent(real)
+		}
+	}
 	if err != nil {
 		return err
 	}
 	defer p.close()
-	spec := fileSpec{perm: newFileMode}
-	var cur []byte
-	st, err := p.lstat()
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-	case err != nil:
+	cur, spec, err := t.readEditableFile(p)
+	if err != nil {
 		return err
-	case st.Mode&unix.S_IFMT != unix.S_IFREG:
-		// Editing through a link would replace the link with a file.
-		return fmt.Errorf("%w: %q is not a regular file", ErrUnsupportedTarget, path)
-	default:
-		f, fst, err := p.openChecked(st)
-		if err != nil {
-			return err
-		}
-		if fst.Nlink > 1 {
-			_ = f.Close()
-			return fmt.Errorf("%w: %q has %d links", ErrHardLinkTarget, path, fst.Nlink)
-		}
-		spec.perm = unixMode(fst)
-		spec.owner = &contract.Owner{UID: int(fst.Uid), GID: int(fst.Gid)}
-		meta, metaErr := t.e.meta().Read(f)
-		if metaErr != nil {
-			_ = f.Close()
-			return fmt.Errorf("read metadata of %q: %w", path, metaErr)
-		}
-		spec.meta = &meta
-		cur, err = io.ReadAll(f)
-		_ = f.Close()
-		if err != nil {
-			return fmt.Errorf("read %q: %w", path, err)
-		}
-		if int64(len(cur)) != fst.Size {
-			return fmt.Errorf("%w: %q size changed during read (%d vs %d)", ErrTargetChanged, path, len(cur), fst.Size)
-		}
 	}
-	next, err := edit(string(cur))
+	next, err := edit(cur, en)
 	if err != nil {
 		return fmt.Errorf("edit %q: %w", path, err)
 	}
-	if next == string(cur) {
+	if (next == nil) == (cur == nil) && bytes.Equal(next, cur) {
 		return nil
 	}
-	spec.data = []byte(next)
+	if next == nil {
+		if err := unix.Unlinkat(p.fd(), p.name, 0); err != nil {
+			return fmt.Errorf("remove %q: %w", path, err)
+		}
+		if err := t.e.syncDir(p); err != nil {
+			return err
+		}
+		t.record(en, contract.ActionRemove, "")
+		return nil
+	}
+	spec.data = next
 	if err := t.e.atomicWriteAt(p, spec); err != nil {
 		return err
 	}
-	t.record(en, contract.ActionReplace, digest(spec.data))
+	action := contract.ActionReplace
+	if cur == nil && createParents {
+		action = contract.ActionCreate
+	}
+	t.record(en, action, digest(next))
 	return nil
+}
+
+func (t *tx) readEditableFile(p parent) ([]byte, fileSpec, error) {
+	spec := fileSpec{perm: newFileMode}
+	st, err := p.lstat()
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, spec, nil
+	case err != nil:
+		return nil, spec, err
+	case st.Mode&unix.S_IFMT != unix.S_IFREG:
+		return nil, spec, fmt.Errorf("%w: %q is not a regular file", ErrUnsupportedTarget, p.path())
+	}
+	f, fst, err := p.openChecked(st)
+	if err != nil {
+		return nil, spec, err
+	}
+	defer func() { _ = f.Close() }()
+	if fst.Nlink > 1 {
+		return nil, spec, fmt.Errorf("%w: %q has %d links", ErrHardLinkTarget, p.path(), fst.Nlink)
+	}
+	if err := t.e.checkPackageDBStat(fst, p.path()); err != nil {
+		return nil, spec, err
+	}
+	spec.perm = unixMode(fst)
+	spec.owner = &contract.Owner{UID: int(fst.Uid), GID: int(fst.Gid)}
+	meta, err := t.e.meta().Read(f)
+	if err != nil {
+		return nil, spec, fmt.Errorf("read metadata of %q: %w", p.path(), err)
+	}
+	spec.meta = &meta
+	cur, err := io.ReadAll(f)
+	if err != nil {
+		return nil, spec, fmt.Errorf("read %q: %w", p.path(), err)
+	}
+	if int64(len(cur)) != fst.Size {
+		return nil, spec, fmt.Errorf("%w: %q size changed during read", ErrTargetChanged, p.path())
+	}
+	return cur, spec, nil
+}
+
+// ReadBackup exposes only declared file backups of a verified run of this unit.
+func (t *tx) ReadBackup(ctx context.Context, id contract.RunID, path string) ([]byte, error) {
+	if _, err := t.begin(ctx, path); err != nil {
+		return nil, err
+	}
+	return t.e.readVerifiedBackup(t.desc.Unit, id, path)
 }
 
 // Remove deletes path. A missing path is no change.

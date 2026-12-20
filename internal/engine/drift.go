@@ -1,13 +1,18 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/redact"
 )
 
@@ -41,11 +46,58 @@ func (err *DriftError) Error() string {
 
 func (err *DriftError) Unwrap() error { return ErrDriftFound }
 
+// receiptStatusUnit is an optional interface for units that compare their live
+// state against the engine's last verified receipt directly (for example, to
+// preserve foreign edits outside marked blocks in shared files while verifying
+// kit-owned files against their last verified digests).
+type receiptStatusUnit interface {
+	StatusWithReceipt(ctx context.Context, last *contract.Receipt) (contract.Status, error)
+}
+
+// receiptBackupStatusUnit is an optional interface for receipt-aware units that
+// also inspect verified run backups so managed blocks in shared files can be
+// distinguished across enable, disable and removal without flagging foreign edits.
+type receiptBackupStatusUnit interface {
+	StatusWithReceiptBackup(
+		ctx context.Context,
+		last *contract.Receipt,
+		readBackup func(ctx context.Context, run contract.RunID, path string) ([]byte, error),
+	) (contract.Status, error)
+}
+
+func validateDriftChoice(choice DriftChoice) error {
+	switch choice {
+	case "", DriftAdopt, DriftReapply, DriftIgnore:
+		return nil
+	default:
+		return fmt.Errorf("%w: expected adopt, re-apply or ignore", ErrDriftChoice)
+	}
+}
+
 // Status reports the unit's live state. Units check drift within their owned
-// settings, including marked blocks in shared files.
+// settings, including marked blocks in shared files; receipt-aware units also
+// receive the latest verified receipt so manual edits made before planning are
+// detected across restarts.
 func (e *Engine) Status(ctx context.Context, u contract.Unit) (_ contract.Status, err error) {
 	defer redactReturnedError(&err)
-	status, err := u.Status(ctx)
+	last, err := e.lastVerifiedReceipt(u.ID())
+	if err != nil {
+		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
+	}
+	var status contract.Status
+	switch ru := u.(type) {
+	case receiptBackupStatusUnit:
+		status, err = ru.StatusWithReceiptBackup(ctx, last, func(rctx context.Context, run contract.RunID, path string) ([]byte, error) {
+			if err := rctx.Err(); err != nil {
+				return nil, fmt.Errorf("read backup %q: %w", path, err)
+			}
+			return e.readVerifiedBackup(u.ID(), run, path)
+		})
+	case receiptStatusUnit:
+		status, err = ru.StatusWithReceipt(ctx, last)
+	default:
+		status, err = u.Status(ctx)
+	}
 	if err != nil {
 		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
 	}
@@ -53,6 +105,9 @@ func (e *Engine) Status(ctx context.Context, u contract.Unit) (_ contract.Status
 		return contract.Status{}, fmt.Errorf("%w: status names %s for %s", ErrUnitMismatch, status.Unit, u.ID())
 	}
 	status.Unit = u.ID()
+	if status.LastReceipt == nil && last != nil {
+		status.LastReceipt = last
+	}
 	if status.Drift != nil {
 		drift := make([]string, len(status.Drift))
 		for i, detail := range status.Drift {
@@ -61,6 +116,80 @@ func (e *Engine) Status(ctx context.Context, u contract.Unit) (_ contract.Status
 		status.Drift = drift
 	}
 	return status, nil
+}
+
+// lastVerifiedReceipt returns the latest verified receipt for unit with its
+// Changes carrying forward the latest verified change for each target across
+// prior verified runs (including after no-op repeat runs).
+func (e *Engine) lastVerifiedReceipt(unit contract.UnitID) (*contract.Receipt, error) {
+	if e.opts.JournalDir == "" {
+		return nil, nil
+	}
+	dir, err := openDir(filepath.Join(e.opts.JournalDir, receiptsDir))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dir.Close() }()
+	names, err := listDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var verified []contract.Receipt
+	for _, n := range names {
+		base, ok := strings.CutSuffix(n, jsonExt)
+		if !ok {
+			continue
+		}
+		id := contract.RunID(base)
+		if platform.ValidateRunID(id) != nil {
+			continue
+		}
+		r, err := e.readReceipt(id)
+		if err != nil {
+			return nil, err
+		}
+		if r == nil || r.Unit != unit || r.Outcome != contract.OutcomeVerified {
+			continue
+		}
+		verified = append(verified, *r)
+	}
+	if len(verified) == 0 {
+		return nil, nil
+	}
+	var currentRunID contract.RunID
+	if rec, recErr := e.readRecord(); recErr == nil && rec != nil {
+		currentRunID = rec.RunID
+	}
+	slices.SortFunc(verified, func(a, b contract.Receipt) int {
+		if c := a.Time.Compare(b.Time); c != 0 {
+			return c
+		}
+		if a.RunID == currentRunID && b.RunID != currentRunID {
+			return 1
+		}
+		if b.RunID == currentRunID && a.RunID != currentRunID {
+			return -1
+		}
+		return cmp.Compare(a.RunID, b.RunID)
+	})
+	byTarget := make(map[string]contract.AppliedChange)
+	for _, r := range verified {
+		for _, ch := range r.Changes {
+			if strings.Contains(ch.Target, "#xattr:") {
+				continue
+			}
+			byTarget[ch.Target] = ch
+		}
+	}
+	effective := verified[len(verified)-1]
+	effective.Changes = make([]contract.AppliedChange, 0, len(byTarget))
+	for _, target := range slices.Sorted(maps.Keys(byTarget)) {
+		effective.Changes = append(effective.Changes, byTarget[target])
+	}
+	return &effective, nil
 }
 
 // driftDecision checks live status under the host lock, before the engine
@@ -72,7 +201,7 @@ func (e *Engine) driftDecision(ctx context.Context, u contract.Unit, choice Drif
 		return false, err
 	}
 	if len(status.Drift) == 0 {
-		return choice != DriftIgnore && choice != DriftAdopt, nil
+		return true, nil
 	}
 	report := &DriftError{Unit: u.ID(), Details: status.Drift}
 	switch choice {
