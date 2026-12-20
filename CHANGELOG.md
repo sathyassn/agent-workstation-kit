@@ -36,6 +36,7 @@ step is in [docs/maintenance/releasing.md](docs/maintenance/releasing.md).
 - The engineering standard and review checklist (`docs/standards/`), checked from the pull request template.
 - The traceability table from design decisions to epics, tasks and tests.
 - Epic EPC-033 for a macOS indexing unit, and the `indexing` unit in the catalog; the resources and indexing epics come right after T2, and an `audit-agent` unit joins the catalog. `registry/presets.toml` holds the preset unit sets and best-practice defaults; the catalog marks conditional edges and waits.
+- Verified release staging and safe prune (`internal/staging/`, EPC-026 / TSK-1045): stages checksum-verified releases under `/opt/agent-workstation-kit/releases/<version>/` with pre-`MkdirAll` ancestor checks, raw `..` rejection, `O_CREATE|O_EXCL` extraction, full mode-bit and ownership verification on reused releases, pre-swap ownership chain checks, flock-serialized atomic `current` swaps, and safe `Prune` refusing active, advertised rollback-point, armed dead-man timer, symlinked-root, and `os.SameFile` case-alias targets.
 
 ### Changed
 
