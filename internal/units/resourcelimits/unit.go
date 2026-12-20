@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -43,6 +44,7 @@ const (
 // real host.
 type Host interface {
 	Probe(ctx context.Context, agentAccount string) (linux.ResourceHostInfo, error)
+	LookupAccount(ctx context.Context, agentAccount string) (linux.AccountInfo, error)
 	DiscoverOOMDVendorOverrides(ctx context.Context) ([]string, error)
 	ReadFile(ctx context.Context, logicalPath string) (linux.ResourceFileState, error)
 	EnsureDir(ctx context.Context, logicalDir string, perm fs.FileMode) error
@@ -379,11 +381,13 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 	if isSkippedPlan(p) {
 		return contract.Result{Unit: u.ID(), Outcome: contract.OutcomeSkipped}, nil
 	}
-	b, err := u.lookup(p.ID)
-	if err != nil {
-		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
+	if b, err := u.lookup(p.ID); err == nil {
+		return u.verifyWithBundle(ctx, b)
 	}
+	return u.verifyFromPlan(ctx, p)
+}
 
+func (u *Unit) verifyWithBundle(ctx context.Context, b planBundle) (contract.Result, error) {
 	// 1. Installed slice and oomd override files match the approved bytes.
 	var fileIssues []string
 	for _, f := range b.files {
@@ -396,83 +400,189 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 		}
 	}
 
-	// 2. Effective systemd properties on agent-work.slice and agent.slice.
-	var propIssues []string
-	props, propErr := u.host.EffectiveSliceProperties(ctx, b.account.Name, b.account.UID)
-	if propErr != nil {
-		propIssues = append(propIssues, propErr.Error())
-	} else {
-		wantMaxBytes := b.ceiling.MemoryMaxKiB * 1024
-		wantHighBytes := b.ceiling.MemoryHighKiB * 1024
-		wantQuotaUSec := uint64(b.ceiling.CPUQuotaPercent) * 10_000 //nolint:gosec // CPUQuotaPercent >= 100
-		wantTasks := uint64(b.ceiling.TasksMax)                     //nolint:gosec // TasksMax >= 4096
-		wantWeight := uint64(b.ceiling.CPUWeight)                   //nolint:gosec // CPUWeight >= 1
+	propIssues := u.verifyEffectiveProperties(ctx, b.account, b.ceiling)
+	oomdIssues, oomdDetail := u.verifyOOMD(ctx, b.ceiling.OOMDEnabled, b.ceiling.OOMDFallback)
+	outsideIssues, overrideIssues, err := u.verifyOutsideAndOverrides(ctx, b.account)
+	if err != nil {
+		return contract.Result{}, err
+	}
+	return u.buildVerifyResult(fileIssues, propIssues, oomdIssues, oomdDetail, outsideIssues, overrideIssues), nil
+}
 
-		if props.MemoryMaxBytes != wantMaxBytes {
-			propIssues = append(propIssues, fmt.Sprintf("MemoryMax=%d (want %d)", props.MemoryMaxBytes, wantMaxBytes))
+func (u *Unit) verifyFromPlan(ctx context.Context, p contract.Plan) (contract.Result, error) {
+	var (
+		fileChanges []contract.Change
+		oomdPlanned bool
+		hasWork     bool
+		hasParent   bool
+	)
+	for _, ch := range p.Changes {
+		if strings.Contains(ch.Target, xattrMarker) {
+			continue
 		}
-		if props.MemoryHighBytes != wantHighBytes {
-			propIssues = append(propIssues, fmt.Sprintf("MemoryHigh=%d (want %d)", props.MemoryHighBytes, wantHighBytes))
+		if ch.Target == oomdTargetName {
+			oomdPlanned = true
+			continue
 		}
-		if props.TasksMax != wantTasks {
-			propIssues = append(propIssues, fmt.Sprintf("TasksMax=%d (want %d)", props.TasksMax, wantTasks))
+		fileChanges = append(fileChanges, ch)
+		if ch.Target == linux.AgentWorkSlicePath {
+			hasWork = true
 		}
-		if props.CPUQuotaPerSecUSec != wantQuotaUSec {
-			propIssues = append(propIssues, fmt.Sprintf("CPUQuotaPerSecUSec=%d (want %d)", props.CPUQuotaPerSecUSec, wantQuotaUSec))
+		if ch.Target == linux.AgentParentSliceDropInPath {
+			hasParent = true
 		}
-		if props.CPUWeight != wantWeight {
-			propIssues = append(propIssues, fmt.Sprintf("agent.slice CPUWeight=%d (want %d)", props.CPUWeight, wantWeight))
+	}
+	if !hasWork || !hasParent {
+		return contract.Result{}, fmt.Errorf("verify %s: %w: %s", u.ID(), ErrPlanUnknown, p.ID)
+	}
+
+	var (
+		fileIssues []string
+		workData   []byte
+		parentData []byte
+		hintAgent  string
+	)
+	for _, ch := range fileChanges {
+		st, readErr := u.host.ReadFile(ctx, ch.Target)
+		if readErr != nil {
+			return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), readErr)
 		}
-		if b.ceiling.OOMDEnabled {
-			if props.ManagedOOMMemoryPressure != oomdKillPolicy {
-				propIssues = append(propIssues, fmt.Sprintf("ManagedOOMMemoryPressure=%q (want %q)", props.ManagedOOMMemoryPressure, oomdKillPolicy))
-			}
-			wantLimit := fmt.Sprintf("%d%%", b.ceiling.OOMDPressurePercent)
-			if props.ManagedOOMPressureLimit != wantLimit {
-				propIssues = append(propIssues, fmt.Sprintf("ManagedOOMMemoryPressureLimit=%q (want %q)", props.ManagedOOMPressureLimit, wantLimit))
-			}
+		if ch.Target == linux.AgentWorkSlicePath && st.Exists && !st.Symlink && st.Regular {
+			hintAgent = parseConditionUser(st.Data)
+		}
+		valid := st.Exists && !st.Symlink && st.Regular && ch.After != "" && digestBytes(st.Data) == ch.After
+		if !valid {
+			fileIssues = append(fileIssues, ch.Target+" missing, unsafe, or differs from approved plan")
+			continue
+		}
+		if ch.Target == linux.AgentWorkSlicePath {
+			workData = st.Data
+		}
+		if ch.Target == linux.AgentParentSliceDropInPath {
+			parentData = st.Data
 		}
 	}
 
-	// 3. systemd-oomd state or documented fallback.
-	var oomdIssues []string
-	oomdDetail := checkDetailOK
-	if b.ceiling.OOMDEnabled {
-		if u.oomdProvider != nil {
-			st, readErr := u.oomdProvider.Read(ctx, linux.OomdServiceStateKey)
-			if readErr != nil {
-				oomdIssues = append(oomdIssues, readErr.Error())
-			} else if st.Value != linux.OomdStateEnabledActive {
-				oomdIssues = append(oomdIssues, fmt.Sprintf("systemd-oomd.service is %q (want %q)", st.Value, linux.OomdStateEnabledActive))
-			}
+	ceiling, parsedAgent, parsedOK := parseApprovedSliceCeiling(workData, parentData, oomdPlanned, p.NonDefaults)
+	accountName := parsedAgent
+	if accountName == "" && p.StagedInputs != nil {
+		if v := strings.TrimSpace(p.StagedInputs.Config[KeyAgentAccount]); v != "" {
+			accountName = v
 		}
-	} else {
-		oomdDetail = "fallback: " + b.ceiling.OOMDFallback
 	}
-	if len(oomdIssues) > 0 {
-		oomdDetail = strings.Join(oomdIssues, "; ")
+	if accountName == "" {
+		accountName = u.defaultAgent
 	}
-
-	// 4. Work started outside agent-work.slice (AC-3).
-	outside, err := u.host.ProcessesOutsideSlice(ctx, b.account.UID)
+	if accountName == "" {
+		accountName = hintAgent
+	}
+	if accountName == "" {
+		return contract.Result{}, fmt.Errorf("verify %s: %w: cannot determine agent account", u.ID(), ErrPrecondition)
+	}
+	acct, err := u.host.LookupAccount(ctx, accountName)
 	if err != nil {
 		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
 	}
-	var outsideIssues []string
+
+	var propIssues []string
+	if parsedOK {
+		propIssues = u.verifyEffectiveProperties(ctx, acct, ceiling)
+	} else {
+		propIssues = []string{"cannot verify effective properties: installed slice files are missing or differ from approved plan"}
+	}
+
+	fallback := oomdFallbackForPlan(p.NonDefaults)
+	oomdIssues, oomdDetail := u.verifyOOMD(ctx, oomdPlanned, fallback)
+	outsideIssues, overrideIssues, err := u.verifyOutsideAndOverrides(ctx, acct)
+	if err != nil {
+		return contract.Result{}, err
+	}
+	return u.buildVerifyResult(fileIssues, propIssues, oomdIssues, oomdDetail, outsideIssues, overrideIssues), nil
+}
+
+func (u *Unit) verifyEffectiveProperties(ctx context.Context, acct linux.AccountInfo, c Ceiling) []string {
+	var propIssues []string
+	props, propErr := u.host.EffectiveSliceProperties(ctx, acct.Name, acct.UID)
+	if propErr != nil {
+		return append(propIssues, propErr.Error())
+	}
+	wantMaxBytes := c.MemoryMaxKiB * 1024
+	wantHighBytes := c.MemoryHighKiB * 1024
+	wantQuotaUSec := uint64(c.CPUQuotaPercent) * 10_000 //nolint:gosec // CPUQuotaPercent >= 100
+	wantTasks := uint64(c.TasksMax)                     //nolint:gosec // TasksMax >= 4096
+	wantWeight := uint64(c.CPUWeight)                   //nolint:gosec // CPUWeight >= 1
+
+	if props.MemoryMaxBytes != wantMaxBytes {
+		propIssues = append(propIssues, fmt.Sprintf("MemoryMax=%d (want %d)", props.MemoryMaxBytes, wantMaxBytes))
+	}
+	if props.MemoryHighBytes != wantHighBytes {
+		propIssues = append(propIssues, fmt.Sprintf("MemoryHigh=%d (want %d)", props.MemoryHighBytes, wantHighBytes))
+	}
+	if props.TasksMax != wantTasks {
+		propIssues = append(propIssues, fmt.Sprintf("TasksMax=%d (want %d)", props.TasksMax, wantTasks))
+	}
+	if props.CPUQuotaPerSecUSec != wantQuotaUSec {
+		propIssues = append(propIssues, fmt.Sprintf("CPUQuotaPerSecUSec=%d (want %d)", props.CPUQuotaPerSecUSec, wantQuotaUSec))
+	}
+	if props.CPUWeight != wantWeight {
+		propIssues = append(propIssues, fmt.Sprintf("agent.slice CPUWeight=%d (want %d)", props.CPUWeight, wantWeight))
+	}
+	if c.OOMDEnabled {
+		if props.ManagedOOMMemoryPressure != oomdKillPolicy {
+			propIssues = append(propIssues, fmt.Sprintf("ManagedOOMMemoryPressure=%q (want %q)", props.ManagedOOMMemoryPressure, oomdKillPolicy))
+		}
+		wantLimit := fmt.Sprintf("%d%%", c.OOMDPressurePercent)
+		if props.ManagedOOMPressureLimit != wantLimit {
+			propIssues = append(propIssues, fmt.Sprintf("ManagedOOMMemoryPressureLimit=%q (want %q)", props.ManagedOOMPressureLimit, wantLimit))
+		}
+	}
+	return propIssues
+}
+
+func (u *Unit) verifyOOMD(ctx context.Context, enabled bool, fallback string) (issues []string, detail string) {
+	detail = checkDetailOK
+	if enabled {
+		if u.oomdProvider != nil {
+			st, readErr := u.oomdProvider.Read(ctx, linux.OomdServiceStateKey)
+			if readErr != nil {
+				issues = append(issues, readErr.Error())
+			} else if st.Value != linux.OomdStateEnabledActive {
+				issues = append(issues, fmt.Sprintf("systemd-oomd.service is %q (want %q)", st.Value, linux.OomdStateEnabledActive))
+			}
+		}
+	} else {
+		detail = "fallback: " + fallback
+	}
+	if len(issues) > 0 {
+		detail = strings.Join(issues, "; ")
+	}
+	return issues, detail
+}
+
+func (u *Unit) verifyOutsideAndOverrides(ctx context.Context, acct linux.AccountInfo) (outsideIssues, overrideIssues []string, err error) {
+	outside, err := u.host.ProcessesOutsideSlice(ctx, acct.UID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("verify %s: %w", u.ID(), err)
+	}
 	for _, proc := range outside {
 		outsideIssues = append(outsideIssues, fmt.Sprintf("pid %d (%s) runs outside %s in %s", proc.PID, proc.Name, linux.AgentWorkSliceName, proc.Cgroup))
 	}
 
-	// 5. User-level overrides that outrank /etc/systemd/user/ (AC-3).
-	overrides, err := u.host.UserSliceOverrides(ctx, b.account.HomeDir, b.account.UID)
+	overrides, err := u.host.UserSliceOverrides(ctx, acct.HomeDir, acct.UID)
 	if err != nil {
-		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
+		return nil, nil, fmt.Errorf("verify %s: %w", u.ID(), err)
 	}
-	var overrideIssues []string
 	for _, ov := range overrides {
 		overrideIssues = append(overrideIssues, fmt.Sprintf("user-level override %s outranks /etc/systemd/user/%s", ov.Path, ov.Unit))
 	}
+	return outsideIssues, overrideIssues, nil
+}
 
+func (u *Unit) buildVerifyResult(
+	fileIssues, propIssues, oomdIssues []string,
+	oomdDetail string,
+	outsideIssues, overrideIssues []string,
+) contract.Result {
 	checks := []contract.CheckResult{
 		{Name: CheckSliceFiles, OK: len(fileIssues) == 0, Detail: detailOrOK(fileIssues)},
 		{Name: CheckEffectiveProperties, OK: len(propIssues) == 0, Detail: detailOrOK(propIssues)},
@@ -488,7 +598,7 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 			break
 		}
 	}
-	return contract.Result{Unit: u.ID(), Outcome: outcome, Checks: checks}, nil
+	return contract.Result{Unit: u.ID(), Outcome: outcome, Checks: checks}
 }
 
 // Revert pre-validates post-apply drift and backups before mutating anything,
@@ -513,6 +623,7 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 	preloadedFiles := make(map[int][]byte, len(r.Changes))
 	preloadedOOMD := make(map[int]string, 1)
 	alreadyDone := make([]bool, len(r.Changes))
+	sliceAgent := ""
 
 	for i, ch := range r.Changes {
 		if strings.Contains(ch.Target, xattrMarker) {
@@ -556,6 +667,9 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			if cur.Symlink || !cur.Regular || (ch.After != "" && digestBytes(cur.Data) != ch.After) {
 				return fmt.Errorf("revert %s: %w: %s changed after apply", u.ID(), ErrPlanDrifted, ch.Target)
 			}
+			if ch.Target == linux.AgentWorkSlicePath {
+				sliceAgent = parseConditionUser(cur.Data)
+			}
 		case contract.ActionReplace:
 			orig, loadErr := readFileBackup(ctx, r.RunID, ch, fileTx, backupReader)
 			if loadErr != nil {
@@ -571,6 +685,9 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			if !cur.Exists || cur.Symlink || !cur.Regular {
 				return fmt.Errorf("revert %s: %w: %s changed after apply", u.ID(), ErrPlanDrifted, ch.Target)
 			}
+			if ch.Target == linux.AgentWorkSlicePath {
+				sliceAgent = parseConditionUser(cur.Data)
+			}
 			if bytes.Equal(cur.Data, orig) {
 				alreadyDone[i] = true
 				continue
@@ -581,6 +698,15 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			preloadedFiles[i] = orig
 		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
 			alreadyDone[i] = true
+		}
+	}
+
+	var reloadAcct linux.AccountInfo
+	if slices.Contains(alreadyDone, false) {
+		var acctErr error
+		reloadAcct, acctErr = u.resolveAccountForRevert(ctx, r.PlanDigest, sliceAgent)
+		if acctErr != nil {
+			return fmt.Errorf("revert %s: %w", u.ID(), acctErr)
 		}
 	}
 
@@ -624,10 +750,8 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 	}
 
 	if mutated {
-		if acct, ok := u.reloadAccountForReceipt(r.PlanDigest); ok {
-			if err := u.host.ReloadManagers(ctx, acct.Name, acct.UID); err != nil {
-				return fmt.Errorf("revert %s: %w", u.ID(), err)
-			}
+		if err := u.host.ReloadManagers(ctx, reloadAcct.Name, reloadAcct.UID); err != nil {
+			return fmt.Errorf("revert %s: %w", u.ID(), err)
 		}
 	}
 	return nil
@@ -669,7 +793,10 @@ func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
 	}, nil
 }
 
-func (u *Unit) reloadAccountForReceipt(planDigest contract.Digest) (linux.AccountInfo, bool) {
+func (u *Unit) lookupAccountByPlanDigest(planDigest contract.Digest) (linux.AccountInfo, bool) {
+	if planDigest == "" {
+		return linux.AccountInfo{}, false
+	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	for _, id := range u.order {
@@ -678,10 +805,190 @@ func (u *Unit) reloadAccountForReceipt(planDigest contract.Digest) (linux.Accoun
 			return b.account, true
 		}
 	}
-	if len(u.order) > 0 {
-		return u.plans[u.order[len(u.order)-1]].account, true
-	}
 	return linux.AccountInfo{}, false
+}
+
+func (u *Unit) resolveAccountForRevert(ctx context.Context, planDigest contract.Digest, sliceAgent string) (linux.AccountInfo, error) {
+	if acct, ok := u.lookupAccountByPlanDigest(planDigest); ok {
+		return acct, nil
+	}
+	accountName := sliceAgent
+	if accountName == "" {
+		st, err := u.host.ReadFile(ctx, linux.AgentWorkSlicePath)
+		if err != nil {
+			return linux.AccountInfo{}, fmt.Errorf("read %s: %w", linux.AgentWorkSlicePath, err)
+		}
+		if st.Exists && !st.Symlink && st.Regular {
+			accountName = parseConditionUser(st.Data)
+		}
+	}
+	if accountName == "" {
+		accountName = u.defaultAgent
+	}
+	if accountName == "" {
+		return linux.AccountInfo{}, fmt.Errorf("%w: cannot determine agent account to reload systemd managers", ErrPrecondition)
+	}
+	acct, err := u.host.LookupAccount(ctx, accountName)
+	if err != nil {
+		return linux.AccountInfo{}, fmt.Errorf("lookup account %s: %w", accountName, err)
+	}
+	return acct, nil
+}
+
+func parseConditionUser(data []byte) string {
+	section := ""
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section = line
+			continue
+		}
+		if section != unitSectionHeader {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(k) != "ConditionUser" {
+			continue
+		}
+		acct := strings.TrimSpace(v)
+		if err := linux.ValidateUnixAccount(acct); err == nil {
+			return acct
+		}
+	}
+	return ""
+}
+
+func parseApprovedSliceCeiling(
+	workData, parentData []byte,
+	oomdPlanned bool,
+	nonDefaults []contract.ConfigKey,
+) (Ceiling, string, bool) {
+	if len(workData) == 0 || len(parentData) == 0 {
+		return Ceiling{}, "", false
+	}
+	acct := parseConditionUser(workData)
+	if acct == "" {
+		return Ceiling{}, "", false
+	}
+	var (
+		c            Ceiling
+		hasMax       bool
+		hasHigh      bool
+		hasTasks     bool
+		hasQuota     bool
+		hasWeight    bool
+		hasOOMDKill  bool
+		hasOOMDLimit bool
+	)
+
+	section := ""
+	for _, rawLine := range strings.Split(string(workData), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section = line
+			continue
+		}
+		if section != sliceSectionHeader {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		switch k {
+		case "MemoryMax":
+			if kibStr, cutOK := strings.CutSuffix(v, "K"); cutOK {
+				if kib, err := strconv.ParseUint(kibStr, 10, 64); err == nil && kib > 0 {
+					c.MemoryMaxKiB = kib
+					hasMax = true
+				}
+			}
+		case "MemoryHigh":
+			if kibStr, cutOK := strings.CutSuffix(v, "K"); cutOK {
+				if kib, err := strconv.ParseUint(kibStr, 10, 64); err == nil && kib > 0 {
+					c.MemoryHighKiB = kib
+					hasHigh = true
+				}
+			}
+		case "TasksMax":
+			if tasks, err := strconv.Atoi(v); err == nil && tasks >= MinTasksMax {
+				c.TasksMax = tasks
+				hasTasks = true
+			}
+		case "CPUQuota":
+			if pctStr, cutOK := strings.CutSuffix(v, "%"); cutOK {
+				if pct, err := strconv.Atoi(pctStr); err == nil && pct >= 100 {
+					c.CPUQuotaPercent = pct
+					hasQuota = true
+				}
+			}
+		case "ManagedOOMMemoryPressure":
+			if v == oomdKillPolicy {
+				hasOOMDKill = true
+			}
+		case "ManagedOOMMemoryPressureLimit":
+			if pctStr, cutOK := strings.CutSuffix(v, "%"); cutOK {
+				if pct, err := strconv.Atoi(pctStr); err == nil && pct >= minOOMDPressurePercent && pct <= maxOOMDPressurePercent {
+					c.OOMDPressurePercent = pct
+					hasOOMDLimit = true
+				}
+			}
+		}
+	}
+
+	section = ""
+	for _, rawLine := range strings.Split(string(parentData), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section = line
+			continue
+		}
+		if section != sliceSectionHeader {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(k) == "CPUWeight" {
+			if w, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && w >= minCPUWeight && w <= maxCPUWeight {
+				c.CPUWeight = w
+				hasWeight = true
+			}
+		}
+	}
+
+	if !hasMax || !hasHigh || !hasTasks || !hasQuota || !hasWeight {
+		return Ceiling{}, "", false
+	}
+	if oomdPlanned {
+		if !hasOOMDKill || !hasOOMDLimit {
+			return Ceiling{}, "", false
+		}
+		c.OOMDEnabled = true
+	} else {
+		c.OOMDEnabled = false
+		c.OOMDFallback = oomdFallbackForPlan(nonDefaults)
+	}
+	return c, acct, true
+}
+
+func oomdFallbackForPlan(nonDefaults []contract.ConfigKey) string {
+	if slices.Contains(nonDefaults, KeyOOMDMode) {
+		return oomdFallbackOptOut
+	}
+	return oomdFallbackUnavailable
 }
 
 func (u *Unit) cachePlan(id contract.PlanID, b planBundle) {

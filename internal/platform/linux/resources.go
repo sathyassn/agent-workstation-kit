@@ -589,6 +589,17 @@ func (a *ResourceAdapter) Probe(ctx context.Context, agentAccount string) (Resou
 	}, nil
 }
 
+// LookupAccount resolves the Unix identity of agentAccount under the adapter root.
+func (a *ResourceAdapter) LookupAccount(ctx context.Context, agentAccount string) (AccountInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return AccountInfo{}, fmt.Errorf("lookup account %q: %w", agentAccount, err)
+	}
+	if err := ValidateUnixAccount(agentAccount); err != nil {
+		return AccountInfo{}, err
+	}
+	return a.lookupAccount(agentAccount)
+}
+
 func (a *ResourceAdapter) lookupAccount(name string) (AccountInfo, error) {
 	data, err := a.readVirtualFile(etcPasswdPath)
 	if err == nil {

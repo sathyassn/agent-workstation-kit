@@ -79,6 +79,7 @@ const (
 	oomdFallbackUnavailable = "systemd-oomd is unavailable; MemoryHigh throttles agent work under pressure and MemoryMax runs the kernel OOM killer inside agent-work.slice only"
 	oomdFallbackOptOut      = "disabled by resources.oomd=off; MemoryHigh throttles agent work under pressure and MemoryMax runs the kernel OOM killer inside agent-work.slice only"
 	managedFileHeader       = "# Managed by agent-workstation-kit (resource-limits); undo with wskit revert."
+	unitSectionHeader       = "[Unit]"
 	sliceSectionHeader      = "[Slice]"
 )
 
@@ -611,7 +612,7 @@ func (c Ceiling) FormatPlan(agentAccount string, vendorOverrideCount int) string
 func RenderAgentWorkSlice(agentAccount string, c Ceiling) []byte {
 	lines := []string{
 		managedFileHeader,
-		"[Unit]",
+		unitSectionHeader,
 		fmt.Sprintf("Description=Agent work ceiling for %s", agentAccount),
 		fmt.Sprintf("ConditionUser=%s", agentAccount),
 		"",

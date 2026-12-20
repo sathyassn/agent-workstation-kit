@@ -36,6 +36,26 @@ type fakeSystemd struct {
 	sliceProps    map[string]string
 	parentProps   map[string]string
 	reloads       int
+	reloadCmds    [][]string
+}
+
+func (f *fakeSystemd) reloadCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reloads
+}
+
+func (f *fakeSystemd) lastReloadCmds(n int) [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if n > len(f.reloadCmds) {
+		n = len(f.reloadCmds)
+	}
+	out := make([][]string, n)
+	for i := range n {
+		out[i] = append([]string(nil), f.reloadCmds[len(f.reloadCmds)-n+i]...)
+	}
+	return out
 }
 
 func newFakeSystemd(root string, desktop, oomdEnabled, oomdActive bool) *fakeSystemd {
@@ -67,6 +87,7 @@ func (f *fakeSystemd) Run(_ context.Context, spec platform.ExecSpec) (platform.E
 	}
 	if args[0] == "daemon-reload" {
 		f.reloads++
+		f.reloadCmds = append(f.reloadCmds, append([]string(nil), args...))
 		f.syncEffectiveFromRootLocked()
 		return platform.ExecResult{}, nil
 	}
@@ -74,6 +95,7 @@ func (f *fakeSystemd) Run(_ context.Context, spec platform.ExecSpec) (platform.E
 		for _, a := range args {
 			if a == "daemon-reload" {
 				f.reloads++
+				f.reloadCmds = append(f.reloadCmds, append([]string(nil), args...))
 				f.syncEffectiveFromRootLocked()
 				return platform.ExecResult{}, nil
 			}
@@ -983,8 +1005,9 @@ func TestUnitPassesContractTest(t *testing.T) {
 	contracttest.TestUnit(t, unit)
 }
 
-// End-to-end journey test covering preview (with labelled override), apply,
-// verify (clean, outside process, user override) and revert in a test root.
+// End-to-end journey test covering preview (with labelled override), engine
+// apply, clean verify, engine revert and status check in a test root
+// canonicalised by NewResourceAdapter.
 func TestJourneyLinuxAgentWorkCeilingAndRevert(t *testing.T) {
 	root, adapter, oomdProv, sysd := setupLinuxFixture(t, 60, 16, true, true, false)
 	eng, journalDir := newTestEngine(t, root, oomdProv, sysd)
@@ -1017,13 +1040,13 @@ func TestJourneyLinuxAgentWorkCeilingAndRevert(t *testing.T) {
 		t.Fatalf("Apply: %v", err)
 	}
 
-	// 3. Verify passes on clean host, then catches outside work & user override.
+	// 3. Verify passes on clean host.
 	res, err := unit.Verify(t.Context(), plan)
 	if err != nil || res.Outcome != contract.OutcomeVerified {
 		t.Fatalf("Verify clean: outcome=%q err=%v checks=%+v", res.Outcome, err, res.Checks)
 	}
 
-	// 4. Revert restores host to clean pre-apply state byte-for-byte.
+	// 4. Revert via engine and confirm Status reports Applied=false.
 	receipt := readLastReceipt(t, journalDir)
 	runRevertInEngine(t, eng, unit, receipt)
 
@@ -1092,4 +1115,148 @@ func TestHeadlessOptOutOOMDAndEffectivePropertyDrift(t *testing.T) {
 	receipt := readLastReceipt(t, journalDir)
 	runRevertInEngine(t, eng, unit, receipt)
 	runRevertInEngine(t, eng, unit, receipt)
+}
+
+// Fresh-process Verify and Revert: a brand-new Unit instance with an empty
+// in-memory plan cache must verify from plan + host state and reload systemd
+// managers during Revert.
+func TestFreshUnitVerifyAndRevertReloadsManagers(t *testing.T) {
+	t.Run("fresh unit with empty cache and empty default agent", func(t *testing.T) {
+		root, adapter, oomdProv, sysd := setupLinuxFixture(t, 60, 16, true, true, false)
+		eng, journalDir := newTestEngine(t, root, oomdProv, sysd)
+		applyUnit, err := resourcelimits.New(resourcelimits.Options{
+			AgentAccount: "agent-01",
+			Host:         adapter,
+			OOMDProvider: oomdProv,
+		})
+		if err != nil {
+			t.Fatalf("New applyUnit: %v", err)
+		}
+
+		plan, err := eng.Plan(t.Context(), applyUnit, contract.Inputs{
+			Platform: contract.PlatformFacts{OS: "linux", Arch: "amd64", OSVersion: "24.04"},
+		})
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if err := eng.Apply(t.Context(), applyUnit, plan); err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		if got := sysd.reloadCount(); got != 2 {
+			t.Fatalf("reloads after apply = %d, want 2 (system + user manager)", got)
+		}
+
+		// Simulate a fresh wskit verify process: brand-new Unit, empty cache, no default agent.
+		verifyUnit, err := resourcelimits.New(resourcelimits.Options{
+			Host:         adapter,
+			OOMDProvider: oomdProv,
+		})
+		if err != nil {
+			t.Fatalf("New verifyUnit: %v", err)
+		}
+		res, err := verifyUnit.Verify(t.Context(), plan)
+		if err != nil {
+			t.Fatalf("fresh unit Verify: %v", err)
+		}
+		if res.Outcome != contract.OutcomeVerified {
+			t.Fatalf("fresh unit Verify outcome = %q, want verified: %+v", res.Outcome, res.Checks)
+		}
+		if got := sysd.reloadCount(); got != 2 {
+			t.Fatalf("reloads after read-only Verify = %d, want 2", got)
+		}
+
+		// Verify on fresh Unit still catches effective property drift.
+		sysd.mu.Lock()
+		origMemMax := sysd.sliceProps["MemoryMax"]
+		sysd.sliceProps["MemoryMax"] = "123456789"
+		sysd.mu.Unlock()
+		driftRes, err := verifyUnit.Verify(t.Context(), plan)
+		if err != nil {
+			t.Fatalf("fresh unit Verify drift: %v", err)
+		}
+		if driftRes.Outcome != contract.OutcomeFailed {
+			t.Fatalf("fresh unit Verify drift outcome = %q, want failed", driftRes.Outcome)
+		}
+		if findCheck(t, driftRes.Checks, resourcelimits.CheckEffectiveProperties).OK {
+			t.Fatalf("expected CheckEffectiveProperties to fail on drifted MemoryMax")
+		}
+		sysd.mu.Lock()
+		sysd.sliceProps["MemoryMax"] = origMemMax
+		sysd.mu.Unlock()
+
+		// Simulate a fresh wskit revert process: brand-new Unit, empty cache, no default agent.
+		receipt := readLastReceipt(t, journalDir)
+		revertUnit, err := resourcelimits.New(resourcelimits.Options{
+			Host:         adapter,
+			OOMDProvider: oomdProv,
+		})
+		if err != nil {
+			t.Fatalf("New revertUnit: %v", err)
+		}
+		reloadsBefore := sysd.reloadCount()
+		runRevertInEngine(t, eng, revertUnit, receipt)
+
+		if got := sysd.reloadCount(); got != reloadsBefore+2 {
+			t.Fatalf("reloads after fresh-unit Revert = %d, want %d (ReloadManagers must run)", got, reloadsBefore+2)
+		}
+		lastTwo := sysd.lastReloadCmds(2)
+		if len(lastTwo) != 2 || lastTwo[0][0] != "daemon-reload" ||
+			len(lastTwo[1]) < 3 || lastTwo[1][0] != "--user" || lastTwo[1][1] != "--machine=agent-01@" || lastTwo[1][2] != "daemon-reload" {
+			t.Fatalf("unexpected reload commands on fresh-unit revert: %v", lastTwo)
+		}
+		sysd.mu.Lock()
+		propsRemaining := len(sysd.sliceProps) + len(sysd.parentProps)
+		sysd.mu.Unlock()
+		if propsRemaining != 0 {
+			t.Fatalf("expected live slice properties cleared by ReloadManagers after revert, got %d remaining", propsRemaining)
+		}
+		oomdAfter, err := oomdProv.Read(t.Context(), linux.OomdServiceStateKey)
+		if err != nil || oomdAfter.Value != linux.OomdStateDisabledInactive {
+			t.Fatalf("oomd after fresh-unit revert = %+v (err=%v), want %q", oomdAfter, err, linux.OomdStateDisabledInactive)
+		}
+	})
+
+	t.Run("fresh unit partial revert retry falls back to configured agent", func(t *testing.T) {
+		root, adapter, oomdProv, sysd := setupLinuxFixture(t, 60, 16, true, true, false)
+		eng, journalDir := newTestEngine(t, root, oomdProv, sysd)
+		applyUnit, err := resourcelimits.New(resourcelimits.Options{
+			AgentAccount: "agent-01",
+			Host:         adapter,
+			OOMDProvider: oomdProv,
+		})
+		if err != nil {
+			t.Fatalf("New applyUnit: %v", err)
+		}
+
+		plan, err := eng.Plan(t.Context(), applyUnit, contract.Inputs{
+			Platform: contract.PlatformFacts{OS: "linux", Arch: "amd64", OSVersion: "24.04"},
+		})
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if err := eng.Apply(t.Context(), applyUnit, plan); err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		receipt := readLastReceipt(t, journalDir)
+
+		// Simulate interruption after agent-work.slice was already removed.
+		if err := os.Remove(filepath.Join(root, linux.AgentWorkSlicePath)); err != nil {
+			t.Fatalf("remove agent-work.slice: %v", err)
+		}
+
+		revertUnit, err := resourcelimits.New(resourcelimits.Options{
+			AgentAccount: "agent-01",
+			Host:         adapter,
+			OOMDProvider: oomdProv,
+		})
+		if err != nil {
+			t.Fatalf("New revertUnit: %v", err)
+		}
+		reloadsBefore := sysd.reloadCount()
+		runRevertInEngine(t, eng, revertUnit, receipt)
+
+		if got := sysd.reloadCount(); got != reloadsBefore+2 {
+			t.Fatalf("reloads after partial-retry Revert = %d, want %d", got, reloadsBefore+2)
+		}
+	})
 }
