@@ -1,0 +1,11 @@
+id = "TSK-1050"
+uid = "1bdb888f-86a7-43ae-8d5e-321e4ab32ff7"
+kind = "TSK"
+title = "Linux GNOME notifications, /var/crash doctor check, and clean-exit runner docs"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-20T10:29:13Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
