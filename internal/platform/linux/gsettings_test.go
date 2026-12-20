@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -268,6 +269,79 @@ func snapshotDirTree(t *testing.T, root string) []string {
 	return entries
 }
 
+const (
+	glibCompileSchemasBin = "/usr/bin/glib-compile-schemas"
+	// syntheticNotificationSchemas declares only the GNOME notification
+	// schemas and keys GSettingsProvider reads, with upstream defaults, so the
+	// real gsettings backend runs on headless hosts (such as hosted CI
+	// runners) that ship gsettings without the GNOME desktop schemas.
+	syntheticNotificationSchemas = `<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.desktop.notifications" path="/org/gnome/desktop/notifications/">
+    <key name="show-banners" type="b"><default>true</default></key>
+    <key name="show-in-lock-screen" type="b"><default>true</default></key>
+  </schema>
+  <schema id="org.gnome.desktop.notifications.application">
+    <key name="enable" type="b"><default>true</default></key>
+  </schema>
+</schemalist>
+`
+)
+
+// schemaIsolatedRunner runs real commands through platform.OSCommandRunner
+// with GSETTINGS_SCHEMA_DIR set to synthetic compiled schemas and
+// XDG_DATA_DIRS set to an empty directory, so gsettings sees exactly the
+// synthetic schemas and never the host's installed ones.
+type schemaIsolatedRunner struct {
+	schemaDir string
+	dataDir   string
+}
+
+func (r schemaIsolatedRunner) Run(ctx context.Context, spec platform.ExecSpec) (platform.ExecResult, error) {
+	spec.Env = append(slices.Clone(spec.Env),
+		"GSETTINGS_SCHEMA_DIR="+r.schemaDir,
+		"XDG_DATA_DIRS="+r.dataDir,
+	)
+	return platform.OSCommandRunner{}.Run(ctx, spec)
+}
+
+// newSchemaIsolatedRunner compiles the synthetic notification schemas into a
+// private directory and returns a runner that exposes only them to gsettings.
+// It skips when glib-compile-schemas is missing, and when gsettings falls back
+// to its memory backend because the dconf GSettings backend is not installed,
+// since the real-backend assertions then have nothing to read.
+func newSchemaIsolatedRunner(t *testing.T) schemaIsolatedRunner {
+	t.Helper()
+	if _, err := os.Stat(glibCompileSchemasBin); err != nil {
+		t.Skipf("%s unavailable: %v", glibCompileSchemasBin, err)
+	}
+	r := schemaIsolatedRunner{schemaDir: t.TempDir(), dataDir: t.TempDir()}
+	src := filepath.Join(r.schemaDir, "org.gnome.desktop.notifications.gschema.xml")
+	if err := os.WriteFile(src, []byte(syntheticNotificationSchemas), 0o600); err != nil {
+		t.Fatalf("write synthetic schema: %v", err)
+	}
+	if out, err := exec.CommandContext(context.Background(), glibCompileSchemasBin, "--strict", r.schemaDir).CombinedOutput(); err != nil { //nolint:gosec // fixed system binary compiling a test fixture under temp dir
+		t.Fatalf("glib-compile-schemas: %v (%s)", err, out)
+	}
+
+	// Probe the backend once in a throwaway home and runtime dir.
+	probeHome := t.TempDir()
+	res, err := r.Run(context.Background(), platform.ExecSpec{
+		Argv: []string{linux.DefaultGSettingsBin, "get", linux.GSettingsSchemaNotifications, linux.GSettingsKeyShowInLockScreen},
+		Env:  []string{"PATH=/usr/bin:/bin", "LANG=C", "HOME=" + probeHome, "XDG_CONFIG_HOME=" + filepath.Join(probeHome, ".config"), "XDG_RUNTIME_DIR=" + t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("probe gsettings with synthetic schemas: %v", err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("probe gsettings with synthetic schemas exited %d: %s", res.ExitCode, res.Stderr)
+	}
+	if strings.Contains(res.Stderr, "memory") {
+		t.Skipf("dconf GSettings backend not installed; gsettings fell back to the memory backend: %s", strings.TrimSpace(res.Stderr))
+	}
+	return r
+}
+
 func TestLinuxGSettingsProviderHeadlessSessionsUnavailable(t *testing.T) {
 	t.Parallel()
 
@@ -494,6 +568,10 @@ func TestLinuxGSettingsRealBackendPreviewSideEffectFreeAndRejectsBackendError(t 
 	if _, err := os.Stat(linux.DefaultGSettingsBin); err != nil {
 		t.Skipf("%s unavailable: %v", linux.DefaultGSettingsBin, err)
 	}
+	// Hosted runners ship gsettings without the GNOME desktop schemas, so
+	// every real-backend subtest reads synthetic compiled schemas instead of
+	// whatever the host has installed.
+	schemaRunner := newSchemaIsolatedRunner(t)
 
 	t.Run("fresh isolated runtime creates zero dconf state", func(t *testing.T) {
 		t.Parallel()
@@ -511,6 +589,7 @@ func TestLinuxGSettingsRealBackendPreviewSideEffectFreeAndRejectsBackendError(t 
 		before := snapshotDirTree(t, root)
 
 		p := linux.NewGSettingsProvider()
+		p.Runner = schemaRunner
 		p.RunUserRoot = runRoot
 		p.LookupEnv = func(k string) (string, bool) {
 			switch k {
@@ -599,6 +678,7 @@ func TestLinuxGSettingsRealBackendPreviewSideEffectFreeAndRejectsBackendError(t 
 			before := snapshotDirTree(t, root)
 
 			p := linux.NewGSettingsProvider()
+			p.Runner = schemaRunner
 			p.RunUserRoot = runRoot
 			p.LookupEnv = func(k string) (string, bool) {
 				switch k {
