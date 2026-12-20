@@ -38,12 +38,16 @@ if [ "$#" -eq 0 ]; then
     exit 0
 fi
 
-[ "$1" = --apply ] && [ "$#" -ge 2 ] || die 'use --help for usage'
+if [ "$1" != --apply ] || [ "$#" -lt 2 ]; then
+    die 'use --help for usage'
+fi
 uid=$(id -u)
 [ "$uid" -ne 0 ] || die 'run this as the setup user without root privileges'
 release_key=$2
 shift 2
-[ -f "$release_key" ] && [ -r "$release_key" ] || die 'provide a trusted public release key file'
+if [ ! -f "$release_key" ] || [ ! -r "$release_key" ]; then
+    die 'provide a trusted public release key file'
+fi
 
 case "$os" in
     Linux) checksum_tool=sha256sum ;;

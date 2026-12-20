@@ -94,6 +94,9 @@ test ! -e "$BOOTSTRAP_REQUESTS"
 (BOOTSTRAP_CPU=riscv64 refuses 'unsupported CPU riscv64 on Linux')
 (BOOTSTRAP_OS=Darwin BOOTSTRAP_CPU=x86_64 refuses 'unsupported CPU x86_64 on Darwin')
 (BOOTSTRAP_UID=0 refuses 'without root privileges' --apply "$fixture/release-key.pub")
+refuses 'use --help for usage' --apply
+refuses 'use --help for usage' --unknown "$fixture/release-key.pub"
+refuses 'provide a trusted public release key file' --apply "$fixture/missing-key.pub"
 test ! -e "$BOOTSTRAP_REQUESTS"
 
 cp "$BOOTSTRAP_ASSETS/SHA256SUMS" "$fixture/manifest"
