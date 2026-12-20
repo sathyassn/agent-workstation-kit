@@ -126,6 +126,7 @@ const (
 	procCPUInfoPath     = "/proc/cpuinfo"
 	procSwapsPath       = "/proc/swaps"
 	procMountsPath      = "/proc/mounts"
+	procSelfMountsPath  = "/proc/self/mounts"
 	procSwappinessPath  = "/proc/sys/vm/swappiness"
 	cgroupControllers   = "/sys/fs/cgroup/cgroup.controllers"
 	runSystemdDir       = "/run/systemd/system"
@@ -1037,10 +1038,35 @@ func parseSwappinessValue(raw string) (int, error) {
 	return v, nil
 }
 
+func (a *ResourceAdapter) readProcMounts() ([]byte, error) {
+	// On real Linux both /proc/mounts (-> self/mounts) and /proc/self (-> <pid>)
+	// are symlinks, whereas /proc/<pid>/mounts is a real regular file with no
+	// symlink components. Try /proc/<pid>/mounts first, then /proc/self/mounts
+	// for fixtures with a concrete proc/self directory, and finally /proc/mounts
+	// for synthetic fixtures that seed a plain file.
+	candidates := []string{
+		fmt.Sprintf("%s/%d/mounts", procRootPath, os.Getpid()),
+		procSelfMountsPath,
+		procMountsPath,
+	}
+	var lastErr error
+	for _, path := range candidates {
+		raw, err := a.readVirtualFile(path)
+		if err == nil {
+			return raw, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
 func (a *ResourceAdapter) probeTmp() (TmpInfo, error) {
 	info := TmpInfo{Source: TmpSourceNone}
 
-	rawMounts, err := a.readVirtualFile(procMountsPath)
+	rawMounts, err := a.readProcMounts()
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return TmpInfo{}, fmt.Errorf("%w: %w", ErrParseHostFact, err)
 	}

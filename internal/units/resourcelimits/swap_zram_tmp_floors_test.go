@@ -356,6 +356,126 @@ func TestTSK031ConfigValidation(t *testing.T) {
 	}
 }
 
+func TestTmpCacheRefusesUnsafePasswdHomeDir(t *testing.T) {
+	const gib = resourcelimits.KiBPerGiB
+
+	unsafeHomes := []struct {
+		name string
+		home string
+	}{
+		{name: "single quote injection", home: "/srv/agents/agent'01"},
+		{name: "newline injection", home: "/srv/agents/agent\nexport PWN=1"},
+		{name: "shell metacharacters", home: "/srv/agents/$(id)"},
+		{name: "space in path", home: "/srv/agents/agent 01"},
+		{name: "inside /tmp", home: "/tmp/agent-01"},
+		{name: "relative path", home: "srv/agents/agent-01"},
+	}
+
+	for _, tc := range unsafeHomes {
+		t.Run("redirect-caches/"+tc.name, func(t *testing.T) {
+			cfg, err := resourcelimits.ParseConfig(map[contract.ConfigKey]string{
+				resourcelimits.KeyTmpMode: "redirect-caches",
+			}, "agent-01")
+			if err != nil {
+				t.Fatalf("ParseConfig: %v", err)
+			}
+			spec := resourcelimits.HostSpec{
+				MemTotalKiB:   60 * gib,
+				CPUCores:      8,
+				Role:          linux.RoleDesktop,
+				OOMDAvailable: true,
+				AgentHomeDir:  tc.home,
+				Tmp:           linux.TmpInfo{FSType: "tmpfs", IsTmpfs: true, Source: linux.TmpSourceFstab},
+			}
+			if _, err := resourcelimits.ComputeCeiling(spec, cfg); !errors.Is(err, resourcelimits.ErrUnsafeTarget) {
+				t.Fatalf("ComputeCeiling(%q) err = %v, want ErrUnsafeTarget", tc.home, err)
+			}
+		})
+
+		t.Run("auto-fstab/"+tc.name, func(t *testing.T) {
+			cfg, err := resourcelimits.ParseConfig(nil, "agent-01")
+			if err != nil {
+				t.Fatalf("ParseConfig: %v", err)
+			}
+			spec := resourcelimits.HostSpec{
+				MemTotalKiB:   60 * gib,
+				CPUCores:      8,
+				Role:          linux.RoleDesktop,
+				OOMDAvailable: true,
+				AgentHomeDir:  tc.home,
+				Tmp:           linux.TmpInfo{FSType: "tmpfs", IsTmpfs: true, Source: linux.TmpSourceFstab},
+			}
+			if _, err := resourcelimits.ComputeCeiling(spec, cfg); !errors.Is(err, resourcelimits.ErrUnsafeTarget) {
+				t.Fatalf("ComputeCeiling auto(%q) err = %v, want ErrUnsafeTarget", tc.home, err)
+			}
+		})
+	}
+
+	t.Run("explicit safe tmp_cache_dir overrides unsafe passwd home", func(t *testing.T) {
+		cfg, err := resourcelimits.ParseConfig(map[contract.ConfigKey]string{
+			resourcelimits.KeyTmpMode:     "redirect-caches",
+			resourcelimits.KeyTmpCacheDir: "/srv/cache/agent-01",
+		}, "agent-01")
+		if err != nil {
+			t.Fatalf("ParseConfig: %v", err)
+		}
+		spec := resourcelimits.HostSpec{
+			MemTotalKiB:   60 * gib,
+			CPUCores:      8,
+			Role:          linux.RoleDesktop,
+			OOMDAvailable: true,
+			AgentHomeDir:  "/srv/agents/agent'01",
+			Tmp:           linux.TmpInfo{FSType: "tmpfs", IsTmpfs: true, Source: linux.TmpSourceFstab},
+		}
+		c, err := resourcelimits.ComputeCeiling(spec, cfg)
+		if err != nil {
+			t.Fatalf("ComputeCeiling with safe override: %v", err)
+		}
+		if c.TmpCacheBaseDir != "/srv/cache/agent-01" {
+			t.Fatalf("TmpCacheBaseDir = %q, want /srv/cache/agent-01", c.TmpCacheBaseDir)
+		}
+	})
+
+	t.Run("RenderTmpCacheProfile refuses unsafe paths directly", func(t *testing.T) {
+		if _, err := resourcelimits.RenderTmpCacheProfile("agent-01", "/srv/agents/agent'01/tmp", "/srv/agents/agent-01/xdg"); !errors.Is(err, resourcelimits.ErrUnsafeTarget) {
+			t.Fatalf("RenderTmpCacheProfile single-quote tmpDir = %v, want ErrUnsafeTarget", err)
+		}
+		if _, err := resourcelimits.RenderTmpCacheProfile("agent-01", "/srv/agents/agent-01/tmp", "/srv/agents/agent\n01/xdg"); !errors.Is(err, resourcelimits.ErrUnsafeTarget) {
+			t.Fatalf("RenderTmpCacheProfile newline xdgDir = %v, want ErrUnsafeTarget", err)
+		}
+		if _, err := resourcelimits.RenderTmpCacheProfile("bad'user", "/srv/agents/agent-01/tmp", "/srv/agents/agent-01/xdg"); !errors.Is(err, resourcelimits.ErrInvalidConfig) {
+			t.Fatalf("RenderTmpCacheProfile bad account = %v, want ErrInvalidConfig", err)
+		}
+	})
+
+	t.Run("unit Plan refuses passwd home with single quote before profile drop-in", func(t *testing.T) {
+		root, adapter, oomdProv, sysd := setupLinuxFixture(t, 60, 8, false, false, false)
+		mustWrite(t, filepath.Join(root, "etc", "passwd"),
+			"root:x:0:0:root:/root:/bin/bash\nagent-01:x:1001:1001:Agent:/srv/agents/agent'01:/bin/zsh\n", 0o644)
+		sysctlProv, maskProv := seedSwapAndTmpFixture(
+			t, root, "", "60", false,
+			"/dev/nvme0n1p2 / ext4 rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n",
+			false, "tmpfs /tmp tmpfs defaults 0 0\n",
+		)
+		eng, _, _ := newTestEngineWithOptions(t, root, contract.ScopeUser, sysd, oomdProv, sysctlProv, maskProv)
+		unit, err := resourcelimits.New(resourcelimits.Options{
+			AgentAccount:     "agent-01",
+			Host:             adapter,
+			OOMDProvider:     oomdProv,
+			SysctlProvider:   sysctlProv,
+			UnitMaskProvider: maskProv,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := eng.Plan(t.Context(), unit, contract.Inputs{
+			Platform: contract.PlatformFacts{OS: "linux", Arch: "amd64", OSVersion: "24.04"},
+		}); !errors.Is(err, resourcelimits.ErrUnsafeTarget) {
+			t.Fatalf("unit Plan with single-quoted home = %v, want ErrUnsafeTarget", err)
+		}
+	})
+}
+
 func TestSwapZramTmpAndFloorsApplyVerifyRevertByteIdentical(t *testing.T) {
 	t.Run("fresh root portable defaults apply, verify, revert with reboot notice", func(t *testing.T) {
 		root, adapter, oomdProv, sysd := setupLinuxFixture(t, 60, 16, true, true, false)

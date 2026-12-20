@@ -571,6 +571,70 @@ func TestResourceAdapterProbeSwapTmpAndDiskUsage(t *testing.T) {
 	}
 }
 
+func TestResourceAdapterProbeTmpProcMountsSymlink(t *testing.T) {
+	const mountsText = "/dev/nvme0n1p2 / ext4 rw,relatime 0 0\ntmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n"
+
+	t.Run("real linux layout: proc/mounts -> self/mounts and proc/self -> pid", func(t *testing.T) {
+		root := seedTestLinuxRoot(t, 8, false)
+		pidStr := strconvInt(os.Getpid())
+		mustWriteFile(t, filepath.Join(root, "proc", pidStr, "mounts"), mountsText, 0o644)
+		if err := os.Symlink(pidStr, filepath.Join(root, "proc", "self")); err != nil {
+			t.Fatalf("symlink proc/self: %v", err)
+		}
+		if err := os.Symlink("self/mounts", filepath.Join(root, "proc", "mounts")); err != nil {
+			t.Fatalf("symlink proc/mounts: %v", err)
+		}
+		mustWriteFile(t, filepath.Join(root, "usr", "lib", "systemd", "system", "tmp.mount"), "[Mount]\nWhat=tmpfs\nWhere=/tmp\n", 0o644)
+
+		adapter, err := linux.NewResourceAdapter(root, newFakeSystemctlRunner(), linux.DefaultResourceBinaries())
+		if err != nil {
+			t.Fatalf("NewResourceAdapter: %v", err)
+		}
+		info, err := adapter.Probe(t.Context(), "agent-01")
+		if err != nil {
+			t.Fatalf("Probe with real-linux proc/mounts symlink: %v", err)
+		}
+		if !info.Tmp.IsTmpfs || info.Tmp.FSType != "tmpfs" || info.Tmp.Source != linux.TmpSourceTmpMount {
+			t.Fatalf("unexpected tmp info: %+v", info.Tmp)
+		}
+	})
+
+	t.Run("concrete proc/self/mounts with proc/mounts symlink to self/mounts", func(t *testing.T) {
+		root := seedTestLinuxRoot(t, 8, false)
+		mustWriteFile(t, filepath.Join(root, "proc", "self", "mounts"), mountsText, 0o644)
+		if err := os.Symlink("self/mounts", filepath.Join(root, "proc", "mounts")); err != nil {
+			t.Fatalf("symlink proc/mounts: %v", err)
+		}
+		mustWriteFile(t, filepath.Join(root, "usr", "lib", "systemd", "system", "tmp.mount"), "[Mount]\nWhat=tmpfs\nWhere=/tmp\n", 0o644)
+
+		adapter, err := linux.NewResourceAdapter(root, newFakeSystemctlRunner(), linux.DefaultResourceBinaries())
+		if err != nil {
+			t.Fatalf("NewResourceAdapter: %v", err)
+		}
+		info, err := adapter.Probe(t.Context(), "agent-01")
+		if err != nil {
+			t.Fatalf("Probe with proc/self/mounts and proc/mounts symlink: %v", err)
+		}
+		if !info.Tmp.IsTmpfs || info.Tmp.FSType != "tmpfs" || info.Tmp.Source != linux.TmpSourceTmpMount {
+			t.Fatalf("unexpected tmp info: %+v", info.Tmp)
+		}
+	})
+
+	t.Run("unsafe symlink at proc/mounts without proc/self/mounts is refused", func(t *testing.T) {
+		root := seedTestLinuxRoot(t, 8, false)
+		if err := os.Symlink("/etc/passwd", filepath.Join(root, "proc", "mounts")); err != nil {
+			t.Fatalf("symlink proc/mounts: %v", err)
+		}
+		adapter, err := linux.NewResourceAdapter(root, newFakeSystemctlRunner(), linux.DefaultResourceBinaries())
+		if err != nil {
+			t.Fatalf("NewResourceAdapter: %v", err)
+		}
+		if _, err := adapter.Probe(t.Context(), "agent-01"); !errors.Is(err, linux.ErrUnsafePath) {
+			t.Fatalf("Probe unsafe proc/mounts symlink = %v, want ErrUnsafePath", err)
+		}
+	})
+}
+
 func TestSysctlProviderLifecycleAndContract(t *testing.T) {
 	root := t.TempDir()
 	mustWriteFile(t, filepath.Join(root, "proc", "sys", "vm", "swappiness"), "60\n", 0o644)

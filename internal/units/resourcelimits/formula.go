@@ -821,14 +821,23 @@ func computeTmpPolicy(spec HostSpec, cfg Config, c *Ceiling, addNonDefault func(
 	}
 	baseDir := defaultFallbackCacheDir
 	if cfg.TmpCacheDir != "" {
+		if err := validateTmpCacheDir(cfg.TmpCacheDir); err != nil {
+			return fmt.Errorf("%w: %s: %w", ErrInvalidConfig, KeyTmpCacheDir, err)
+		}
 		baseDir = cfg.TmpCacheDir
 		addNonDefault(KeyTmpCacheDir)
 	} else if spec.AgentHomeDir != "" {
 		baseDir = filepath.Join(spec.AgentHomeDir, ".cache", "agent-workstation-kit")
 	}
-	c.TmpCacheBaseDir = baseDir
-	c.TmpCacheTmpDir = filepath.Join(baseDir, "tmp")
-	c.TmpCacheXDGDir = filepath.Join(baseDir, "xdg")
+	setRedirectCacheDirs := func() error {
+		if err := validateTmpCacheDir(baseDir); err != nil {
+			return fmt.Errorf("%w: tmp cache base directory %q: %w (override with %s)", ErrUnsafeTarget, baseDir, err, KeyTmpCacheDir)
+		}
+		c.TmpCacheBaseDir = baseDir
+		c.TmpCacheTmpDir = filepath.Join(baseDir, "tmp")
+		c.TmpCacheXDGDir = filepath.Join(baseDir, "xdg")
+		return nil
+	}
 
 	switch cfg.TmpMode {
 	case TmpModeKeep:
@@ -837,6 +846,9 @@ func computeTmpPolicy(spec HostSpec, cfg Config, c *Ceiling, addNonDefault func(
 		c.TmpDerivation = fmt.Sprintf("unchanged (opt-out: %s=keep)", KeyTmpMode)
 		addNonDefault(KeyTmpMode)
 	case TmpModeRedirectCaches:
+		if err := setRedirectCacheDirs(); err != nil {
+			return err
+		}
 		c.TmpAction = TmpActionRedirectCaches
 		c.TmpSource = SourceOverride
 		c.TmpDerivation = fmt.Sprintf("redirect agent TMPDIR=%s and XDG_CACHE_HOME=%s off tmpfs (override: %s=%s; takes effect in new sessions)",
@@ -866,6 +878,9 @@ func computeTmpPolicy(spec HostSpec, cfg Config, c *Ceiling, addNonDefault func(
 			c.TmpAction = TmpActionMaskTmpMount
 			c.TmpDerivation = "mask tmp.mount so /tmp is disk-backed (default: auto; takes effect at next boot)"
 		default:
+			if err := setRedirectCacheDirs(); err != nil {
+				return err
+			}
 			c.TmpAction = TmpActionRedirectCaches
 			c.TmpDerivation = fmt.Sprintf("/tmp is tmpfs from %s (mount left intact); redirect agent TMPDIR=%s and XDG_CACHE_HOME=%s off tmpfs (default: auto; takes effect in new sessions)",
 				spec.Tmp.Source, c.TmpCacheTmpDir, c.TmpCacheXDGDir)
@@ -1239,7 +1254,16 @@ func RenderZramGeneratorConf(zramPercent int) []byte {
 
 // RenderTmpCacheProfile renders /etc/profile.d/60-agent-workstation-tmp-cache.sh
 // redirecting TMPDIR and XDG_CACHE_HOME off tmpfs for agentAccount only.
-func RenderTmpCacheProfile(agentAccount, tmpDir, xdgCacheDir string) []byte {
+func RenderTmpCacheProfile(agentAccount, tmpDir, xdgCacheDir string) ([]byte, error) {
+	if err := linux.ValidateUnixAccount(agentAccount); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	if err := validateTmpCacheDir(tmpDir); err != nil {
+		return nil, fmt.Errorf("%w: TMPDIR path: %w", ErrUnsafeTarget, err)
+	}
+	if err := validateTmpCacheDir(xdgCacheDir); err != nil {
+		return nil, fmt.Errorf("%w: XDG_CACHE_HOME path: %w", ErrUnsafeTarget, err)
+	}
 	lines := []string{
 		managedFileHeader,
 		"# Redirects agent scratch and XDG caches off a tmpfs /tmp mount.",
@@ -1249,7 +1273,7 @@ func RenderTmpCacheProfile(agentAccount, tmpDir, xdgCacheDir string) []byte {
 		fmt.Sprintf("  export XDG_CACHE_HOME='%s'", xdgCacheDir),
 		"fi",
 	}
-	return []byte(strings.Join(lines, "\n") + "\n")
+	return []byte(strings.Join(lines, "\n") + "\n"), nil
 }
 
 // RenderResourceFloorsConf renders /etc/agent-workstation-kit/resource-floors.conf

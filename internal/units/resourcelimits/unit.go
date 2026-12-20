@@ -312,9 +312,13 @@ func (u *Unit) buildPlan(ctx context.Context, in contract.Inputs) (planBundle, [
 		})
 	}
 	if ceiling.TmpAction == TmpActionRedirectCaches {
+		profileData, renderErr := RenderTmpCacheProfile(info.Account.Name, ceiling.TmpCacheTmpDir, ceiling.TmpCacheXDGDir)
+		if renderErr != nil {
+			return planBundle{}, nil, "", "", renderErr
+		}
 		desired = append(desired, desiredItem{
 			path: linux.TmpCacheProfilePath,
-			data: RenderTmpCacheProfile(info.Account.Name, ceiling.TmpCacheTmpDir, ceiling.TmpCacheXDGDir),
+			data: profileData,
 		})
 	}
 	if ceiling.DiskFloorEnabled {
