@@ -125,7 +125,7 @@ case "$platform" in
     printf '\nPressure stall information\n'
     for file in /proc/pressure/cpu /proc/pressure/memory /proc/pressure/io; do
       if [[ -r "$file" ]]; then
-        if pressure=$(cat "$file" 2>/dev/null | tr '\n' ' '); then
+        if pressure=$(tr '\n' ' ' 2>/dev/null < "$file"); then
           printf '%s: %s\n' "${file##*/}" "$pressure"
         else
           unavailable "pressure_${file##*/}"
