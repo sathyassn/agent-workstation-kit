@@ -428,6 +428,9 @@ the run ID whose timer to disarm
 .PP
 Check the machine's health
 
+.PP
+Measure non-agent memory baseline and check machine health. Previews without writing unless --apply is given.
+
 .SS wskit doctor apply
 \fBwskit doctor apply\fR
 
@@ -948,11 +951,107 @@ explain the resource-limits unit
 .PP
 plan the resource-limits unit
 
+.SS wskit resource-limits pressure-check
+\fBwskit resource-limits pressure-check [flags]\fR
+
+.PP
+Check macOS memory pressure admission and preview or stop the newest verified heavy job at critical pressure (pass --apply --approve-plan to stop)
+
+.PP
+\fB--admit-only\fR
+
+.PP
+check admission only without stopping running jobs
+
+.PP
+\fB--job stringArray\fR
+
+.PP
+tracked job formatted as id|pid|started_rfc3339|session|resume|command (repeatable)
+
+.PP
+\fB--log-path string\fR
+
+.PP
+override kill log path (defaults to private user state)
+
 .SS wskit resource-limits revert
 \fBwskit resource-limits revert\fR
 
 .PP
 revert the resource-limits unit
+
+.SS wskit resource-limits run-job
+\fBwskit resource-limits run-job -- COMMAND [ARGS...] [flags]\fR
+
+.PP
+Preview or run a heavy Linux job in an isolated job scope (pass --apply to launch)
+
+.PP
+\fB--cgroup-root string\fR
+
+.PP
+override cgroup v2 root
+
+.PP
+\fB--log-path string\fR
+
+.PP
+override kill log path (defaults to private user state)
+
+.PP
+\fB--memory-high-gib float\fR
+
+.PP
+override per-job MemoryHigh in GiB
+
+.PP
+\fB--memory-max-gib float\fR
+
+.PP
+override per-job MemoryMax in GiB
+
+.PP
+\fB--oom-score-adjust int\fR
+
+.PP
+override job choom oom_score_adj (0..1000)
+
+.PP
+\fB--policy-path string\fR
+
+.PP
+override resource-limits.conf path
+
+.PP
+\fB--resume-command string\fR
+
+.PP
+explicit resume command if not using agentctl target/session
+
+.PP
+\fB--session string\fR
+
+.PP
+agentctl session ID for resume commands
+
+.PP
+\fB--slice string\fR
+
+.PP
+target systemd slice (default agent-work-jobs.slice)
+
+.PP
+\fB--target string\fR
+
+.PP
+agentctl target name for resume commands
+
+.PP
+\fB--unit-name string\fR
+
+.PP
+transient systemd .scope unit name
 
 .SS wskit resource-limits status
 \fBwskit resource-limits status\fR

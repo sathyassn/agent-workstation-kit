@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/redact"
 	"github.com/sathyassn/agent-workstation-kit/internal/ui"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/catalog"
 	"github.com/sathyassn/agent-workstation-kit/internal/version"
@@ -77,6 +79,10 @@ type Options struct {
 	// ResolveRootStep loads the staged preview and unit for a root apply.
 	// A nil result leaves the request to the command's normal implementation.
 	ResolveRootStep func(context.Context, RootSelection) (*RootStep, error)
+	// Doctor overrides host probes used by `wskit doctor` in tests.
+	Doctor *DoctorOptions
+	// ResourceLimits overrides host/runtime probes used by `wskit resource-limits` in tests.
+	ResourceLimits  *ResourceLimitsOptions
 	checkExecutable func() error
 }
 
@@ -200,7 +206,7 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 			mode = ui.ModePlain
 		}
 		out := ui.NewRenderer(mode, opts.Stdout, opts.Stderr)
-		if werr := out.WriteError(ToCLIError(refusal), programName+": "+refusal.Error()); werr != nil {
+		if werr := out.WriteError(ToCLIError(refusal), programName+": "+redact.Text(refusal.Error())); werr != nil {
 			return errors.Join(refusal, werr)
 		}
 		return refusal
@@ -212,7 +218,7 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 			fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage(),
 			fang.WithErrorHandler(func(w io.Writer, styles fang.Styles, err error) {
 				if !errors.Is(err, errNextReported) {
-					fang.DefaultErrorHandler(w, styles, err)
+					fang.DefaultErrorHandler(w, styles, errors.New(redact.Text(err.Error())))
 				}
 			})))
 	}
@@ -250,10 +256,38 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 	}
 
 	out := ui.NewRenderer(mode, opts.Stdout, opts.Stderr)
-	if werr := out.WriteError(ToCLIError(err), programName+": "+err.Error()); werr != nil {
+	if werr := out.WriteError(ToCLIError(err), programName+": "+redact.Text(err.Error())); werr != nil {
 		return errors.Join(err, werr)
 	}
 	return err
+}
+
+var pflagInvalidArgPattern = regexp.MustCompile(`^invalid argument .+ for ("[^"]+") flag(?:: (.*))?$`)
+
+// sanitizeFlagError strips raw invalid flag values from pflag parse errors so
+// sensitive tokens or opaque markers supplied to typed flags are never echoed
+// in CLI diagnostics while preserving the flag name and actionable reason (H7).
+func sanitizeFlagError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if m := pflagInvalidArgPattern.FindStringSubmatch(msg); m != nil {
+		flagName := m[1]
+		tail := m[2]
+		reason := "invalid value"
+		switch {
+		case errors.Is(err, strconv.ErrRange) || strings.Contains(tail, "value out of range"):
+			reason = "value out of range"
+		case errors.Is(err, strconv.ErrSyntax) || strings.Contains(tail, "invalid syntax"):
+			reason = "invalid syntax"
+		}
+		return fmt.Sprintf("invalid value for %s flag (%s)", flagName, reason)
+	}
+	if strings.HasPrefix(msg, "bad flag syntax:") {
+		return "bad flag syntax"
+	}
+	return redact.Line(msg)
 }
 
 func exitStatusHelp() string {
@@ -280,7 +314,7 @@ func NewRootCommand(opts Options) *cobra.Command {
 	root.SetOut(opts.Stdout)
 	root.SetErr(opts.Stderr)
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
-		return &Error{Class: ClassUsage, Err: fmt.Errorf("%w: %w", ErrUsage, err)}
+		return &Error{Class: ClassUsage, Err: fmt.Errorf("%w: %s", ErrUsage, sanitizeFlagError(err))}
 	})
 
 	addSharedFlags(root, flags)
@@ -358,7 +392,7 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 		newStubCommand(contract.VerbExplain.String(), "Explain a unit or a configuration field"),
 		newStubCommand(contract.VerbStatus.String(), "Show the recorded status of every unit"),
 		newNextCommand(opts, flags),
-		newStubCommand(contract.VerbDoctor.String(), "Check the machine's health"),
+		newDoctorCommand(opts, flags),
 		setup,
 		resume,
 		revert,
@@ -398,6 +432,9 @@ func addUnitCommands(root *cobra.Command, opts Options, flags *sharedFlags) {
 				})
 			}
 			unit.AddCommand(cmd)
+		}
+		if entry.ID == contract.UnitResourceLimits {
+			wireResourceLimitsCommands(unit, opts, flags)
 		}
 	}
 }

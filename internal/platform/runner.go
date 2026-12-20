@@ -24,6 +24,11 @@ type ExecSpec struct {
 	Dir    string
 	Stdout io.Writer
 	Stderr io.Writer
+	// MaxCaptureBytes, when positive, caps the bytes retained in ExecResult.Stdout
+	// and ExecResult.Stderr (keeping the most recent tail up to MaxCaptureBytes)
+	// while still streaming all bytes to Stdout/Stderr. Zero keeps unbounded
+	// capture for small-output control commands.
+	MaxCaptureBytes int
 	// OnStart is called with the PID once the process has started.
 	OnStart func(pid int)
 	// KillAfter is how long the runner waits after SIGTERM, sent when ctx
@@ -129,14 +134,15 @@ func (OSCommandRunner) Run(ctx context.Context, spec ExecSpec) (ExecResult, erro
 		cmd.WaitDelay = defaultKillAfter
 	}
 
-	var outBuf, errBuf bytes.Buffer
+	outCap := newCaptureBuffer(spec.MaxCaptureBytes)
+	errCap := newCaptureBuffer(spec.MaxCaptureBytes)
 	stdoutW, stderrW := spec.Stdout, spec.Stderr
-	if stdoutW != nil && stderrW != nil && sameWriter(stdoutW, stderrW) {
+	if stdoutW != nil && stderrW != nil && SameWriter(stdoutW, stderrW) {
 		shared := NewSyncWriter(stdoutW)
 		stdoutW, stderrW = shared, shared
 	}
-	cmd.Stdout = teeWriter(&outBuf, stdoutW)
-	cmd.Stderr = teeWriter(&errBuf, stderrW)
+	cmd.Stdout = teeWriter(outCap, stdoutW)
+	cmd.Stderr = teeWriter(errCap, stderrW)
 
 	if err := cmd.Start(); err != nil {
 		if gateR != nil {
@@ -156,7 +162,7 @@ func (OSCommandRunner) Run(ctx context.Context, spec ExecSpec) (ExecResult, erro
 		spec.OnStart(cmd.Process.Pid)
 	}
 	waitErr := cmd.Wait()
-	res := ExecResult{Stdout: outBuf.String(), Stderr: errBuf.String(), Duration: time.Since(start)}
+	res := ExecResult{Stdout: outCap.String(), Stderr: errCap.String(), Duration: time.Since(start)}
 	if gateErr != nil {
 		return res, fmt.Errorf("%w: %w", ErrGateClosed, gateErr)
 	}
@@ -178,14 +184,48 @@ func exitCode(ps *os.ProcessState) int {
 	return ps.ExitCode()
 }
 
-func teeWriter(buf *bytes.Buffer, w io.Writer) io.Writer {
+func teeWriter(buf io.Writer, w io.Writer) io.Writer {
 	if w == nil {
 		return buf
 	}
 	return io.MultiWriter(buf, w)
 }
 
-func sameWriter(a, b io.Writer) bool {
+type captureBuffer struct {
+	limit int
+	buf   bytes.Buffer
+}
+
+func newCaptureBuffer(limit int) *captureBuffer {
+	return &captureBuffer{limit: limit}
+}
+
+func (c *captureBuffer) Write(p []byte) (int, error) {
+	if c.limit <= 0 {
+		n, err := c.buf.Write(p)
+		if err != nil {
+			return n, fmt.Errorf("capture buffer write: %w", err)
+		}
+		return n, nil
+	}
+	if len(p) >= c.limit {
+		c.buf.Reset()
+		_, _ = c.buf.Write(p[len(p)-c.limit:])
+		return len(p), nil
+	}
+	if overflow := c.buf.Len() + len(p) - c.limit; overflow > 0 {
+		_ = c.buf.Next(overflow)
+	}
+	_, _ = c.buf.Write(p)
+	return len(p), nil
+}
+
+func (c *captureBuffer) String() string {
+	return c.buf.String()
+}
+
+// SameWriter reports whether a and b refer to the same io.Writer value.
+func SameWriter(a, b io.Writer) bool {
 	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
 	if !va.IsValid() || !vb.IsValid() || va.Type() != vb.Type() {
 		return false

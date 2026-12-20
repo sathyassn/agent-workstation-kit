@@ -239,6 +239,7 @@ type FakeDeclarativeTx struct {
 	userGroups   map[string]contract.UserGroupState
 	checks       map[contract.CheckName]contract.CheckResult
 	backups      map[contract.BackupRef][]byte
+	backupMeta   map[contract.BackupRef]FileEntry
 	changes      []contract.AppliedChange
 	events       []contract.Event
 	nextBackup   int
@@ -273,6 +274,7 @@ func NewFakeDeclarativeTx(desc contract.Description, sink contract.Sink) *FakeDe
 		userGroups:   make(map[string]contract.UserGroupState),
 		checks:       make(map[contract.CheckName]contract.CheckResult),
 		backups:      make(map[contract.BackupRef][]byte),
+		backupMeta:   make(map[contract.BackupRef]FileEntry),
 	}
 }
 
@@ -488,7 +490,7 @@ func (tx *FakeDeclarativeTx) Remove(ctx context.Context, path string) error {
 	var backup contract.BackupRef
 	if exists {
 		before = digestBytes(prev.Data)
-		backup = tx.recordBackupLocked(prev.Data)
+		backup = tx.recordFileBackupLocked(prev)
 		delete(tx.files, clean)
 	}
 	tx.changes = append(tx.changes, contract.AppliedChange{
@@ -721,6 +723,18 @@ func (tx *FakeDeclarativeTx) Backup(ref contract.BackupRef) ([]byte, bool) {
 	return bytes.Clone(data), true
 }
 
+// BackupMeta returns the file mode and owner recorded for a file backup ref.
+func (tx *FakeDeclarativeTx) BackupMeta(ref contract.BackupRef) (fs.FileMode, contract.Owner, bool) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+
+	entry, ok := tx.backupMeta[ref]
+	if !ok {
+		return 0, contract.Owner{}, false
+	}
+	return entry.Perm, entry.Owner, true
+}
+
 // Receipt constructs a contract.Receipt from the transaction's recorded changes.
 func (tx *FakeDeclarativeTx) Receipt(runID contract.RunID, planDigest contract.Digest, outcome contract.Outcome) contract.Receipt {
 	return contract.Receipt{
@@ -741,7 +755,7 @@ func (tx *FakeDeclarativeTx) writeFileLocked(clean string, data []byte, perm fs.
 	if existed {
 		action = contract.ActionReplace
 		before = digestBytes(prev.Data)
-		backup = tx.recordBackupLocked(prev.Data)
+		backup = tx.recordFileBackupLocked(prev)
 	}
 	tx.files[clean] = FileEntry{
 		Data:  bytes.Clone(data),
@@ -764,6 +778,15 @@ func (tx *FakeDeclarativeTx) recordBackupLocked(data []byte) contract.BackupRef 
 	tx.nextBackup++
 	ref := contract.BackupRef(fmt.Sprintf("backup-%04d", tx.nextBackup))
 	tx.backups[ref] = bytes.Clone(data)
+	return ref
+}
+
+func (tx *FakeDeclarativeTx) recordFileBackupLocked(entry FileEntry) contract.BackupRef {
+	ref := tx.recordBackupLocked(entry.Data)
+	tx.backupMeta[ref] = FileEntry{
+		Perm:  entry.Perm,
+		Owner: entry.Owner,
+	}
 	return ref
 }
 

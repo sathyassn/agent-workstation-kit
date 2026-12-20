@@ -1423,12 +1423,21 @@ hours, while a guard that watched load and available memory stayed green.
     set explicitly, the role default when no baseline exists, and on macOS
     the same rule over the approximate measure, labelled approximate; `plan`
     shows both numbers (TSK-045).
-  - At the limit, slow before killing: MemoryHigh is the working limit,
-    MemoryLow protects the desktop and the agent manager, heavy jobs run in
-    their own job scopes, systemd-oomd targets job scopes first, and every
-    kill (and on macOS every stop at critical pressure) is logged and
+  - At the limit, slow before killing: MemoryHigh is the working limit (work
+    above it is slowed and reclaimed, not killed), MemoryLow protects
+    `session.slice` and `app.slice` (sized from the reserve, while
+    `agent-work.slice` keeps `MemoryLow=0`), heavy jobs run in their own job
+    scopes under `agent-work-jobs.slice` with their own MemoryHigh/MemoryMax
+    and `OOMScoreAdjust=0` (while agent CLI sessions keep a negative non-immune
+    `OOMScoreAdjust`, `OOMPolicy=continue` / `memory.oom.group=0`, and
+    `ManagedOOMPreference=avoid`), `systemd-oomd` targets
+    `agent-work-jobs.slice` first (leaving `agent-work.slice` at `auto`), and
+    every kill (and on macOS every stop at critical pressure) is logged and
     surfaced with the resume command; a pressure-based freeze is a setting,
-    off by default (TSK-045).
+    off by default and gated by the hang-risk analysis in
+    [docs/research/softer-memory-oomd-and-freezer.md](../research/softer-memory-oomd-and-freezer.md)
+    (TSK-045). On macOS, group memory limits are an explicit non-goal and `plan`
+    states that heavy jobs are admitted by memory pressure instead.
   - Everything agents start stays inside the ceiling: the capped runner,
     rootless Docker and Podman, and leak-prone desktop helpers under their
     own per-service ceilings (TSK-044); a shell hook for login and

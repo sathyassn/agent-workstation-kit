@@ -218,9 +218,9 @@ func (c *Containment) State(ctx context.Context, name string, sel platform.Scope
 		return platform.StateGone, nil
 	case load != "loaded":
 		return 0, fmt.Errorf("%w: scope %q load state %q", platform.ErrSupervisorState, name, load)
-	case active == activeInactive || active == "failed":
+	case active == activeInactive || active == systemdActiveStateFailed:
 		return platform.StateGone, nil
-	case active == "active" || active == "activating" || active == "deactivating" || active == "reloading" || active == "refreshing":
+	case active == systemdActiveStateActive || active == systemdActiveStateActivating || active == systemdActiveStateDeactivating || active == systemdActiveStateReloading || active == "refreshing":
 		return platform.StateActive, nil
 	default:
 		return 0, fmt.Errorf("%w: scope %q state %q", platform.ErrSupervisorState, name, active)

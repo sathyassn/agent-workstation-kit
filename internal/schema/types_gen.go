@@ -304,6 +304,16 @@ const (
 	KeyResourcesReserveCores Key = "resources.reserve_cores"
 	// KeyResourcesCPUWeight is the "resources.cpu_weight" configuration key.
 	KeyResourcesCPUWeight Key = "resources.cpu_weight"
+	// KeyResourcesDesktopMemoryLow is the "resources.desktop_memory_low" configuration key.
+	KeyResourcesDesktopMemoryLow Key = "resources.desktop_memory_low"
+	// KeyResourcesJobMemoryMaxGiB is the "resources.job_memory_max_gib" configuration key.
+	KeyResourcesJobMemoryMaxGiB Key = "resources.job_memory_max_gib"
+	// KeyResourcesAgentOomScoreAdjust is the "resources.agent_oom_score_adjust" configuration key.
+	KeyResourcesAgentOomScoreAdjust Key = "resources.agent_oom_score_adjust"
+	// KeyResourcesOomdPressurePercent is the "resources.oomd_pressure_percent" configuration key.
+	KeyResourcesOomdPressurePercent Key = "resources.oomd_pressure_percent"
+	// KeyResourcesPressureFreezeLargestJob is the "resources.pressure_freeze_largest_job" configuration key.
+	KeyResourcesPressureFreezeLargestJob Key = "resources.pressure_freeze_largest_job"
 	// KeyBackupTarget is the "backup.target" configuration key.
 	KeyBackupTarget Key = "backup.target"
 	// KeyBackupRetentionDays is the "backup.retention_days" configuration key.
@@ -334,7 +344,7 @@ func (k Key) String() string { return string(k) }
 // Valid reports whether k is a known schema or safety-floor key.
 func (k Key) Valid() bool {
 	switch k {
-	case KeySchemaVersion, KeyProfile, KeyState, KeyDeploymentNamespace, KeyDeploymentContext, KeyDeploymentOwnership, KeyMachineHostname, KeyMachineDisplayName, KeyMachineUUID, KeyMachineAssetTag, KeyMachinePlatform, KeyMachineOSFamily, KeyMachineHardwareProfile, KeyMachineRole, KeyAccountsAgent, KeyAccountsHumans, KeyAccountsAdmins, KeyAccountsAdminAssignments, KeyAccountsServices, KeyAccountsOperators, KeyAccountsViewers, KeyAccountsSSHUsers, KeyAccountsMacOSProvisioning, KeyRemoteTailscaleTailnet, KeyRemoteTailscaleTags, KeyRemoteNomachinePort, KeyRemoteKVM, KeyRemotePreferredKVM, KeyRemoteFallbackKVM, KeyRemoteDesktopLockMode, KeyToolingInstallAgents, KeyToolingGWS, KeyToolingSecretsProvider, KeyToolingAntidoteRef, KeyToolingAptPackages, KeyToolingBrewFormulae, KeyToolingBrewCasks, KeyToolingMiseVersion, KeyToolingMiseSHA256, KeySourceControlGitLabHost, KeySourceControlGitLabIdentity, KeySourceControlGitLabPrincipal, KeySourceControlGitHubHost, KeySourceControlGitHubIdentity, KeySourceControlGitHubPrincipal, KeyCollaborationAtlassianSite, KeyCollaborationAtlassianIdentity, KeyCollaborationAtlassianPrincipal, KeyCollaborationAtlassianMCPAuth, KeyModelAuthCodex, KeyModelAuthClaude, KeyModelAuthGrok, KeySecurityDiskEncryptionRequired, KeySecuritySecureBootRequired, KeySecurityRemoteScope, KeySecurityEndpointManagement, KeyResourcesPolicy, KeyResourcesOSCPUReserveThreads, KeyResourcesOSMemoryReservePercent, KeyResourcesOSMemoryReserveGiB, KeyResourcesReserveFixedGiB, KeyResourcesReserveCores, KeyResourcesCPUWeight, KeyBackupTarget, KeyBackupRetentionDays, KeyMaintenanceTimezone, KeyMaintenanceUpdateWindow, KeyMaintenanceOwner, KeySafetyBackups, KeySafetyUndo, KeySafetyDeadManTimer, KeySafetySecretHandling, KeySafetyRootApprovalPhrase, KeySafetyStagedRootBinary:
+	case KeySchemaVersion, KeyProfile, KeyState, KeyDeploymentNamespace, KeyDeploymentContext, KeyDeploymentOwnership, KeyMachineHostname, KeyMachineDisplayName, KeyMachineUUID, KeyMachineAssetTag, KeyMachinePlatform, KeyMachineOSFamily, KeyMachineHardwareProfile, KeyMachineRole, KeyAccountsAgent, KeyAccountsHumans, KeyAccountsAdmins, KeyAccountsAdminAssignments, KeyAccountsServices, KeyAccountsOperators, KeyAccountsViewers, KeyAccountsSSHUsers, KeyAccountsMacOSProvisioning, KeyRemoteTailscaleTailnet, KeyRemoteTailscaleTags, KeyRemoteNomachinePort, KeyRemoteKVM, KeyRemotePreferredKVM, KeyRemoteFallbackKVM, KeyRemoteDesktopLockMode, KeyToolingInstallAgents, KeyToolingGWS, KeyToolingSecretsProvider, KeyToolingAntidoteRef, KeyToolingAptPackages, KeyToolingBrewFormulae, KeyToolingBrewCasks, KeyToolingMiseVersion, KeyToolingMiseSHA256, KeySourceControlGitLabHost, KeySourceControlGitLabIdentity, KeySourceControlGitLabPrincipal, KeySourceControlGitHubHost, KeySourceControlGitHubIdentity, KeySourceControlGitHubPrincipal, KeyCollaborationAtlassianSite, KeyCollaborationAtlassianIdentity, KeyCollaborationAtlassianPrincipal, KeyCollaborationAtlassianMCPAuth, KeyModelAuthCodex, KeyModelAuthClaude, KeyModelAuthGrok, KeySecurityDiskEncryptionRequired, KeySecuritySecureBootRequired, KeySecurityRemoteScope, KeySecurityEndpointManagement, KeyResourcesPolicy, KeyResourcesOSCPUReserveThreads, KeyResourcesOSMemoryReservePercent, KeyResourcesOSMemoryReserveGiB, KeyResourcesReserveFixedGiB, KeyResourcesReserveCores, KeyResourcesCPUWeight, KeyResourcesDesktopMemoryLow, KeyResourcesJobMemoryMaxGiB, KeyResourcesAgentOomScoreAdjust, KeyResourcesOomdPressurePercent, KeyResourcesPressureFreezeLargestJob, KeyBackupTarget, KeyBackupRetentionDays, KeyMaintenanceTimezone, KeyMaintenanceUpdateWindow, KeyMaintenanceOwner, KeySafetyBackups, KeySafetyUndo, KeySafetyDeadManTimer, KeySafetySecretHandling, KeySafetyRootApprovalPhrase, KeySafetyStagedRootBinary:
 		return true
 	default:
 		return false
@@ -429,6 +439,11 @@ func AllKeys() []Key {
 		KeyResourcesReserveFixedGiB,
 		KeyResourcesReserveCores,
 		KeyResourcesCPUWeight,
+		KeyResourcesDesktopMemoryLow,
+		KeyResourcesJobMemoryMaxGiB,
+		KeyResourcesAgentOomScoreAdjust,
+		KeyResourcesOomdPressurePercent,
+		KeyResourcesPressureFreezeLargestJob,
 		KeyBackupTarget,
 		KeyBackupRetentionDays,
 		KeyMaintenanceTimezone,
@@ -509,6 +524,11 @@ func AllProfileKeys() []Key {
 		KeyResourcesReserveFixedGiB,
 		KeyResourcesReserveCores,
 		KeyResourcesCPUWeight,
+		KeyResourcesDesktopMemoryLow,
+		KeyResourcesJobMemoryMaxGiB,
+		KeyResourcesAgentOomScoreAdjust,
+		KeyResourcesOomdPressurePercent,
+		KeyResourcesPressureFreezeLargestJob,
 		KeyBackupTarget,
 		KeyBackupRetentionDays,
 		KeyMaintenanceTimezone,
@@ -2732,6 +2752,92 @@ func FieldSpecs() []FieldSpec {
 			ManualEquivalent: "CPUWeight= in /etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf.",
 		},
 		{
+			Key:              KeyResourcesDesktopMemoryLow,
+			Section:          SectionResources,
+			Name:             "desktop_memory_low",
+			Type:             FieldBool,
+			HasDefault:       true,
+			Default:          true,
+			Stage:            "resources",
+			What:             "Protect session.slice and app.slice with MemoryLow sized from the memory reserve.",
+			Why:              "Causes Linux memory reclaim to reclaim agent work before interactive desktop components.",
+			Options:          []string{"true (default): protect session.slice and app.slice", "false: opt out of desktop MemoryLow drop-ins"},
+			Recommended:      "true",
+			Risk:             "Disabling removes desktop reclaim protection under heavy agent memory pressure.",
+			Undo:             "Set desktop_memory_low = true or remove the override and re-apply resource-limits.",
+			ManualEquivalent: "MemoryLow= drop-ins on user.slice, user-<UID>.slice, user@<UID>.service, session.slice and app.slice.",
+		},
+		{
+			Key:              KeyResourcesJobMemoryMaxGiB,
+			Section:          SectionResources,
+			Name:             "job_memory_max_gib",
+			Type:             FieldFloat,
+			Stage:            "resources",
+			What:             "Optional per-job scope MemoryMax ceiling in GiB inside agent-work-jobs.slice.",
+			Why:              "Caps one runaway build or test job below the agent-work slice limit.",
+			Options:          []string{"positive finite number from 1.0 up to the slice MemoryMax"},
+			Recommended:      "Omit to use 60% of slice MemoryHigh",
+			Risk:             "Setting too low stops legitimate builds; setting too high reduces per-job isolation.",
+			Undo:             "Remove job_memory_max_gib and re-apply resource-limits.",
+			ManualEquivalent: "Pass MemoryMax= to systemd-run --user --scope --slice=agent-work-jobs.slice.",
+		},
+		{
+			Key:              KeyResourcesAgentOomScoreAdjust,
+			Section:          SectionResources,
+			Name:             "agent_oom_score_adjust",
+			Type:             FieldInt,
+			HasDefault:       true,
+			Default:          int64(-200),
+			HasMin:           true,
+			Min:              -999,
+			HasMax:           true,
+			Max:              -1,
+			Stage:            "resources",
+			What:             "Process-level oom_score_adj for agent CLI sessions (negative, never -1000 immune).",
+			Why:              "Makes the kernel OOM killer prefer terminating job children (score 0) over agent CLIs.",
+			Options:          []string{"integer from -999 through -1"},
+			Recommended:      "-200",
+			Risk:             "Never set -1000 (immune); setting near 0 weakens protection relative to child jobs.",
+			Undo:             "Remove agent_oom_score_adjust and re-apply resource-limits.",
+			ManualEquivalent: "Launch agent CLI sessions via choom -n -200 inside agent-work.slice.",
+		},
+		{
+			Key:              KeyResourcesOomdPressurePercent,
+			Section:          SectionResources,
+			Name:             "oomd_pressure_percent",
+			Type:             FieldInt,
+			HasDefault:       true,
+			Default:          int64(60),
+			HasMin:           true,
+			Min:              10,
+			HasMax:           true,
+			Max:              99,
+			Stage:            "resources",
+			What:             "Memory pressure PSI threshold percentage for systemd-oomd on agent-work-jobs.slice.",
+			Why:              "Triggers early termination of runaway job scopes before the host locks up.",
+			Options:          []string{"integer from 10 through 99"},
+			Recommended:      "60",
+			Risk:             "Too low kills jobs prematurely; too high delays early OOM relief.",
+			Undo:             "Remove oomd_pressure_percent and re-apply resource-limits.",
+			ManualEquivalent: "ManagedOOMMemoryPressureLimit= in /etc/systemd/user/agent-work-jobs.slice.",
+		},
+		{
+			Key:              KeyResourcesPressureFreezeLargestJob,
+			Section:          SectionResources,
+			Name:             "pressure_freeze_largest_job",
+			Type:             FieldBool,
+			HasDefault:       true,
+			Default:          false,
+			Stage:            "resources",
+			What:             "Optional pressure-based cgroup.freeze of the largest active job scope (off by default).",
+			Why:              "Requires the cited hang-risk research note before opt-in because freezing does not release memory and risks lock deadlocks.",
+			Options:          []string{"false (default): off due to freeze hang risks", "true: opt in only after reviewing docs/research/softer-memory-oomd-and-freezer.md"},
+			Recommended:      "false",
+			Risk:             "High risk: frozen tasks hold locks and retain memory, which can stall sibling processes.",
+			Undo:             "Set pressure_freeze_largest_job = false and re-apply resource-limits.",
+			ManualEquivalent: "Write 1/0 to cgroup.freeze on the largest scope under agent-work-jobs.slice.",
+		},
+		{
 			Key:              KeyBackupTarget,
 			Section:          SectionBackup,
 			Name:             "target",
@@ -3060,13 +3166,18 @@ type SecurityConfig struct {
 
 // ResourcesConfig holds the [resources] table of a Schema 3 machine profile.
 type ResourcesConfig struct {
-	Policy                 ResourcePolicy `toml:"policy" json:"policy"`
-	OSCPUReserveThreads    int64          `toml:"os_cpu_reserve_threads" json:"os_cpu_reserve_threads"`
-	OSMemoryReservePercent *int64         `toml:"os_memory_reserve_percent,omitempty" json:"os_memory_reserve_percent,omitempty"`
-	OSMemoryReserveGiB     *int64         `toml:"os_memory_reserve_gib,omitempty" json:"os_memory_reserve_gib,omitempty"`
-	ReserveFixedGiB        *float64       `toml:"reserve_fixed_gib,omitempty" json:"reserve_fixed_gib,omitempty"`
-	ReserveCores           *int64         `toml:"reserve_cores,omitempty" json:"reserve_cores,omitempty"`
-	CPUWeight              *int64         `toml:"cpu_weight,omitempty" json:"cpu_weight,omitempty"`
+	Policy                   ResourcePolicy `toml:"policy" json:"policy"`
+	OSCPUReserveThreads      int64          `toml:"os_cpu_reserve_threads" json:"os_cpu_reserve_threads"`
+	OSMemoryReservePercent   *int64         `toml:"os_memory_reserve_percent,omitempty" json:"os_memory_reserve_percent,omitempty"`
+	OSMemoryReserveGiB       *int64         `toml:"os_memory_reserve_gib,omitempty" json:"os_memory_reserve_gib,omitempty"`
+	ReserveFixedGiB          *float64       `toml:"reserve_fixed_gib,omitempty" json:"reserve_fixed_gib,omitempty"`
+	ReserveCores             *int64         `toml:"reserve_cores,omitempty" json:"reserve_cores,omitempty"`
+	CPUWeight                *int64         `toml:"cpu_weight,omitempty" json:"cpu_weight,omitempty"`
+	DesktopMemoryLow         *bool          `toml:"desktop_memory_low,omitempty" json:"desktop_memory_low,omitempty"`
+	JobMemoryMaxGiB          *float64       `toml:"job_memory_max_gib,omitempty" json:"job_memory_max_gib,omitempty"`
+	AgentOomScoreAdjust      *int64         `toml:"agent_oom_score_adjust,omitempty" json:"agent_oom_score_adjust,omitempty"`
+	OomdPressurePercent      *int64         `toml:"oomd_pressure_percent,omitempty" json:"oomd_pressure_percent,omitempty"`
+	PressureFreezeLargestJob *bool          `toml:"pressure_freeze_largest_job,omitempty" json:"pressure_freeze_largest_job,omitempty"`
 }
 
 // BackupConfig holds the [backup] table of a Schema 3 machine profile.

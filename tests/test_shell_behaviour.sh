@@ -102,7 +102,8 @@ grep -Fq 'action=${1:-help}' "$repo_dir/agentctl/agentctl"
 grep -Fq '"$observer" "$action" "$@"' "$repo_dir/agentctl/agentctl"
 grep -Fq 'tmux attach-session -t "=$session"' "$repo_dir/agentctl/agentctl-session"
 # With the resource policy installed, agent sessions start inside its slice.
-grep -Fq 'launcher=(systemd-run --user --scope --quiet --collect --slice=agent-work.slice --)' "$repo_dir/agentctl/agentctl-session"
+grep -Fq 'launcher=(systemd-run --user --scope --quiet --collect --slice=agent-work.slice -p OOMPolicy=continue -p ManagedOOMPreference=avoid --)' "$repo_dir/agentctl/agentctl-session"
+grep -Fq 'OOMScoreAdjust=$oom_adj' "$repo_dir/agentctl/agentctl-session"
 # K3: agentctl shell also starts under the agent's user manager, in the slice.
 grep -Fq 'exec "${launcher[@]}" /bin/zsh -l' "$repo_dir/agentctl/agentctl-session"
 if grep -Fxq '    exec /bin/zsh -l' "$repo_dir/agentctl/agentctl-session"; then

@@ -381,6 +381,130 @@ func (t *tx) ReadBackup(ctx context.Context, id contract.RunID, path string) ([]
 	}
 }
 
+// ReadBackupMeta exposes the backed-up mode and owner of a declared file from
+// a verified run of this unit. Returns ok=false when the file was absent.
+func (t *tx) ReadBackupMeta(ctx context.Context, id contract.RunID, path string) (fs.FileMode, contract.Owner, bool, error) {
+	en, ok, err := t.readVerifiedBackupEntry(ctx, id, path)
+	if err != nil || !ok {
+		return 0, contract.Owner{}, ok, err
+	}
+	return en.Mode, contract.Owner{UID: en.UID, GID: en.GID}, true, nil
+}
+
+// ReadBackupMetaDetails reports whether a backed-up file from a verified run
+// carries extended attributes or ACLs, and whether any OS-protected extended
+// attributes were dropped during backup (and therefore cannot be re-set).
+func (t *tx) ReadBackupMetaDetails(ctx context.Context, id contract.RunID, path string) (hasExtraMeta bool, droppedXattrs []string, err error) {
+	en, ok, err := t.readVerifiedBackupEntry(ctx, id, path)
+	if err != nil || !ok {
+		return false, nil, err
+	}
+	hasExtra := len(en.Xattrs) > 0 || (en.ACLStatus == MetadataCaptured && en.ACL != nil)
+	return hasExtra, append([]string(nil), en.DroppedXattrs...), nil
+}
+
+// RestoreBackupFile atomically restores a declared file from a verified run's
+// backup manifest, including its original content, mode, owner, captured
+// extended attributes, and OS-native ACL, and verifies the restored metadata.
+func (t *tx) RestoreBackupFile(ctx context.Context, id contract.RunID, path string) error {
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
+	en, ok, err := t.readVerifiedBackupEntry(ctx, id, path)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%w: %q was absent in backup for run %q", ErrCorruptRecord, path, id)
+	}
+	if len(en.DroppedXattrs) > 0 {
+		return fmt.Errorf("%w: %q had OS-protected extended attributes (%s) that cannot be re-set",
+			ErrUnsupportedTarget, path, strings.Join(en.DroppedXattrs, ", "))
+	}
+	for _, xa := range en.Xattrs {
+		if len(xa.Name) == 0 || bytes.IndexByte(xa.Name, 0) >= 0 {
+			return fmt.Errorf("%w: %q has invalid extended attribute name", ErrCorruptRecord, path)
+		}
+		if err := validateXattrForOS(path, xa.Name); err != nil {
+			return err
+		}
+	}
+	if en.ACLStatus == MetadataCaptured {
+		if err := validateACLForOS(en.ACL); err != nil {
+			return err
+		}
+	}
+	data, err := readFileAt(filepath.Join(t.e.backupDir(id), en.Data))
+	if err != nil {
+		return fmt.Errorf("read backup of %q: %w", path, err)
+	}
+	if digest(data) != en.Digest {
+		return fmt.Errorf("%w: %q", ErrBackupMismatch, path)
+	}
+	p, err := t.e.openParent(t.e.real(path))
+	if err != nil {
+		return err
+	}
+	defer p.close()
+	if err := p.refuseUnsafeTarget(); err != nil {
+		return err
+	}
+	meta := en.fileMetadata()
+	if err := t.e.atomicWriteAt(p, fileSpec{
+		data:  data,
+		perm:  en.Mode,
+		owner: &contract.Owner{UID: en.UID, GID: en.GID},
+		meta:  &meta,
+	}); err != nil {
+		return err
+	}
+	if err := t.e.verifyRestoredEntry(en); err != nil {
+		return err
+	}
+	curEn, _ := t.m.entry(path)
+	action := contract.ActionReplace
+	if curEn.Kind == KindAbsent {
+		action = contract.ActionCreate
+	}
+	t.record(curEn, action, en.Digest)
+	return nil
+}
+
+func (t *tx) readVerifiedBackupEntry(ctx context.Context, id contract.RunID, path string) (ManifestEntry, bool, error) {
+	if _, err := t.begin(ctx, path); err != nil {
+		return ManifestEntry{}, false, err
+	}
+	if err := platform.ValidateRunID(id); err != nil {
+		return ManifestEntry{}, false, fmt.Errorf("backup run: %w", err)
+	}
+	r, err := t.e.readReceipt(id)
+	if err != nil {
+		return ManifestEntry{}, false, err
+	}
+	if r == nil || r.RunID != id || r.Unit != t.desc.Unit || r.Outcome != contract.OutcomeVerified {
+		return ManifestEntry{}, false, fmt.Errorf("%w: no verified receipt for run %q", ErrCorruptRecord, id)
+	}
+	m, err := t.e.readManifest(id)
+	if err != nil {
+		return ManifestEntry{}, false, err
+	}
+	en, ok := m.entry(path)
+	if !ok || m.Unit != r.Unit {
+		return ManifestEntry{}, false, fmt.Errorf("%w: no backup for %q in run %q", ErrCorruptRecord, path, id)
+	}
+	switch en.Kind {
+	case KindAbsent:
+		return en, false, nil
+	case KindFile:
+		index, err := strconv.Atoi(en.Data)
+		if err != nil || index < 0 || strconv.Itoa(index) != en.Data || index >= len(m.Entries) || m.Entries[index].Path != path {
+			return ManifestEntry{}, false, fmt.Errorf("%w: invalid file backup for %q", ErrCorruptRecord, path)
+		}
+		return en, true, nil
+	default:
+		return ManifestEntry{}, false, fmt.Errorf("%w: %q is not a file backup", ErrUnsupportedTarget, path)
+	}
+}
+
 // Remove deletes path. A missing path is no change.
 func (t *tx) Remove(ctx context.Context, path string) error {
 	t.opMu.Lock()

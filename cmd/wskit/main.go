@@ -5,13 +5,17 @@ import (
 	"context"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/cli"
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 )
 
 func main() {
-	code := run(context.Background(), os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	stop()
 	os.Exit(int(code))
 }
 

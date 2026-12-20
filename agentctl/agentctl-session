@@ -55,15 +55,51 @@ use_agent_user_manager() {
   [[ -S "$XDG_RUNTIME_DIR/bus" ]]
 }
 
-# With the resource policy installed, every agent process starts inside
-# agent-work.slice so its memory ceiling holds. sudo keeps it in the
-# operator's login session otherwise.
+# Read validated agent_oom_score_adjust (strictly in [-999, -1], never -1000)
+# from the resource-limits policy file when installed.
+read_session_oom_score_adjust() {
+  local conf=/etc/agent-workstation-kit/resource-limits.conf line val
+  [[ -r "$conf" && ! -L "$conf" ]] || return 1
+  while IFS= read -r line; do
+    if [[ "$line" == agent_oom_score_adjust=* ]]; then
+      val=${line#agent_oom_score_adjust=}
+      if [[ "$val" =~ ^-[0-9]{1,3}$ ]] && (( val >= -999 && val <= -1 )); then
+        printf '%s' "$val"
+        return 0
+      fi
+    fi
+  done <"$conf"
+  return 1
+}
+
+# With the resource policy installed, every agent session starts inside
+# agent-work.slice with OOMPolicy=continue (memory.oom.group=0) and
+# ManagedOOMPreference=avoid. When resource-limits.conf sets a negative
+# non-immune agent_oom_score_adjust (backed by the root-owned user@<uid>.service
+# floor drop-in), launch as a transient user .service unit so systemd --user
+# applies OOMScoreAdjust without requiring CAP_SYS_RESOURCE.
 slice_launcher() {
+  local mode=${1:-shell} oom_adj=''
   launcher=()
   if [[ -f /etc/systemd/user/agent-work.slice ]]; then
     use_agent_user_manager ||
       die 'the agent user manager is not running; apply the resources phase, which enables lingering.'
-    launcher=(systemd-run --user --scope --quiet --collect --slice=agent-work.slice --)
+    if oom_adj=$(read_session_oom_score_adjust); then
+      if systemd-run --user --quiet --collect --wait --pipe --slice=agent-work.slice -p OOMPolicy=continue -p ManagedOOMPreference=avoid -p "OOMScoreAdjust=$oom_adj" -- true >/dev/null 2>&1; then
+        if [[ "$mode" == start ]]; then
+          launcher=(systemd-run --user --quiet --collect --wait --pipe --slice=agent-work.slice -p OOMPolicy=continue -p ManagedOOMPreference=avoid -p "OOMScoreAdjust=$oom_adj" -p KillMode=process --)
+        elif [[ -t 0 && -t 1 ]]; then
+          launcher=(systemd-run --user --quiet --collect --wait --pty --slice=agent-work.slice -p OOMPolicy=continue -p ManagedOOMPreference=avoid -p "OOMScoreAdjust=$oom_adj" --)
+        else
+          launcher=(systemd-run --user --quiet --collect --wait --pipe --slice=agent-work.slice -p OOMPolicy=continue -p ManagedOOMPreference=avoid -p "OOMScoreAdjust=$oom_adj" --)
+        fi
+      else
+        printf 'agentctl: negative OOMScoreAdjust=%s requires a fresh user-manager session; launching inside agent-work.slice without negative score\n' "$oom_adj" >&2
+        launcher=(systemd-run --user --scope --quiet --collect --slice=agent-work.slice -p OOMPolicy=continue -p ManagedOOMPreference=avoid --)
+      fi
+    else
+      launcher=(systemd-run --user --scope --quiet --collect --slice=agent-work.slice -p OOMPolicy=continue -p ManagedOOMPreference=avoid --)
+    fi
   else
     use_agent_user_manager || true
   fi
@@ -174,7 +210,7 @@ EOF
       *) die 'tool must be shell, codex, claude, or grok.' ;;
     esac
     # The tmux server runs every session, so it must itself run in the slice.
-    slice_launcher
+    slice_launcher start
     if ((${#launcher[@]})); then
       if server_pid=$(tmux list-sessions -F '#{pid}' 2>/dev/null | sed -n 1p) && [[ -n "$server_pid" ]]; then
         grep -Fq '/agent-work.slice/' "/proc/$server_pid/cgroup" ||

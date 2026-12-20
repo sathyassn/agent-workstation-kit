@@ -1203,6 +1203,84 @@ undo = "Remove cpu_weight and re-apply resource-limits."
 requires = []
 manual_equivalent = "CPUWeight= in /etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf."
 
+[[field]]
+key = "resources.desktop_memory_low"
+type = "bool"
+required = false
+default = true
+stage = "resources"
+what = "Protect session.slice and app.slice with MemoryLow sized from the memory reserve."
+why = "Causes Linux memory reclaim to reclaim agent work before interactive desktop components."
+options = ["true (default): protect session.slice and app.slice", "false: opt out of desktop MemoryLow drop-ins"]
+recommended = "true"
+risk = "Disabling removes desktop reclaim protection under heavy agent memory pressure."
+undo = "Set desktop_memory_low = true or remove the override and re-apply resource-limits."
+requires = []
+manual_equivalent = "MemoryLow= drop-ins on user.slice, user-<UID>.slice, user@<UID>.service, session.slice and app.slice."
+
+[[field]]
+key = "resources.job_memory_max_gib"
+type = "float"
+required = false
+stage = "resources"
+what = "Optional per-job scope MemoryMax ceiling in GiB inside agent-work-jobs.slice."
+why = "Caps one runaway build or test job below the agent-work slice limit."
+options = ["positive finite number from 1.0 up to the slice MemoryMax"]
+recommended = "Omit to use 60% of slice MemoryHigh"
+risk = "Setting too low stops legitimate builds; setting too high reduces per-job isolation."
+undo = "Remove job_memory_max_gib and re-apply resource-limits."
+requires = []
+manual_equivalent = "Pass MemoryMax= to systemd-run --user --scope --slice=agent-work-jobs.slice."
+
+[[field]]
+key = "resources.agent_oom_score_adjust"
+type = "int"
+required = false
+default = -200
+min = -999
+max = -1
+stage = "resources"
+what = "Process-level oom_score_adj for agent CLI sessions (negative, never -1000 immune)."
+why = "Makes the kernel OOM killer prefer terminating job children (score 0) over agent CLIs."
+options = ["integer from -999 through -1"]
+recommended = "-200"
+risk = "Never set -1000 (immune); setting near 0 weakens protection relative to child jobs."
+undo = "Remove agent_oom_score_adjust and re-apply resource-limits."
+requires = []
+manual_equivalent = "Launch agent CLI sessions via choom -n -200 inside agent-work.slice."
+
+[[field]]
+key = "resources.oomd_pressure_percent"
+type = "int"
+required = false
+default = 60
+min = 10
+max = 99
+stage = "resources"
+what = "Memory pressure PSI threshold percentage for systemd-oomd on agent-work-jobs.slice."
+why = "Triggers early termination of runaway job scopes before the host locks up."
+options = ["integer from 10 through 99"]
+recommended = "60"
+risk = "Too low kills jobs prematurely; too high delays early OOM relief."
+undo = "Remove oomd_pressure_percent and re-apply resource-limits."
+requires = []
+manual_equivalent = "ManagedOOMMemoryPressureLimit= in /etc/systemd/user/agent-work-jobs.slice."
+
+[[field]]
+key = "resources.pressure_freeze_largest_job"
+type = "bool"
+required = false
+default = false
+stage = "resources"
+what = "Optional pressure-based cgroup.freeze of the largest active job scope (off by default)."
+why = "Requires the cited hang-risk research note before opt-in because freezing does not release memory and risks lock deadlocks."
+options = ["false (default): off due to freeze hang risks", "true: opt in only after reviewing docs/research/softer-memory-oomd-and-freezer.md"]
+recommended = "false"
+risk = "High risk: frozen tasks hold locks and retain memory, which can stall sibling processes."
+undo = "Set pressure_freeze_largest_job = false and re-apply resource-limits."
+requires = []
+manual_equivalent = "Write 1/0 to cgroup.freeze on the largest scope under agent-work-jobs.slice."
+
 # ---------------------------------------------------------------------------
 # [backup]
 # ---------------------------------------------------------------------------

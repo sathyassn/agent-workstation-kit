@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/redact"
 )
 
 // Class is the error class written in a CLI error (error.schema.json). Each
@@ -133,7 +134,7 @@ func ToCLIError(err error) contract.CLIError {
 	}
 	msg := string(class)
 	if err != nil && err.Error() != "" {
-		msg = err.Error()
+		msg = redact.Text(err.Error())
 	}
 	out := contract.CLIError{
 		SchemaVersion: cliErrorSchemaVersion,

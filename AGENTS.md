@@ -183,6 +183,30 @@ For planning inputs, `--config FILE` reads TOML with `purpose`, `tier`,
 `topology`, `add` and `remove` keys. `wskit plan` does not read the
 layered configuration that `wskit config` manages yet; EPC-025 joins them.
 
+### Preview and run Go resource-limits commands
+
+Every Go resource-limits command previews by default and mutates nothing unless
+`--apply` is passed:
+
+- `wskit doctor` measures desktop memory usage read-only; pass `--apply` to
+  record a baseline sample.
+- `wskit resource-limits plan` prints the computed memory limits, desktop
+  reserve, and pressure policy without changing host configuration; `wskit
+  resource-limits explain` prints the sizing formulas and platform boundaries.
+- `wskit resource-limits run-job` previews a heavy Linux job scope (requiring
+  `--target` and `--session`, or `--resume-command`, so kill notices carry a
+  valid resume command, while omitting sensitive arguments from the preview);
+  pass `--apply` to launch the job in `agent-work-jobs.slice`, stream stdout
+  and stderr live, and log confirmed OOM kills.
+- `wskit resource-limits pressure-check` previews macOS memory-pressure
+  admission and uses read-only PID identity verification to select which
+  tracked job would be stopped under `critical` pressure, printing its
+  approval digest; pass `--apply --approve-plan SHORT-DIGEST` to stop only
+  that verified job and refuse if the previewed target became stale.
+
+See [resource limits](docs/resource-limits.md) for sizing rules, cgroup layout,
+and shutdown boundaries.
+
 ### Run the doctor and act on its report
 
 1. Run the doctor. It changes nothing:

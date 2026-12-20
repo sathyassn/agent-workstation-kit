@@ -914,6 +914,11 @@ func validateSecurity(security map[string]any) []Issue {
 	return issues
 }
 
+const (
+	msgResourcesBool   = "must be a boolean"
+	msgResourcesJobMax = "must be a finite number from 1 through 1000000"
+)
+
 func validateResources(resources map[string]any) []Issue {
 	var issues []Issue
 	if s, ok := resources[fieldName(KeyResourcesPolicy)].(string); !ok || s != ResourcePolicyMeasuredBalanced.String() {
@@ -967,6 +972,41 @@ func validateResources(resources map[string]any) []Issue {
 			issues = append(issues, Issue{
 				Path:    KeyResourcesCPUWeight.String(),
 				Message: "must be an integer from 1 through 10000",
+			})
+		}
+	}
+	for _, boolKey := range []Key{KeyResourcesDesktopMemoryLow, KeyResourcesPressureFreezeLargestJob} {
+		if raw, exists := resources[fieldName(boolKey)]; exists {
+			if _, ok := raw.(bool); !ok {
+				issues = append(issues, Issue{
+					Path:    boolKey.String(),
+					Message: msgResourcesBool,
+				})
+			}
+		}
+	}
+	if raw, exists := resources[fieldName(KeyResourcesJobMemoryMaxGiB)]; exists {
+		num, ok := asFiniteNumber(raw)
+		if !ok || num < 1 || num >= maxReserveFixed {
+			issues = append(issues, Issue{
+				Path:    KeyResourcesJobMemoryMaxGiB.String(),
+				Message: msgResourcesJobMax,
+			})
+		}
+	}
+	if raw, exists := resources[fieldName(KeyResourcesAgentOomScoreAdjust)]; exists {
+		if v, ok := raw.(int64); !ok || v < -999 || v > -1 {
+			issues = append(issues, Issue{
+				Path:    KeyResourcesAgentOomScoreAdjust.String(),
+				Message: "must be an integer from -999 through -1",
+			})
+		}
+	}
+	if raw, exists := resources[fieldName(KeyResourcesOomdPressurePercent)]; exists {
+		if v, ok := raw.(int64); !ok || v < 10 || v > 99 {
+			issues = append(issues, Issue{
+				Path:    KeyResourcesOomdPressurePercent.String(),
+				Message: "must be an integer from 10 through 99",
 			})
 		}
 	}
@@ -1350,6 +1390,18 @@ func validateFieldConstraints(k Key, val any) []Issue {
 		return validateIntRange(k, val, 0, 1024)
 	case KeyResourcesCPUWeight:
 		return validateIntRange(k, val, 1, 10000)
+	case KeyResourcesDesktopMemoryLow, KeyResourcesPressureFreezeLargestJob:
+		if _, ok := val.(bool); !ok {
+			return []Issue{{Path: k.String(), Message: msgResourcesBool}}
+		}
+	case KeyResourcesJobMemoryMaxGiB:
+		if num, ok := asFiniteNumber(val); !ok || num < 1 || num >= maxReserveFixed {
+			return []Issue{{Path: k.String(), Message: msgResourcesJobMax}}
+		}
+	case KeyResourcesAgentOomScoreAdjust:
+		return validateIntRange(k, val, -999, -1)
+	case KeyResourcesOomdPressurePercent:
+		return validateIntRange(k, val, 10, 99)
 	case KeyBackupRetentionDays:
 		if days, ok := val.(int64); !ok || days < 1 {
 			return []Issue{{Path: k.String(), Message: msgPositiveInt}}
