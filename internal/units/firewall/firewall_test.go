@@ -122,7 +122,18 @@ func (f *fakeAppFW) Apply(_ context.Context, snap firewall.AppFirewallSnapshot) 
 	return nil
 }
 
+// rootedHost reads declared paths under the test root, as the engine does.
+type rootedHost struct {
+	*firewall.OSHost
+	root string
+}
+
+func (h *rootedHost) ReadFile(ctx context.Context, path string) (firewall.FileState, error) {
+	return h.OSHost.ReadFile(ctx, filepath.Join(h.root, path))
+}
+
 type revertTx struct {
+	root          string
 	declared      map[string]bool
 	backups       map[contract.BackupRef][]byte
 	modes         map[contract.BackupRef]fs.FileMode
@@ -160,14 +171,21 @@ func (r *revertTx) BackupOwner(ref contract.BackupRef) (contract.Owner, bool) {
 	o, ok := r.owners[ref]
 	return o, ok
 }
+func (r *revertTx) resolve(path string) string {
+	if r.root == "" {
+		return path
+	}
+	return filepath.Join(r.root, path)
+}
 func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm fs.FileMode, owner contract.Owner) error {
 	if !r.declared[path] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
 	}
-	if err := os.WriteFile(path, data, perm); err != nil {
+	realPath := r.resolve(path)
+	if err := os.WriteFile(realPath, data, perm); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
-	if err := os.Chmod(path, perm); err != nil {
+	if err := os.Chmod(realPath, perm); err != nil {
 		return fmt.Errorf("chmod %s: %w", path, err)
 	}
 	if r.writtenOwners == nil {
@@ -180,7 +198,7 @@ func (r *revertTx) Remove(_ context.Context, path string) error {
 	if !r.declared[path] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(r.resolve(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
 	return nil
@@ -217,7 +235,7 @@ func (r *revertTx) Run(context.Context, contract.Command) (contract.CommandResul
 	return contract.CommandResult{}, errors.New("not implemented")
 }
 
-func loadVerifiedReceiptAndBackups(t *testing.T, journalDir string, desc contract.Description) (contract.Receipt, *revertTx) {
+func loadVerifiedReceiptAndBackups(t *testing.T, journalDir, root string, desc contract.Description) (contract.Receipt, *revertTx) {
 	t.Helper()
 	entries, err := os.ReadDir(filepath.Join(journalDir, "receipts"))
 	if err != nil || len(entries) == 0 {
@@ -255,6 +273,7 @@ func loadVerifiedReceiptAndBackups(t *testing.T, journalDir string, desc contrac
 	}
 
 	rtx := &revertTx{
+		root:     root,
 		declared: make(map[string]bool, len(desc.OwnedPaths)),
 		backups:  make(map[contract.BackupRef][]byte, len(manifest.Entries)+len(manifest.States)),
 		modes:    make(map[contract.BackupRef]fs.FileMode, len(manifest.Entries)),
@@ -574,15 +593,16 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	avahiDir := filepath.Join(realTmp, "avahi")
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	avahiRel := firewall.DefaultAvahiConfigPath
+	avahiPath := filepath.Join(fsRoot, avahiRel)
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
-	for _, d := range []string{avahiDir, journalDir} {
+	for _, d := range []string{filepath.Dir(avahiPath), journalDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
-	avahiPath := filepath.Join(avahiDir, "avahi-daemon.conf")
 	origAvahi := []byte("# prior avahi\n[server]\nuse-ipv4=yes\n[publish]\npublish-workstation=yes\n")
 	if err := os.WriteFile(avahiPath, origAvahi, 0o640); err != nil { //nolint:gosec // temp fixture
 		t.Fatalf("write avahi: %v", err)
@@ -596,8 +616,8 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 	dm := &fakeDeadMan{bootID: "boot-fw", consoleOnly: true}
 	owner := contract.Owner{UID: os.Getuid(), GID: os.Getgid()}
 
-	host := firewall.NewOSHost(firewall.OSLinux,
-		firewall.WithAvahiConfigPath(avahiPath),
+	host := &rootedHost{root: fsRoot, OSHost: firewall.NewOSHost(firewall.OSLinux,
+		firewall.WithAvahiConfigPath(avahiRel),
 		firewall.WithOwner(owner),
 		firewall.WithLANInterfaceLister(func(context.Context) ([]string, error) { return lanIfaces, nil }),
 		firewall.WithDeadManStatus(dm),
@@ -605,16 +625,19 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 		firewall.WithUFWProvider(ufwProv),
 		firewall.WithAvahiController(avahi),
 		firewall.WithAvahiProvider(avahiProv),
-	)
-	origAvahiState, err := host.ReadFile(ctx, avahiPath)
+	)}
+	origAvahiState, err := host.ReadFile(ctx, avahiRel)
 	if err != nil || !origAvahiState.HasOwner {
 		t.Fatalf("ReadFile(orig avahi): state=%+v err=%v", origAvahiState, err)
 	}
 	u := firewall.New(host)
+	// A test Root with ScopeUser passes the Wave 1 root admission check; the
+	// unit still describes its own scope.
 	eng, err := engine.New(engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-fw")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-fw"}},
 		Providers: map[contract.StateProviderName]contract.StateProvider{
@@ -671,7 +694,7 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 
 	// 3. Interrupted Revert (avahi Reload fails after file restore) resumes cleanly!
 	desc, _ := u.Describe(ctx)
-	receipt, rtx := loadVerifiedReceiptAndBackups(t, journalDir, desc)
+	receipt, rtx := loadVerifiedReceiptAndBackups(t, journalDir, fsRoot, desc)
 	avahi.failReloadOnce = true
 	reloadsBefore := avahi.reloads
 	if err := firewall.New(host).Revert(ctx, rtx, receipt); err == nil {
@@ -686,7 +709,7 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 	if avahi.reloads != reloadsBefore+1 || ufw.snap.Enabled {
 		t.Fatalf("retry Revert did not complete: reloads=%d ufw=%+v", avahi.reloads, ufw.snap)
 	}
-	if gotOwner := rtx.writtenOwners[avahiPath]; gotOwner != origAvahiState.Owner {
+	if gotOwner := rtx.writtenOwners[avahiRel]; gotOwner != origAvahiState.Owner {
 		t.Fatalf("Revert did not preserve owner: got %+v want %+v", gotOwner, origAvahiState.Owner)
 	}
 
@@ -701,7 +724,8 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 	engOn, err := engine.New(engine.Options{
 		JournalDir:  onJournal,
 		HostLock:    onLock,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-fw")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-fw"}},
 		Providers: map[contract.StateProviderName]contract.StateProvider{
@@ -737,7 +761,7 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 		t.Fatalf("Status after new LAN iface = %+v err=%v, want drift", stDrift, err)
 	}
 	// Revert mdns=on restores exact earlier UFW + Avahi state.
-	recOn, rtxOn := loadVerifiedReceiptAndBackups(t, onJournal, desc)
+	recOn, rtxOn := loadVerifiedReceiptAndBackups(t, onJournal, fsRoot, desc)
 	if err := firewall.New(host).Revert(ctx, rtxOn, recOn); err != nil {
 		t.Fatalf("Revert(linux mdns=on): %v", err)
 	}
@@ -754,7 +778,8 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 	engOff, err := engine.New(engine.Options{
 		JournalDir:  offJournal,
 		HostLock:    offLock,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-fw")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-fw"}},
 		Providers: map[contract.StateProviderName]contract.StateProvider{
@@ -779,7 +804,7 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 	if len(ufw.snap.MDNSInterfaces) != 0 || avahi.snap.Active || avahi.snap.Enabled {
 		t.Fatalf("mdns=off expected no 5353/udp and avahi stopped/disabled: ufw=%+v avahi=%+v", ufw.snap, avahi.snap)
 	}
-	recOff, rtxOff := loadVerifiedReceiptAndBackups(t, offJournal, desc)
+	recOff, rtxOff := loadVerifiedReceiptAndBackups(t, offJournal, fsRoot, desc)
 	if err := firewall.New(host).Revert(ctx, rtxOff, recOff); err != nil {
 		t.Fatalf("Revert(linux mdns=off): %v", err)
 	}
@@ -805,7 +830,8 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 	eng1, err := engine.New(engine.Options{
 		JournalDir:  resJournal,
 		HostLock:    resLock,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Grace:       15 * time.Millisecond,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-fw-res")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: deadPID, BootID: "boot-fw-res"}},
@@ -828,7 +854,8 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 	eng2, err := engine.New(engine.Options{
 		JournalDir:  resJournal,
 		HostLock:    resLock,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-fw-res")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-fw-res"}, deadPIDs: map[int]bool{deadPID: true}},
 		Providers: map[contract.StateProviderName]contract.StateProvider{
@@ -856,10 +883,13 @@ func TestMacOSAppFirewallModesAndRevert(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
+	fsRoot := filepath.Join(realTmp, "fsroot")
 	journalDir := filepath.Join(realTmp, "journal-mac")
 	lockPath := filepath.Join(realTmp, "host-mac.lock")
-	if err := os.MkdirAll(journalDir, 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
+	for _, d := range []string{fsRoot, journalDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
 	}
 
 	origSnap := firewall.AppFirewallSnapshot{Version: 1, GlobalEnabled: false, StealthMode: false, BlockBonjourIncoming: false}
@@ -875,7 +905,8 @@ func TestMacOSAppFirewallModesAndRevert(t *testing.T) {
 	eng, err := engine.New(engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-mac-fw")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-mac-fw"}},
 		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderAppFirewall: appProv},
@@ -904,7 +935,8 @@ func TestMacOSAppFirewallModesAndRevert(t *testing.T) {
 		modeEng, err := engine.New(engine.Options{
 			JournalDir:  modeJournal,
 			HostLock:    modeLock,
-			Scope:       contract.ScopeRoot,
+			Root:        fsRoot,
+			Scope:       contract.ScopeUser,
 			Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-mac-fw")),
 			Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-mac-fw"}},
 			Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderAppFirewall: appProv},
@@ -935,7 +967,7 @@ func TestMacOSAppFirewallModesAndRevert(t *testing.T) {
 		if err != nil || res.Outcome != contract.OutcomeVerified {
 			t.Fatalf("Verify(mac %s) = %q err=%v", tc.name, res.Outcome, err)
 		}
-		receipt, rtx := loadVerifiedReceiptAndBackups(t, modeJournal, desc)
+		receipt, rtx := loadVerifiedReceiptAndBackups(t, modeJournal, fsRoot, desc)
 		if err := firewall.New(host).Revert(ctx, rtx, receipt); err != nil {
 			t.Fatalf("Revert(mac %s): %v", tc.name, err)
 		}
