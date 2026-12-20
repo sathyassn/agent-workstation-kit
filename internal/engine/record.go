@@ -124,6 +124,7 @@ type Record struct {
 	Command          *CommandRecord           `json:"command,omitempty"`
 	Claim            *Claim                   `json:"claim,omitempty"`
 	RestoreOnly      bool                     `json:"restore_only,omitempty"`
+	RootApproval     *rootApproval            `json:"root_approval,omitempty"`
 }
 
 func (r *Record) unfinished() bool { return r != nil && r.Status != StatusIdle }
@@ -148,8 +149,13 @@ func (e *Engine) readRecord() (*Record, error) {
 	if (r.Version != recordVersionV1 && r.Version != recordVersion) || r.Op != OpApply || !r.Status.valid() || !r.PlanDigestKind.valid() || platform.ValidateRunID(r.RunID) != nil {
 		return nil, fmt.Errorf("%w: %q", ErrCorruptRecord, e.recordPath())
 	}
-	if r.Client && (r.Scope != contract.ScopeUser || r.PlanID != "" || r.PlanDigest != "" || r.PlanDigestKind != "") {
+	if r.Client && (r.Scope != contract.ScopeUser || r.PlanID != "" || r.PlanDigest != "" || r.PlanDigestKind != "" || r.RootApproval != nil) {
 		return nil, fmt.Errorf("%w: %q has invalid client binding", ErrCorruptRecord, e.recordPath())
+	}
+	if a := r.RootApproval; a != nil && (r.Scope != contract.ScopeRoot ||
+		r.PlanDigestKind != PlanDigestCanonical || a.PlanDigest != r.PlanDigest ||
+		!validDigest(a.PlanDigest) || a.Time.IsZero()) {
+		return nil, fmt.Errorf("%w: invalid root approval", ErrCorruptRecord)
 	}
 	return &r, nil
 }
