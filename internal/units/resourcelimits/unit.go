@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"math"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -23,30 +24,40 @@ const (
 	CheckSliceFiles          contract.CheckName = "resourcelimits.slice_files"
 	CheckEffectiveProperties contract.CheckName = "resourcelimits.effective_properties"
 	CheckOOMD                contract.CheckName = "resourcelimits.oomd"
+	CheckSwapAndZram         contract.CheckName = "resourcelimits.swap_zram"
+	CheckTmpPolicy           contract.CheckName = "resourcelimits.tmp_policy"
+	CheckDiskFreeFloors      contract.CheckName = "resourcelimits.disk_free_floors"
 	CheckOutsideProcesses    contract.CheckName = "resourcelimits.outside_processes"
 	CheckUserOverrides       contract.CheckName = "resourcelimits.user_overrides"
 )
 
 const (
-	osLinux        = "linux"
-	sliceFilePerm  = fs.FileMode(0o644)
-	dropInDirPerm  = fs.FileMode(0o755)
-	maxCachedPlans = 32
-	oomdTargetName = string(linux.ProviderOOMD) + ":" + string(linux.OomdServiceStateKey)
-	xattrMarker    = "#xattr:"
-	skipNonLinux   = "Linux agent-work ceiling runs on Linux only; macOS resource equivalents are handled separately"
-	oomdKillPolicy = "kill"
-	checkDetailOK  = "ok"
+	osLinux           = "linux"
+	sliceFilePerm     = fs.FileMode(0o644)
+	dropInDirPerm     = fs.FileMode(0o755)
+	maxCachedPlans    = 32
+	oomdTargetName    = string(linux.ProviderOOMD) + ":" + string(linux.OomdServiceStateKey)
+	sysctlTargetName  = string(contract.ProviderSysctl) + ":" + string(linux.SwappinessSysctlStateKey)
+	tmpMaskTargetName = string(contract.ProviderUnitMasks) + ":" + string(linux.TmpMountMaskStateKey)
+	xattrMarker       = "#xattr:"
+	skipNonLinux      = "Linux agent-work ceiling runs on Linux only; macOS resource equivalents are handled separately"
+	oomdKillPolicy    = "kill"
+	checkDetailOK     = "ok"
+	rebootItemZram    = "zram"
+	rebootItemTmp     = "/tmp"
 )
 
-// Host abstracts Linux filesystem, systemd, cgroup and process inspection so
-// the unit can be tested cleanly on both Linux and macOS without touching the
-// real host.
+// Host abstracts Linux filesystem, systemd, cgroup, swap, /tmp, disk-usage and
+// process inspection so the unit can be tested cleanly on both Linux and macOS
+// without touching the real host.
 type Host interface {
 	Probe(ctx context.Context, agentAccount string) (linux.ResourceHostInfo, error)
 	LookupAccount(ctx context.Context, agentAccount string) (linux.AccountInfo, error)
 	DiscoverOOMDVendorOverrides(ctx context.Context) ([]string, error)
 	ReadFile(ctx context.Context, logicalPath string) (linux.ResourceFileState, error)
+	ReadSwappiness(ctx context.Context) (int, bool, error)
+	ReadTmpMaskState(ctx context.Context) (string, error)
+	DiskUsage(ctx context.Context, logicalPaths []string) ([]linux.DiskUsage, error)
 	EnsureDir(ctx context.Context, logicalDir string, perm fs.FileMode) error
 	RemoveEmptyDir(ctx context.Context, logicalDir string) error
 	Owner(ctx context.Context) (contract.Owner, error)
@@ -71,14 +82,19 @@ type Options struct {
 	Host Host
 	// OOMDProvider manages systemd-oomd.service state through Tx.SetState.
 	OOMDProvider contract.StateProvider
+	// SysctlProvider manages live vm.swappiness state through Tx.SetState.
+	SysctlProvider contract.StateProvider
+	// UnitMaskProvider manages systemd unit masks (tmp.mount) through Tx.SetState.
+	UnitMaskProvider contract.StateProvider
 }
 
-// PlanDetails exposes the human-readable preview, computed ceiling and rendered
-// file map for a cached PlanID.
+// PlanDetails exposes the human-readable preview, computed ceiling, disk alerts
+// and vendor overrides for a cached PlanID.
 type PlanDetails struct {
 	AgentAccount    string
 	Ceiling         Ceiling
 	VendorOverrides []string
+	DiskAlerts      []DiskFloorAlert
 	Summary         string
 }
 
@@ -89,20 +105,32 @@ type plannedFile struct {
 }
 
 type planBundle struct {
-	account      linux.AccountInfo
-	ceiling      Ceiling
-	files        []plannedFile
-	vendorPaths  []string
-	oomdBefore   string
-	oomdNeedsSet bool
-	summary      string
+	account         linux.AccountInfo
+	ceiling         Ceiling
+	files           []plannedFile
+	vendorPaths     []string
+	oomdBefore      string
+	oomdNeedsSet    bool
+	sysctlManaged   bool
+	sysctlBefore    string
+	sysctlWant      string
+	sysctlNeedsSet  bool
+	tmpMaskManaged  bool
+	tmpMaskBefore   string
+	tmpMaskNeedsSet bool
+	tmpIsTmpfs      bool
+	diskAlerts      []DiskFloorAlert
+	summary         string
 }
 
-// Unit implements contract.Unit for contract.UnitResourceLimits (EPC-010, TSK-030).
+// Unit implements contract.Unit and engine.RootUnit for
+// contract.UnitResourceLimits (EPC-010, TSK-030 and TSK-031).
 type Unit struct {
-	defaultAgent string
-	host         Host
-	oomdProvider contract.StateProvider
+	defaultAgent     string
+	host             Host
+	oomdProvider     contract.StateProvider
+	sysctlProvider   contract.StateProvider
+	unitMaskProvider contract.StateProvider
 
 	mu    sync.Mutex
 	plans map[contract.PlanID]planBundle
@@ -122,17 +150,19 @@ func New(opts Options) (*Unit, error) {
 		}
 	}
 	return &Unit{
-		defaultAgent: opts.AgentAccount,
-		host:         opts.Host,
-		oomdProvider: opts.OOMDProvider,
-		plans:        make(map[contract.PlanID]planBundle),
+		defaultAgent:     opts.AgentAccount,
+		host:             opts.Host,
+		oomdProvider:     opts.OOMDProvider,
+		sysctlProvider:   opts.SysctlProvider,
+		unitMaskProvider: opts.UnitMaskProvider,
+		plans:            make(map[contract.PlanID]planBundle),
 	}, nil
 }
 
 // ID returns contract.UnitResourceLimits.
 func (*Unit) ID() contract.UnitID { return contract.UnitResourceLimits }
 
-// Describe declares the files and state keys the resource-limits unit may touch.
+// Describe declares every file path and state key the resource-limits unit may touch.
 func (u *Unit) Describe(ctx context.Context) (contract.Description, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Description{}, fmt.Errorf("describe %s: %w", u.ID(), err)
@@ -141,25 +171,37 @@ func (u *Unit) Describe(ctx context.Context) (contract.Description, error) {
 	if err != nil {
 		return contract.Description{}, fmt.Errorf("describe %s: %w", u.ID(), err)
 	}
-	paths := make([]string, 0, 2+len(vendorOverrides))
-	paths = append(paths, linux.AgentParentSliceDropInPath, linux.AgentWorkSlicePath)
+	paths := make([]string, 0, 6+len(vendorOverrides))
+	paths = append(paths,
+		linux.AgentParentSliceDropInPath,
+		linux.AgentWorkSlicePath,
+		linux.SwappinessSysctlPath,
+		linux.ZramGeneratorConfPath,
+		linux.TmpCacheProfilePath,
+		linux.ResourceFloorsConfPath,
+	)
 	paths = append(paths, vendorOverrides...)
 	slices.Sort(paths)
 	paths = slices.Compact(paths)
 
 	return contract.Description{
-		Unit:           u.ID(),
-		Scope:          contract.ScopeRoot,
-		DependsOn:      []contract.UnitID{contract.UnitBaseline},
-		Capabilities:   []contract.Capability{},
-		OwnedPaths:     paths,
-		OwnedStateKeys: []contract.StateKey{linux.OomdServiceStateKey},
-		Irreversible:   []string{},
-		DeclaredEnv:    []string{},
+		Unit:         u.ID(),
+		Scope:        contract.ScopeRoot,
+		DependsOn:    []contract.UnitID{contract.UnitBaseline},
+		Capabilities: []contract.Capability{},
+		OwnedPaths:   paths,
+		OwnedStateKeys: []contract.StateKey{
+			linux.OomdServiceStateKey,
+			linux.SwappinessSysctlStateKey,
+			linux.TmpMountMaskStateKey,
+		},
+		Irreversible: []string{},
+		DeclaredEnv:  []string{},
 	}, nil
 }
 
-// PlanDetails returns the computed ceiling and formatted preview text for id.
+// PlanDetails returns the computed ceiling, disk alerts and formatted preview
+// text for id.
 func (u *Unit) PlanDetails(id contract.PlanID) (PlanDetails, bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -171,13 +213,15 @@ func (u *Unit) PlanDetails(id contract.PlanID) (PlanDetails, bool) {
 		AgentAccount:    b.account.Name,
 		Ceiling:         b.ceiling,
 		VendorOverrides: slices.Clone(b.vendorPaths),
+		DiskAlerts:      slices.Clone(b.diskAlerts),
 		Summary:         b.summary,
 	}, true
 }
 
-// Plan probes host RAM, CPU cores, role and systemd-oomd status, computes the
-// reserve-based ceiling with labelled overrides, and binds each planned change
-// to its before and after digests.
+// Plan probes host RAM, CPU cores, role, swap, zram, /tmp, disk usage and
+// systemd-oomd status, computes the reserve-based ceiling and policies with
+// labelled overrides, and binds each planned change to its before and after
+// digests.
 func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
@@ -197,13 +241,31 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		}, nil
 	}
 
-	cfg, err := ParseConfig(in.Config, u.defaultAgent)
+	b, changes, planID, planDigest, err := u.buildPlan(ctx, in)
 	if err != nil {
 		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
 	}
+	u.cachePlan(planID, b)
+
+	return contract.Plan{
+		ID:          planID,
+		Unit:        u.ID(),
+		Digest:      planDigest,
+		Changes:     changes,
+		NonDefaults: slices.Clone(b.ceiling.NonDefaults),
+		BlockedBy:   []string{},
+		CannotUndo:  []string{},
+	}, nil
+}
+
+func (u *Unit) buildPlan(ctx context.Context, in contract.Inputs) (planBundle, []contract.Change, contract.PlanID, contract.Digest, error) {
+	cfg, err := ParseConfig(in.Config, u.defaultAgent)
+	if err != nil {
+		return planBundle{}, nil, "", "", err
+	}
 	info, err := u.host.Probe(ctx, cfg.AgentAccount)
 	if err != nil {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w: %w", u.ID(), ErrPrecondition, err)
+		return planBundle{}, nil, "", "", fmt.Errorf("%w: %w", ErrPrecondition, err)
 	}
 
 	ceiling, err := ComputeCeiling(HostSpec{
@@ -212,15 +274,20 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		Role:          info.Role,
 		RoleReason:    info.RoleReason,
 		OOMDAvailable: info.OOMD.Available,
+		FormFactor:    in.FormFactor,
+		AgentHomeDir:  info.Account.HomeDir,
+		Swap:          info.Swap,
+		Tmp:           info.Tmp,
 	}, cfg)
 	if err != nil {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+		return planBundle{}, nil, "", "", err
 	}
 
-	desired := []struct {
+	type desiredItem struct {
 		path string
 		data []byte
-	}{
+	}
+	desired := []desiredItem{
 		{path: linux.AgentParentSliceDropInPath, data: RenderAgentParentDropIn(ceiling)},
 		{path: linux.AgentWorkSlicePath, data: RenderAgentWorkSlice(info.Account.Name, ceiling)},
 	}
@@ -229,22 +296,43 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		vendorPaths = slices.Clone(info.OOMD.VendorOverrides)
 		slices.Sort(vendorPaths)
 		for _, ov := range vendorPaths {
-			desired = append(desired, struct {
-				path string
-				data []byte
-			}{path: ov, data: RenderOOMDVendorOverride(ov)})
+			desired = append(desired, desiredItem{path: ov, data: RenderOOMDVendorOverride(ov)})
 		}
+	}
+	if ceiling.SwappinessManaged {
+		desired = append(desired, desiredItem{
+			path: linux.SwappinessSysctlPath,
+			data: RenderSwappinessSysctl(ceiling.Swappiness),
+		})
+	}
+	if ceiling.ZramPercent > 0 {
+		desired = append(desired, desiredItem{
+			path: linux.ZramGeneratorConfPath,
+			data: RenderZramGeneratorConf(ceiling.ZramPercent),
+		})
+	}
+	if ceiling.TmpAction == TmpActionRedirectCaches {
+		desired = append(desired, desiredItem{
+			path: linux.TmpCacheProfilePath,
+			data: RenderTmpCacheProfile(info.Account.Name, ceiling.TmpCacheTmpDir, ceiling.TmpCacheXDGDir),
+		})
+	}
+	if ceiling.DiskFloorEnabled {
+		desired = append(desired, desiredItem{
+			path: linux.ResourceFloorsConfPath,
+			data: RenderResourceFloorsConf(ceiling),
+		})
 	}
 
 	files := make([]plannedFile, 0, len(desired))
-	changes := make([]contract.Change, 0, len(desired)+1)
+	changes := make([]contract.Change, 0, len(desired)+3)
 	for _, item := range desired {
 		st, readErr := u.host.ReadFile(ctx, item.path)
 		if readErr != nil {
-			return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), readErr)
+			return planBundle{}, nil, "", "", fmt.Errorf("read %s: %w", item.path, readErr)
 		}
 		if st.Exists && (st.Symlink || !st.Regular) {
-			return contract.Plan{}, fmt.Errorf("plan %s: %w: %s", u.ID(), ErrUnsafeTarget, item.path)
+			return planBundle{}, nil, "", "", fmt.Errorf("%w: %s", ErrUnsafeTarget, item.path)
 		}
 		files = append(files, plannedFile{path: item.path, want: item.data, before: st})
 		changes = append(changes, buildFileChange(item.path, st, item.data))
@@ -267,32 +355,164 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		})
 	}
 
+	var (
+		sysctlManaged  bool
+		sysctlBefore   string
+		sysctlWant     string
+		sysctlNeedsSet bool
+	)
+	if ceiling.SwappinessManaged && info.Swap.SwappinessAvailable {
+		sysctlManaged = true
+		sysctlBefore = strconv.Itoa(info.Swap.Swappiness)
+		sysctlWant = strconv.Itoa(ceiling.Swappiness)
+		sysctlAction := contract.ActionNone
+		if info.Swap.Swappiness != ceiling.Swappiness {
+			sysctlNeedsSet = true
+			sysctlAction = contract.ActionSet
+		}
+		changes = append(changes, contract.Change{
+			Target: sysctlTargetName,
+			Action: sysctlAction,
+			Before: digestBytes([]byte(sysctlBefore)),
+			After:  digestBytes([]byte(sysctlWant)),
+			Risk:   contract.RiskMedium,
+		})
+	}
+
+	var (
+		tmpMaskManaged  bool
+		tmpMaskBefore   string
+		tmpMaskNeedsSet bool
+	)
+	if ceiling.TmpAction == TmpActionMaskTmpMount {
+		tmpMaskManaged = true
+		tmpMaskBefore = linux.TmpMaskStateUnmasked
+		tmpMaskAction := contract.ActionSet
+		tmpMaskNeedsSet = true
+		if info.Tmp.Masked {
+			tmpMaskBefore = linux.TmpMaskStateMasked
+			tmpMaskAction = contract.ActionNone
+			tmpMaskNeedsSet = false
+		}
+		changes = append(changes, contract.Change{
+			Target: tmpMaskTargetName,
+			Action: tmpMaskAction,
+			Before: digestBytes([]byte(tmpMaskBefore)),
+			After:  digestBytes([]byte(linux.TmpMaskStateMasked)),
+			Risk:   contract.RiskMedium,
+		})
+	}
+
+	var diskAlerts []DiskFloorAlert
+	if ceiling.DiskFloorEnabled {
+		usages, usageErr := u.host.DiskUsage(ctx, monitoredDiskPaths(info.Account.HomeDir, info.Tmp.IsTmpfs))
+		if usageErr != nil {
+			return planBundle{}, nil, "", "", fmt.Errorf("inspect disk free space: %w", usageErr)
+		}
+		diskAlerts = EvaluateDiskFloors(usages, ceiling)
+	}
+
 	b := planBundle{
-		account:      info.Account,
-		ceiling:      ceiling,
-		files:        files,
-		vendorPaths:  vendorPaths,
-		oomdBefore:   oomdBefore,
-		oomdNeedsSet: oomdNeedsSet,
-		summary:      ceiling.FormatPlan(info.Account.Name, len(vendorPaths)),
+		account:         info.Account,
+		ceiling:         ceiling,
+		files:           files,
+		vendorPaths:     vendorPaths,
+		oomdBefore:      oomdBefore,
+		oomdNeedsSet:    oomdNeedsSet,
+		sysctlManaged:   sysctlManaged,
+		sysctlBefore:    sysctlBefore,
+		sysctlWant:      sysctlWant,
+		sysctlNeedsSet:  sysctlNeedsSet,
+		tmpMaskManaged:  tmpMaskManaged,
+		tmpMaskBefore:   tmpMaskBefore,
+		tmpMaskNeedsSet: tmpMaskNeedsSet,
+		tmpIsTmpfs:      info.Tmp.IsTmpfs,
+		diskAlerts:      diskAlerts,
+		summary:         ceiling.FormatPlanWithAlerts(info.Account.Name, len(vendorPaths), diskAlerts),
 	}
 	planID, planDigest := computePlanID(b)
-	u.cachePlan(planID, b)
-
-	return contract.Plan{
-		ID:          planID,
-		Unit:        u.ID(),
-		Digest:      planDigest,
-		Changes:     changes,
-		NonDefaults: slices.Clone(ceiling.NonDefaults),
-		BlockedBy:   []string{},
-		CannotUndo:  []string{},
-	}, nil
+	return b, changes, planID, planDigest, nil
 }
 
-// Apply verifies pre-apply state has not drifted, writes the slice and vendor
-// oomd override drop-ins through tx, enables systemd-oomd when configured, and
-// reloads systemd managers.
+// CheckPreconditions satisfies engine.RootUnit so root plans staged with
+// StageRootPlan are validated under the host and journal locks immediately
+// before ApplyRoot mutates the host, including across fresh processes with an
+// empty in-memory plan cache.
+func (u *Unit) CheckPreconditions(ctx context.Context, p contract.Plan) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("check preconditions %s: %w", u.ID(), err)
+	}
+	if p.Unit != u.ID() {
+		return fmt.Errorf("%w: plan belongs to %q", ErrInvalidConfig, p.Unit)
+	}
+	if isSkippedPlan(p) {
+		return nil
+	}
+	b, err := u.resolveBundleForApply(ctx, p)
+	if err != nil {
+		return err
+	}
+	return u.checkBundlePreconditions(ctx, b)
+}
+
+func (u *Unit) resolveBundleForApply(ctx context.Context, p contract.Plan) (planBundle, error) {
+	if b, err := u.lookup(p.ID); err == nil {
+		return b, nil
+	}
+	if p.StagedInputs == nil {
+		return planBundle{}, fmt.Errorf("%w: %s", ErrPlanUnknown, p.ID)
+	}
+	b, changes, planID, _, err := u.buildPlan(ctx, *p.StagedInputs)
+	if err != nil {
+		return planBundle{}, err
+	}
+	if planID != p.ID || !changesMatchPlan(changes, p.Changes) {
+		return planBundle{}, fmt.Errorf("%w: host state no longer matches staged plan %s", ErrPlanDrifted, p.ID)
+	}
+	u.cachePlan(planID, b)
+	return b, nil
+}
+
+func (u *Unit) checkBundlePreconditions(ctx context.Context, b planBundle) error {
+	for _, f := range b.files {
+		if err := verifyFileUnchanged(ctx, u.host, f.path, f.before); err != nil {
+			return err
+		}
+	}
+	if b.ceiling.OOMDEnabled && b.oomdNeedsSet && u.oomdProvider == nil {
+		return fmt.Errorf("%w: systemd-oomd state provider is required", ErrPrecondition)
+	}
+	if b.sysctlNeedsSet {
+		if u.sysctlProvider == nil {
+			return fmt.Errorf("%w: sysctl state provider is required", ErrPrecondition)
+		}
+		cur, avail, err := u.host.ReadSwappiness(ctx)
+		if err != nil {
+			return fmt.Errorf("read vm.swappiness: %w", err)
+		}
+		if !avail || strconv.Itoa(cur) != b.sysctlBefore {
+			return fmt.Errorf("%w: vm.swappiness changed since plan", ErrPlanDrifted)
+		}
+	}
+	if b.tmpMaskNeedsSet {
+		if u.unitMaskProvider == nil {
+			return fmt.Errorf("%w: unit-masks state provider is required", ErrPrecondition)
+		}
+		cur, err := u.host.ReadTmpMaskState(ctx)
+		if err != nil {
+			return fmt.Errorf("read tmp.mount mask state: %w", err)
+		}
+		if cur != b.tmpMaskBefore {
+			return fmt.Errorf("%w: tmp.mount mask state changed since plan", ErrPlanDrifted)
+		}
+	}
+	return nil
+}
+
+// Apply verifies pre-apply state has not drifted, writes the slice, sysctl,
+// zram, /tmp cache and disk-floor files through tx, updates systemd-oomd,
+// vm.swappiness and tmp.mount mask states when configured, reloads systemd
+// managers, and emits warnings for fallbacks or low disk space.
 func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("apply %s: %w", u.ID(), err)
@@ -303,19 +523,12 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	if isSkippedPlan(p) {
 		return nil
 	}
-	b, err := u.lookup(p.ID)
+	b, err := u.resolveBundleForApply(ctx, p)
 	if err != nil {
 		return fmt.Errorf("%w: %w", contract.ErrApplyPreflight, err)
 	}
-
-	// Pre-apply drift and symlink check before any mutation.
-	for _, f := range b.files {
-		if err := verifyFileUnchanged(ctx, u.host, f.path, f.before); err != nil {
-			return fmt.Errorf("%w: %w", contract.ErrApplyPreflight, err)
-		}
-	}
-	if b.ceiling.OOMDEnabled && b.oomdNeedsSet && u.oomdProvider == nil {
-		return fmt.Errorf("%w: %w: systemd-oomd state provider is required", contract.ErrApplyPreflight, ErrPrecondition)
+	if err := u.checkBundlePreconditions(ctx, b); err != nil {
+		return fmt.Errorf("%w: %w", contract.ErrApplyPreflight, err)
 	}
 
 	owner, err := u.host.Owner(ctx)
@@ -347,6 +560,18 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 		}
 		mutated = true
 	}
+	if b.sysctlNeedsSet {
+		if err := tx.SetState(ctx, u.sysctlProvider, linux.SwappinessSysctlStateKey, contract.State{Value: b.sysctlWant}); err != nil {
+			return fmt.Errorf("apply %s: set %s: %w", u.ID(), linux.SwappinessSysctlStateKey, err)
+		}
+		mutated = true
+	}
+	if b.tmpMaskNeedsSet {
+		if err := tx.SetState(ctx, u.unitMaskProvider, linux.TmpMountMaskStateKey, contract.State{Value: linux.TmpMaskStateMasked}); err != nil {
+			return fmt.Errorf("apply %s: mask %s: %w", u.ID(), linux.TmpMountMaskStateKey, err)
+		}
+		mutated = true
+	}
 
 	if mutated {
 		if err := u.host.ReloadManagers(ctx, b.account.Name, b.account.UID); err != nil {
@@ -354,10 +579,21 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 		}
 	}
 
+	var rebootItems []string
+	if b.ceiling.ZramPercent > 0 {
+		rebootItems = append(rebootItems, rebootItemZram)
+	}
+	if b.ceiling.TmpAction == TmpActionMaskTmpMount {
+		rebootItems = append(rebootItems, rebootItemTmp)
+	}
+	rebootNote := ""
+	if len(rebootItems) > 0 {
+		rebootNote = fmt.Sprintf("; %s take(s) effect at the next boot", strings.Join(rebootItems, " and "))
+	}
 	tx.Emit(contract.Event{
 		Kind: contract.EventOutput,
-		Text: fmt.Sprintf("applied agent-work ceiling for %s: MemoryMax=%dK MemoryHigh=%dK CPUQuota=%d%% CPUWeight=%d",
-			b.account.Name, b.ceiling.MemoryMaxKiB, b.ceiling.MemoryHighKiB, b.ceiling.CPUQuotaPercent, b.ceiling.CPUWeight),
+		Text: fmt.Sprintf("applied agent-work ceiling for %s: MemoryMax=%dK MemoryHigh=%dK MemorySwapMax=%dK CPUQuota=%d%% CPUWeight=%d%s",
+			b.account.Name, b.ceiling.MemoryMaxKiB, b.ceiling.MemoryHighKiB, b.ceiling.SwapMaxKiB, b.ceiling.CPUQuotaPercent, b.ceiling.CPUWeight, rebootNote),
 	})
 	if !b.ceiling.OOMDEnabled {
 		tx.Emit(contract.Event{
@@ -365,12 +601,25 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 			Text: "oomd fallback: " + b.ceiling.OOMDFallback,
 		})
 	}
+	if b.ceiling.TmpWarning != "" {
+		tx.Emit(contract.Event{
+			Kind: contract.EventWarning,
+			Text: b.ceiling.TmpWarning,
+		})
+	}
+	for _, alert := range b.diskAlerts {
+		tx.Emit(contract.Event{
+			Kind: contract.EventWarning,
+			Text: alert.Message,
+		})
+	}
 	return nil
 }
 
-// Verify checks the installed slice files, live effective systemd properties,
-// systemd-oomd state (or documented fallback), any agent work started outside
-// agent-work.slice, and any user-level override that outranks /etc/systemd/user.
+// Verify checks the installed policy files, live effective systemd properties,
+// systemd-oomd state, swap/swappiness/zram configuration, /tmp policy, disk
+// free-space floors, any agent work started outside agent-work.slice, and any
+// user-level override that outranks /etc/systemd/user.
 func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
@@ -388,7 +637,6 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 }
 
 func (u *Unit) verifyWithBundle(ctx context.Context, b planBundle) (contract.Result, error) {
-	// 1. Installed slice and oomd override files match the approved bytes.
 	var fileIssues []string
 	for _, f := range b.files {
 		st, readErr := u.host.ReadFile(ctx, f.path)
@@ -402,26 +650,38 @@ func (u *Unit) verifyWithBundle(ctx context.Context, b planBundle) (contract.Res
 
 	propIssues := u.verifyEffectiveProperties(ctx, b.account, b.ceiling)
 	oomdIssues, oomdDetail := u.verifyOOMD(ctx, b.ceiling.OOMDEnabled, b.ceiling.OOMDFallback)
+	swapCheck := u.verifySwapAndZram(ctx, b.ceiling.SwappinessManaged, b.ceiling.Swappiness, b.sysctlManaged, b.ceiling.ZramPercent)
+	tmpCheck := u.verifyTmpPolicy(ctx, b.ceiling.TmpAction)
+	diskCheck := u.verifyDiskFloors(ctx, b.account.HomeDir, b.tmpIsTmpfs, b.ceiling)
 	outsideIssues, overrideIssues, err := u.verifyOutsideAndOverrides(ctx, b.account)
 	if err != nil {
 		return contract.Result{}, err
 	}
-	return u.buildVerifyResult(fileIssues, propIssues, oomdIssues, oomdDetail, outsideIssues, overrideIssues), nil
+	return u.buildVerifyResult(fileIssues, propIssues, oomdIssues, oomdDetail, swapCheck, tmpCheck, diskCheck, outsideIssues, overrideIssues), nil
 }
 
 func (u *Unit) verifyFromPlan(ctx context.Context, p contract.Plan) (contract.Result, error) {
 	var (
-		fileChanges []contract.Change
-		oomdPlanned bool
-		hasWork     bool
-		hasParent   bool
+		fileChanges    []contract.Change
+		oomdPlanned    bool
+		sysctlPlanned  bool
+		tmpMaskPlanned bool
+		hasWork        bool
+		hasParent      bool
 	)
 	for _, ch := range p.Changes {
 		if strings.Contains(ch.Target, xattrMarker) {
 			continue
 		}
-		if ch.Target == oomdTargetName {
+		switch ch.Target {
+		case oomdTargetName:
 			oomdPlanned = true
+			continue
+		case sysctlTargetName:
+			sysctlPlanned = true
+			continue
+		case tmpMaskTargetName:
+			tmpMaskPlanned = true
 			continue
 		}
 		fileChanges = append(fileChanges, ch)
@@ -437,12 +697,29 @@ func (u *Unit) verifyFromPlan(ctx context.Context, p contract.Plan) (contract.Re
 	}
 
 	var (
-		fileIssues []string
-		workData   []byte
-		parentData []byte
-		hintAgent  string
+		fileIssues    []string
+		workData      []byte
+		parentData    []byte
+		sysctlData    []byte
+		zramData      []byte
+		floorsData    []byte
+		hasSysctlFile bool
+		hasZramFile   bool
+		hasTmpCache   bool
+		hasFloorsFile bool
+		hintAgent     string
 	)
 	for _, ch := range fileChanges {
+		switch ch.Target {
+		case linux.SwappinessSysctlPath:
+			hasSysctlFile = true
+		case linux.ZramGeneratorConfPath:
+			hasZramFile = true
+		case linux.TmpCacheProfilePath:
+			hasTmpCache = true
+		case linux.ResourceFloorsConfPath:
+			hasFloorsFile = true
+		}
 		st, readErr := u.host.ReadFile(ctx, ch.Target)
 		if readErr != nil {
 			return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), readErr)
@@ -455,11 +732,17 @@ func (u *Unit) verifyFromPlan(ctx context.Context, p contract.Plan) (contract.Re
 			fileIssues = append(fileIssues, ch.Target+" missing, unsafe, or differs from approved plan")
 			continue
 		}
-		if ch.Target == linux.AgentWorkSlicePath {
+		switch ch.Target {
+		case linux.AgentWorkSlicePath:
 			workData = st.Data
-		}
-		if ch.Target == linux.AgentParentSliceDropInPath {
+		case linux.AgentParentSliceDropInPath:
 			parentData = st.Data
+		case linux.SwappinessSysctlPath:
+			sysctlData = st.Data
+		case linux.ZramGeneratorConfPath:
+			zramData = st.Data
+		case linux.ResourceFloorsConfPath:
+			floorsData = st.Data
 		}
 	}
 
@@ -493,11 +776,61 @@ func (u *Unit) verifyFromPlan(ctx context.Context, p contract.Plan) (contract.Re
 
 	fallback := oomdFallbackForPlan(p.NonDefaults)
 	oomdIssues, oomdDetail := u.verifyOOMD(ctx, oomdPlanned, fallback)
+
+	var (
+		wantSwappiness int
+		swappinessOK   bool
+		wantZramPct    int
+	)
+	if hasSysctlFile {
+		wantSwappiness, swappinessOK = parseSwappinessConf(sysctlData)
+	}
+	if hasZramFile {
+		wantZramPct, _ = parseZramConf(zramData)
+	}
+	swapCheck := u.verifySwapAndZram(ctx, hasSysctlFile && swappinessOK, wantSwappiness, sysctlPlanned && swappinessOK, wantZramPct)
+	if hasSysctlFile && !swappinessOK {
+		swapCheck = contract.CheckResult{
+			Name:   CheckSwapAndZram,
+			OK:     false,
+			Detail: linux.SwappinessSysctlPath + " missing or unparseable",
+		}
+	}
+
+	tmpAction := TmpActionUnchanged
+	switch {
+	case tmpMaskPlanned:
+		tmpAction = TmpActionMaskTmpMount
+	case hasTmpCache:
+		tmpAction = TmpActionRedirectCaches
+	}
+	tmpCheck := u.verifyTmpPolicy(ctx, tmpAction)
+
+	var diskCheck contract.CheckResult
+	if hasFloorsFile {
+		floorCeiling, floorOK := parseResourceFloorsConf(floorsData)
+		if !floorOK {
+			diskCheck = contract.CheckResult{
+				Name:   CheckDiskFreeFloors,
+				OK:     false,
+				Detail: linux.ResourceFloorsConfPath + " missing or unparseable",
+			}
+		} else {
+			diskCheck = u.verifyDiskFloors(ctx, acct.HomeDir, tmpAction != TmpActionUnchanged, floorCeiling)
+		}
+	} else {
+		diskCheck = contract.CheckResult{
+			Name:   CheckDiskFreeFloors,
+			OK:     true,
+			Detail: fmt.Sprintf("disabled by %s=0", KeyDiskFreeFloorPercent),
+		}
+	}
+
 	outsideIssues, overrideIssues, err := u.verifyOutsideAndOverrides(ctx, acct)
 	if err != nil {
 		return contract.Result{}, err
 	}
-	return u.buildVerifyResult(fileIssues, propIssues, oomdIssues, oomdDetail, outsideIssues, overrideIssues), nil
+	return u.buildVerifyResult(fileIssues, propIssues, oomdIssues, oomdDetail, swapCheck, tmpCheck, diskCheck, outsideIssues, overrideIssues), nil
 }
 
 func (u *Unit) verifyEffectiveProperties(ctx context.Context, acct linux.AccountInfo, c Ceiling) []string {
@@ -508,6 +841,7 @@ func (u *Unit) verifyEffectiveProperties(ctx context.Context, acct linux.Account
 	}
 	wantMaxBytes := c.MemoryMaxKiB * 1024
 	wantHighBytes := c.MemoryHighKiB * 1024
+	wantSwapMaxBytes := c.SwapMaxKiB * 1024
 	wantQuotaUSec := uint64(c.CPUQuotaPercent) * 10_000 //nolint:gosec // CPUQuotaPercent >= 100
 	wantTasks := uint64(c.TasksMax)                     //nolint:gosec // TasksMax >= 4096
 	wantWeight := uint64(c.CPUWeight)                   //nolint:gosec // CPUWeight >= 1
@@ -517,6 +851,13 @@ func (u *Unit) verifyEffectiveProperties(ctx context.Context, acct linux.Account
 	}
 	if props.MemoryHighBytes != wantHighBytes {
 		propIssues = append(propIssues, fmt.Sprintf("MemoryHigh=%d (want %d)", props.MemoryHighBytes, wantHighBytes))
+	}
+	if props.MemorySwapMaxBytes != wantSwapMaxBytes {
+		if props.MemorySwapMaxBytes == math.MaxUint64 {
+			propIssues = append(propIssues, fmt.Sprintf("MemorySwapMax=infinity (want %d)", wantSwapMaxBytes))
+		} else {
+			propIssues = append(propIssues, fmt.Sprintf("MemorySwapMax=%d (want %d)", props.MemorySwapMaxBytes, wantSwapMaxBytes))
+		}
 	}
 	if props.TasksMax != wantTasks {
 		propIssues = append(propIssues, fmt.Sprintf("TasksMax=%d (want %d)", props.TasksMax, wantTasks))
@@ -559,6 +900,117 @@ func (u *Unit) verifyOOMD(ctx context.Context, enabled bool, fallback string) (i
 	return issues, detail
 }
 
+func (u *Unit) verifySwapAndZram(ctx context.Context, swappinessManaged bool, wantSwappiness int, checkLiveSysctl bool, zramPct int) contract.CheckResult {
+	var issues []string
+	var notes []string
+
+	if swappinessManaged && checkLiveSysctl {
+		var (
+			gotVal  string
+			readErr error
+		)
+		if u.sysctlProvider != nil {
+			st, err := u.sysctlProvider.Read(ctx, linux.SwappinessSysctlStateKey)
+			gotVal, readErr = st.Value, err
+		} else {
+			cur, avail, err := u.host.ReadSwappiness(ctx)
+			readErr = err
+			if err == nil && avail {
+				gotVal = strconv.Itoa(cur)
+			}
+		}
+		wantStr := strconv.Itoa(wantSwappiness)
+		switch {
+		case readErr != nil:
+			issues = append(issues, fmt.Sprintf("read vm.swappiness: %v", readErr))
+		case gotVal != wantStr:
+			issues = append(issues, fmt.Sprintf("live vm.swappiness=%q (want %q)", gotVal, wantStr))
+		default:
+			notes = append(notes, fmt.Sprintf("vm.swappiness=%d", wantSwappiness))
+		}
+	} else if swappinessManaged {
+		notes = append(notes, fmt.Sprintf("vm.swappiness=%d configured in %s", wantSwappiness, linux.SwappinessSysctlPath))
+	}
+
+	if zramPct > 0 {
+		notes = append(notes, fmt.Sprintf("zram0 configured at %d%% of RAM (takes effect at next boot)", zramPct))
+	}
+
+	if len(issues) > 0 {
+		return contract.CheckResult{Name: CheckSwapAndZram, OK: false, Detail: strings.Join(issues, "; ")}
+	}
+	if len(notes) == 0 {
+		return contract.CheckResult{Name: CheckSwapAndZram, OK: true, Detail: checkDetailOK}
+	}
+	return contract.CheckResult{Name: CheckSwapAndZram, OK: true, Detail: strings.Join(notes, "; ")}
+}
+
+func (u *Unit) verifyTmpPolicy(ctx context.Context, action TmpAction) contract.CheckResult {
+	switch action {
+	case TmpActionMaskTmpMount:
+		var (
+			gotState string
+			readErr  error
+		)
+		if u.unitMaskProvider != nil {
+			st, err := u.unitMaskProvider.Read(ctx, linux.TmpMountMaskStateKey)
+			gotState, readErr = st.Value, err
+		} else {
+			gotState, readErr = u.host.ReadTmpMaskState(ctx)
+		}
+		if readErr != nil {
+			return contract.CheckResult{Name: CheckTmpPolicy, OK: false, Detail: readErr.Error()}
+		}
+		if gotState != linux.TmpMaskStateMasked {
+			return contract.CheckResult{
+				Name:   CheckTmpPolicy,
+				OK:     false,
+				Detail: fmt.Sprintf("tmp.mount mask state is %q (want %q)", gotState, linux.TmpMaskStateMasked),
+			}
+		}
+		return contract.CheckResult{
+			Name:   CheckTmpPolicy,
+			OK:     true,
+			Detail: "tmp.mount masked (disk-backed /tmp takes effect at next boot)",
+		}
+	case TmpActionRedirectCaches:
+		return contract.CheckResult{
+			Name:   CheckTmpPolicy,
+			OK:     true,
+			Detail: "agent caches redirected off tmpfs via " + linux.TmpCacheProfilePath,
+		}
+	default:
+		return contract.CheckResult{Name: CheckTmpPolicy, OK: true, Detail: checkDetailOK}
+	}
+}
+
+func (u *Unit) verifyDiskFloors(ctx context.Context, agentHome string, tmpIsTmpfs bool, c Ceiling) contract.CheckResult {
+	if !c.DiskFloorEnabled {
+		return contract.CheckResult{
+			Name:   CheckDiskFreeFloors,
+			OK:     true,
+			Detail: fmt.Sprintf("disabled by %s=0", KeyDiskFreeFloorPercent),
+		}
+	}
+	usages, err := u.host.DiskUsage(ctx, monitoredDiskPaths(agentHome, tmpIsTmpfs))
+	if err != nil {
+		return contract.CheckResult{Name: CheckDiskFreeFloors, OK: false, Detail: err.Error()}
+	}
+	alerts := EvaluateDiskFloors(usages, c)
+	if len(alerts) == 0 {
+		return contract.CheckResult{Name: CheckDiskFreeFloors, OK: true, Detail: checkDetailOK}
+	}
+	msgs := make([]string, 0, len(alerts))
+	for _, a := range alerts {
+		msgs = append(msgs, a.Message)
+	}
+	return contract.CheckResult{
+		Name:   CheckDiskFreeFloors,
+		OK:     true,
+		Detail: strings.Join(msgs, "; "),
+	}
+}
+
 func (u *Unit) verifyOutsideAndOverrides(ctx context.Context, acct linux.AccountInfo) (outsideIssues, overrideIssues []string, err error) {
 	outside, err := u.host.ProcessesOutsideSlice(ctx, acct.UID)
 	if err != nil {
@@ -581,12 +1033,16 @@ func (u *Unit) verifyOutsideAndOverrides(ctx context.Context, acct linux.Account
 func (u *Unit) buildVerifyResult(
 	fileIssues, propIssues, oomdIssues []string,
 	oomdDetail string,
+	swapCheck, tmpCheck, diskCheck contract.CheckResult,
 	outsideIssues, overrideIssues []string,
 ) contract.Result {
 	checks := []contract.CheckResult{
 		{Name: CheckSliceFiles, OK: len(fileIssues) == 0, Detail: detailOrOK(fileIssues)},
 		{Name: CheckEffectiveProperties, OK: len(propIssues) == 0, Detail: detailOrOK(propIssues)},
 		{Name: CheckOOMD, OK: len(oomdIssues) == 0, Detail: oomdDetail},
+		swapCheck,
+		tmpCheck,
+		diskCheck,
 		{Name: CheckOutsideProcesses, OK: len(outsideIssues) == 0, Detail: detailOrOK(outsideIssues)},
 		{Name: CheckUserOverrides, OK: len(overrideIssues) == 0, Detail: detailOrOK(overrideIssues)},
 	}
@@ -602,9 +1058,11 @@ func (u *Unit) buildVerifyResult(
 }
 
 // Revert pre-validates post-apply drift and backups before mutating anything,
-// then restores every managed slice file, vendor oomd override and oomd service
-// state byte-for-byte to its pre-apply state. It is retry-safe if interrupted
-// mid-revert.
+// then restores every managed slice, sysctl, zram, /tmp cache, disk-floor file,
+// vendor oomd override, systemd-oomd service, live vm.swappiness, and tmp.mount
+// mask state byte-for-byte to its pre-apply state. It is retry-safe if
+// interrupted mid-revert and states clearly which restored changes take effect
+// only after a reboot.
 func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("revert %s: %w", u.ID(), err)
@@ -622,6 +1080,8 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 
 	preloadedFiles := make(map[int][]byte, len(r.Changes))
 	preloadedOOMD := make(map[int]string, 1)
+	preloadedSysctl := make(map[int]string, 1)
+	preloadedTmpMask := make(map[int]string, 1)
 	alreadyDone := make([]bool, len(r.Changes))
 	sliceAgent := ""
 
@@ -630,7 +1090,8 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 			alreadyDone[i] = true
 			continue
 		}
-		if ch.Target == oomdTargetName {
+		switch ch.Target {
+		case oomdTargetName:
 			if ch.Action != contract.ActionSet {
 				alreadyDone[i] = true
 				continue
@@ -651,6 +1112,50 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 				continue
 			}
 			preloadedOOMD[i] = priorState
+			continue
+		case sysctlTargetName:
+			if ch.Action != contract.ActionSet {
+				alreadyDone[i] = true
+				continue
+			}
+			if u.sysctlProvider == nil {
+				return fmt.Errorf("revert %s: %w: sysctl state provider is required", u.ID(), ErrPrecondition)
+			}
+			priorVal, resolveErr := resolvePriorSwappinessState(ch, backupReader)
+			if resolveErr != nil {
+				return fmt.Errorf("revert %s: %w", u.ID(), resolveErr)
+			}
+			curState, readErr := u.sysctlProvider.Read(ctx, linux.SwappinessSysctlStateKey)
+			if readErr != nil {
+				return fmt.Errorf("revert %s: read %s: %w", u.ID(), linux.SwappinessSysctlStateKey, readErr)
+			}
+			if curState.Value == priorVal {
+				alreadyDone[i] = true
+				continue
+			}
+			preloadedSysctl[i] = priorVal
+			continue
+		case tmpMaskTargetName:
+			if ch.Action != contract.ActionSet {
+				alreadyDone[i] = true
+				continue
+			}
+			if u.unitMaskProvider == nil {
+				return fmt.Errorf("revert %s: %w: unit-masks state provider is required", u.ID(), ErrPrecondition)
+			}
+			priorMask, resolveErr := resolvePriorTmpMaskState(ch, backupReader)
+			if resolveErr != nil {
+				return fmt.Errorf("revert %s: %w", u.ID(), resolveErr)
+			}
+			curState, readErr := u.unitMaskProvider.Read(ctx, linux.TmpMountMaskStateKey)
+			if readErr != nil {
+				return fmt.Errorf("revert %s: read %s: %w", u.ID(), linux.TmpMountMaskStateKey, readErr)
+			}
+			if curState.Value == priorMask {
+				alreadyDone[i] = true
+				continue
+			}
+			preloadedTmpMask[i] = priorMask
 			continue
 		}
 
@@ -711,15 +1216,39 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 	}
 
 	mutated := false
+	var rebootItems []string
+	addRebootItem := func(item string) {
+		if !slices.Contains(rebootItems, item) {
+			rebootItems = append(rebootItems, item)
+		}
+	}
 	for i := len(r.Changes) - 1; i >= 0; i-- {
+		ch := r.Changes[i]
+		if ch.Target == linux.ZramGeneratorConfPath && (ch.Action == contract.ActionCreate || ch.Action == contract.ActionReplace) {
+			addRebootItem(rebootItemZram)
+		}
+		if ch.Target == tmpMaskTargetName && ch.Action == contract.ActionSet {
+			addRebootItem(rebootItemTmp)
+		}
 		if alreadyDone[i] {
 			continue
 		}
-		ch := r.Changes[i]
-		if ch.Target == oomdTargetName {
-			priorState := preloadedOOMD[i]
-			if err := tx.SetState(ctx, u.oomdProvider, linux.OomdServiceStateKey, contract.State{Value: priorState}); err != nil {
+		switch ch.Target {
+		case oomdTargetName:
+			if err := tx.SetState(ctx, u.oomdProvider, linux.OomdServiceStateKey, contract.State{Value: preloadedOOMD[i]}); err != nil {
 				return fmt.Errorf("revert %s: restore %s: %w", u.ID(), linux.OomdServiceStateKey, err)
+			}
+			mutated = true
+			continue
+		case sysctlTargetName:
+			if err := tx.SetState(ctx, u.sysctlProvider, linux.SwappinessSysctlStateKey, contract.State{Value: preloadedSysctl[i]}); err != nil {
+				return fmt.Errorf("revert %s: restore %s: %w", u.ID(), linux.SwappinessSysctlStateKey, err)
+			}
+			mutated = true
+			continue
+		case tmpMaskTargetName:
+			if err := tx.SetState(ctx, u.unitMaskProvider, linux.TmpMountMaskStateKey, contract.State{Value: preloadedTmpMask[i]}); err != nil {
+				return fmt.Errorf("revert %s: restore %s: %w", u.ID(), linux.TmpMountMaskStateKey, err)
 			}
 			mutated = true
 			continue
@@ -753,6 +1282,20 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 		if err := u.host.ReloadManagers(ctx, reloadAcct.Name, reloadAcct.UID); err != nil {
 			return fmt.Errorf("revert %s: %w", u.ID(), err)
 		}
+	}
+
+	if len(rebootItems) > 0 {
+		slices.Sort(rebootItems)
+		tx.Emit(contract.Event{
+			Kind: contract.EventOutput,
+			Text: fmt.Sprintf("reverted resource policy: live sysctl and systemd units restored at once; running agent work keeps its cgroup until restart; %s return(s) to earlier state only after a reboot",
+				strings.Join(rebootItems, " and ")),
+		})
+	} else {
+		tx.Emit(contract.Event{
+			Kind: contract.EventOutput,
+			Text: "reverted resource policy: live sysctl and systemd units restored at once; running agent work keeps its cgroup until restart; no reboot required for reverted settings",
+		})
 	}
 	return nil
 }
@@ -791,6 +1334,36 @@ func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
 		Applied: work.Exists && work.Regular && parent.Exists && parent.Regular && len(drift) == 0,
 		Drift:   drift,
 	}, nil
+}
+
+func monitoredDiskPaths(agentHome string, tmpIsTmpfs bool) []string {
+	paths := []string{"/", "/var"}
+	if !tmpIsTmpfs {
+		paths = append(paths, tmpDirPrefix)
+	}
+	if agentHome != "" && !slices.Contains(paths, agentHome) {
+		paths = append(paths, agentHome)
+	}
+	return paths
+}
+
+func changesMatchPlan(got, want []contract.Change) bool {
+	filteredWant := make([]contract.Change, 0, len(want))
+	for _, ch := range want {
+		if strings.Contains(ch.Target, xattrMarker) {
+			continue
+		}
+		filteredWant = append(filteredWant, ch)
+	}
+	if len(got) != len(filteredWant) {
+		return false
+	}
+	for i := range got {
+		if got[i] != filteredWant[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (u *Unit) lookupAccountByPlanDigest(planDigest contract.Digest) (linux.AccountInfo, bool) {
@@ -877,6 +1450,7 @@ func parseApprovedSliceCeiling(
 		c            Ceiling
 		hasMax       bool
 		hasHigh      bool
+		hasSwapMax   bool
 		hasTasks     bool
 		hasQuota     bool
 		hasWeight    bool
@@ -916,6 +1490,13 @@ func parseApprovedSliceCeiling(
 				if kib, err := strconv.ParseUint(kibStr, 10, 64); err == nil && kib > 0 {
 					c.MemoryHighKiB = kib
 					hasHigh = true
+				}
+			}
+		case "MemorySwapMax":
+			if kibStr, cutOK := strings.CutSuffix(v, "K"); cutOK {
+				if kib, err := strconv.ParseUint(kibStr, 10, 64); err == nil {
+					c.SwapMaxKiB = kib
+					hasSwapMax = true
 				}
 			}
 		case "TasksMax":
@@ -969,7 +1550,7 @@ func parseApprovedSliceCeiling(
 		}
 	}
 
-	if !hasMax || !hasHigh || !hasTasks || !hasQuota || !hasWeight {
+	if !hasMax || !hasHigh || !hasSwapMax || !hasTasks || !hasQuota || !hasWeight {
 		return Ceiling{}, "", false
 	}
 	if oomdPlanned {
@@ -982,6 +1563,71 @@ func parseApprovedSliceCeiling(
 		c.OOMDFallback = oomdFallbackForPlan(nonDefaults)
 	}
 	return c, acct, true
+}
+
+func parseSwappinessConf(data []byte) (int, bool) {
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(k) != "vm.swappiness" {
+			continue
+		}
+		n, err := parseStrictInt(strings.TrimSpace(v), linux.MinSwappiness, linux.MaxSwappiness)
+		if err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func parseZramConf(data []byte) (int, bool) {
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(k) != "zram-size" {
+			continue
+		}
+		fields := strings.Fields(strings.TrimSpace(v))
+		// Expected format: ram * <N> / 100
+		if len(fields) == 5 && fields[0] == "ram" && fields[1] == "*" && fields[3] == "/" && fields[4] == "100" {
+			if n, err := parseStrictInt(fields[2], 1, maxZramPercent); err == nil {
+				return n, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func parseResourceFloorsConf(data []byte) (Ceiling, bool) {
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		switch k {
+		case "disk_free_floor_percent":
+			if n, err := parseStrictInt(v, 1, maxDiskFreeFloorPercent); err == nil {
+				return Ceiling{DiskFloorEnabled: true, DiskFloorPercent: n}, true
+			}
+		case "disk_free_floor_gib":
+			if norm, kib, err := parseStrictGiB(v); err == nil {
+				return Ceiling{DiskFloorEnabled: true, DiskFloorBytes: kib * 1024, DiskFloorGiBText: norm}, true
+			}
+		}
+	}
+	return Ceiling{}, false
 }
 
 func oomdFallbackForPlan(nonDefaults []contract.ConfigKey) string {
@@ -1071,10 +1717,65 @@ func resolvePriorOOMDState(ch contract.AppliedChange, backupReader BackupReader)
 	return "", fmt.Errorf("%w: cannot determine prior %s state from receipt", ErrBackupMissing, linux.OomdServiceStateKey)
 }
 
+func resolvePriorSwappinessState(ch contract.AppliedChange, backupReader BackupReader) (string, error) {
+	if backupReader != nil && ch.Backup != "" {
+		if raw, ok := backupReader.Backup(ch.Backup); ok {
+			var snap struct {
+				Version int    `json:"version"`
+				Value   string `json:"value"`
+			}
+			if err := json.Unmarshal(raw, &snap); err == nil {
+				if _, parseErr := parseStrictInt(snap.Value, linux.MinSwappiness, linux.MaxSwappiness); parseErr == nil {
+					return snap.Value, nil
+				}
+			}
+			trimmed := strings.TrimSpace(string(raw))
+			if _, parseErr := parseStrictInt(trimmed, linux.MinSwappiness, linux.MaxSwappiness); parseErr == nil {
+				return trimmed, nil
+			}
+		}
+	}
+	if ch.Before != "" {
+		for v := linux.MinSwappiness; v <= linux.MaxSwappiness; v++ {
+			s := strconv.Itoa(v)
+			if digestBytes([]byte(s)) == ch.Before {
+				return s, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("%w: cannot determine prior %s state from receipt", ErrBackupMissing, linux.SwappinessSysctlStateKey)
+}
+
+func resolvePriorTmpMaskState(ch contract.AppliedChange, backupReader BackupReader) (string, error) {
+	if backupReader != nil && ch.Backup != "" {
+		if raw, ok := backupReader.Backup(ch.Backup); ok {
+			var snap struct {
+				Version int    `json:"version"`
+				State   string `json:"state"`
+			}
+			if err := json.Unmarshal(raw, &snap); err == nil &&
+				(snap.State == linux.TmpMaskStateMasked || snap.State == linux.TmpMaskStateUnmasked) {
+				return snap.State, nil
+			}
+			trimmed := strings.TrimSpace(string(raw))
+			if trimmed == linux.TmpMaskStateMasked || trimmed == linux.TmpMaskStateUnmasked {
+				return trimmed, nil
+			}
+		}
+	}
+	for _, candidate := range []string{linux.TmpMaskStateUnmasked, linux.TmpMaskStateMasked} {
+		if ch.Before != "" && digestBytes([]byte(candidate)) == ch.Before {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("%w: cannot determine prior %s state from receipt", ErrBackupMissing, linux.TmpMountMaskStateKey)
+}
+
 func isManagedDropInDir(dir string) bool {
 	return dir == linux.AgentParentSliceDir ||
 		dir == "/etc/systemd/system/user@.service.d" ||
-		dir == "/etc/systemd/system/-.slice.d"
+		dir == "/etc/systemd/system/-.slice.d" ||
+		dir == linux.ResourceFloorsDir
 }
 
 func isSkippedPlan(p contract.Plan) bool {
@@ -1110,12 +1811,22 @@ func verifyFileUnchanged(ctx context.Context, host Host, path string, planned li
 func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
 	h := sha256.New()
 	_, _ = h.Write([]byte(b.account.Name + "\x00"))
-	_, _ = h.Write([]byte(b.summary + "\x00"))
+	_, _ = h.Write([]byte(b.ceiling.FormatPlan(b.account.Name, len(b.vendorPaths)) + "\x00"))
 	_, _ = h.Write([]byte(b.oomdBefore + "\x00"))
 	if b.oomdNeedsSet {
 		_, _ = h.Write([]byte("oomd-set=1\x00"))
 	} else {
 		_, _ = h.Write([]byte("oomd-set=0\x00"))
+	}
+	if b.sysctlManaged {
+		_, _ = h.Write([]byte("sysctl=" + b.sysctlBefore + "->" + b.sysctlWant + "\x00"))
+	} else {
+		_, _ = h.Write([]byte("sysctl=none\x00"))
+	}
+	if b.tmpMaskManaged {
+		_, _ = h.Write([]byte("tmpmask=" + b.tmpMaskBefore + "\x00"))
+	} else {
+		_, _ = h.Write([]byte("tmpmask=none\x00"))
 	}
 	for _, f := range b.files {
 		_, _ = h.Write([]byte(f.path + "\x00"))

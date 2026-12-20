@@ -3,6 +3,7 @@ package resourcelimits
 import (
 	"fmt"
 	"math"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -26,34 +27,59 @@ const (
 	KeyCPUWeight            contract.ConfigKey = "resources.cpu_weight"
 	KeyOOMDPressurePercent  contract.ConfigKey = "resources.oomd_pressure_percent"
 	KeyOOMDMode             contract.ConfigKey = "resources.oomd"
+	KeySwapMaxGiB           contract.ConfigKey = "resources.swap_max_gib"
+	KeySwapMaxPercent       contract.ConfigKey = "resources.swap_max_percent"
+	KeySwappiness           contract.ConfigKey = "resources.swappiness"
+	KeyZramPercent          contract.ConfigKey = "resources.zram_percent"
+	KeyTmpMode              contract.ConfigKey = "resources.tmp"
+	KeyTmpCacheDir          contract.ConfigKey = "resources.tmp_cache_dir"
+	KeyDiskFreeFloorPercent contract.ConfigKey = "resources.disk_free_floor_percent"
+	KeyDiskFreeFloorGiB     contract.ConfigKey = "resources.disk_free_floor_gib"
 )
 
-// Sizing constants matching ADR 0005 section 7a and TSK-034.
+// Sizing constants matching ADR 0005 section 7a, registry/presets.toml and TSK-034.
 const (
 	KiBPerGiB               uint64 = 1024 * 1024
+	BytesPerGiB             uint64 = 1024 * 1024 * 1024
 	MinMemoryMaxKiB         uint64 = 2 * KiBPerGiB
 	HighMarginCapKiB        uint64 = 8 * KiBPerGiB
+	SwapMaxCapKiB           uint64 = 8 * KiBPerGiB
 	DesktopFixedReserveGiB  uint64 = 8
 	HeadlessFixedReserveGiB uint64 = 2
 	DefaultCPUWeight               = 50
 	DefaultOOMDPressurePct         = 60
+	DefaultPortableZramPct         = 25
+	DefaultFixedZramPct            = 0
+	DefaultDiskFreeFloorPct        = 10
+	SwappinessZramDefault          = 100
+	SwappinessDiskDefault          = 10
 	MinTasksMax                    = 4096
 	MaxTasksMax                    = 16384
 	TasksPerGiB             uint64 = 128
 
-	minReservePercent      = 5
-	maxReservePercent      = 50
-	minMemoryHighPercent   = 10
-	maxMemoryHighPercent   = 90
-	minMemoryMaxPercent    = 20
-	maxMemoryMaxPercent    = 95
-	minCPUWeight           = 1
-	maxCPUWeight           = 10000
-	minReserveCores        = 0
-	maxReserveCores        = 1024
-	minOOMDPressurePercent = 10
-	maxOOMDPressurePercent = 99
+	minReservePercent       = 5
+	maxReservePercent       = 50
+	minMemoryHighPercent    = 10
+	maxMemoryHighPercent    = 90
+	minMemoryMaxPercent     = 20
+	maxMemoryMaxPercent     = 95
+	minSwapMaxPercent       = 0
+	maxSwapMaxPercent       = 50
+	minZramPercent          = 0
+	maxZramPercent          = 100
+	minDiskFreeFloorPercent = 0
+	maxDiskFreeFloorPercent = 50
+	minCPUWeight            = 1
+	maxCPUWeight            = 10000
+	minReserveCores         = 0
+	maxReserveCores         = 1024
+	minOOMDPressurePercent  = 10
+	maxOOMDPressurePercent  = 99
 )
+
+// DiskCleanupGuidance is the advisory cache-cleanup guidance surfaced when a
+// monitored filesystem drops below its free-space floor.
+const DiskCleanupGuidance = "cleanup guidance (run manually after review): go clean -cache, npm cache clean --force, pip cache purge, uv cache clean, journalctl --vacuum-size=500M, sudo apt-get clean"
 
 // OOMDMode selects whether systemd-oomd is used when available.
 type OOMDMode string
@@ -62,6 +88,37 @@ type OOMDMode string
 const (
 	OOMDModeAuto OOMDMode = "auto"
 	OOMDModeOff  OOMDMode = "off"
+)
+
+// SwappinessMode selects how vm.swappiness is managed.
+type SwappinessMode string
+
+// Supported vm.swappiness modes.
+const (
+	SwappinessModeAuto     SwappinessMode = "auto"
+	SwappinessModeKeep     SwappinessMode = "keep"
+	SwappinessModeExplicit SwappinessMode = "explicit"
+)
+
+// TmpMode selects how the /tmp policy is applied.
+type TmpMode string
+
+// Supported /tmp policy modes.
+const (
+	TmpModeAuto           TmpMode = "auto"
+	TmpModeDisk           TmpMode = "disk"
+	TmpModeRedirectCaches TmpMode = "redirect-caches"
+	TmpModeKeep           TmpMode = "keep"
+)
+
+// TmpAction records the concrete host action selected by the /tmp policy.
+type TmpAction string
+
+// Concrete /tmp policy actions.
+const (
+	TmpActionUnchanged      TmpAction = "unchanged"
+	TmpActionMaskTmpMount   TmpAction = "mask-tmp-mount"
+	TmpActionRedirectCaches TmpAction = "redirect-caches"
 )
 
 // ValueSource records whether a planned value came from the formula, default,
@@ -81,11 +138,15 @@ const (
 	managedFileHeader       = "# Managed by agent-workstation-kit (resource-limits); undo with wskit revert."
 	unitSectionHeader       = "[Unit]"
 	sliceSectionHeader      = "[Slice]"
+	defaultFallbackCacheDir = "/var/tmp/agent-workstation-kit"
+	zeroLiteral             = "0"
+	tmpDirPrefix            = "/tmp"
 )
 
 var (
 	strictIntRE = regexp.MustCompile(`^(0|[1-9][0-9]{0,5})$`)
 	strictGiBRE = regexp.MustCompile(`^(0|[1-9][0-9]{0,5})(?:\.([0-9]{1,6}))?$`)
+	safePathRE  = regexp.MustCompile(`^/[A-Za-z0-9/_.-]+$`)
 )
 
 // Config holds the parsed resource-limits configuration and explicit overrides.
@@ -102,6 +163,15 @@ type Config struct {
 	CPUWeight            *int
 	OOMDPressurePercent  *int
 	OOMDMode             OOMDMode
+	SwapMaxGiB           *string
+	SwapMaxPercent       *int
+	SwappinessMode       SwappinessMode
+	SwappinessExplicit   *int
+	ZramPercent          *int
+	TmpMode              TmpMode
+	TmpCacheDir          string
+	DiskFreeFloorPercent *int
+	DiskFreeFloorGiB     *string
 }
 
 // HostSpec holds the runtime host readings used to compute a Ceiling.
@@ -111,10 +181,28 @@ type HostSpec struct {
 	Role          linux.HostRole
 	RoleReason    string
 	OOMDAvailable bool
+	FormFactor    contract.FormFactor
+	AgentHomeDir  string
+	Swap          linux.SwapInfo
+	Tmp           linux.TmpInfo
 }
 
-// Ceiling holds every computed memory, CPU, task and oomd parameter together
-// with its derivation and source (formula, default, or explicit override).
+// DiskFloorAlert reports one filesystem that is currently below the configured
+// disk free-space floor, together with advisory cache-cleanup guidance.
+type DiskFloorAlert struct {
+	Path        string
+	Covered     []string
+	TotalBytes  uint64
+	AvailBytes  uint64
+	FreePercent float64
+	FloorLabel  string
+	Guidance    string
+	Message     string
+}
+
+// Ceiling holds every computed memory, CPU, task, oomd, swap, zram, /tmp and
+// disk-floor parameter together with its derivation and source (formula,
+// default, or explicit override).
 type Ceiling struct {
 	TotalRAMKiB          uint64
 	CPUCores             int
@@ -145,14 +233,47 @@ type Ceiling struct {
 	OOMDPressureSource   ValueSource
 	OOMDDerivation       string
 	OOMDFallback         string
-	NonDefaults          []contract.ConfigKey
+
+	// Swap and zram (TSK-031).
+	ZramPercent          int
+	ZramPlannedKiB       uint64
+	ZramSource           ValueSource
+	ZramDerivation       string
+	SwapMaxKiB           uint64
+	SwapMaxSource        ValueSource
+	SwapMaxDerivation    string
+	SwappinessManaged    bool
+	Swappiness           int
+	SwappinessSource     ValueSource
+	SwappinessDerivation string
+
+	// /tmp policy (TSK-031).
+	TmpAction       TmpAction
+	TmpSource       ValueSource
+	TmpDerivation   string
+	TmpCacheBaseDir string
+	TmpCacheTmpDir  string
+	TmpCacheXDGDir  string
+	TmpWarning      string
+
+	// Disk free-space floors (TSK-031).
+	DiskFloorEnabled    bool
+	DiskFloorPercent    int
+	DiskFloorBytes      uint64
+	DiskFloorGiBText    string
+	DiskFloorSource     ValueSource
+	DiskFloorDerivation string
+
+	NonDefaults []contract.ConfigKey
 }
 
 // ParseConfig validates and parses raw configuration keys into a typed Config.
 func ParseConfig(raw map[contract.ConfigKey]string, defaultAgent string) (Config, error) {
 	cfg := Config{
-		AgentAccount: defaultAgent,
-		OOMDMode:     OOMDModeAuto,
+		AgentAccount:   defaultAgent,
+		OOMDMode:       OOMDModeAuto,
+		SwappinessMode: SwappinessModeAuto,
+		TmpMode:        TmpModeAuto,
 	}
 	if v, ok := raw[KeyAgentAccount]; ok && strings.TrimSpace(v) != "" {
 		cfg.AgentAccount = strings.TrimSpace(v)
@@ -260,6 +381,85 @@ func ParseConfig(raw map[contract.ConfigKey]string, defaultAgent string) (Config
 		default:
 			return Config{}, fmt.Errorf("%w: %s must be auto or off (got %q)", ErrInvalidConfig, KeyOOMDMode, v)
 		}
+	}
+
+	if v, ok := raw[KeySwapMaxGiB]; ok && v != "" {
+		if v == zeroLiteral {
+			zero := zeroLiteral
+			cfg.SwapMaxGiB = &zero
+		} else {
+			norm, _, err := parseStrictGiB(v)
+			if err != nil {
+				return Config{}, fmt.Errorf("%w: %s: %w", ErrInvalidConfig, KeySwapMaxGiB, err)
+			}
+			cfg.SwapMaxGiB = &norm
+		}
+	}
+	if v, ok := raw[KeySwapMaxPercent]; ok && v != "" {
+		n, err := parseStrictInt(v, minSwapMaxPercent, maxSwapMaxPercent)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: %s: %w", ErrInvalidConfig, KeySwapMaxPercent, err)
+		}
+		cfg.SwapMaxPercent = &n
+	}
+	if cfg.SwapMaxGiB != nil && cfg.SwapMaxPercent != nil {
+		return Config{}, fmt.Errorf("%w: cannot combine %s with %s", ErrInvalidConfig, KeySwapMaxGiB, KeySwapMaxPercent)
+	}
+
+	if v, ok := raw[KeySwappiness]; ok && v != "" {
+		switch SwappinessMode(v) {
+		case SwappinessModeAuto, SwappinessModeKeep:
+			cfg.SwappinessMode = SwappinessMode(v)
+		default:
+			n, err := parseStrictInt(v, linux.MinSwappiness, linux.MaxSwappiness)
+			if err != nil {
+				return Config{}, fmt.Errorf("%w: %s must be auto, keep, or %d..%d: %w", ErrInvalidConfig, KeySwappiness, linux.MinSwappiness, linux.MaxSwappiness, err)
+			}
+			cfg.SwappinessMode = SwappinessModeExplicit
+			cfg.SwappinessExplicit = &n
+		}
+	}
+
+	if v, ok := raw[KeyZramPercent]; ok && v != "" {
+		n, err := parseStrictInt(v, minZramPercent, maxZramPercent)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: %s: %w", ErrInvalidConfig, KeyZramPercent, err)
+		}
+		cfg.ZramPercent = &n
+	}
+
+	if v, ok := raw[KeyTmpMode]; ok && v != "" {
+		switch TmpMode(v) {
+		case TmpModeAuto, TmpModeDisk, TmpModeRedirectCaches, TmpModeKeep:
+			cfg.TmpMode = TmpMode(v)
+		default:
+			return Config{}, fmt.Errorf("%w: %s must be auto, disk, redirect-caches or keep (got %q)", ErrInvalidConfig, KeyTmpMode, v)
+		}
+	}
+
+	if v, ok := raw[KeyTmpCacheDir]; ok && v != "" {
+		if err := validateTmpCacheDir(v); err != nil {
+			return Config{}, fmt.Errorf("%w: %s: %w", ErrInvalidConfig, KeyTmpCacheDir, err)
+		}
+		cfg.TmpCacheDir = v
+	}
+
+	if v, ok := raw[KeyDiskFreeFloorPercent]; ok && v != "" {
+		n, err := parseStrictInt(v, minDiskFreeFloorPercent, maxDiskFreeFloorPercent)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: %s: %w", ErrInvalidConfig, KeyDiskFreeFloorPercent, err)
+		}
+		cfg.DiskFreeFloorPercent = &n
+	}
+	if v, ok := raw[KeyDiskFreeFloorGiB]; ok && v != "" {
+		norm, _, err := parseStrictGiB(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: %s: %w", ErrInvalidConfig, KeyDiskFreeFloorGiB, err)
+		}
+		cfg.DiskFreeFloorGiB = &norm
+	}
+	if cfg.DiskFreeFloorPercent != nil && cfg.DiskFreeFloorGiB != nil {
+		return Config{}, fmt.Errorf("%w: cannot combine %s with %s", ErrInvalidConfig, KeyDiskFreeFloorPercent, KeyDiskFreeFloorGiB)
 	}
 	return cfg, nil
 }
@@ -470,9 +670,318 @@ func ComputeCeiling(spec HostSpec, cfg Config) (Ceiling, error) {
 		c.OOMDDerivation = fmt.Sprintf("kill in %s above %d%% memory pressure (%s)", linux.AgentWorkSliceName, pressure, pressureLabel)
 	}
 
+	// 8. zram sizing (portable default 25%, fixed default 0%, explicit override or opt-out).
+	if err := computeZramPolicy(spec, cfg, &c, addNonDefault); err != nil {
+		return Ceiling{}, err
+	}
+
+	// 9. Agent-work swap (MemorySwapMax = min(25% of swap device, 8 GiB), never from RAM unless overridden).
+	if err := computeSwapMaxPolicy(spec, cfg, &c, addNonDefault); err != nil {
+		return Ceiling{}, err
+	}
+
+	// 10. Swappiness (auto: 100 with zram, 10 with disk swap only, unchanged without swap; keep or explicit 0..200).
+	computeSwappinessPolicy(spec, cfg, &c, addNonDefault)
+
+	// 11. /tmp policy (disk-backed via tmp.mount mask, or agent caches redirected off tmpfs, or keep opt-out).
+	if err := computeTmpPolicy(spec, cfg, &c, addNonDefault); err != nil {
+		return Ceiling{}, err
+	}
+
+	// 12. Disk free-space floors (default 10%, explicit % or GiB override, or 0 opt-out).
+	if err := computeDiskFloorPolicy(cfg, &c, addNonDefault); err != nil {
+		return Ceiling{}, err
+	}
+
 	slices.Sort(nonDefaults)
 	c.NonDefaults = nonDefaults
 	return c, nil
+}
+
+func computeZramPolicy(spec HostSpec, cfg Config, c *Ceiling, addNonDefault func(contract.ConfigKey)) error {
+	if cfg.ZramPercent != nil {
+		pct := *cfg.ZramPercent
+		c.ZramPercent = pct
+		c.ZramSource = SourceOverride
+		addNonDefault(KeyZramPercent)
+		if pct == 0 {
+			c.ZramPlannedKiB = 0
+			c.ZramDerivation = fmt.Sprintf("0%% (opt-out: %s=0; zram unchanged)", KeyZramPercent)
+		} else {
+			c.ZramPlannedKiB = percentOfKiB(spec.MemTotalKiB, pct)
+			c.ZramDerivation = fmt.Sprintf("%d%% of %s RAM = %s (override: %s=%d; takes effect at next boot)",
+				pct, formatGiB(spec.MemTotalKiB), formatGiB(c.ZramPlannedKiB), KeyZramPercent, pct)
+		}
+	} else if spec.FormFactor == contract.FormFactorPortable {
+		c.ZramPercent = DefaultPortableZramPct
+		c.ZramPlannedKiB = percentOfKiB(spec.MemTotalKiB, DefaultPortableZramPct)
+		c.ZramSource = SourceDefault
+		c.ZramDerivation = fmt.Sprintf("%d%% of %s RAM = %s (portable form-factor default; takes effect at next boot)",
+			DefaultPortableZramPct, formatGiB(spec.MemTotalKiB), formatGiB(c.ZramPlannedKiB))
+	} else {
+		c.ZramPercent = DefaultFixedZramPct
+		c.ZramPlannedKiB = 0
+		c.ZramSource = SourceDefault
+		c.ZramDerivation = "0% (default: zram unchanged)"
+	}
+
+	if c.ZramPercent > 0 && !spec.Swap.ZramGeneratorAvail {
+		return fmt.Errorf("%w: zram (%d%%) requires systemd-zram-generator; install it through the %s unit first or opt out with %s=0",
+			ErrPrecondition, c.ZramPercent, contract.UnitPackages, KeyZramPercent)
+	}
+	return nil
+}
+
+func computeSwapMaxPolicy(spec HostSpec, cfg Config, c *Ceiling, addNonDefault func(contract.ConfigKey)) error {
+	// Whenever zram is planned, its planned size replaces any active zram in
+	// the swap total so MemorySwapMax is sized for the swap active after reboot.
+	swapBasisKiB := spec.Swap.TotalSwapKiB
+	if c.ZramPlannedKiB > 0 {
+		swapBasisKiB = spec.Swap.DiskSwapKiB + c.ZramPlannedKiB
+	}
+
+	switch {
+	case cfg.SwapMaxGiB != nil:
+		addNonDefault(KeySwapMaxGiB)
+		c.SwapMaxSource = SourceOverride
+		if *cfg.SwapMaxGiB == zeroLiteral {
+			c.SwapMaxKiB = 0
+			c.SwapMaxDerivation = fmt.Sprintf("0.0 GiB (opt-out: %s=0)", KeySwapMaxGiB)
+			return nil
+		}
+		norm, kib, err := parseStrictGiB(*cfg.SwapMaxGiB)
+		if err != nil {
+			return fmt.Errorf("%w: %s: %w", ErrInvalidConfig, KeySwapMaxGiB, err)
+		}
+		c.SwapMaxKiB = kib
+		c.SwapMaxDerivation = fmt.Sprintf("%s GiB (override: %s)", norm, KeySwapMaxGiB)
+	case cfg.SwapMaxPercent != nil:
+		addNonDefault(KeySwapMaxPercent)
+		pct := *cfg.SwapMaxPercent
+		c.SwapMaxKiB = percentOfKiB(spec.MemTotalKiB, pct)
+		c.SwapMaxSource = SourceOverride
+		if pct == 0 {
+			c.SwapMaxDerivation = fmt.Sprintf("0%% of RAM (opt-out: %s=0)", KeySwapMaxPercent)
+		} else {
+			c.SwapMaxDerivation = fmt.Sprintf("%d%% of %s RAM (override: %s)", pct, formatGiB(spec.MemTotalKiB), KeySwapMaxPercent)
+		}
+	default:
+		c.SwapMaxKiB = calculateSwapMaxKiB(swapBasisKiB)
+		c.SwapMaxSource = SourceFormula
+		switch {
+		case swapBasisKiB == 0:
+			c.SwapMaxDerivation = "no swap configured (formula: min(25% of swap device, 8 GiB))"
+		case c.ZramPlannedKiB > 0 && spec.Swap.ZramSwapKiB > 0:
+			c.SwapMaxDerivation = fmt.Sprintf("min(25%% of (%s disk swap + %s planned zram at %d%% of RAM, replacing %s active zram), 8 GiB)",
+				formatGiB(spec.Swap.DiskSwapKiB), formatGiB(c.ZramPlannedKiB), c.ZramPercent, formatGiB(spec.Swap.ZramSwapKiB))
+		case c.ZramPlannedKiB > 0:
+			c.SwapMaxDerivation = fmt.Sprintf("min(25%% of (%s disk swap + %s planned zram at %d%% of RAM), 8 GiB)",
+				formatGiB(spec.Swap.DiskSwapKiB), formatGiB(c.ZramPlannedKiB), c.ZramPercent)
+		default:
+			c.SwapMaxDerivation = fmt.Sprintf("min(25%% of %s swap device, 8 GiB)", formatGiB(spec.Swap.TotalSwapKiB))
+		}
+	}
+	return nil
+}
+
+func computeSwappinessPolicy(spec HostSpec, cfg Config, c *Ceiling, addNonDefault func(contract.ConfigKey)) {
+	switch cfg.SwappinessMode {
+	case SwappinessModeKeep:
+		c.SwappinessManaged = false
+		c.SwappinessSource = SourceOverride
+		c.SwappinessDerivation = fmt.Sprintf("unchanged (opt-out: %s=keep)", KeySwappiness)
+		addNonDefault(KeySwappiness)
+	case SwappinessModeExplicit:
+		c.SwappinessManaged = true
+		c.Swappiness = *cfg.SwappinessExplicit
+		c.SwappinessSource = SourceOverride
+		c.SwappinessDerivation = fmt.Sprintf("%d (override: %s=%d; takes effect at once)", c.Swappiness, KeySwappiness, c.Swappiness)
+		addNonDefault(KeySwappiness)
+	default:
+		c.SwappinessSource = SourceDefault
+		switch {
+		case c.ZramPercent > 0 || spec.Swap.ZramSwapCount > 0:
+			c.SwappinessManaged = true
+			c.Swappiness = SwappinessZramDefault
+			c.SwappinessDerivation = "100 (auto default with zram; takes effect at once)"
+		case spec.Swap.DiskSwapCount > 0:
+			c.SwappinessManaged = true
+			c.Swappiness = SwappinessDiskDefault
+			c.SwappinessDerivation = "10 (auto default with disk swap only; takes effect at once)"
+		default:
+			c.SwappinessManaged = false
+			c.SwappinessDerivation = "unchanged (auto default: no swap configured)"
+		}
+	}
+}
+
+func computeTmpPolicy(spec HostSpec, cfg Config, c *Ceiling, addNonDefault func(contract.ConfigKey)) error {
+	if spec.Tmp.UnsafeLink && cfg.TmpMode != TmpModeKeep {
+		return fmt.Errorf("%w: %s is an unexpected symbolic link", ErrUnsafeTarget, linux.TmpMountMaskPath)
+	}
+	baseDir := defaultFallbackCacheDir
+	if cfg.TmpCacheDir != "" {
+		baseDir = cfg.TmpCacheDir
+		addNonDefault(KeyTmpCacheDir)
+	} else if spec.AgentHomeDir != "" {
+		baseDir = filepath.Join(spec.AgentHomeDir, ".cache", "agent-workstation-kit")
+	}
+	c.TmpCacheBaseDir = baseDir
+	c.TmpCacheTmpDir = filepath.Join(baseDir, "tmp")
+	c.TmpCacheXDGDir = filepath.Join(baseDir, "xdg")
+
+	switch cfg.TmpMode {
+	case TmpModeKeep:
+		c.TmpAction = TmpActionUnchanged
+		c.TmpSource = SourceOverride
+		c.TmpDerivation = fmt.Sprintf("unchanged (opt-out: %s=keep)", KeyTmpMode)
+		addNonDefault(KeyTmpMode)
+	case TmpModeRedirectCaches:
+		c.TmpAction = TmpActionRedirectCaches
+		c.TmpSource = SourceOverride
+		c.TmpDerivation = fmt.Sprintf("redirect agent TMPDIR=%s and XDG_CACHE_HOME=%s off tmpfs (override: %s=%s; takes effect in new sessions)",
+			c.TmpCacheTmpDir, c.TmpCacheXDGDir, KeyTmpMode, TmpModeRedirectCaches)
+		addNonDefault(KeyTmpMode)
+	case TmpModeDisk:
+		addNonDefault(KeyTmpMode)
+		c.TmpSource = SourceOverride
+		switch {
+		case !spec.Tmp.IsTmpfs:
+			c.TmpAction = TmpActionUnchanged
+			c.TmpDerivation = "unchanged (/tmp is already disk-backed)"
+		case spec.Tmp.Source == linux.TmpSourceTmpMount:
+			c.TmpAction = TmpActionMaskTmpMount
+			c.TmpDerivation = fmt.Sprintf("mask tmp.mount so /tmp is disk-backed (override: %s=%s; takes effect at next boot)", KeyTmpMode, TmpModeDisk)
+		default:
+			return fmt.Errorf("%w: /tmp is tmpfs from %s; %s=%s only masks packaged tmp.mount; use %s=%s or edit %s by hand",
+				ErrPrecondition, spec.Tmp.Source, KeyTmpMode, TmpModeDisk, KeyTmpMode, TmpModeRedirectCaches, spec.Tmp.Source)
+		}
+	default:
+		c.TmpSource = SourceDefault
+		switch {
+		case !spec.Tmp.IsTmpfs:
+			c.TmpAction = TmpActionUnchanged
+			c.TmpDerivation = "unchanged (default: /tmp is already disk-backed)"
+		case spec.Tmp.Source == linux.TmpSourceTmpMount:
+			c.TmpAction = TmpActionMaskTmpMount
+			c.TmpDerivation = "mask tmp.mount so /tmp is disk-backed (default: auto; takes effect at next boot)"
+		default:
+			c.TmpAction = TmpActionRedirectCaches
+			c.TmpDerivation = fmt.Sprintf("/tmp is tmpfs from %s (mount left intact); redirect agent TMPDIR=%s and XDG_CACHE_HOME=%s off tmpfs (default: auto; takes effect in new sessions)",
+				spec.Tmp.Source, c.TmpCacheTmpDir, c.TmpCacheXDGDir)
+			c.TmpWarning = fmt.Sprintf("/tmp is tmpfs from %s; leaving mount intact and redirecting agent caches to %s", spec.Tmp.Source, c.TmpCacheBaseDir)
+		}
+	}
+	return nil
+}
+
+func computeDiskFloorPolicy(cfg Config, c *Ceiling, addNonDefault func(contract.ConfigKey)) error {
+	switch {
+	case cfg.DiskFreeFloorGiB != nil:
+		norm, kib, err := parseStrictGiB(*cfg.DiskFreeFloorGiB)
+		if err != nil {
+			return fmt.Errorf("%w: %s: %w", ErrInvalidConfig, KeyDiskFreeFloorGiB, err)
+		}
+		c.DiskFloorEnabled = true
+		c.DiskFloorBytes = kib * 1024
+		c.DiskFloorGiBText = norm
+		c.DiskFloorSource = SourceOverride
+		c.DiskFloorDerivation = fmt.Sprintf("warn below %s GiB free (override: %s=%s)", norm, KeyDiskFreeFloorGiB, norm)
+		addNonDefault(KeyDiskFreeFloorGiB)
+	case cfg.DiskFreeFloorPercent != nil:
+		pct := *cfg.DiskFreeFloorPercent
+		addNonDefault(KeyDiskFreeFloorPercent)
+		c.DiskFloorSource = SourceOverride
+		if pct == 0 {
+			c.DiskFloorEnabled = false
+			c.DiskFloorPercent = 0
+			c.DiskFloorDerivation = fmt.Sprintf("disabled (opt-out: %s=0)", KeyDiskFreeFloorPercent)
+		} else {
+			c.DiskFloorEnabled = true
+			c.DiskFloorPercent = pct
+			c.DiskFloorDerivation = fmt.Sprintf("warn below %d%% free (override: %s=%d)", pct, KeyDiskFreeFloorPercent, pct)
+		}
+	default:
+		c.DiskFloorEnabled = true
+		c.DiskFloorPercent = DefaultDiskFreeFloorPct
+		c.DiskFloorSource = SourceDefault
+		c.DiskFloorDerivation = fmt.Sprintf("warn below %d%% free (default: %d%%)", DefaultDiskFreeFloorPct, DefaultDiskFreeFloorPct)
+	}
+	return nil
+}
+
+// DiskFloorLabel returns the human-readable threshold description for c.
+func (c Ceiling) DiskFloorLabel() string {
+	if !c.DiskFloorEnabled {
+		return "disabled"
+	}
+	if c.DiskFloorBytes > 0 {
+		return fmt.Sprintf("%s GiB free floor", c.DiskFloorGiBText)
+	}
+	return fmt.Sprintf("%d%% free floor", c.DiskFloorPercent)
+}
+
+// EvaluateDiskFloors checks filesystem space readings against the configured
+// floor and returns one alert per distinct filesystem below the threshold,
+// including advisory cache-cleanup guidance.
+func EvaluateDiskFloors(usages []linux.DiskUsage, c Ceiling) []DiskFloorAlert {
+	if !c.DiskFloorEnabled || len(usages) == 0 {
+		return nil
+	}
+	type groupedFS struct {
+		usage linux.DiskUsage
+		paths []string
+	}
+	var groups []*groupedFS
+	byFSID := map[string]*groupedFS{}
+	for _, u := range usages {
+		if u.FSID != "" {
+			if existing, ok := byFSID[u.FSID]; ok {
+				if !slices.Contains(existing.paths, u.Path) {
+					existing.paths = append(existing.paths, u.Path)
+				}
+				continue
+			}
+			g := &groupedFS{usage: u, paths: []string{u.Path}}
+			byFSID[u.FSID] = g
+			groups = append(groups, g)
+			continue
+		}
+		groups = append(groups, &groupedFS{usage: u, paths: []string{u.Path}})
+	}
+
+	floorLabel := c.DiskFloorLabel()
+	var alerts []DiskFloorAlert
+	for _, g := range groups {
+		u := g.usage
+		below := false
+		switch {
+		case c.DiskFloorBytes > 0:
+			below = u.AvailBytes < c.DiskFloorBytes
+		case c.DiskFloorPercent > 0:
+			below = u.TotalBytes > 0 && u.FreePercent < float64(c.DiskFloorPercent)
+		}
+		if !below {
+			continue
+		}
+		pathDesc := g.paths[0]
+		if len(g.paths) > 1 {
+			pathDesc = fmt.Sprintf("%s (also %s)", g.paths[0], strings.Join(g.paths[1:], ", "))
+		}
+		msg := fmt.Sprintf("WARN: %s has %.1f%% (%s of %s) free, below %s; %s",
+			pathDesc, u.FreePercent, formatBytesGiB(u.AvailBytes), formatBytesGiB(u.TotalBytes), floorLabel, DiskCleanupGuidance)
+		alerts = append(alerts, DiskFloorAlert{
+			Path:        g.paths[0],
+			Covered:     g.paths,
+			TotalBytes:  u.TotalBytes,
+			AvailBytes:  u.AvailBytes,
+			FreePercent: u.FreePercent,
+			FloorLabel:  floorLabel,
+			Guidance:    DiskCleanupGuidance,
+			Message:     msg,
+		})
+	}
+	return alerts
 }
 
 func checkOverrideReserve(
@@ -513,6 +1022,30 @@ func calculateMemoryHighKiB(memoryMaxKiB uint64) uint64 {
 		margin = HighMarginCapKiB
 	}
 	return memoryMaxKiB - margin
+}
+
+func calculateSwapMaxKiB(swapBasisKiB uint64) uint64 {
+	if swapBasisKiB == 0 {
+		return 0
+	}
+	swapMax := swapBasisKiB * 25 / 100
+	if swapMax > SwapMaxCapKiB {
+		swapMax = SwapMaxCapKiB
+	}
+	return swapMax
+}
+
+func validateTmpCacheDir(raw string) error {
+	if !filepath.IsAbs(raw) || filepath.Clean(raw) != raw {
+		return fmt.Errorf("must be a clean absolute path (got %q)", raw)
+	}
+	if raw == "/" || raw == tmpDirPrefix || strings.HasPrefix(raw, tmpDirPrefix+"/") {
+		return fmt.Errorf("must not be / or inside /tmp (got %q)", raw)
+	}
+	if !safePathRE.MatchString(raw) {
+		return fmt.Errorf("contains unsupported characters (got %q)", raw)
+	}
+	return nil
 }
 
 func calculateCPUReserveCores(cores int) int {
@@ -581,10 +1114,21 @@ func formatGiB(kib uint64) string {
 	return fmt.Sprintf("%.1f GiB", float64(kib)/float64(KiBPerGiB))
 }
 
+func formatBytesGiB(b uint64) string {
+	return fmt.Sprintf("%.1f GiB", float64(b)/float64(BytesPerGiB))
+}
+
 // FormatPlan renders a deterministic human-readable summary of the planned
 // ceiling, showing every derivation, explicit override label, and oomd status
 // or fallback.
 func (c Ceiling) FormatPlan(agentAccount string, vendorOverrideCount int) string {
+	return c.FormatPlanWithAlerts(agentAccount, vendorOverrideCount, nil)
+}
+
+// FormatPlanWithAlerts renders the deterministic human-readable plan summary
+// including swap, zram, /tmp, disk free-space floor settings and any low-space
+// alerts with cleanup guidance.
+func (c Ceiling) FormatPlanWithAlerts(agentAccount string, vendorOverrideCount int, alerts []DiskFloorAlert) string {
 	lines := []string{
 		fmt.Sprintf("Agent work ceiling for %s", agentAccount),
 		fmt.Sprintf("  Slice:              %s under %s", linux.AgentWorkSliceName, linux.AgentParentSliceName),
@@ -594,6 +1138,7 @@ func (c Ceiling) FormatPlan(agentAccount string, vendorOverrideCount int) string
 		fmt.Sprintf("  Reserve:            %s [%s] = %s", formatGiB(c.ReserveKiB), c.ReserveSource, c.ReserveDerivation),
 		fmt.Sprintf("  MemoryMax:          %s [%s] = %s", formatGiB(c.MemoryMaxKiB), c.MemoryMaxSource, c.MemoryMaxDerivation),
 		fmt.Sprintf("  MemoryHigh:         %s [%s] = %s", formatGiB(c.MemoryHighKiB), c.MemoryHighSource, c.MemoryHighDerivation),
+		fmt.Sprintf("  MemorySwapMax:      %s [%s] = %s", formatGiB(c.SwapMaxKiB), c.SwapMaxSource, c.SwapMaxDerivation),
 		fmt.Sprintf("  Outside the slice:  %s (%s)", formatGiB(c.TotalRAMKiB-c.MemoryMaxKiB), c.ReserveNote),
 		fmt.Sprintf("  CPUWeight:          %d [%s] = %s", c.CPUWeight, c.CPUWeightSource, c.CPUWeightDerivation),
 		fmt.Sprintf("  CPUQuota:           %d%% [%s] = %s", c.CPUQuotaPercent, c.CPUQuotaSource, c.CPUQuotaDerivation),
@@ -603,6 +1148,15 @@ func (c Ceiling) FormatPlan(agentAccount string, vendorOverrideCount int) string
 		lines = append(lines, fmt.Sprintf("  oomd:               %s; overrides %d vendor default drop-in(s)", c.OOMDDerivation, vendorOverrideCount))
 	} else {
 		lines = append(lines, fmt.Sprintf("  oomd:               fallback: %s", c.OOMDFallback))
+	}
+	lines = append(lines,
+		fmt.Sprintf("  vm.swappiness:      [%s] %s", c.SwappinessSource, c.SwappinessDerivation),
+		fmt.Sprintf("  zram:               [%s] %s", c.ZramSource, c.ZramDerivation),
+		fmt.Sprintf("  /tmp policy:        [%s] %s", c.TmpSource, c.TmpDerivation),
+		fmt.Sprintf("  Disk free floor:    [%s] %s", c.DiskFloorSource, c.DiskFloorDerivation),
+	)
+	for _, a := range alerts {
+		lines = append(lines, "  Disk space alert:   "+a.Message)
 	}
 	return strings.Join(lines, "\n") + "\n"
 }
@@ -621,6 +1175,7 @@ func RenderAgentWorkSlice(agentAccount string, c Ceiling) []byte {
 		fmt.Sprintf("TasksMax=%d", c.TasksMax),
 		fmt.Sprintf("MemoryHigh=%dK", c.MemoryHighKiB),
 		fmt.Sprintf("MemoryMax=%dK", c.MemoryMaxKiB),
+		fmt.Sprintf("MemorySwapMax=%dK", c.SwapMaxKiB),
 	}
 	if c.OOMDEnabled {
 		lines = append(lines,
@@ -657,6 +1212,56 @@ func RenderOOMDVendorOverride(overridePath string) []byte {
 		fmt.Sprintf("[%s]", section),
 		"ManagedOOMMemoryPressure=auto",
 		"ManagedOOMSwap=auto",
+	}
+	return []byte(strings.Join(lines, "\n") + "\n")
+}
+
+// RenderSwappinessSysctl renders /etc/sysctl.d/60-agent-workstation-swap.conf.
+func RenderSwappinessSysctl(swappiness int) []byte {
+	lines := []string{
+		managedFileHeader,
+		fmt.Sprintf("vm.swappiness = %d", swappiness),
+	}
+	return []byte(strings.Join(lines, "\n") + "\n")
+}
+
+// RenderZramGeneratorConf renders /etc/systemd/zram-generator.conf for a zram0
+// device sized to zramPercent% of RAM with zstd compression.
+func RenderZramGeneratorConf(zramPercent int) []byte {
+	lines := []string{
+		managedFileHeader,
+		"[zram0]",
+		fmt.Sprintf("zram-size = ram * %d / 100", zramPercent),
+		"compression-algorithm = zstd",
+	}
+	return []byte(strings.Join(lines, "\n") + "\n")
+}
+
+// RenderTmpCacheProfile renders /etc/profile.d/60-agent-workstation-tmp-cache.sh
+// redirecting TMPDIR and XDG_CACHE_HOME off tmpfs for agentAccount only.
+func RenderTmpCacheProfile(agentAccount, tmpDir, xdgCacheDir string) []byte {
+	lines := []string{
+		managedFileHeader,
+		"# Redirects agent scratch and XDG caches off a tmpfs /tmp mount.",
+		fmt.Sprintf("if [ \"$(id -un 2>/dev/null)\" = '%s' ]; then", agentAccount),
+		fmt.Sprintf("  mkdir -p '%s' '%s' 2>/dev/null || true", tmpDir, xdgCacheDir),
+		fmt.Sprintf("  export TMPDIR='%s'", tmpDir),
+		fmt.Sprintf("  export XDG_CACHE_HOME='%s'", xdgCacheDir),
+		"fi",
+	}
+	return []byte(strings.Join(lines, "\n") + "\n")
+}
+
+// RenderResourceFloorsConf renders /etc/agent-workstation-kit/resource-floors.conf
+// recording the approved disk free-space floor for Verify and doctor.
+func RenderResourceFloorsConf(c Ceiling) []byte {
+	lines := []string{
+		managedFileHeader,
+	}
+	if c.DiskFloorBytes > 0 {
+		lines = append(lines, fmt.Sprintf("disk_free_floor_gib=%s", c.DiskFloorGiBText))
+	} else {
+		lines = append(lines, fmt.Sprintf("disk_free_floor_percent=%d", c.DiskFloorPercent))
 	}
 	return []byte(strings.Join(lines, "\n") + "\n")
 }

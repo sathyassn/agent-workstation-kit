@@ -493,3 +493,206 @@ func TestParseSystemdTimespanUSec(t *testing.T) {
 		}
 	}
 }
+
+func TestResourceAdapterProbeSwapTmpAndDiskUsage(t *testing.T) {
+	root := seedTestLinuxRoot(t, 8, false)
+	mustWriteFile(t, filepath.Join(root, "proc", "swaps"), strings.Join([]string{
+		"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority",
+		"/swapfile                               file\t\t16777216\t0\t\t-2",
+		"/dev/zram0                              partition\t4194304\t\t0\t\t100",
+	}, "\n")+"\n", 0o644)
+	mustWriteFile(t, filepath.Join(root, "proc", "sys", "vm", "swappiness"), "60\n", 0o644)
+	mustWriteFile(t, filepath.Join(root, "usr", "lib", "systemd", "system-generators", "zram-generator"), "#!/bin/sh\n", 0o755)
+	mustWriteFile(t, filepath.Join(root, "proc", "mounts"), strings.Join([]string{
+		"/dev/nvme0n1p2 / ext4 rw,relatime 0 0",
+		"tmpfs /tmp tmpfs rw,nosuid,nodev 0 0",
+	}, "\n")+"\n", 0o644)
+	mustWriteFile(t, filepath.Join(root, "usr", "lib", "systemd", "system", "tmp.mount"), "[Mount]\nWhat=tmpfs\nWhere=/tmp\n", 0o644)
+
+	runner := newFakeSystemctlRunner()
+	adapter, err := linux.NewResourceAdapter(root, runner, linux.DefaultResourceBinaries())
+	if err != nil {
+		t.Fatalf("NewResourceAdapter: %v", err)
+	}
+
+	info, err := adapter.Probe(t.Context(), "agent-01")
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if info.Swap.DiskSwapCount != 1 || info.Swap.DiskSwapKiB != 16777216 {
+		t.Fatalf("unexpected disk swap: %+v", info.Swap)
+	}
+	if info.Swap.ZramSwapCount != 1 || info.Swap.ZramSwapKiB != 4194304 || info.Swap.TotalSwapKiB != 20971520 {
+		t.Fatalf("unexpected zram/total swap: %+v", info.Swap)
+	}
+	if !info.Swap.SwappinessAvailable || info.Swap.Swappiness != 60 || !info.Swap.ZramGeneratorAvail {
+		t.Fatalf("unexpected swappiness/zram availability: %+v", info.Swap)
+	}
+	if !info.Tmp.IsTmpfs || info.Tmp.FSType != "tmpfs" || info.Tmp.Source != linux.TmpSourceTmpMount || info.Tmp.Masked {
+		t.Fatalf("unexpected tmp info: %+v", info.Tmp)
+	}
+
+	// fstab takes precedence over packaged tmp.mount.
+	mustWriteFile(t, filepath.Join(root, "etc", "fstab"), "tmpfs /tmp tmpfs defaults 0 0\n", 0o644)
+	infoFstab, err := adapter.Probe(t.Context(), "agent-01")
+	if err != nil {
+		t.Fatalf("Probe fstab: %v", err)
+	}
+	if infoFstab.Tmp.Source != linux.TmpSourceFstab {
+		t.Fatalf("tmp source with fstab = %q, want %q", infoFstab.Tmp.Source, linux.TmpSourceFstab)
+	}
+
+	// Real unix.Statfs works inside canonicalised t.TempDir() (even when /var -> /private/var on macOS).
+	usages, err := adapter.DiskUsage(t.Context(), []string{"/", "/var"})
+	if err != nil {
+		t.Fatalf("DiskUsage real statfs: %v", err)
+	}
+	if len(usages) != 2 || usages[0].TotalBytes == 0 || usages[0].AvailBytes > usages[0].TotalBytes {
+		t.Fatalf("unexpected real DiskUsage: %+v", usages)
+	}
+
+	// EffectiveSliceProperties parses MemorySwapMax (numeric and infinity).
+	runner.sliceProps = map[string]string{
+		"MemoryHigh":                    "47185920000",
+		"MemoryMax":                     "54760833024",
+		"MemorySwapMax":                 "4294967296",
+		"TasksMax":                      "7680",
+		"CPUQuotaPerSecUSec":            "6s",
+		"ManagedOOMMemoryPressure":      "kill",
+		"ManagedOOMMemoryPressureLimit": "60%",
+	}
+	runner.parentProps = map[string]string{"CPUWeight": "50"}
+	props, err := adapter.EffectiveSliceProperties(t.Context(), "agent-01", 1001)
+	if err != nil {
+		t.Fatalf("EffectiveSliceProperties: %v", err)
+	}
+	if props.MemorySwapMaxBytes != 4294967296 {
+		t.Fatalf("MemorySwapMaxBytes = %d, want 4294967296", props.MemorySwapMaxBytes)
+	}
+}
+
+func TestSysctlProviderLifecycleAndContract(t *testing.T) {
+	root := t.TempDir()
+	mustWriteFile(t, filepath.Join(root, "proc", "sys", "vm", "swappiness"), "60\n", 0o644)
+
+	prov, err := linux.NewSysctlProvider(root)
+	if err != nil {
+		t.Fatalf("NewSysctlProvider: %v", err)
+	}
+	ctx := t.Context()
+	if prov.Name() != contract.ProviderSysctl {
+		t.Fatalf("Name() = %q, want %q", prov.Name(), contract.ProviderSysctl)
+	}
+	snap, err := prov.Snapshot(ctx)
+	if err != nil || snap.Provider != contract.ProviderSysctl || len(snap.Data) == 0 {
+		t.Fatalf("Snapshot = %+v (err=%v)", snap, err)
+	}
+	if err := prov.Write(ctx, linux.SwappinessSysctlStateKey, contract.State{Value: "10"}); err != nil {
+		t.Fatalf("Write 10: %v", err)
+	}
+	mid, err := prov.Read(ctx, linux.SwappinessSysctlStateKey)
+	if err != nil || mid.Value != "10" {
+		t.Fatalf("Read after write = %+v (err=%v), want 10", mid, err)
+	}
+	if err := prov.Restore(ctx, snap); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	restored, err := prov.Read(ctx, linux.SwappinessSysctlStateKey)
+	if err != nil || restored.Value != "60" {
+		t.Fatalf("Read after restore = %+v (err=%v), want 60", restored, err)
+	}
+
+	if _, err := prov.Read(ctx, "unknown.key"); !errors.Is(err, platform.ErrStateKeyNotFound) {
+		t.Fatalf("Read unknown key = %v, want ErrStateKeyNotFound", err)
+	}
+	if err := prov.Write(ctx, linux.SwappinessSysctlStateKey, contract.State{Value: "201"}); !errors.Is(err, platform.ErrInvalidStateValue) {
+		t.Fatalf("Write 201 = %v, want ErrInvalidStateValue", err)
+	}
+	if err := prov.Restore(ctx, contract.Snapshot{Provider: contract.ProviderHostname, Data: []byte(`{}`)}); !errors.Is(err, platform.ErrSnapshotProviderMismatch) {
+		t.Fatalf("Restore wrong provider = %v, want ErrSnapshotProviderMismatch", err)
+	}
+	if err := prov.Restore(ctx, contract.Snapshot{Provider: contract.ProviderSysctl, Data: []byte(`{"version":9,"key":"sysctl.vm.swappiness","value":"10"}`)}); !errors.Is(err, platform.ErrCorruptSnapshot) {
+		t.Fatalf("Restore corrupt = %v, want ErrCorruptSnapshot", err)
+	}
+
+	// Refuse symlink at /proc/sys/vm/swappiness.
+	swPath := filepath.Join(root, "proc", "sys", "vm", "swappiness")
+	if err := os.Remove(swPath); err != nil {
+		t.Fatalf("remove swappiness: %v", err)
+	}
+	if err := os.Symlink("/tmp/escape", swPath); err != nil {
+		t.Fatalf("symlink swappiness: %v", err)
+	}
+	if err := prov.Write(ctx, linux.SwappinessSysctlStateKey, contract.State{Value: "10"}); !errors.Is(err, linux.ErrUnsafePath) {
+		t.Fatalf("Write symlink = %v, want ErrUnsafePath", err)
+	}
+}
+
+func TestUnitMaskProviderLifecycleAndContract(t *testing.T) {
+	root := t.TempDir()
+	mustMkdirAll(t, filepath.Join(root, "etc", "systemd", "system"))
+
+	prov, err := linux.NewUnitMaskProvider(root)
+	if err != nil {
+		t.Fatalf("NewUnitMaskProvider: %v", err)
+	}
+	ctx := t.Context()
+	if prov.Name() != contract.ProviderUnitMasks {
+		t.Fatalf("Name() = %q, want %q", prov.Name(), contract.ProviderUnitMasks)
+	}
+	snap, err := prov.Snapshot(ctx)
+	if err != nil || snap.Provider != contract.ProviderUnitMasks || len(snap.Data) == 0 {
+		t.Fatalf("Snapshot = %+v (err=%v)", snap, err)
+	}
+	if err := prov.Write(ctx, linux.TmpMountMaskStateKey, contract.State{Value: linux.TmpMaskStateMasked}); err != nil {
+		t.Fatalf("Write masked: %v", err)
+	}
+	mid, err := prov.Read(ctx, linux.TmpMountMaskStateKey)
+	if err != nil || mid.Value != linux.TmpMaskStateMasked {
+		t.Fatalf("Read after mask = %+v (err=%v), want masked", mid, err)
+	}
+	if err := prov.Restore(ctx, snap); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	restored, err := prov.Read(ctx, linux.TmpMountMaskStateKey)
+	if err != nil || restored.Value != linux.TmpMaskStateUnmasked {
+		t.Fatalf("Read after restore = %+v (err=%v), want unmasked", restored, err)
+	}
+
+	if _, err := prov.Read(ctx, "unit-masks.other"); !errors.Is(err, platform.ErrStateKeyNotFound) {
+		t.Fatalf("Read unknown key = %v, want ErrStateKeyNotFound", err)
+	}
+	if err := prov.Write(ctx, linux.TmpMountMaskStateKey, contract.State{Value: "bogus"}); !errors.Is(err, platform.ErrInvalidStateValue) {
+		t.Fatalf("Write bogus = %v, want ErrInvalidStateValue", err)
+	}
+	if err := prov.Restore(ctx, contract.Snapshot{Provider: contract.ProviderHostname, Data: []byte(`{}`)}); !errors.Is(err, platform.ErrSnapshotProviderMismatch) {
+		t.Fatalf("Restore wrong provider = %v, want ErrSnapshotProviderMismatch", err)
+	}
+	if err := prov.Restore(ctx, contract.Snapshot{Provider: contract.ProviderUnitMasks, Data: []byte(`{"version":2,"unit":"tmp.mount","state":"masked"}`)}); !errors.Is(err, platform.ErrCorruptSnapshot) {
+		t.Fatalf("Restore corrupt = %v, want ErrCorruptSnapshot", err)
+	}
+
+	// Mask then verify symlink target is /dev/null, then unmask and verify absence.
+	if err := prov.Write(ctx, linux.TmpMountMaskStateKey, contract.State{Value: linux.TmpMaskStateMasked}); err != nil {
+		t.Fatalf("Write masked: %v", err)
+	}
+	linkTarget, err := os.Readlink(filepath.Join(root, "etc", "systemd", "system", "tmp.mount"))
+	if err != nil || linkTarget != "/dev/null" {
+		t.Fatalf("mask link target = %q (err=%v), want /dev/null", linkTarget, err)
+	}
+	if err := prov.Write(ctx, linux.TmpMountMaskStateKey, contract.State{Value: linux.TmpMaskStateUnmasked}); err != nil {
+		t.Fatalf("Write unmasked: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "etc", "systemd", "system", "tmp.mount")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected tmp.mount removed after unmask, got err=%v", err)
+	}
+
+	// Refuse regular local unit file at /etc/systemd/system/tmp.mount.
+	mustWriteFile(t, filepath.Join(root, "etc", "systemd", "system", "tmp.mount"), "[Mount]\nWhat=tmpfs\n", 0o644)
+	if _, err := prov.Read(ctx, linux.TmpMountMaskStateKey); !errors.Is(err, linux.ErrUnsafePath) {
+		t.Fatalf("Read local unit = %v, want ErrUnsafePath", err)
+	}
+	if err := prov.Write(ctx, linux.TmpMountMaskStateKey, contract.State{Value: linux.TmpMaskStateMasked}); !errors.Is(err, linux.ErrUnsafePath) {
+		t.Fatalf("Write over local unit = %v, want ErrUnsafePath", err)
+	}
+}

@@ -179,7 +179,7 @@ func (f *fakeSystemd) syncEffectiveFromRootLocked() {
 				continue
 			}
 			switch k {
-			case "MemoryHigh", "MemoryMax":
+			case "MemoryHigh", "MemoryMax", "MemorySwapMax":
 				if kibStr, hasK := strings.CutSuffix(v, "K"); hasK {
 					if kib, err := strconv.ParseUint(kibStr, 10, 64); err == nil {
 						f.sliceProps[k] = strconv.FormatUint(kib*1024, 10)
@@ -262,11 +262,57 @@ func setupLinuxFixture(t *testing.T, ramGiB uint64, cores int, desktop, withOOMD
 	if err != nil {
 		t.Fatalf("NewResourceAdapter: %v", err)
 	}
+	adapter.SetStatfsFunc(healthyDiskUsage)
 	oomdProv = linux.NewOomdServiceProvider(sysd, "")
 	return root, adapter, oomdProv, sysd
 }
 
+func healthyDiskUsage(logicalPath string) (linux.DiskUsage, error) {
+	const total uint64 = 500 * resourcelimits.BytesPerGiB
+	const avail uint64 = 250 * resourcelimits.BytesPerGiB
+	return linux.DiskUsage{
+		Path:        logicalPath,
+		TotalBytes:  total,
+		AvailBytes:  avail,
+		FreePercent: 50.0,
+		FSID:        "fs-root",
+	}, nil
+}
+
+type recordingSink struct {
+	mu     sync.Mutex
+	events []contract.Event
+}
+
+func (s *recordingSink) Deliver(e contract.Event) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events = append(s.events, e)
+}
+
+func (s *recordingSink) snapshot() []contract.Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]contract.Event(nil), s.events...)
+}
+
 func newTestEngine(t *testing.T, root string, oomdProv contract.StateProvider, sysd *fakeSystemd) (*engine.Engine, string) {
+	t.Helper()
+	var provs []contract.StateProvider
+	if oomdProv != nil {
+		provs = append(provs, oomdProv)
+	}
+	eng, journalDir, _ := newTestEngineWithOptions(t, root, contract.ScopeUser, sysd, provs...)
+	return eng, journalDir
+}
+
+func newTestEngineWithOptions(
+	t *testing.T,
+	root string,
+	scope contract.Scope,
+	sysd *fakeSystemd,
+	provs ...contract.StateProvider,
+) (*engine.Engine, string, *recordingSink) {
 	t.Helper()
 	base := t.TempDir()
 	journalDir := filepath.Join(base, "journal")
@@ -293,22 +339,26 @@ func newTestEngine(t *testing.T, root string, oomdProv contract.StateProvider, s
 		})
 	}
 	providers := map[contract.StateProviderName]contract.StateProvider{}
-	if oomdProv != nil {
-		providers[oomdProv.Name()] = oomdProv
+	for _, p := range provs {
+		if p != nil {
+			providers[p.Name()] = p
+		}
 	}
+	sink := &recordingSink{}
 	eng, err := engine.New(engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockFile,
 		Root:        root,
-		Scope:       contract.ScopeUser,
+		Scope:       scope,
 		Containment: cont,
 		Inspector:   table.Inspector(table.Spawn()),
 		Providers:   providers,
+		Sink:        sink,
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
 	}
-	return eng, journalDir
+	return eng, journalDir, sink
 }
 
 func readLastReceipt(t *testing.T, journalDir string) contract.Receipt {
