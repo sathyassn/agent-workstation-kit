@@ -144,12 +144,6 @@ type Options struct {
 	// afterLstat, set only by tests in this package, runs between lstat and
 	// open in backupOne to exercise the TOCTOU window deterministically.
 	afterLstat func(path string)
-	// pointHook, set only by tests (directly in package engine or via
-	// SetPointHookForTest in export_test.go), observes or interrupts
-	// deterministic test runs at engine boundaries. Because it is unexported
-	// and its setter lives in a _test.go file, non-test release builds cannot
-	// populate it.
-	pointHook FaultFunc
 	// Fault is a test callback in faultinject builds. Nil selects the
 	// environment-driven hook in those builds.
 	Fault FaultFunc

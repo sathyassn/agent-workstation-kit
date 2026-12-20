@@ -15,8 +15,9 @@ import (
 const accountSetupLock = "account-setup.lock"
 
 // NewClient opens an account transaction engine for a dedicated private
-// journal in the account state folder. It uses user containment and shares the
-// journal and lock in Options.AccountRunDir with planned account operations.
+// journal in Options.JournalDir. It uses user containment; callers must share
+// Options.JournalDir with planned account operations for recovery and
+// Options.AccountRunDir for locking (account-setup.lock).
 // Home is the absolute account home (relative to Options.Root on a fixture).
 //
 // Apply accepts a zero Plan or a unit's local preview. Client records carry

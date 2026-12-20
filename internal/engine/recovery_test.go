@@ -180,12 +180,12 @@ func TestLostClaimStopsRecovery(t *testing.T) {
 	resume := make(chan struct{})
 	e, _ := w.engine(t, func(o *engine.Options) {
 		o.ClaimRenew = 2 * time.Millisecond
-		engine.SetPointHookForTest(o, func(p engine.Point) {
+		o.Fault = func(p engine.Point) {
 			if p == engine.PointClaimed {
 				close(paused)
 				<-resume
 			}
-		})
+		}
 	})
 	done := make(chan error, 1)
 	go func() {

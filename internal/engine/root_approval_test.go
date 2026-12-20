@@ -27,8 +27,9 @@ const (
 
 type rootTestUnit struct {
 	oneFileUnit
-	check func(contract.Plan) error
-	calls int
+	check  func(contract.Plan) error
+	verify func()
+	calls  int
 }
 
 func (*rootTestUnit) ID() contract.UnitID { return contract.UnitBaseline }
@@ -54,6 +55,13 @@ func (u *rootTestUnit) CheckPreconditions(_ context.Context, p contract.Plan) er
 func (u *rootTestUnit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error {
 	u.calls++
 	return tx.WriteFile(ctx, u.path, p.StagedInputs.Files[rootTestInput], 0o600, contract.Owner{UID: os.Getuid(), GID: os.Getgid()})
+}
+
+func (u *rootTestUnit) Verify(ctx context.Context, p contract.Plan) (contract.Result, error) {
+	if u.verify != nil {
+		u.verify()
+	}
+	return u.oneFileUnit.Verify(ctx, p)
 }
 
 func rootTestEngine(t *testing.T) (*Engine, *rootTestUnit, contract.Plan) {
@@ -329,10 +337,8 @@ func TestRootResumeUsesOnlyApprovedInputs(t *testing.T) {
 			t.Parallel()
 			e, u, p := rootTestEngine(t)
 			interrupt := errors.New("interrupted")
-			e.opts.pointHook = func(point Point) {
-				if point == PointApplied {
-					panic(interrupt)
-				}
+			u.verify = func() {
+				panic(interrupt)
 			}
 			func() {
 				defer func() {
@@ -343,7 +349,7 @@ func TestRootResumeUsesOnlyApprovedInputs(t *testing.T) {
 				}()
 				_ = e.ApplyRoot(t.Context(), u, p, ApprovalPhrase(p.Digest))
 			}()
-			e.opts.pointHook = nil
+			u.verify = nil
 			rec, err := e.readRecord()
 			if err != nil || rec == nil || rec.RootApproval == nil {
 				t.Fatalf("interrupted apply did not retain approval (%v)", err)
