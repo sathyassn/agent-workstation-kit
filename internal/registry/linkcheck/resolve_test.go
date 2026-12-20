@@ -220,6 +220,19 @@ func TestNewClientRefusesResolved(t *testing.T) {
 			if !strings.Contains(got.Reason, string(tc.rule)) {
 				t.Errorf("reason %q does not name rule %q", got.Reason, tc.rule)
 			}
+			if !strings.Contains(got.Reason, reasonRefusedAddress) {
+				t.Errorf("reason %q does not mention %q", got.Reason, reasonRefusedAddress)
+			}
+			for _, addr := range []netip.Addr{tc.a, tc.aaaa} {
+				if !addr.IsValid() {
+					continue
+				}
+				for _, form := range []string{addr.String(), addr.Unmap().String()} {
+					if strings.Contains(got.Reason, form) {
+						t.Errorf("reason %q leaked refused address %s", got.Reason, form)
+					}
+				}
+			}
 			if !slices.Contains(dns.asked(), host) {
 				t.Errorf("the resolver was asked for %v, not %s", dns.asked(), host)
 			}
@@ -265,5 +278,136 @@ func TestNewClientAllowsResolvedPublic(t *testing.T) {
 	}
 	if want := netip.AddrPortFrom(public, 443).String(); passed.Load() != want {
 		t.Errorf("the guard allowed %v, want %s", passed.Load(), want)
+	}
+}
+
+// hostSplitTransport routes the first hop to the local test server client and
+// every other host to the guarded production client, so a real redirect to a
+// host resolving to a refused IP exercises client.go's dialControl end to end.
+type hostSplitTransport struct {
+	localHost string
+	local     http.RoundTripper
+	guarded   http.RoundTripper
+}
+
+func (t *hostSplitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Hostname() == t.localHost {
+		return t.local.RoundTrip(req)
+	}
+	return t.guarded.RoundTrip(req)
+}
+
+// A redirect to a host name that resolves to a refused IP hits dialControl and
+// returns UnsafeAddressError; Result.Reason must name the refusal rule while
+// omitting the refused IP, host, and path.
+func TestNewClientRefusesResolvedAfterRedirect(t *testing.T) {
+	t.Parallel()
+
+	const (
+		secretHost = "private-target.example.org"
+		secretPath = "/internal-secret-path"
+	)
+
+	cases := []struct {
+		name           string
+		redirectStatus int
+		a, aaaa        netip.Addr
+		rule           Rule
+	}{
+		{
+			name:           "302 redirect resolving to private IPv4",
+			redirectStatus: http.StatusFound,
+			a:              netip.AddrFrom4([4]byte{10, 20, 30, 40}),
+			rule:           RulePrivate,
+		},
+		{
+			name:           "301 redirect resolving to link-local IPv4",
+			redirectStatus: http.StatusMovedPermanently,
+			a:              netip.AddrFrom4([4]byte{169, 254, 169, 254}),
+			rule:           RuleLinkLocal,
+		},
+		{
+			name:           "302 redirect resolving to unique-local IPv6",
+			redirectStatus: http.StatusFound,
+			aaaa:           netip.AddrFrom16([16]byte{0xfd, 0x12, 15: 9}),
+			rule:           RulePrivate,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			mux := http.NewServeMux()
+			mux.HandleFunc("/start", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Location", "https://"+secretHost+secretPath)
+				w.WriteHeader(tc.redirectStatus)
+			})
+			srv, pool := tlsServer(t, mux, tls.VersionTLS12, 0)
+
+			localClient := newClient(clientConfig{
+				rootCAs:   pool,
+				dialTo:    srv.Listener.Addr().String(),
+				unguarded: true,
+			})
+			t.Cleanup(localClient.CloseIdleConnections)
+
+			dns := &fakeDNS{a: tc.a, aaaa: tc.aaaa}
+			guardedClient := newClient(clientConfig{
+				resolver: dns.resolver(),
+				passed: func(string) error {
+					return errStopped
+				},
+			})
+			t.Cleanup(guardedClient.CloseIdleConnections)
+
+			splitClient := &http.Client{
+				Transport: &hostSplitTransport{
+					localHost: "example.com",
+					local:     localClient.Transport,
+					guarded:   guardedClient.Transport,
+				},
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+			checker := New(splitClient)
+			checker.retryDelay, checker.timeout = 0, 5*time.Second
+
+			got := checkOne(t, checker, "https://example.com/start")
+			if got.Status != StatusBroken || got.Rule != tc.rule {
+				t.Fatalf("got %q rule %q, want broken rule %q (reason %q)", got.Status, got.Rule, tc.rule, got.Reason)
+			}
+			if got.HTTPStatus != tc.redirectStatus {
+				t.Errorf("HTTPStatus = %d, want %d", got.HTTPStatus, tc.redirectStatus)
+			}
+			if got.NewURL != "" {
+				t.Errorf("NewURL = %q, want empty", got.NewURL)
+			}
+			if !strings.Contains(got.Reason, string(tc.rule)) {
+				t.Errorf("reason %q does not name rule %q", got.Reason, tc.rule)
+			}
+			if !strings.Contains(got.Reason, reasonRefusedAddress) {
+				t.Errorf("reason %q does not mention %q", got.Reason, reasonRefusedAddress)
+			}
+			if !slices.Contains(dns.asked(), secretHost) {
+				t.Errorf("resolver was asked for %v, not %s", dns.asked(), secretHost)
+			}
+			for _, addr := range []netip.Addr{tc.a, tc.aaaa} {
+				if !addr.IsValid() {
+					continue
+				}
+				for _, form := range []string{addr.String(), addr.Unmap().String()} {
+					if strings.Contains(got.Reason, form) {
+						t.Errorf("reason %q leaked refused address %s after redirect", got.Reason, form)
+					}
+				}
+			}
+			for _, leaked := range []string{secretHost, secretPath} {
+				if strings.Contains(got.Reason, leaked) {
+					t.Errorf("reason %q leaked %q after redirect", got.Reason, leaked)
+				}
+			}
+		})
 	}
 }

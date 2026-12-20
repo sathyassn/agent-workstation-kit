@@ -997,6 +997,38 @@ func TestCheckNeverLeaksRedirectLocationIntoReason(t *testing.T) {
 			t.Errorf("reason = %q, leaked %q from redirect Location", got.Reason, secretPath)
 		}
 	})
+
+	t.Run("refused address after redirect omits refused IP and host", func(t *testing.T) {
+		t.Parallel()
+
+		refusedIP := netip.AddrFrom4([4]byte{10, 20, 30, 40})
+		loc := "https://" + secretHost + secretPath
+		fake := newFake(map[string][]reply{
+			"HEAD " + base + "/r": {{status: http.StatusFound, location: loc}},
+			"HEAD " + loc:         {{err: &UnsafeAddressError{Addr: refusedIP, Rule: RulePrivate}}},
+		})
+		got := checkOne(t, testChecker(fake), base+"/r")
+		if got.Status != StatusBroken || got.Rule != RulePrivate {
+			t.Fatalf("got %q rule %q, want broken rule %q (reason %q)", got.Status, got.Rule, RulePrivate, got.Reason)
+		}
+		if got.HTTPStatus != http.StatusFound {
+			t.Errorf("HTTPStatus = %d, want %d", got.HTTPStatus, http.StatusFound)
+		}
+		if got.NewURL != "" {
+			t.Errorf("NewURL = %q, want empty", got.NewURL)
+		}
+		if !strings.Contains(got.Reason, string(RulePrivate)) {
+			t.Errorf("reason = %q, want it to mention rule %q", got.Reason, RulePrivate)
+		}
+		if !strings.Contains(got.Reason, reasonRefusedAddress) {
+			t.Errorf("reason = %q, want it to mention %q", got.Reason, reasonRefusedAddress)
+		}
+		for _, leaked := range []string{refusedIP.String(), secretHost, secretPath} {
+			if strings.Contains(got.Reason, leaked) {
+				t.Errorf("reason = %q, leaked %q after redirect", got.Reason, leaked)
+			}
+		}
+	})
 }
 
 // Wrapped HTTP transport errors never leak raw header text, URLs with

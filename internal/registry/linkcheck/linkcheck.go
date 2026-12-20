@@ -365,7 +365,13 @@ func (r Result) unsafe(status int, rule Rule, reason string) Result {
 // the last response received, if any.
 func (r Result) failed(err error) Result {
 	if ue, ok := errors.AsType[*UnsafeAddressError](err); ok {
-		return r.unsafe(r.HTTPStatus, ue.Rule, "connection refused to "+ue.Addr.String())
+		if ue.Rule == RuleNone {
+			return r.broken(reasonRefusedAddress)
+		}
+		return r.unsafe(r.HTTPStatus, ue.Rule, reasonRefusedAddress)
+	}
+	if errors.Is(err, ErrUnsafeAddress) {
+		return r.broken(reasonRefusedAddress)
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return r.broken(reasonRequestTimedOut)
@@ -390,6 +396,7 @@ func (e *requestError) Unwrap() error { return e.err }
 var errEmptyResponse = errors.New(reasonEmptyResponse)
 
 const (
+	reasonRefusedAddress      = "connection to a refused address"
 	reasonUnparseableLocation = "unparseable redirect location"
 	reasonMalformedHeader     = "malformed response header"
 	reasonMalformedResponse   = "malformed HTTP response"
