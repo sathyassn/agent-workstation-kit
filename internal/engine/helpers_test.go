@@ -122,7 +122,7 @@ func (w *world) engine(t testing.TB, mod ...func(*engine.Options)) (*engine.Engi
 		m(&o)
 	}
 	if o.PublicExportDir == w.pubDir {
-		seedPublicBaselineReceipt(t, w.pubDir)
+		seedPublicBaselineReceipt(t, w.dir)
 	}
 	e, err := engine.New(o)
 	if err != nil {
@@ -134,13 +134,18 @@ func (w *world) engine(t testing.TB, mod ...func(*engine.Options)) (*engine.Engi
 	return e, self
 }
 
-func seedPublicBaselineReceipt(t testing.TB, pubDir string) {
+func seedPublicBaselineReceipt(t testing.TB, baseDir string) {
 	t.Helper()
-	if err := os.MkdirAll(pubDir, 0o750); err != nil {
-		t.Fatalf("mkdir %s: %v", pubDir, err)
+	root, err := os.OpenRoot(baseDir)
+	if err != nil {
+		t.Fatalf("open root %s: %v", baseDir, err)
 	}
-	path := filepath.Join(pubDir, engine.BaselineReceiptFile)
-	if _, err := os.Stat(path); err == nil {
+	defer func() { _ = root.Close() }()
+	if err := root.MkdirAll("public", 0o750); err != nil {
+		t.Fatalf("mkdir public under %s: %v", baseDir, err)
+	}
+	relPath := filepath.Join("public", engine.BaselineReceiptFile)
+	if _, err := root.Stat(relPath); err == nil {
 		return
 	}
 	dig, err := engine.StateDigest(contract.StateView{})
@@ -159,15 +164,19 @@ func seedPublicBaselineReceipt(t testing.TB, pubDir string) {
 	if err != nil {
 		t.Fatalf("marshal public receipt: %v", err)
 	}
-	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
-		t.Fatalf("write public receipt %s: %v", path, err)
+	if err := root.WriteFile(relPath, append(data, '\n'), 0o600); err != nil {
+		t.Fatalf("write public receipt %s: %v", filepath.Join(baseDir, relPath), err)
 	}
 }
 
 func seedAccountBaseline(t testing.TB, journalDir string) {
 	t.Helper()
-	path := filepath.Join(journalDir, engine.BaselineRecordFile)
-	if _, err := os.Stat(path); err == nil {
+	root, err := os.OpenRoot(journalDir)
+	if err != nil {
+		t.Fatalf("open root %s: %v", journalDir, err)
+	}
+	defer func() { _ = root.Close() }()
+	if _, err := root.Stat(engine.BaselineRecordFile); err == nil {
 		return
 	}
 	view := contract.StateView{}
@@ -188,8 +197,8 @@ func seedAccountBaseline(t testing.TB, journalDir string) {
 	if err != nil {
 		t.Fatalf("marshal baseline: %v", err)
 	}
-	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
-		t.Fatalf("write baseline %s: %v", path, err)
+	if err := root.WriteFile(engine.BaselineRecordFile, append(data, '\n'), 0o600); err != nil {
+		t.Fatalf("write baseline %s: %v", filepath.Join(journalDir, engine.BaselineRecordFile), err)
 	}
 }
 
