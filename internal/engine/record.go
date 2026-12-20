@@ -27,6 +27,8 @@ const (
 	undoDir         = "undo"
 	revertsDir      = "reverts"
 	debsDir         = "debs"
+	tombstonesDir   = "tombstones"
+	draftsDir       = "drafts"
 	manifestFile    = "manifest.json"
 	privateMode     = 0o700
 	jsonExt         = ".json"
@@ -248,6 +250,8 @@ func (e *Engine) prepareJournal() error {
 		filepath.Join(e.opts.JournalDir, undoDir),
 		filepath.Join(e.opts.JournalDir, revertsDir),
 		filepath.Join(e.opts.JournalDir, debsDir),
+		filepath.Join(e.opts.JournalDir, tombstonesDir),
+		filepath.Join(e.opts.JournalDir, draftsDir),
 	}
 	for _, d := range dirs {
 		if err := e.mkdirDurable(d); err != nil {
@@ -261,6 +265,8 @@ func (e *Engine) prepareJournal() error {
 		filepath.Join(e.opts.JournalDir, undoDir),
 		filepath.Join(e.opts.JournalDir, revertsDir),
 		filepath.Join(e.opts.JournalDir, debsDir),
+		filepath.Join(e.opts.JournalDir, tombstonesDir),
+		filepath.Join(e.opts.JournalDir, draftsDir),
 	}
 	for _, d := range tempDirs {
 		dir, err := openDir(d)

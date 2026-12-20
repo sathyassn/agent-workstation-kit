@@ -161,6 +161,19 @@ var (
 	ErrDebMismatch = errors.New("kept deb package digest mismatch")
 	// ErrRevertFailed reports a revert step that failed.
 	ErrRevertFailed = errors.New("revert failed")
+	// ErrUnitNotManaged reports an unmanage request for a unit that is not
+	// currently actively managed in this journal.
+	ErrUnitNotManaged = errors.New("unit is not actively managed in this journal")
+	// ErrUnitAlreadyUnmanaged reports an unmanage request for a unit that
+	// already has an active tombstone in this journal.
+	ErrUnitAlreadyUnmanaged = errors.New("unit is already unmanaged")
+	// ErrAdoptDrafted reports that adopt for a root unit or fleet config
+	// drafted the proposed change and stopped for operator approval or fleet
+	// review (ADR 0005 section 2e, TSK-025 AC-3). Exit 3.
+	ErrAdoptDrafted = errors.New("adopt drafted change and stopped for approval")
+	// ErrDraftNotFound reports an adopt approval attempt whose matching draft
+	// does not exist or no longer matches the plan digest.
+	ErrDraftNotFound = errors.New("adopt draft not found or digest mismatch")
 )
 
 // ExitCode maps an engine error to the process exit code (SPC-001 "Exit
@@ -173,7 +186,8 @@ func ExitCode(err error) contract.ExitCode {
 		return contract.ExitCancelled
 	case errors.Is(err, ErrDriftFound):
 		return contract.ExitDriftFound
-	case errors.Is(err, ErrRootApprovalRequired):
+	case errors.Is(err, ErrRootApprovalRequired),
+		errors.Is(err, ErrAdoptDrafted):
 		return contract.ExitPersonMustAct
 	case errors.Is(err, ErrActiveExecutor),
 		errors.Is(err, ErrRecoveryClaimed),
@@ -211,6 +225,9 @@ func ExitCode(err error) contract.ExitCode {
 		errors.Is(err, ErrHasDependants),
 		errors.Is(err, ErrSafeguardRequired),
 		errors.Is(err, ErrDebNotFound),
+		errors.Is(err, ErrUnitNotManaged),
+		errors.Is(err, ErrUnitAlreadyUnmanaged),
+		errors.Is(err, ErrDraftNotFound),
 		errors.Is(err, platform.ErrForbiddenEnv):
 		return contract.ExitRefused
 	default:

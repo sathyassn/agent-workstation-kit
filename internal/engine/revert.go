@@ -478,12 +478,13 @@ func (e *Engine) planRevertLocked(target PointID, o RevertOptions) (RevertPlan, 
 	}
 	catalog := e.catalogGraph(o.PlatformOS)
 
-	// Every receipt recorded in the target point must still be applied in
+	// Every receipt recorded in the target point must still be present in
 	// matching order; revert can only step backward, never forward to a newer
-	// or diverged point.
+	// or diverged point. A tombstoned (unmanaged) unit retains its receipt
+	// history and is skipped by revert without blocking point reachability.
 	for _, pu := range pt.Units {
 		en := idx.find(pu.Unit)
-		if en == nil || !en.applied() {
+		if en == nil || (!en.applied() && !en.Unmanaged) || len(en.Receipts) == 0 {
 			return RevertPlan{}, fmt.Errorf("%w: target %s requires unit %s (receipt %s) which is not currently applied",
 				ErrPointUnreachable, pt.ID, pu.Unit, pu.Receipts[0])
 		}
@@ -1897,6 +1898,26 @@ func (e *Engine) verifyBaselineMatch(ctx context.Context, o RevertOptions) (Matc
 	mOpts := o.MatchOptions
 	if o.ProtectedAccess != nil && !o.ProtectedAccess.IsEmpty() {
 		mOpts.ProtectedAccess = o.ProtectedAccess
+	}
+	tombstones, err := e.readTombstonesLocked()
+	if err != nil {
+		return MatchReport{}, fmt.Errorf("read tombstones for baseline match: %w", err)
+	}
+	if len(tombstones) > 0 {
+		merged := slices.Clone(mOpts.AcceptedExceptions)
+		for _, tb := range tombstones {
+			for _, exc := range tb.AcceptedExceptions {
+				if !hasAcceptedException(merged, exc) {
+					merged = append(merged, exc)
+				}
+			}
+		}
+		mOpts.AcceptedExceptions = merged
+	}
+	if mOpts.Ledger == nil {
+		if ledger, lerr := e.ReadLedger(); lerr == nil && ledger != nil {
+			mOpts.Ledger = ledger
+		}
 	}
 	report, err := CompareMatchDigest(baseRec.State, current, mOpts)
 	if err != nil {

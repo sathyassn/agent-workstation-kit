@@ -68,10 +68,11 @@ type unitIndexEntry struct {
 	DependsOn []contract.UnitID `json:"depends_on,omitempty"`
 	Receipts  []contract.RunID  `json:"receipts,omitempty"`
 	Stale     *StaleMark        `json:"stale,omitempty"`
+	Unmanaged bool              `json:"unmanaged,omitempty"`
 }
 
 func (u *unitIndexEntry) applied() bool {
-	return u != nil && len(u.Receipts) > 0
+	return u != nil && !u.Unmanaged && len(u.Receipts) > 0
 }
 
 type unitIndex struct {
@@ -81,14 +82,16 @@ type unitIndex struct {
 
 type catalogUnitMeta struct {
 	stage   contract.Stage
+	scope   contract.Scope
 	depends []contract.UnitID
 }
 
 type rawUnitsRegistry struct {
 	Units []struct {
-		ID      string              `toml:"id"`
-		Stage   map[string]string   `toml:"stage"`
-		Depends map[string][]string `toml:"depends"`
+		ID        string              `toml:"id"`
+		Stage     map[string]string   `toml:"stage"`
+		Privilege map[string]string   `toml:"privilege"`
+		Depends   map[string][]string `toml:"depends"`
 	} `toml:"unit"`
 }
 
@@ -135,6 +138,18 @@ func loadCatalogGraph(osName string) map[contract.UnitID]catalogUnitMeta {
 		if st != "" && st != dashPlaceholder {
 			stage = contract.Stage(st)
 		}
+		priv := strings.TrimSpace(u.Privilege[key])
+		if priv == "" || priv == dashPlaceholder {
+			other := osLinux
+			if key == osLinux {
+				other = osMacOS
+			}
+			priv = strings.TrimSpace(u.Privilege[other])
+		}
+		var scope contract.Scope
+		if priv != "" && priv != dashPlaceholder {
+			scope = contract.Privilege(priv).Scope()
+		}
 		rawDeps := u.Depends[key]
 		if len(rawDeps) == 0 {
 			other := osLinux
@@ -149,7 +164,7 @@ func loadCatalogGraph(osName string) map[contract.UnitID]catalogUnitMeta {
 				deps = append(deps, contract.UnitID(d))
 			}
 		}
-		out[id] = catalogUnitMeta{stage: stage, depends: deps}
+		out[id] = catalogUnitMeta{stage: stage, scope: scope, depends: deps}
 	}
 	return out
 }
@@ -255,7 +270,18 @@ func (idx *unitIndex) addReceipt(id contract.UnitID, stage contract.Stage, deps 
 	if !slices.Contains(en.Receipts, run) {
 		en.Receipts = append(en.Receipts, run)
 	}
-	// A freshly verified apply clears any prior stale mark on this unit.
+	// A freshly verified apply or adopt restores active membership and clears
+	// any prior stale mark on this unit.
+	en.Unmanaged = false
+	en.Stale = nil
+}
+
+func (idx *unitIndex) markUnmanaged(id contract.UnitID) {
+	en := idx.find(id)
+	if en == nil {
+		return
+	}
+	en.Unmanaged = true
 	en.Stale = nil
 }
 
@@ -295,6 +321,16 @@ func (idx *unitIndex) effectiveStage(id contract.UnitID, catalog map[contract.Un
 		return meta.stage
 	}
 	return ""
+}
+
+func effectiveCatalogScope(id contract.UnitID, catalog map[contract.UnitID]catalogUnitMeta, fallback contract.Scope) contract.Scope {
+	if meta, ok := catalog[id]; ok && meta.scope.Valid() {
+		return meta.scope
+	}
+	if fallback.Valid() {
+		return fallback
+	}
+	return contract.ScopeUser
 }
 
 // dependants returns the sorted transitive closure of currently applied units
