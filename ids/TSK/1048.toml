@@ -1,0 +1,11 @@
+id = "TSK-1048"
+uid = "e3373404-87e7-4d9e-8d88-943541c11104"
+kind = "TSK"
+title = "Default auto-compact override to 40 in managed Zsh baseline"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-20T05:38:01Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
