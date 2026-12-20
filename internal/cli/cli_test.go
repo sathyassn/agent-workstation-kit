@@ -193,7 +193,7 @@ func TestExecuteExitCodes(t *testing.T) {
 		{name: "version has no JSON form", args: []string{cmdVersion, "--json"}, code: contract.ExitRefused, class: ClassUsage},
 		{name: "stub top-level", args: []string{contract.VerbStatus.String()}, code: contract.ExitRefused, class: ClassNotImplemented},
 		{name: "stub unit verb", args: []string{contract.UnitShell.String(), contract.VerbApply.String(), "--apply"}, code: contract.ExitRefused, class: ClassNotImplemented},
-		{name: "stub doctor unit verb", args: []string{contract.VerbDoctor.String(), contract.VerbVerify.String()}, code: contract.ExitRefused, class: ClassNotImplemented},
+		{name: "stub doctor unit verb", args: []string{contract.VerbDoctor.String(), contract.VerbExplain.String()}, code: contract.ExitRefused, class: ClassNotImplemented},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

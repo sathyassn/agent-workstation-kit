@@ -5,8 +5,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/units/doctor"
 )
@@ -205,5 +208,62 @@ func TestCheckCrashReportsCancelledContextAndNonDirFailClosed(t *testing.T) {
 	}
 	if _, err := doctor.CheckCrashReports(context.Background(), doctor.CrashCheckOptions{OS: "linux", Dir: filePath}); err == nil {
 		t.Fatal("non-directory crash path returned nil error, want error")
+	}
+}
+
+func TestCheckCrashReportsFiltersSpecialFilesAndQuotesNames(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	// Create a FIFO and a symlink ending in .crash; both must be ignored.
+	fifoPath := filepath.Join(dir, "fifo.crash")
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo %s: %v", fifoPath, err)
+	}
+	targetFile := filepath.Join(dir, "target.txt")
+	if err := os.WriteFile(targetFile, []byte("not a crash\n"), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	if err := os.Symlink(targetFile, filepath.Join(dir, "symlink.crash")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	// Create regular .crash files containing a comma and a newline.
+	commaName := "a, b.crash"
+	newlineName := "line1\nline2.crash"
+	for _, name := range []string{commaName, newlineName} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("ProblemType: Crash\n"), 0o600); err != nil {
+			t.Fatalf("write %q: %v", name, err)
+		}
+	}
+
+	rep, err := doctor.CheckCrashReports(context.Background(), doctor.CrashCheckOptions{
+		OS:  "linux",
+		Dir: dir,
+	})
+	if err != nil {
+		t.Fatalf("CheckCrashReports: %v", err)
+	}
+	if rep.Status != doctor.CrashStatusAlarm {
+		t.Fatalf("Status = %q, want %q", rep.Status, doctor.CrashStatusAlarm)
+	}
+
+	want := []string{commaName, newlineName}
+	slices.Sort(want)
+	if !slices.Equal(rep.CrashFiles, want) {
+		t.Fatalf("CrashFiles = %q, want %q", rep.CrashFiles, want)
+	}
+	if strings.ContainsAny(rep.Detail, "\r\n") {
+		t.Fatalf("Detail must stay on one line, got %q", rep.Detail)
+	}
+	for _, name := range want {
+		quoted := strconv.Quote(name)
+		if strings.Count(rep.Detail, quoted) != 1 {
+			t.Errorf("Detail %q should list quoted report %s once", rep.Detail, quoted)
+		}
+	}
+	if strings.Contains(rep.Detail, "fifo.crash") || strings.Contains(rep.Detail, "symlink.crash") {
+		t.Errorf("Detail %q must not list non-regular entries", rep.Detail)
 	}
 }

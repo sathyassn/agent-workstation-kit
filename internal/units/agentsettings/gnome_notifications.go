@@ -26,6 +26,9 @@ var (
 	// ErrGnomeNotificationsRoot reports an attempt to apply or revert user-level
 	// GNOME notification settings as root (UID 0).
 	ErrGnomeNotificationsRoot = errors.New("GNOME notification settings must run as a non-root desktop user")
+	// ErrGnomeNotificationsLocked reports a planned GNOME notification key that
+	// is policy-locked (not writable) before mutation starts.
+	ErrGnomeNotificationsLocked = errors.New("GNOME notification setting is not writable")
 )
 
 // Check names reported by GnomeNotificationsUnit.Verify.
@@ -46,6 +49,7 @@ const (
 type NotificationProvider interface {
 	contract.StateProvider
 	Available(ctx context.Context) (bool, string, error)
+	Writable(ctx context.Context, key contract.StateKey) (bool, error)
 }
 
 // NotificationBackupReader is the optional backup-lookup capability supplied
@@ -333,6 +337,20 @@ func (u *GnomeNotificationsUnit) Apply(ctx context.Context, tx contract.Tx, p co
 		}
 	}
 
+	// Verify writability of every planned mutation before changing any key.
+	for i, st := range rep.Settings {
+		if p.Changes[i].Action != contract.ActionSet {
+			continue
+		}
+		writable, err := u.provider.Writable(ctx, st.Key)
+		if err != nil {
+			return fmt.Errorf("%w: check writability of %s: %w", contract.ErrApplyPreflight, st.Key, err)
+		}
+		if !writable {
+			return fmt.Errorf("%w: %w: %s", contract.ErrApplyPreflight, ErrGnomeNotificationsLocked, st.Key)
+		}
+	}
+
 	for i, st := range rep.Settings {
 		if p.Changes[i].Action != contract.ActionSet {
 			continue
@@ -450,6 +468,7 @@ func (u *GnomeNotificationsUnit) Revert(ctx context.Context, tx contract.Tx, r c
 		ops = append(ops, revertOp{key: entry.key, want: prior})
 	}
 
+	pending := make([]revertOp, 0, len(ops))
 	for _, op := range ops {
 		cur, err := u.provider.Read(ctx, op.key)
 		if err != nil {
@@ -458,6 +477,17 @@ func (u *GnomeNotificationsUnit) Revert(ctx context.Context, tx contract.Tx, r c
 		if cur.Value == op.want {
 			continue
 		}
+		writable, err := u.provider.Writable(ctx, op.key)
+		if err != nil {
+			return fmt.Errorf("revert check writability of %s: %w", op.key, err)
+		}
+		if !writable {
+			return fmt.Errorf("%w: %s", ErrGnomeNotificationsLocked, op.key)
+		}
+		pending = append(pending, op)
+	}
+
+	for _, op := range pending {
 		if err := tx.SetState(ctx, u.provider, op.key, contract.State{Value: op.want}); err != nil {
 			return fmt.Errorf("revert %s: %w", op.key, err)
 		}
@@ -472,10 +502,14 @@ func (u *GnomeNotificationsUnit) Status(ctx context.Context) (contract.Status, e
 	if err != nil {
 		return contract.Status{}, err
 	}
+	drift := rep.Drift
+	if drift == nil {
+		drift = []string{}
+	}
 	return contract.Status{
 		Unit:    u.ID(),
 		Applied: rep.Applicable && rep.InSync,
-		Drift:   rep.Drift,
+		Drift:   drift,
 	}, nil
 }
 

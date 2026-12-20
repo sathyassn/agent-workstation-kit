@@ -3,6 +3,12 @@ package linux_test
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
@@ -90,8 +96,9 @@ func TestLinuxGSettingsProviderAvailableDetection(t *testing.T) {
 				HasAppSchema:         tc.app,
 			})
 			p := &linux.GSettingsProvider{
-				Runner:      runner,
-				CheckBinary: func(string) error { return tc.binErr },
+				Runner:       runner,
+				CheckBinary:  func(string) error { return tc.binErr },
+				CheckSession: func(context.Context) (bool, string, error) { return true, "", nil },
 			}
 			avail, reason, err := p.Available(context.Background())
 			if err != nil {
@@ -169,4 +176,279 @@ func TestLinuxGSettingsProviderExactSchemasAndValidation(t *testing.T) {
 			t.Errorf("Restore %s = %v, want ErrCorruptSnapshot", badJSON, err)
 		}
 	}
+}
+
+func makeShortRuntimeDir(t *testing.T) string {
+	t.Helper()
+	// Unix domain socket paths are limited to 108 bytes on Linux, so use a
+	// short directory under /tmp rather than a long test-name TempDir.
+	dir, err := os.MkdirTemp("/tmp", "wskit-rt-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // private test runtime directory
+		_ = os.RemoveAll(dir)
+		t.Fatalf("chmod runtime dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func makeTestBusSocket(t *testing.T, dir string) string {
+	t.Helper()
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // private test runtime directory
+		t.Fatalf("chmod runtime dir: %v", err)
+	}
+	sockPath := filepath.Join(dir, "bus")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix %s: %v", sockPath, err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	return sockPath
+}
+
+func snapshotDirTree(t *testing.T, root string) []string {
+	t.Helper()
+	var entries []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		entries = append(entries, rel+":"+d.Type().String())
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	slices.Sort(entries)
+	return entries
+}
+
+func TestLinuxGSettingsProviderHeadlessSessionsUnavailable(t *testing.T) {
+	t.Parallel()
+
+	t.Run("installed schemas with busless runtime dir", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		runDir := t.TempDir()
+		if err := os.Chmod(runDir, 0o700); err != nil { //nolint:gosec // private test runtime directory
+			t.Fatalf("chmod: %v", err)
+		}
+		runner := platformtest.NewGSettingsRunner(platformtest.GSettingsState{
+			ShowInLockScreen:     "true",
+			SettingsDaemonEnable: "true",
+			HasBaseSchema:        true,
+			HasAppSchema:         true,
+		})
+		p := &linux.GSettingsProvider{
+			Runner:      runner,
+			CheckBinary: func(string) error { return nil },
+			LookupEnv: func(k string) (string, bool) {
+				switch k {
+				case "HOME":
+					return home, true
+				case "XDG_RUNTIME_DIR":
+					return runDir, true
+				default:
+					return "", false
+				}
+			},
+		}
+		avail, reason, err := p.Available(context.Background())
+		if err != nil {
+			t.Fatalf("Available() error = %v, want nil", err)
+		}
+		if avail {
+			t.Fatalf("Available() = true, want false for busless headless session")
+		}
+		if reason == "" {
+			t.Fatal("Available() returned empty skip reason")
+		}
+	})
+
+	t.Run("installed schemas with headless user manager and no desktop", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		runDir := makeShortRuntimeDir(t)
+		sock := makeTestBusSocket(t, runDir)
+		runner := platformtest.NewGSettingsRunner(platformtest.GSettingsState{
+			ShowInLockScreen:     "true",
+			SettingsDaemonEnable: "true",
+			HasBaseSchema:        true,
+			HasAppSchema:         true,
+		})
+		p := &linux.GSettingsProvider{
+			Runner:      runner,
+			CheckBinary: func(string) error { return nil },
+			LookupEnv: func(k string) (string, bool) {
+				switch k {
+				case "HOME":
+					return home, true
+				case "XDG_RUNTIME_DIR":
+					return runDir, true
+				case "DBUS_SESSION_BUS_ADDRESS":
+					return "unix:path=" + sock, true
+				default:
+					return "", false
+				}
+			},
+		}
+		avail, reason, err := p.Available(context.Background())
+		if err != nil {
+			t.Fatalf("Available() error = %v, want nil", err)
+		}
+		if avail {
+			t.Fatalf("Available() = true, want false for headless user manager without desktop session")
+		}
+		if reason == "" {
+			t.Fatal("Available() returned empty skip reason")
+		}
+	})
+}
+
+func TestLinuxGSettingsRealBackendPreviewSideEffectFreeAndRejectsBackendError(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS != "linux" {
+		t.Skip("real gsettings probe runs only on Linux")
+	}
+	if _, err := os.Stat(linux.DefaultGSettingsBin); err != nil {
+		t.Skipf("%s unavailable: %v", linux.DefaultGSettingsBin, err)
+	}
+
+	t.Run("fresh isolated runtime creates zero dconf state", func(t *testing.T) {
+		t.Parallel()
+		root := makeShortRuntimeDir(t)
+		home := filepath.Join(root, "home")
+		cfg := filepath.Join(home, ".config")
+		runDir := filepath.Join(root, "run")
+		for _, d := range []string{cfg, runDir} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+		}
+		sock := makeTestBusSocket(t, runDir)
+		before := snapshotDirTree(t, root)
+
+		p := linux.NewGSettingsProvider()
+		p.LookupEnv = func(k string) (string, bool) {
+			switch k {
+			case "HOME":
+				return home, true
+			case "XDG_CONFIG_HOME":
+				return cfg, true
+			case "XDG_RUNTIME_DIR":
+				return runDir, true
+			case "DBUS_SESSION_BUS_ADDRESS":
+				return "unix:path=" + sock, true
+			case "XDG_CURRENT_DESKTOP":
+				return "ubuntu:GNOME", true
+			case "DISPLAY":
+				return ":0", true
+			default:
+				return "", false
+			}
+		}
+		avail, _, err := p.Available(context.Background())
+		if err != nil {
+			t.Fatalf("Available() error = %v", err)
+		}
+		if avail {
+			// If Available reports true on a fresh runtime dir, Read must still not create any dir/file.
+			if _, err := p.Read(context.Background(), platform.GSettingsKeyNotificationsShowInLockScreen); err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+		}
+		after := snapshotDirTree(t, root)
+		if !slices.Equal(before, after) {
+			t.Fatalf("real backend preview mutated isolated directories:\nbefore=%v\nafter =%v", before, after)
+		}
+	})
+
+	t.Run("initialised dconf runtime reads real backend with zero side effects", func(t *testing.T) {
+		t.Parallel()
+		root := makeShortRuntimeDir(t)
+		home := filepath.Join(root, "home")
+		cfg := filepath.Join(home, ".config")
+		runDir := filepath.Join(root, "run")
+		dconfDir := filepath.Join(runDir, "dconf")
+		for _, d := range []string{cfg, dconfDir} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dconfDir, "user"), []byte{0, 0}, 0o600); err != nil {
+			t.Fatalf("write dconf shm: %v", err)
+		}
+		sock := makeTestBusSocket(t, runDir)
+		before := snapshotDirTree(t, root)
+
+		p := linux.NewGSettingsProvider()
+		p.LookupEnv = func(k string) (string, bool) {
+			switch k {
+			case "HOME":
+				return home, true
+			case "XDG_CONFIG_HOME":
+				return cfg, true
+			case "XDG_RUNTIME_DIR":
+				return runDir, true
+			case "DBUS_SESSION_BUS_ADDRESS":
+				return "unix:path=" + sock, true
+			case "XDG_CURRENT_DESKTOP":
+				return "ubuntu:GNOME", true
+			case "DISPLAY":
+				return ":0", true
+			default:
+				return "", false
+			}
+		}
+		avail, reason, err := p.Available(context.Background())
+		if err != nil {
+			t.Fatalf("Available() error = %v", err)
+		}
+		if avail {
+			if _, err := p.Read(context.Background(), platform.GSettingsKeyNotificationsShowInLockScreen); err != nil {
+				t.Fatalf("Read lock screen: %v", err)
+			}
+			if _, err := p.Read(context.Background(), platform.GSettingsKeyNotificationsSettingsDaemonEnable); err != nil {
+				t.Fatalf("Read gsd enable: %v", err)
+			}
+			if _, err := p.Writable(context.Background(), platform.GSettingsKeyNotificationsShowInLockScreen); err != nil {
+				t.Fatalf("Writable lock screen: %v", err)
+			}
+		} else if reason == "" {
+			t.Fatal("Available() = false with empty reason")
+		}
+		after := snapshotDirTree(t, root)
+		if !slices.Equal(before, after) {
+			t.Fatalf("initialised runtime preview mutated directories:\nbefore=%v\nafter =%v", before, after)
+		}
+	})
+
+	t.Run("backend failure on unwritable runtime rejected instead of default true", func(t *testing.T) {
+		t.Parallel()
+		p := linux.NewGSettingsProvider()
+		p.LookupEnv = func(k string) (string, bool) {
+			switch k {
+			case "HOME":
+				return "/proc/self", true
+			case "XDG_RUNTIME_DIR":
+				return "/proc/self", true
+			default:
+				return "", false
+			}
+		}
+		st, err := p.Read(context.Background(), platform.GSettingsKeyNotificationsShowInLockScreen)
+		if err == nil {
+			t.Fatalf("Read with unwritable /proc/self runtime returned %+v, nil; want error rejecting backend diagnostic", st)
+		}
+		if !errors.Is(err, platform.ErrProviderCommandFailed) {
+			t.Fatalf("Read error = %v, want ErrProviderCommandFailed", err)
+		}
+	})
 }

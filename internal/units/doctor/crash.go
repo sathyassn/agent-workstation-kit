@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
@@ -123,13 +125,22 @@ func CheckCrashReports(ctx context.Context, opts CrashCheckOptions) (CrashCheckR
 
 	var crashFiles []string
 	for _, entry := range entries {
-		if entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 {
+		name := entry.Name()
+		if len(name) <= len(crashFileSuffix) || !strings.HasSuffix(name, crashFileSuffix) {
 			continue
 		}
-		name := entry.Name()
-		if len(name) > len(crashFileSuffix) && strings.HasSuffix(name, crashFileSuffix) {
-			crashFiles = append(crashFiles, name)
+		entryPath := filepath.Join(dir, name)
+		entryInfo, lerr := os.Lstat(entryPath)
+		if errors.Is(lerr, fs.ErrNotExist) {
+			continue
 		}
+		if lerr != nil {
+			return CrashCheckReport{}, fmt.Errorf("lstat %s: %w", entryPath, lerr)
+		}
+		if !entryInfo.Mode().IsRegular() {
+			continue
+		}
+		crashFiles = append(crashFiles, name)
 	}
 	slices.Sort(crashFiles)
 
@@ -142,6 +153,11 @@ func CheckCrashReports(ctx context.Context, opts CrashCheckOptions) (CrashCheckR
 		}, nil
 	}
 
+	quoted := make([]string, len(crashFiles))
+	for i, name := range crashFiles {
+		quoted[i] = strconv.Quote(name)
+	}
+
 	return CrashCheckReport{
 		Dir:               dir,
 		Status:            CrashStatusAlarm,
@@ -149,7 +165,7 @@ func CheckCrashReports(ctx context.Context, opts CrashCheckOptions) (CrashCheckR
 		ApportKeptEnabled: true,
 		Detail: fmt.Sprintf(
 			"ALARM: found %d crash report(s) in %s: %s; triage and clear the backlog (%s)",
-			len(crashFiles), dir, strings.Join(crashFiles, ", "), ApportPolicyNote,
+			len(crashFiles), dir, strings.Join(quoted, ", "), ApportPolicyNote,
 		),
 	}, nil
 }

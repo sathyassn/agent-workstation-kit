@@ -13,6 +13,7 @@ const (
 	absGSettingsBin      = "/usr/bin/gsettings"
 	gsCmdGet             = "get"
 	gsCmdSet             = "set"
+	gsCmdWritable        = "writable"
 	gsCmdListSchemas     = "list-schemas"
 	gsCmdListRelocatable = "list-relocatable-schemas"
 	gsSchemaBase         = "org.gnome.desktop.notifications"
@@ -22,15 +23,21 @@ const (
 	gsKeyEnable          = "enable"
 	errNoSuchSchema      = "No such schema\n"
 	errNoSuchSchemaOrKey = "No such schema or key\n"
+	errKeyNotWritable    = "The key is not writable\n"
+	gsBoolTrueLine       = "true\n"
+	gsBoolFalseLine      = "false\n"
 )
 
 // GSettingsState holds the fake GNOME desktop notification state emulated by
 // GSettingsRunner.
 type GSettingsState struct {
-	ShowInLockScreen     string
-	SettingsDaemonEnable string
-	HasBaseSchema        bool
-	HasAppSchema         bool
+	ShowInLockScreen         string
+	SettingsDaemonEnable     string
+	HasBaseSchema            bool
+	HasAppSchema             bool
+	LockShowInLockScreen     bool
+	LockSettingsDaemonEnable bool
+	FailSetSettingsDaemon    bool
 }
 
 // GSettingsRunner is an in-memory fake platform.CommandRunner emulating
@@ -130,6 +137,11 @@ func (r *GSettingsRunner) Run(ctx context.Context, spec platform.ExecSpec) (plat
 			return platform.ExecResult{ExitCode: 1, Stderr: "usage: gsettings get SCHEMA KEY\n"}, nil
 		}
 		return r.getLocked(args[1], args[2]), nil
+	case gsCmdWritable:
+		if len(args) != 3 {
+			return platform.ExecResult{ExitCode: 1, Stderr: "usage: gsettings writable SCHEMA KEY\n"}, nil
+		}
+		return r.writableLocked(args[1], args[2]), nil
 	case gsCmdSet:
 		if len(args) != 4 {
 			return platform.ExecResult{ExitCode: 1, Stderr: "usage: gsettings set SCHEMA KEY VALUE\n"}, nil
@@ -157,6 +169,29 @@ func (r *GSettingsRunner) getLocked(schema, key string) platform.ExecResult {
 	}
 }
 
+func (r *GSettingsRunner) writableLocked(schema, key string) platform.ExecResult {
+	switch {
+	case schema == gsSchemaBase && key == gsKeyLockScreen:
+		if !r.state.HasBaseSchema {
+			return platform.ExecResult{ExitCode: 1, Stderr: errNoSuchSchema}
+		}
+		if r.state.LockShowInLockScreen {
+			return platform.ExecResult{Stdout: gsBoolFalseLine}
+		}
+		return platform.ExecResult{Stdout: gsBoolTrueLine}
+	case schema == gsSchemaAppSpec && key == gsKeyEnable:
+		if !r.state.HasAppSchema {
+			return platform.ExecResult{ExitCode: 1, Stderr: errNoSuchSchema}
+		}
+		if r.state.LockSettingsDaemonEnable {
+			return platform.ExecResult{Stdout: gsBoolFalseLine}
+		}
+		return platform.ExecResult{Stdout: gsBoolTrueLine}
+	default:
+		return platform.ExecResult{ExitCode: 1, Stderr: errNoSuchSchemaOrKey}
+	}
+}
+
 func (r *GSettingsRunner) setLocked(schema, key, value string) platform.ExecResult {
 	if err := platform.ValidateGSettingsBool(value); err != nil {
 		return platform.ExecResult{ExitCode: 1, Stderr: "invalid boolean value\n"}
@@ -166,11 +201,17 @@ func (r *GSettingsRunner) setLocked(schema, key, value string) platform.ExecResu
 		if !r.state.HasBaseSchema {
 			return platform.ExecResult{ExitCode: 1, Stderr: errNoSuchSchema}
 		}
+		if r.state.LockShowInLockScreen {
+			return platform.ExecResult{ExitCode: 1, Stderr: errKeyNotWritable}
+		}
 		r.state.ShowInLockScreen = value
 		return platform.ExecResult{}
 	case schema == gsSchemaAppSpec && key == gsKeyEnable:
 		if !r.state.HasAppSchema {
 			return platform.ExecResult{ExitCode: 1, Stderr: errNoSuchSchema}
+		}
+		if r.state.LockSettingsDaemonEnable || r.state.FailSetSettingsDaemon {
+			return platform.ExecResult{ExitCode: 1, Stderr: errKeyNotWritable}
 		}
 		r.state.SettingsDaemonEnable = value
 		return platform.ExecResult{}

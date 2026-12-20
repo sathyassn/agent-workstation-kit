@@ -57,9 +57,9 @@ Record `MemoryHigh`, `MemoryMax`, `TasksMax`, peak tasks, memory pressure, and r
 
 ## Linux crash backlog and gate-runner discipline
 
-Keep Ubuntu `apport` enabled on Linux workstations so genuine crashes remain diagnosable, and monitor `/var/crash` with the read-only doctor crash-report check, which raises an alarm naming each `*.crash` filename found.
+Keep Ubuntu `apport` enabled on Linux workstations so genuine crashes remain diagnosable, and monitor `/var/crash` with the read-only doctor crash-report check (`wskit doctor` or `scripts/setup-workstation.sh doctor`), which raises an alarm naming each regular `*.crash` filename found.
 
-Every gate, hook, validator, and test runner on Linux must exit with a clean error message and a non-zero exit code on expected failures, never an uncaught Python or runtime traceback, because `apport` records uncaught exceptions in `/var/crash/*.crash` and triggers desktop internal error dialogs. See [Linux setup: desktop notifications and crash reporting](02-linux-setup.md#desktop-notifications-and-crash-reporting).
+Every gate, hook, validator, and test runner on Linux must exit with a clean error message and a non-zero exit code on expected failures, never an uncaught Python or runtime traceback, because eligible crashes can cause `apport` to write `/var/crash/*.crash` reports and trigger desktop internal error prompts. See [Linux setup: desktop notifications and crash reporting](02-linux-setup.md#desktop-notifications-and-crash-reporting).
 
 ## Setup checkpoint evidence
 

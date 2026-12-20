@@ -2,7 +2,10 @@ package agentsettings_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -20,8 +23,9 @@ func newTestGSettingsUnit(t *testing.T, osName string, st platformtest.GSettings
 	t.Helper()
 	runner := platformtest.NewGSettingsRunner(st)
 	prov := &linux.GSettingsProvider{
-		Runner:      runner,
-		CheckBinary: func(string) error { return binErr },
+		Runner:       runner,
+		CheckBinary:  func(string) error { return binErr },
+		CheckSession: func(context.Context) (bool, string, error) { return true, "", nil },
 	}
 	u, err := agentsettings.NewGnomeNotifications(agentsettings.GnomeNotificationsOptions{
 		OS:       osName,
@@ -443,6 +447,9 @@ func TestGnomeNotificationsEngineIntegration(t *testing.T) {
 	}, nil, 1000)
 
 	tmp := t.TempDir()
+	if err := os.Chmod(tmp, 0o700); err != nil { //nolint:gosec // private test directory for engine journal
+		t.Fatalf("chmod tmp: %v", err)
+	}
 	table := platformtest.NewProcessTable("boot-1")
 	self := table.Spawn()
 	cont := platformtest.NewContainment(table)
@@ -493,4 +500,333 @@ func TestGnomeNotificationsEngineIntegration(t *testing.T) {
 	if verifyRes.Outcome != contract.OutcomeVerified {
 		t.Fatalf("Verify outcome = %q, want %q", verifyRes.Outcome, contract.OutcomeVerified)
 	}
+}
+
+type lockedSecondKeyRunner struct {
+	base *platformtest.GSettingsRunner
+}
+
+func (r *lockedSecondKeyRunner) Run(ctx context.Context, spec platform.ExecSpec) (platform.ExecResult, error) {
+	if len(spec.Argv) >= 4 && spec.Argv[1] == "set" &&
+		spec.Argv[2] == linux.GSettingsSettingsDaemonSpec &&
+		spec.Argv[3] == linux.GSettingsKeyEnable {
+		return platform.ExecResult{ExitCode: 1, Stderr: "The key is not writable\n"}, nil
+	}
+	return r.base.Run(ctx, spec)
+}
+
+func TestGnomeNotificationsEngineLockedSecondKeyRecoveryLeavesIdleJournal(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	baseRunner := platformtest.NewGSettingsRunner(platformtest.GSettingsState{
+		ShowInLockScreen:     "true",
+		SettingsDaemonEnable: "true",
+		HasBaseSchema:        true,
+		HasAppSchema:         true,
+	})
+	runner := &lockedSecondKeyRunner{base: baseRunner}
+	prov := &linux.GSettingsProvider{
+		Runner:       runner,
+		CheckBinary:  func(string) error { return nil },
+		CheckSession: func(context.Context) (bool, string, error) { return true, "", nil },
+	}
+	u, err := agentsettings.NewGnomeNotifications(agentsettings.GnomeNotificationsOptions{
+		OS:       "linux",
+		Provider: prov,
+		Geteuid:  func() int { return 1000 },
+	})
+	if err != nil {
+		t.Fatalf("NewGnomeNotifications: %v", err)
+	}
+
+	tmp := t.TempDir()
+	if err := os.Chmod(tmp, 0o700); err != nil { //nolint:gosec // private test directory for engine journal
+		t.Fatalf("chmod tmp: %v", err)
+	}
+	journalDir := filepath.Join(tmp, "journal")
+	table := platformtest.NewProcessTable("boot-1")
+	self := table.Spawn()
+	cont := platformtest.NewContainment(table)
+	cont.SetRun(func(runCtx context.Context, spec platform.LaunchSpec) (contract.CommandResult, error) {
+		res, runErr := runner.Run(runCtx, platform.ExecSpec{
+			Argv: spec.Argv,
+			Env:  spec.Env,
+			Dir:  spec.Dir,
+		})
+		if spec.Output != nil && res.Stdout != "" {
+			_, _ = spec.Output.Write([]byte(res.Stdout))
+		}
+		if spec.Stderr != nil && res.Stderr != "" {
+			_, _ = spec.Stderr.Write([]byte(res.Stderr))
+		}
+		return contract.CommandResult{ExitCode: res.ExitCode, Duration: res.Duration}, runErr
+	})
+	eng, err := engine.New(engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    filepath.Join(tmp, "host.lock"),
+		Scope:       contract.ScopeUser,
+		Containment: cont,
+		Inspector:   table.Inspector(self),
+		Providers: map[contract.StateProviderName]contract.StateProvider{
+			contract.ProviderGSettings: prov,
+		},
+		Sink: contracttest.NewFakeSink(64),
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+
+	plan, err := eng.Plan(ctx, u, contract.Inputs{Platform: contract.PlatformFacts{OS: "linux"}})
+	if err != nil {
+		t.Fatalf("engine.Plan: %v", err)
+	}
+	applyErr := eng.Apply(ctx, u, plan)
+	if applyErr == nil {
+		t.Fatal("engine.Apply succeeded with locked second key, want error")
+	}
+	if code := engine.ExitCode(applyErr); code == contract.ExitRecoveryBlocks {
+		t.Fatalf("engine.Apply left recovery blocked (exit 4): %v", applyErr)
+	}
+
+	// Both keys must be restored to their original pair ("true", "true").
+	st := baseRunner.State()
+	if st.ShowInLockScreen != "true" || st.SettingsDaemonEnable != "true" {
+		t.Fatalf("state after failed apply = %+v, want original (true, true)", st)
+	}
+
+	// Journal record must be idle (never stuck in restoring).
+	recBytes, err := os.ReadFile(filepath.Join(journalDir, "record.json")) //nolint:gosec // test journal record under t.TempDir
+	if err != nil {
+		t.Fatalf("read journal record: %v", err)
+	}
+	var rec engine.Record
+	if err := json.Unmarshal(recBytes, &rec); err != nil {
+		t.Fatalf("decode journal record: %v", err)
+	}
+	if rec.Status != engine.StatusIdle {
+		t.Fatalf("journal record status = %q, want %q", rec.Status, engine.StatusIdle)
+	}
+}
+
+func TestGnomeNotificationsPolicyLockedSecondKeyRejectedBeforeFirstMutation(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	u, prov, runner := newTestGSettingsUnit(t, "linux", platformtest.GSettingsState{
+		ShowInLockScreen:         "true",
+		SettingsDaemonEnable:     "true",
+		HasBaseSchema:            true,
+		HasAppSchema:             true,
+		LockSettingsDaemonEnable: true,
+	}, nil, 1000)
+
+	tmp := t.TempDir()
+	if err := os.Chmod(tmp, 0o700); err != nil { //nolint:gosec // private test directory for engine journal
+		t.Fatalf("chmod tmp: %v", err)
+	}
+	journalDir := filepath.Join(tmp, "journal")
+	table := platformtest.NewProcessTable("boot-1")
+	self := table.Spawn()
+	cont := platformtest.NewContainment(table)
+	cont.SetRun(func(runCtx context.Context, spec platform.LaunchSpec) (contract.CommandResult, error) {
+		res, runErr := runner.Run(runCtx, platform.ExecSpec{Argv: spec.Argv, Env: spec.Env, Dir: spec.Dir})
+		return contract.CommandResult{ExitCode: res.ExitCode, Duration: res.Duration}, runErr
+	})
+	eng, err := engine.New(engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    filepath.Join(tmp, "host.lock"),
+		Scope:       contract.ScopeUser,
+		Containment: cont,
+		Inspector:   table.Inspector(self),
+		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderGSettings: prov},
+		Sink:        contracttest.NewFakeSink(64),
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+
+	plan, err := eng.Plan(ctx, u, contract.Inputs{Platform: contract.PlatformFacts{OS: "linux"}})
+	if err != nil {
+		t.Fatalf("engine.Plan: %v", err)
+	}
+	applyErr := eng.Apply(ctx, u, plan)
+	if !errors.Is(applyErr, contract.ErrApplyPreflight) || !errors.Is(applyErr, agentsettings.ErrGnomeNotificationsLocked) {
+		t.Fatalf("engine.Apply err = %v, want ErrApplyPreflight + ErrGnomeNotificationsLocked", applyErr)
+	}
+	for _, argv := range runner.Calls() {
+		if len(argv) >= 2 && argv[1] == "set" {
+			t.Fatalf("preflight writability failure should not invoke set: %v", argv)
+		}
+	}
+	st := runner.State()
+	if st.ShowInLockScreen != "true" || st.SettingsDaemonEnable != "true" {
+		t.Fatalf("state after preflight refusal = %+v, want original (true, true)", st)
+	}
+	recBytes, err := os.ReadFile(filepath.Join(journalDir, "record.json")) //nolint:gosec // test journal record under t.TempDir
+	if err != nil {
+		t.Fatalf("read journal record: %v", err)
+	}
+	var rec engine.Record
+	if err := json.Unmarshal(recBytes, &rec); err != nil {
+		t.Fatalf("decode journal record: %v", err)
+	}
+	if rec.Status != engine.StatusIdle {
+		t.Fatalf("journal record status = %q, want %q", rec.Status, engine.StatusIdle)
+	}
+}
+
+func TestGnomeNotificationsHeadlessWithInstalledSchemasSkipsEngineApply(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		withBus bool
+		desktop string
+		display string
+	}{
+		{name: "installed schemas without user bus", withBus: false},
+		{name: "installed schemas with headless user manager and no desktop", withBus: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			runDir, err := os.MkdirTemp("/tmp", "wskit-hl-*")
+			if err != nil {
+				t.Fatalf("mkdirtemp: %v", err)
+			}
+			if err := os.Chmod(runDir, 0o700); err != nil { //nolint:gosec // private test runtime directory
+				_ = os.RemoveAll(runDir)
+				t.Fatalf("chmod: %v", err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(runDir) })
+
+			var busAddr string
+			if tc.withBus {
+				sock := filepath.Join(runDir, "bus")
+				ln, lerr := net.Listen("unix", sock)
+				if lerr != nil {
+					t.Fatalf("listen unix: %v", lerr)
+				}
+				t.Cleanup(func() { _ = ln.Close() })
+				busAddr = "unix:path=" + sock
+			}
+
+			runner := platformtest.NewGSettingsRunner(platformtest.GSettingsState{
+				ShowInLockScreen:     "true",
+				SettingsDaemonEnable: "true",
+				HasBaseSchema:        true,
+				HasAppSchema:         true,
+			})
+			prov := &linux.GSettingsProvider{
+				Runner:      runner,
+				CheckBinary: func(string) error { return nil },
+				LookupEnv: func(k string) (string, bool) {
+					switch k {
+					case "HOME":
+						return runDir, true
+					case "XDG_RUNTIME_DIR":
+						return runDir, true
+					case "DBUS_SESSION_BUS_ADDRESS":
+						return busAddr, busAddr != ""
+					case "XDG_CURRENT_DESKTOP":
+						return tc.desktop, tc.desktop != ""
+					case "DISPLAY":
+						return tc.display, tc.display != ""
+					default:
+						return "", false
+					}
+				},
+			}
+			u, err := agentsettings.NewGnomeNotifications(agentsettings.GnomeNotificationsOptions{
+				OS:       "linux",
+				Provider: prov,
+				Geteuid:  func() int { return 1000 },
+			})
+			if err != nil {
+				t.Fatalf("NewGnomeNotifications: %v", err)
+			}
+
+			tmp := t.TempDir()
+			if err := os.Chmod(tmp, 0o700); err != nil { //nolint:gosec // private test directory for engine journal
+				t.Fatalf("chmod tmp: %v", err)
+			}
+			journalDir := filepath.Join(tmp, "journal")
+			table := platformtest.NewProcessTable("boot-1")
+			self := table.Spawn()
+			cont := platformtest.NewContainment(table)
+			eng, err := engine.New(engine.Options{
+				JournalDir:  journalDir,
+				HostLock:    filepath.Join(tmp, "host.lock"),
+				Scope:       contract.ScopeUser,
+				Containment: cont,
+				Inspector:   table.Inspector(self),
+				Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderGSettings: prov},
+				Sink:        contracttest.NewFakeSink(32),
+			})
+			if err != nil {
+				t.Fatalf("engine.New: %v", err)
+			}
+
+			plan, err := eng.Plan(ctx, u, contract.Inputs{Platform: contract.PlatformFacts{OS: "linux"}})
+			if err != nil {
+				t.Fatalf("engine.Plan: %v", err)
+			}
+			if plan.Outcome == nil || *plan.Outcome != contract.OutcomeSkipped || len(plan.Changes) != 0 {
+				t.Fatalf("plan = %+v, want OutcomeSkipped and 0 changes", plan)
+			}
+			if err := eng.Apply(ctx, u, plan); err != nil {
+				t.Fatalf("engine.Apply skipped plan: %v", err)
+			}
+			if len(runner.Calls()) != 0 {
+				t.Fatalf("headless skip should not invoke gsettings, got %v", runner.Calls())
+			}
+			if _, err := os.Stat(filepath.Join(journalDir, "record.json")); !os.IsNotExist(err) {
+				t.Fatalf("skipped apply should not write journal record, stat err = %v", err)
+			}
+		})
+	}
+
+	t.Run("support disappearing after preview is refused", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		sessionUp := true
+		runner := platformtest.NewGSettingsRunner(platformtest.GSettingsState{
+			ShowInLockScreen:     "true",
+			SettingsDaemonEnable: "true",
+			HasBaseSchema:        true,
+			HasAppSchema:         true,
+		})
+		prov := &linux.GSettingsProvider{
+			Runner:      runner,
+			CheckBinary: func(string) error { return nil },
+			CheckSession: func(context.Context) (bool, string, error) {
+				if sessionUp {
+					return true, "", nil
+				}
+				return false, "desktop session ended", nil
+			},
+		}
+		u, err := agentsettings.NewGnomeNotifications(agentsettings.GnomeNotificationsOptions{
+			OS:       "linux",
+			Provider: prov,
+			Geteuid:  func() int { return 1000 },
+		})
+		if err != nil {
+			t.Fatalf("NewGnomeNotifications: %v", err)
+		}
+		plan, err := u.Preview(ctx, contract.Inputs{Platform: contract.PlatformFacts{OS: "linux"}})
+		if err != nil {
+			t.Fatalf("Preview: %v", err)
+		}
+		sessionUp = false
+		desc, _ := u.Describe(ctx)
+		tx := contracttest.NewFakeTx(desc, contracttest.NewFakeSink(16))
+		err = u.Apply(ctx, tx, plan)
+		if !errors.Is(err, contract.ErrApplyPreflight) || !errors.Is(err, agentsettings.ErrGnomeNotificationsDrift) {
+			t.Fatalf("Apply after session vanished err = %v, want ErrApplyPreflight + ErrGnomeNotificationsDrift", err)
+		}
+	})
 }

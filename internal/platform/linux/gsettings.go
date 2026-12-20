@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
@@ -38,14 +40,23 @@ const (
 	// GSettingsKeyEnable is the per-application notification enable key.
 	GSettingsKeyEnable = "enable"
 
-	gsettingsSnapshotVer          = 1
-	gsettingsCmdGet               = "get"
-	gsettingsCmdSet               = "set"
-	gsettingsCmdListSchemas       = "list-schemas"
-	gsettingsCmdListRelocSchemas  = "list-relocatable-schemas"
-	gsettingsLocaleEnv            = "LANG=C"
-	gsettingsUnavailableBinReason = "gsettings binary not found (headless or non-GNOME host)"
-	gsettingsUnavailableSchReason = "GNOME notification schemas not installed (headless or non-GNOME host)"
+	gsettingsSnapshotVer            = 1
+	gsettingsCmdGet                 = "get"
+	gsettingsCmdSet                 = "set"
+	gsettingsCmdWritable            = "writable"
+	gsettingsCmdListSchemas         = "list-schemas"
+	gsettingsCmdListRelocSchemas    = "list-relocatable-schemas"
+	gsettingsLocaleEnv              = "LANG=C"
+	envXDGCurrentDesktop            = "XDG_CURRENT_DESKTOP"
+	envDisplay                      = "DISPLAY"
+	envWaylandDisplay               = "WAYLAND_DISPLAY"
+	envXDGSessionType               = "XDG_SESSION_TYPE"
+	dbusUnixPathPrefix              = "unix:path="
+	gsettingsUnavailableBinReason   = "gsettings binary not found (headless or non-GNOME host)"
+	gsettingsUnavailableBusReason   = "no usable user D-Bus session bus (headless or busless session)"
+	gsettingsUnavailableDeskReason  = "no active GNOME desktop session (headless or non-GNOME session)"
+	gsettingsUnavailableDconfReason = "dconf runtime state not initialised in XDG_RUNTIME_DIR (skipping side-effect-free preview)"
+	gsettingsUnavailableSchReason   = "GNOME notification schemas not installed (headless or non-GNOME host)"
 )
 
 // GSettingsSnapshot is the versioned JSON payload stored in a StateProvider
@@ -88,11 +99,20 @@ type GSettingsProvider struct {
 	// GSettings is the absolute path to gsettings; empty uses DefaultGSettingsBin.
 	GSettings string
 	// LookupEnv reads user desktop session variables (HOME, XDG_CONFIG_HOME,
-	// XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS). Nil uses os.LookupEnv.
+	// XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS, XDG_CURRENT_DESKTOP, DISPLAY,
+	// WAYLAND_DISPLAY, XDG_SESSION_TYPE). Nil uses os.LookupEnv.
 	LookupEnv func(string) (string, bool)
 	// CheckBinary verifies that the gsettings binary exists and is trusted.
 	// When nil, Available checks os.Stat and platform.CheckTrustedBinary.
 	CheckBinary func(string) error
+	// CheckSession verifies that a usable GNOME desktop session and initialised
+	// dconf runtime state exist before reading or planning writes. When nil,
+	// Available inspects XDG_RUNTIME_DIR, the user bus socket, GNOME desktop
+	// session variables, and existing dconf runtime state.
+	CheckSession func(context.Context) (bool, string, error)
+	// Geteuid reports the effective UID used for ownership checks on runtime
+	// files and sockets; nil uses os.Geteuid.
+	Geteuid func() int
 }
 
 var _ contract.StateProvider = (*GSettingsProvider)(nil)
@@ -130,18 +150,117 @@ func (p *GSettingsProvider) runner(ctx context.Context) platform.CommandRunner {
 	return platform.OSCommandRunner{}
 }
 
-func (p *GSettingsProvider) env() []string {
+func (p *GSettingsProvider) lookupEnv(key string) (string, bool) {
 	lookup := p.LookupEnv
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
+	return lookup(key)
+}
+
+func (p *GSettingsProvider) euid() int {
+	if p.Geteuid != nil {
+		return p.Geteuid()
+	}
+	return os.Geteuid()
+}
+
+func (p *GSettingsProvider) env() []string {
 	env := []string{supervisorPath, gsettingsLocaleEnv}
 	for _, key := range []string{"HOME", "XDG_CONFIG_HOME", envXDGRuntimeDir, envDBusSessionBusAddress} {
-		if val, ok := lookup(key); ok && val != "" {
+		if val, ok := p.lookupEnv(key); ok && val != "" {
 			env = append(env, key+"="+val)
 		}
 	}
 	return env
+}
+
+func parseDBusUnixPath(addr string) (string, bool) {
+	if !strings.HasPrefix(addr, dbusUnixPathPrefix) {
+		return "", false
+	}
+	rest := strings.TrimPrefix(addr, dbusUnixPathPrefix)
+	if idx := strings.IndexAny(rest, ",;"); idx >= 0 {
+		rest = rest[:idx]
+	}
+	if rest == "" || !filepath.IsAbs(rest) {
+		return "", false
+	}
+	return rest, true
+}
+
+func checkOwnedPrivateDir(path string, uid int) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0o022 != 0 {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == uid
+}
+
+func checkOwnedSocket(path string, uid int) bool {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == uid
+}
+
+func checkOwnedRegularFile(path string, uid int) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == uid
+}
+
+func hasGnomeDesktopToken(desktop string) bool {
+	for _, token := range strings.Split(desktop, ":") {
+		if strings.EqualFold(strings.TrimSpace(token), "gnome") {
+			return true
+		}
+	}
+	return false
+}
+
+// checkDesktopSession verifies that a usable user D-Bus bus, an active GNOME
+// graphical desktop session, and already-initialised dconf runtime state exist
+// before any gsettings command runs. Checking dconf runtime state prevents
+// gsettings get from creating $XDG_RUNTIME_DIR/dconf during read-only preview.
+func (p *GSettingsProvider) checkDesktopSession() (bool, string) {
+	uid := p.euid()
+	runDir, ok := p.lookupEnv(envXDGRuntimeDir)
+	if !ok || runDir == "" || !filepath.IsAbs(runDir) || !checkOwnedPrivateDir(runDir, uid) {
+		return false, gsettingsUnavailableBusReason
+	}
+	if !checkOwnedSocket(filepath.Join(runDir, "bus"), uid) {
+		return false, gsettingsUnavailableBusReason
+	}
+	if addr, hasAddr := p.lookupEnv(envDBusSessionBusAddress); hasAddr && addr != "" {
+		sockPath, valid := parseDBusUnixPath(addr)
+		if !valid || !checkOwnedSocket(sockPath, uid) {
+			return false, gsettingsUnavailableBusReason
+		}
+	}
+	if sessType, _ := p.lookupEnv(envXDGSessionType); strings.EqualFold(strings.TrimSpace(sessType), "tty") {
+		return false, gsettingsUnavailableDeskReason
+	}
+	display, _ := p.lookupEnv(envDisplay)
+	wayland, _ := p.lookupEnv(envWaylandDisplay)
+	if strings.TrimSpace(display) == "" && strings.TrimSpace(wayland) == "" {
+		return false, gsettingsUnavailableDeskReason
+	}
+	desktop, _ := p.lookupEnv(envXDGCurrentDesktop)
+	if !hasGnomeDesktopToken(desktop) {
+		return false, gsettingsUnavailableDeskReason
+	}
+	dconfDir := filepath.Join(runDir, "dconf")
+	if !checkOwnedPrivateDir(dconfDir, uid) || !checkOwnedRegularFile(filepath.Join(dconfDir, "user"), uid) {
+		return false, gsettingsUnavailableDconfReason
+	}
+	return true, ""
 }
 
 func gsettingsTarget(key contract.StateKey) (schemaSpec, gsKey string, err error) {
@@ -175,6 +294,24 @@ func (p *GSettingsProvider) Available(ctx context.Context) (bool, string, error)
 		}
 		if err := platform.CheckTrustedBinary(bin); err != nil {
 			return false, "", fmt.Errorf("check gsettings binary: %w", err)
+		}
+	}
+
+	if p.CheckSession != nil {
+		ok, reason, err := p.CheckSession(ctx)
+		if err != nil {
+			return false, "", err
+		}
+		if !ok {
+			if reason == "" {
+				reason = gsettingsUnavailableDeskReason
+			}
+			return false, reason, nil
+		}
+	} else {
+		ok, reason := p.checkDesktopSession()
+		if !ok {
+			return false, reason, nil
 		}
 	}
 
@@ -234,11 +371,47 @@ func (p *GSettingsProvider) Read(ctx context.Context, key contract.StateKey) (co
 		return contract.State{}, fmt.Errorf("%w: gsettings get %s %s exited %d: %s",
 			platform.ErrProviderCommandFailed, schemaSpec, gsKey, res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
+	if stderr := strings.TrimSpace(res.Stderr); stderr != "" {
+		return contract.State{}, fmt.Errorf("%w: gsettings get %s %s reported backend error: %s",
+			platform.ErrProviderCommandFailed, schemaSpec, gsKey, stderr)
+	}
 	val := strings.TrimSpace(res.Stdout)
 	if err := platform.ValidateGSettingsBool(val); err != nil {
 		return contract.State{}, fmt.Errorf("read %s: %w", key, err)
 	}
 	return contract.State{Value: val}, nil
+}
+
+// Writable reports whether a managed GNOME notification key can be written
+// (for example, returning false when dconf policy locks the key).
+func (p *GSettingsProvider) Writable(ctx context.Context, key contract.StateKey) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, fmt.Errorf("check writable %s: %w", key, err)
+	}
+	schemaSpec, gsKey, err := gsettingsTarget(key)
+	if err != nil {
+		return false, err
+	}
+	res, err := p.runner(ctx).Run(ctx, platform.ExecSpec{
+		Argv: []string{p.bin(), gsettingsCmdWritable, schemaSpec, gsKey},
+		Env:  p.env(),
+	})
+	if err != nil {
+		return false, fmt.Errorf("check writable %s: %w", key, err)
+	}
+	if res.ExitCode != 0 {
+		return false, fmt.Errorf("%w: gsettings writable %s %s exited %d: %s",
+			platform.ErrProviderCommandFailed, schemaSpec, gsKey, res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+	if stderr := strings.TrimSpace(res.Stderr); stderr != "" {
+		return false, fmt.Errorf("%w: gsettings writable %s %s reported backend error: %s",
+			platform.ErrProviderCommandFailed, schemaSpec, gsKey, stderr)
+	}
+	val := strings.TrimSpace(res.Stdout)
+	if err := platform.ValidateGSettingsBool(val); err != nil {
+		return false, fmt.Errorf("check writable %s: %w", key, err)
+	}
+	return val == "true", nil
 }
 
 // Write sets a managed GNOME notification key to "true" or "false" through
@@ -312,6 +485,13 @@ func (p *GSettingsProvider) Restore(ctx context.Context, s contract.Snapshot) er
 		platform.GSettingsKeyNotificationsShowInLockScreen,
 		platform.GSettingsKeyNotificationsSettingsDaemonEnable,
 	} {
+		cur, err := p.Read(ctx, key)
+		if err != nil {
+			return err
+		}
+		if cur.Value == vals[key] {
+			continue
+		}
 		if err := p.Write(ctx, key, contract.State{Value: vals[key]}); err != nil {
 			return err
 		}
