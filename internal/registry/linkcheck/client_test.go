@@ -127,10 +127,18 @@ func TestClientRefusesOldTLS(t *testing.T) {
 		t.Errorf("TLS 1.2 server: negotiated %+v", resp.TLS)
 	}
 
-	tr, isTransport := NewClient().Transport.(*http.Transport)
+	tr, isTransport := underlyingTransport(NewClient().Transport)
 	if !isTransport || tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
 		t.Error("NewClient's transport does not set TLS 1.2 as its floor")
 	}
+}
+
+func underlyingTransport(rt http.RoundTripper) (*http.Transport, bool) {
+	if ct, ok := rt.(*clientTransport); ok {
+		return ct.base, ct.base != nil
+	}
+	tr, ok := rt.(*http.Transport)
+	return tr, ok
 }
 
 // NewClient's own settings: no redirects, no jar, no proxy.
@@ -144,7 +152,7 @@ func TestNewClientSettings(t *testing.T) {
 	if c.CheckRedirect == nil || !errors.Is(c.CheckRedirect(nil, nil), http.ErrUseLastResponse) {
 		t.Error("NewClient follows redirects")
 	}
-	tr, ok := c.Transport.(*http.Transport)
+	tr, ok := underlyingTransport(c.Transport)
 	if !ok {
 		t.Fatalf("transport is %T, want *http.Transport", c.Transport)
 	}

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"slices"
 	"strings"
@@ -400,9 +401,17 @@ func redactURL(u *url.URL) string {
 	return clean.String()
 }
 
+const (
+	reasonUnparseableLocation = "unparseable redirect location"
+	reasonMalformedHeader     = "malformed response header"
+	reasonMalformedResponse   = "malformed HTTP response"
+	reasonHeaderTimeout       = "timeout awaiting response headers"
+	headerKeyword             = "header"
+)
+
 // redactError turns a request or transport error into a diagnostic message
-// that omits URLs, raw Location headers and malformed response lines that may
-// carry credentials, tokens or header values.
+// that omits URLs, credentials, raw Location headers and malformed response
+// lines or header values.
 func redactError(err error) string {
 	if err == nil {
 		return ""
@@ -420,16 +429,176 @@ func redactError(err error) string {
 		}
 		err = ue.Err
 	}
-	msg := err.Error()
-	switch {
-	case strings.Contains(msg, "failed to parse Location header"):
-		return "unparseable redirect location"
-	case strings.HasPrefix(msg, "malformed MIME header"):
-		return "malformed response header"
-	case strings.HasPrefix(msg, "malformed HTTP "):
-		return "malformed HTTP response"
+	if pe, ok := errors.AsType[textproto.ProtocolError](err); ok {
+		if strings.Contains(strings.ToLower(string(pe)), headerKeyword) {
+			return reasonMalformedHeader
+		}
+		return reasonMalformedResponse
 	}
-	return msg
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "failed to parse location header"):
+		return reasonUnparseableLocation
+	case strings.Contains(lower, reasonHeaderTimeout):
+		return reasonHeaderTimeout
+	case strings.Contains(lower, "header list too large"),
+		strings.Contains(lower, "response header list larger"):
+		return "response headers too large"
+	case strings.Contains(lower, headerKeyword),
+		strings.Contains(lower, "invalid trailer"),
+		strings.Contains(lower, "bad trailer"),
+		strings.Contains(lower, "bad content-length"),
+		strings.Contains(lower, "invalid empty content-length"):
+		return reasonMalformedHeader
+	case strings.Contains(lower, "malformed http "),
+		strings.ContainsAny(msg, "\r\n"):
+		return reasonMalformedResponse
+	case strings.Contains(lower, "http/1.x transport connection broken"):
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return "unexpected EOF"
+		}
+		return reasonMalformedResponse
+	case containsSensitiveHeaderText(lower):
+		return reasonMalformedHeader
+	}
+	return redactErrorText(msg)
+}
+
+func containsSensitiveHeaderText(lower string) bool {
+	for _, marker := range []string{
+		"authorization:",
+		"proxy-authorization:",
+		"set-cookie:",
+		"cookie:",
+		"location:",
+		"bearer ",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// redactRawURL removes userinfo, query parameters and fragments from a raw
+// URL string, even when the string fails strict url.Parse.
+func redactRawURL(raw string) string {
+	if u, err := url.Parse(raw); err == nil {
+		return redactURL(u)
+	}
+	clean := withoutUserinfo(raw)
+	if cut := strings.IndexAny(clean, "?#"); cut >= 0 {
+		clean = clean[:cut]
+	}
+	return clean
+}
+
+// redactErrorText redacts embedded URLs (userinfo, query and fragment) and
+// credential tokens from free-form transport error text.
+func redactErrorText(msg string) string {
+	fields := strings.Fields(msg)
+	changed := false
+	for i, field := range fields {
+		redacted := redactErrorToken(field)
+		if redacted != field {
+			fields[i] = redacted
+			changed = true
+		}
+	}
+	if !changed {
+		return msg
+	}
+	return strings.Join(fields, " ")
+}
+
+func redactErrorToken(tok string) string {
+	const (
+		leadChars  = `"'([<`
+		trailChars = `"')]>,;:`
+	)
+	start := 0
+	for start < len(tok) && strings.ContainsRune(leadChars, rune(tok[start])) {
+		start++
+	}
+	end := len(tok)
+	for end > start && strings.ContainsRune(trailChars, rune(tok[end-1])) {
+		end--
+	}
+	if start >= end {
+		return tok
+	}
+	core := tok[start:end]
+	if sep := strings.Index(core, "://"); sep >= 0 {
+		schemeStart := sep
+		for schemeStart > 0 && isSchemeChar(core[schemeStart-1]) {
+			schemeStart--
+		}
+		return tok[:start] + core[:schemeStart] + redactRawURL(core[schemeStart:]) + tok[end:]
+	}
+	if hasOpaqueURLPrefix(core) {
+		return tok[:start] + redactRawURL(core) + tok[end:]
+	}
+	if at := strings.LastIndex(core, "@"); at >= 0 && strings.Contains(core[:at], ":") {
+		return tok[:start] + core[at+1:] + tok[end:]
+	}
+	return tok
+}
+
+func isSchemeChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.'
+}
+
+func hasOpaqueURLPrefix(s string) bool {
+	colon := strings.IndexByte(s, ':')
+	if colon <= 0 {
+		return false
+	}
+	for i := range colon {
+		c := s[i]
+		isAlpha := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+		isExtra := i > 0 && isSchemeChar(c)
+		if !isAlpha && !isExtra {
+			return false
+		}
+	}
+	rest := s[colon+1:]
+	return strings.Contains(rest, "@") || strings.Contains(rest, "?") || strings.Contains(rest, "#")
+}
+
+type statusObserverKey struct{}
+
+// statusObserver records the last HTTP response status observed by NewClient's
+// transport for a request, so a wrapped *http.Client that drops a redirect
+// response on a malformed Location header still reports that status.
+type statusObserver struct {
+	mu   sync.Mutex
+	code int
+}
+
+func (o *statusObserver) record(code int) {
+	if code <= 0 {
+		return
+	}
+	o.mu.Lock()
+	o.code = code
+	o.mu.Unlock()
+}
+
+func (o *statusObserver) status() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.code
+}
+
+func withStatusObserver(ctx context.Context, obs *statusObserver) context.Context {
+	return context.WithValue(ctx, statusObserverKey{}, obs)
+}
+
+func recordObservedStatus(ctx context.Context, code int) {
+	if obs, ok := ctx.Value(statusObserverKey{}).(*statusObserver); ok && obs != nil {
+		obs.record(code)
+	}
 }
 
 // final turns the last, non-redirect status into a verdict.
@@ -513,7 +682,8 @@ func (c *Checker) send(ctx context.Context, method string, u *url.URL) (response
 	if hc, ok := c.doer.(*http.Client); ok && hc.Timeout > 0 && (timeout <= 0 || hc.Timeout < timeout) {
 		timeout = hc.Timeout
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	obs := &statusObserver{}
+	reqCtx, cancel := context.WithTimeout(withStatusObserver(ctx, obs), timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, method, u.String(), http.NoBody)
 	if err != nil {
@@ -528,6 +698,8 @@ func (c *Checker) send(ctx context.Context, method string, u *url.URL) (response
 			if resp.Body != nil {
 				_ = resp.Body.Close()
 			}
+		} else {
+			status = obs.status()
 		}
 		return response{status: status}, &requestError{method: method, url: redactURL(u), err: err}
 	}

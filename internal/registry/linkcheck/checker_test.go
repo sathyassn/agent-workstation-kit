@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
+	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
@@ -756,6 +758,18 @@ func TestCheckRealClientRedirectErrors(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusInternalServerError)
 	})
+	mux.HandleFunc("/malformed-header", func(w http.ResponseWriter, _ *http.Request) {
+		if hj, ok := w.(http.Hijacker); ok {
+			conn, rw, err := hj.Hijack()
+			if err == nil {
+				_, _ = rw.WriteString("HTTP/1.1 200 OK\r\nX-Debug-Secret " + secretHeader + "\r\n\r\n")
+				_ = rw.Flush()
+				_ = conn.Close()
+				return
+			}
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	})
 	srv, pool := tlsServer(t, mux, tls.VersionTLS12, 0)
 
 	newTestClient := func() *http.Client {
@@ -823,15 +837,129 @@ func TestCheckRealClientRedirectErrors(t *testing.T) {
 		checkNoLeaks(t, got)
 	})
 
-	t.Run("wrapped doer unparseable location error redacts raw location", func(t *testing.T) {
+	t.Run("wrapped doer unparseable location error redacts raw location and keeps 302", func(t *testing.T) {
 		t.Parallel()
 
 		got := checkOne(t, testChecker(wrappedClientDoer{client: newTestClient()}), "https://example.com/unparseable")
 		if got.Status != StatusBroken {
 			t.Fatalf("status = %q, want broken (reason %q)", got.Status, got.Reason)
 		}
+		if got.HTTPStatus != http.StatusFound {
+			t.Errorf("HTTPStatus = %d, want %d (reason %q)", got.HTTPStatus, http.StatusFound, got.Reason)
+		}
+		if !strings.Contains(got.Reason, "unparseable") {
+			t.Errorf("reason = %q, want it to mention unparseable", got.Reason)
+		}
 		checkNoLeaks(t, got)
 	})
+
+	t.Run("production client wrapped malformed header transport error redacts raw header", func(t *testing.T) {
+		t.Parallel()
+
+		got := checkOne(t, testChecker(newTestClient()), "https://example.com/malformed-header")
+		if got.Status != StatusBroken {
+			t.Fatalf("status = %q, want broken (reason %q)", got.Status, got.Reason)
+		}
+		if strings.Contains(got.Reason, "X-Debug-Secret") {
+			t.Errorf("reason = %q, leaked header name", got.Reason)
+		}
+		checkNoLeaks(t, got)
+	})
+}
+
+// Wrapped HTTP transport errors never leak raw header text, URLs with
+// sensitive queries/fragments, or credentials into Result.Reason.
+func TestCheckRedactsWrappedTransportErrors(t *testing.T) {
+	t.Parallel()
+
+	const (
+		secretHeader = "hdrsecret99"
+		secretQuery  = "s3cr3tval"
+		secretFrag   = "privfrag"
+	)
+	credLoc := credentialURL("/next") + "?session=" + secretQuery + "#" + secretFrag
+	opaqueLoc := opaqueCredentialURL("/next") + "?session=" + secretQuery + "#" + secretFrag
+	forbidden := []string{"token", "hunter2", "session", secretQuery, secretFrag, secretHeader, "X-Debug-Secret"}
+
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "wrapped textproto malformed MIME header",
+			err: fmt.Errorf(
+				"net/http: HTTP/1.x transport connection broken: %w",
+				textproto.ProtocolError("malformed MIME header line: X-Debug-Secret: "+secretHeader),
+			),
+			want: "malformed response header",
+		},
+		{
+			name: "string-wrapped malformed MIME header",
+			err:  errors.New("transport wrapper: malformed MIME header line: X-Debug-Secret " + secretHeader),
+			want: "malformed response header",
+		},
+		{
+			name: "wrapped malformed HTTP status line",
+			err:  fmt.Errorf("net/http: HTTP/1.x transport connection broken: %w", errors.New(`malformed HTTP response "X-Debug-Secret: `+secretHeader+`"`)),
+			want: "malformed HTTP response",
+		},
+		{
+			name: "wrapped invalid header value",
+			err:  fmt.Errorf("roundtrip failed: %w", errors.New("net/http: invalid header field value for X-Debug-Secret: "+secretHeader)),
+			want: "malformed response header",
+		},
+		{
+			name: "wrapped bad content-length header",
+			err:  fmt.Errorf("net/http: HTTP/1.x transport connection broken: %w", errors.New(`bad Content-Length "`+secretHeader+`"`)),
+			want: "malformed response header",
+		},
+		{
+			name: "wrapped multi-line raw headers",
+			err:  fmt.Errorf("upstream failed:\r\nLocation: %s\r\nX-Debug-Secret: %s", credLoc, secretHeader),
+			want: "malformed HTTP response",
+		},
+		{
+			name: "wrapped raw bearer auth text",
+			err:  errors.New("upstream rejected: Authorization: Bearer " + secretHeader),
+			want: "malformed response header",
+		},
+		{
+			name: "wrapped error embedding credential URL",
+			err:  fmt.Errorf("proxy dial %s: connection refused", credLoc),
+			want: "https://docs.example.com/next",
+		},
+		{
+			name: "wrapped error embedding opaque credential URL",
+			err:  fmt.Errorf("proxy dial %s: connection refused", opaqueLoc),
+			want: "https:docs.example.com/next",
+		},
+		{
+			name: "benign wrapped transport error preserved",
+			err:  fmt.Errorf("dial tcp: %w", errors.New("connection reset")),
+			want: "connection reset",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fake := newFake(map[string][]reply{"HEAD " + base + "/x": {{err: tc.err}}})
+			got := checkOne(t, testChecker(fake), base+"/x")
+			if got.Status != StatusBroken {
+				t.Fatalf("status = %q, want broken (reason %q)", got.Status, got.Reason)
+			}
+			if !strings.Contains(got.Reason, tc.want) {
+				t.Errorf("reason = %q, want it to mention %q", got.Reason, tc.want)
+			}
+			for _, bad := range forbidden {
+				if strings.Contains(got.Reason, bad) {
+					t.Errorf("reason = %q, leaked %q", got.Reason, bad)
+				}
+			}
+		})
+	}
 }
 
 func TestWithoutUserinfo(t *testing.T) {

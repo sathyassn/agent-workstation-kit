@@ -74,12 +74,31 @@ func newClient(cfg clientConfig) *http.Client {
 		ForceAttemptHTTP2:      true,
 	}
 	return &http.Client{
-		Transport: transport,
+		Transport: &clientTransport{base: transport},
 		Jar:       nil,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+// clientTransport wraps the underlying *http.Transport so the checker observes
+// response status codes even when a wrapped *http.Client discards a redirect
+// response whose Location header fails to parse before CheckRedirect runs.
+type clientTransport struct {
+	base *http.Transport
+}
+
+func (t *clientTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if resp != nil {
+		recordObservedStatus(req.Context(), resp.StatusCode)
+	}
+	return resp, err //nolint:wrapcheck // thin RoundTripper wrapper
+}
+
+func (t *clientTransport) CloseIdleConnections() {
+	t.base.CloseIdleConnections()
 }
 
 // dialControl refuses a connection to an address the address rules refuse.
