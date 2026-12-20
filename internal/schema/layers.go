@@ -271,8 +271,14 @@ func ValidateValueType(spec FieldSpec, val any) error {
 		}
 		return nil
 	case FieldStringMap:
-		if _, ok := asStringMap(val); !ok {
+		m, ok := asStringMap(val)
+		if !ok {
 			return fmt.Errorf("%w: %s must be a table of string values", ErrInvalidValue, spec.Key)
+		}
+		if spec.Key == KeyResourcesDesktopServiceOverrides {
+			if issues := validateDesktopServiceOverrides(spec.Key, m); len(issues) > 0 {
+				return fmt.Errorf("%w: %s: %s", ErrInvalidValue, issues[0].Path, issues[0].Message)
+			}
 		}
 		return nil
 	default:

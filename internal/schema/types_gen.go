@@ -304,6 +304,16 @@ const (
 	KeyResourcesReserveCores Key = "resources.reserve_cores"
 	// KeyResourcesCPUWeight is the "resources.cpu_weight" configuration key.
 	KeyResourcesCPUWeight Key = "resources.cpu_weight"
+	// KeyResourcesDesktopServiceCeilings is the "resources.desktop_service_ceilings" configuration key.
+	KeyResourcesDesktopServiceCeilings Key = "resources.desktop_service_ceilings"
+	// KeyResourcesAgentJobsInCeiling is the "resources.agent_jobs_in_ceiling" configuration key.
+	KeyResourcesAgentJobsInCeiling Key = "resources.agent_jobs_in_ceiling"
+	// KeyResourcesMacOSAgentQos is the "resources.macos_agent_qos" configuration key.
+	KeyResourcesMacOSAgentQos Key = "resources.macos_agent_qos"
+	// KeyResourcesMacOSContainerVmMemoryGiB is the "resources.macos_container_vm_memory_gib" configuration key.
+	KeyResourcesMacOSContainerVmMemoryGiB Key = "resources.macos_container_vm_memory_gib"
+	// KeyResourcesDesktopServiceOverrides is the "resources.desktop_service_overrides" configuration key.
+	KeyResourcesDesktopServiceOverrides Key = "resources.desktop_service_overrides"
 	// KeyBackupTarget is the "backup.target" configuration key.
 	KeyBackupTarget Key = "backup.target"
 	// KeyBackupRetentionDays is the "backup.retention_days" configuration key.
@@ -334,7 +344,7 @@ func (k Key) String() string { return string(k) }
 // Valid reports whether k is a known schema or safety-floor key.
 func (k Key) Valid() bool {
 	switch k {
-	case KeySchemaVersion, KeyProfile, KeyState, KeyDeploymentNamespace, KeyDeploymentContext, KeyDeploymentOwnership, KeyMachineHostname, KeyMachineDisplayName, KeyMachineUUID, KeyMachineAssetTag, KeyMachinePlatform, KeyMachineOSFamily, KeyMachineHardwareProfile, KeyMachineRole, KeyAccountsAgent, KeyAccountsHumans, KeyAccountsAdmins, KeyAccountsAdminAssignments, KeyAccountsServices, KeyAccountsOperators, KeyAccountsViewers, KeyAccountsSSHUsers, KeyAccountsMacOSProvisioning, KeyRemoteTailscaleTailnet, KeyRemoteTailscaleTags, KeyRemoteNomachinePort, KeyRemoteKVM, KeyRemotePreferredKVM, KeyRemoteFallbackKVM, KeyRemoteDesktopLockMode, KeyToolingInstallAgents, KeyToolingGWS, KeyToolingSecretsProvider, KeyToolingAntidoteRef, KeyToolingAptPackages, KeyToolingBrewFormulae, KeyToolingBrewCasks, KeyToolingMiseVersion, KeyToolingMiseSHA256, KeySourceControlGitLabHost, KeySourceControlGitLabIdentity, KeySourceControlGitLabPrincipal, KeySourceControlGitHubHost, KeySourceControlGitHubIdentity, KeySourceControlGitHubPrincipal, KeyCollaborationAtlassianSite, KeyCollaborationAtlassianIdentity, KeyCollaborationAtlassianPrincipal, KeyCollaborationAtlassianMCPAuth, KeyModelAuthCodex, KeyModelAuthClaude, KeyModelAuthGrok, KeySecurityDiskEncryptionRequired, KeySecuritySecureBootRequired, KeySecurityRemoteScope, KeySecurityEndpointManagement, KeyResourcesPolicy, KeyResourcesOSCPUReserveThreads, KeyResourcesOSMemoryReservePercent, KeyResourcesOSMemoryReserveGiB, KeyResourcesReserveFixedGiB, KeyResourcesReserveCores, KeyResourcesCPUWeight, KeyBackupTarget, KeyBackupRetentionDays, KeyMaintenanceTimezone, KeyMaintenanceUpdateWindow, KeyMaintenanceOwner, KeySafetyBackups, KeySafetyUndo, KeySafetyDeadManTimer, KeySafetySecretHandling, KeySafetyRootApprovalPhrase, KeySafetyStagedRootBinary:
+	case KeySchemaVersion, KeyProfile, KeyState, KeyDeploymentNamespace, KeyDeploymentContext, KeyDeploymentOwnership, KeyMachineHostname, KeyMachineDisplayName, KeyMachineUUID, KeyMachineAssetTag, KeyMachinePlatform, KeyMachineOSFamily, KeyMachineHardwareProfile, KeyMachineRole, KeyAccountsAgent, KeyAccountsHumans, KeyAccountsAdmins, KeyAccountsAdminAssignments, KeyAccountsServices, KeyAccountsOperators, KeyAccountsViewers, KeyAccountsSSHUsers, KeyAccountsMacOSProvisioning, KeyRemoteTailscaleTailnet, KeyRemoteTailscaleTags, KeyRemoteNomachinePort, KeyRemoteKVM, KeyRemotePreferredKVM, KeyRemoteFallbackKVM, KeyRemoteDesktopLockMode, KeyToolingInstallAgents, KeyToolingGWS, KeyToolingSecretsProvider, KeyToolingAntidoteRef, KeyToolingAptPackages, KeyToolingBrewFormulae, KeyToolingBrewCasks, KeyToolingMiseVersion, KeyToolingMiseSHA256, KeySourceControlGitLabHost, KeySourceControlGitLabIdentity, KeySourceControlGitLabPrincipal, KeySourceControlGitHubHost, KeySourceControlGitHubIdentity, KeySourceControlGitHubPrincipal, KeyCollaborationAtlassianSite, KeyCollaborationAtlassianIdentity, KeyCollaborationAtlassianPrincipal, KeyCollaborationAtlassianMCPAuth, KeyModelAuthCodex, KeyModelAuthClaude, KeyModelAuthGrok, KeySecurityDiskEncryptionRequired, KeySecuritySecureBootRequired, KeySecurityRemoteScope, KeySecurityEndpointManagement, KeyResourcesPolicy, KeyResourcesOSCPUReserveThreads, KeyResourcesOSMemoryReservePercent, KeyResourcesOSMemoryReserveGiB, KeyResourcesReserveFixedGiB, KeyResourcesReserveCores, KeyResourcesCPUWeight, KeyResourcesDesktopServiceCeilings, KeyResourcesAgentJobsInCeiling, KeyResourcesMacOSAgentQos, KeyResourcesMacOSContainerVmMemoryGiB, KeyResourcesDesktopServiceOverrides, KeyBackupTarget, KeyBackupRetentionDays, KeyMaintenanceTimezone, KeyMaintenanceUpdateWindow, KeyMaintenanceOwner, KeySafetyBackups, KeySafetyUndo, KeySafetyDeadManTimer, KeySafetySecretHandling, KeySafetyRootApprovalPhrase, KeySafetyStagedRootBinary:
 		return true
 	default:
 		return false
@@ -429,6 +439,11 @@ func AllKeys() []Key {
 		KeyResourcesReserveFixedGiB,
 		KeyResourcesReserveCores,
 		KeyResourcesCPUWeight,
+		KeyResourcesDesktopServiceCeilings,
+		KeyResourcesAgentJobsInCeiling,
+		KeyResourcesMacOSAgentQos,
+		KeyResourcesMacOSContainerVmMemoryGiB,
+		KeyResourcesDesktopServiceOverrides,
 		KeyBackupTarget,
 		KeyBackupRetentionDays,
 		KeyMaintenanceTimezone,
@@ -509,6 +524,11 @@ func AllProfileKeys() []Key {
 		KeyResourcesReserveFixedGiB,
 		KeyResourcesReserveCores,
 		KeyResourcesCPUWeight,
+		KeyResourcesDesktopServiceCeilings,
+		KeyResourcesAgentJobsInCeiling,
+		KeyResourcesMacOSAgentQos,
+		KeyResourcesMacOSContainerVmMemoryGiB,
+		KeyResourcesDesktopServiceOverrides,
 		KeyBackupTarget,
 		KeyBackupRetentionDays,
 		KeyMaintenanceTimezone,
@@ -1606,6 +1626,63 @@ func (v *ResourcePolicy) UnmarshalJSON(b []byte) error {
 func AllResourcePolicyValues() []ResourcePolicy {
 	return []ResourcePolicy{
 		ResourcePolicyMeasuredBalanced,
+	}
+}
+
+// MacOSAgentQoS selects the macOS quality-of-service class for agent jobs.
+type MacOSAgentQoS string
+
+// MacOSAgentQoS values generated from schema/profile.toml.
+const (
+	// MacOSAgentQoSUtility is the "utility" MacOSAgentQoS.
+	MacOSAgentQoSUtility MacOSAgentQoS = "utility"
+	// MacOSAgentQoSBackground is the "background" MacOSAgentQoS.
+	MacOSAgentQoSBackground MacOSAgentQoS = "background"
+	// MacOSAgentQoSDefault is the "default" MacOSAgentQoS.
+	MacOSAgentQoSDefault MacOSAgentQoS = "default"
+)
+
+// String returns the canonical string value of v.
+func (v MacOSAgentQoS) String() string { return string(v) }
+
+// Valid reports whether v is a known MacOSAgentQoS value.
+func (v MacOSAgentQoS) Valid() bool {
+	switch v {
+	case MacOSAgentQoSUtility, MacOSAgentQoSBackground, MacOSAgentQoSDefault:
+		return true
+	default:
+		return false
+	}
+}
+
+// UnmarshalText decodes a MacOSAgentQoS and rejects unknown values.
+func (v *MacOSAgentQoS) UnmarshalText(b []byte) error {
+	val := MacOSAgentQoS(b)
+	if !val.Valid() {
+		return fmt.Errorf("%w: MacOSAgentQoS %q", ErrUnknownValue, string(b))
+	}
+	*v = val
+	return nil
+}
+
+// UnmarshalJSON decodes a MacOSAgentQoS and rejects null and unknown values.
+func (v *MacOSAgentQoS) UnmarshalJSON(b []byte) error {
+	if string(b) == "null" {
+		return fmt.Errorf("%w: MacOSAgentQoS is null", ErrUnknownValue)
+	}
+	var raw string
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return fmt.Errorf("MacOSAgentQoS: %w", err)
+	}
+	return v.UnmarshalText([]byte(raw))
+}
+
+// AllMacOSAgentQoSValues returns a fresh slice of every valid MacOSAgentQoS in schema order.
+func AllMacOSAgentQoSValues() []MacOSAgentQoS {
+	return []MacOSAgentQoS{
+		MacOSAgentQoSUtility,
+		MacOSAgentQoSBackground,
+		MacOSAgentQoSDefault,
 	}
 }
 
@@ -2732,6 +2809,90 @@ func FieldSpecs() []FieldSpec {
 			ManualEquivalent: "CPUWeight= in /etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf.",
 		},
 		{
+			Key:              KeyResourcesDesktopServiceCeilings,
+			Section:          SectionResources,
+			Name:             "desktop_service_ceilings",
+			Type:             FieldBool,
+			HasDefault:       true,
+			Default:          true,
+			Stage:            "resources",
+			What:             "Apply per-service memory, CPU and Restart=on-failure ceilings to leak-prone Linux desktop helpers.",
+			Why:              "Caps and cleanly restarts helpers such as WirePlumber, PipeWire and IBus before multi-gigabyte leaks degrade the workstation.",
+			Options:          []string{"true: write managed systemd user drop-ins on Linux (default)", "false: opt out of desktop-service ceilings"},
+			Recommended:      "true",
+			Risk:             "Disabling leaves leak-prone desktop helpers uncapped; on macOS launchd agents cannot be memory-capped and are reported by doctor.",
+			Undo:             "Set to false and apply resource-limits to remove kit-managed drop-ins, or run wskit resource-limits revert to restore from the apply receipt.",
+			ManualEquivalent: "Managed 50-agent-workstation-kit.conf drop-ins under /etc/systemd/user/<service>.d/.",
+		},
+		{
+			Key:              KeyResourcesAgentJobsInCeiling,
+			Section:          SectionResources,
+			Name:             "agent_jobs_in_ceiling",
+			Type:             FieldBool,
+			HasDefault:       true,
+			Default:          true,
+			Stage:            "resources",
+			What:             "Run agent-launched jobs and container runtimes inside the agent-work ceiling.",
+			Why:              "Prevents agent commands and rootless Docker/Podman containers from escaping into app.slice outside agent-work.slice.",
+			Options:          []string{"true: place jobs in agent-work.slice and configure Docker/Podman parents on Linux, apply agent QoS and VM cap hand-overs on macOS (default)", "false: opt out of job and container ceiling placement"},
+			Recommended:      "true",
+			Risk:             "Disabling allows agent jobs and containers to exhaust host memory outside the ceiling. Requires agent-work.slice (TSK-030) on Linux.",
+			Undo:             "Set to false and apply resource-limits to remove kit-managed container drop-ins and cgroup-parent, or run wskit resource-limits revert.",
+			ManualEquivalent: "systemd-run --user --scope --slice=agent-work.slice, docker.service/podman.service Slice= drop-ins, ~/.config/docker/daemon.json cgroup-parent and ~/.config/containers/containers.conf.d/.",
+		},
+		{
+			Key:              KeyResourcesMacOSAgentQos,
+			Section:          SectionResources,
+			Name:             "macos_agent_qos",
+			Type:             FieldEnum,
+			EnumType:         "MacOSAgentQoS",
+			EnumValues:       []string{"utility", "background", "default"},
+			HasDefault:       true,
+			Default:          "utility",
+			Stage:            "resources",
+			What:             "macOS quality-of-service scheduling class applied by the capped agent job runner.",
+			Why:              "Keeps interactive desktop work responsive on macOS where per-group cgroup memory ceilings are unavailable.",
+			Options:          []string{"utility: run jobs via taskpolicy -c utility (default)", "background: run jobs via taskpolicy -c background", "default: run jobs with default scheduling without a taskpolicy -c clamp"},
+			Recommended:      "utility",
+			Risk:             "Using default removes QoS throttling on macOS agent jobs.",
+			Undo:             "Restore resources.macos_agent_qos to utility.",
+			ManualEquivalent: "/usr/sbin/taskpolicy -c utility -- <command> on macOS.",
+		},
+		{
+			Key:              KeyResourcesMacOSContainerVmMemoryGiB,
+			Section:          SectionResources,
+			Name:             "macos_container_vm_memory_gib",
+			Type:             FieldInt,
+			HasDefault:       true,
+			Default:          int64(8),
+			HasMin:           true,
+			Min:              1,
+			HasMax:           true,
+			Max:              256,
+			Stage:            "resources",
+			What:             "Target Linux VM memory cap in GiB recorded in macOS Docker Desktop and OrbStack manual hand-overs.",
+			Why:              "Bounds container VM memory on macOS; note that separate VM caps do not form one shared agent-work ceiling with native agent processes.",
+			Options:          []string{"integer from 1 through 256"},
+			Recommended:      "8",
+			Risk:             "Setting too high can starve macOS host memory; too low can OOM container builds.",
+			Undo:             "Restore the previous Memory limit value in Docker Desktop or OrbStack settings.",
+			ManualEquivalent: "Docker Desktop Settings -> Resources -> Advanced or `orb config set memory_mib <MiB>`.",
+		},
+		{
+			Key:              KeyResourcesDesktopServiceOverrides,
+			Section:          SectionResources,
+			Name:             "desktop_service_overrides",
+			Type:             FieldStringMap,
+			Stage:            "resources",
+			What:             "Optional per-service overrides for Linux desktop-service ceilings keyed as <service>.<field>.",
+			Why:              "Lets operators tune MemoryHigh, MemoryMax or CPUQuota for an individual helper without disabling ceilings globally.",
+			Options:          []string{"table mapping <service>.(memory_high|memory_max|cpu_quota) to a valid systemd size or percentage, for example wireplumber.memory_max = 768M"},
+			Recommended:      "Omit to use registry/presets.toml defaults",
+			Risk:             "Invalid limits or MemoryHigh exceeding MemoryMax are rejected at plan time.",
+			Undo:             "Remove the override key and re-apply resource-limits.",
+			ManualEquivalent: "Edit MemoryHigh, MemoryMax or CPUQuota in the service drop-in.",
+		},
+		{
 			Key:              KeyBackupTarget,
 			Section:          SectionBackup,
 			Name:             "target",
@@ -3060,13 +3221,18 @@ type SecurityConfig struct {
 
 // ResourcesConfig holds the [resources] table of a Schema 3 machine profile.
 type ResourcesConfig struct {
-	Policy                 ResourcePolicy `toml:"policy" json:"policy"`
-	OSCPUReserveThreads    int64          `toml:"os_cpu_reserve_threads" json:"os_cpu_reserve_threads"`
-	OSMemoryReservePercent *int64         `toml:"os_memory_reserve_percent,omitempty" json:"os_memory_reserve_percent,omitempty"`
-	OSMemoryReserveGiB     *int64         `toml:"os_memory_reserve_gib,omitempty" json:"os_memory_reserve_gib,omitempty"`
-	ReserveFixedGiB        *float64       `toml:"reserve_fixed_gib,omitempty" json:"reserve_fixed_gib,omitempty"`
-	ReserveCores           *int64         `toml:"reserve_cores,omitempty" json:"reserve_cores,omitempty"`
-	CPUWeight              *int64         `toml:"cpu_weight,omitempty" json:"cpu_weight,omitempty"`
+	Policy                    ResourcePolicy    `toml:"policy" json:"policy"`
+	OSCPUReserveThreads       int64             `toml:"os_cpu_reserve_threads" json:"os_cpu_reserve_threads"`
+	OSMemoryReservePercent    *int64            `toml:"os_memory_reserve_percent,omitempty" json:"os_memory_reserve_percent,omitempty"`
+	OSMemoryReserveGiB        *int64            `toml:"os_memory_reserve_gib,omitempty" json:"os_memory_reserve_gib,omitempty"`
+	ReserveFixedGiB           *float64          `toml:"reserve_fixed_gib,omitempty" json:"reserve_fixed_gib,omitempty"`
+	ReserveCores              *int64            `toml:"reserve_cores,omitempty" json:"reserve_cores,omitempty"`
+	CPUWeight                 *int64            `toml:"cpu_weight,omitempty" json:"cpu_weight,omitempty"`
+	DesktopServiceCeilings    *bool             `toml:"desktop_service_ceilings,omitempty" json:"desktop_service_ceilings,omitempty"`
+	AgentJobsInCeiling        *bool             `toml:"agent_jobs_in_ceiling,omitempty" json:"agent_jobs_in_ceiling,omitempty"`
+	MacOSAgentQos             *MacOSAgentQoS    `toml:"macos_agent_qos,omitempty" json:"macos_agent_qos,omitempty"`
+	MacOSContainerVmMemoryGiB *int64            `toml:"macos_container_vm_memory_gib,omitempty" json:"macos_container_vm_memory_gib,omitempty"`
+	DesktopServiceOverrides   map[string]string `toml:"desktop_service_overrides,omitempty" json:"desktop_service_overrides,omitempty"`
 }
 
 // BackupConfig holds the [backup] table of a Schema 3 machine profile.

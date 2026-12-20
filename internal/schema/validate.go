@@ -3,11 +3,13 @@ package schema
 import (
 	"bytes"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	_ "time/tzdata" // Embed IANA timezone data for deterministic validation on minimal hosts.
 	"unicode"
@@ -16,6 +18,9 @@ import (
 	"github.com/BurntSushi/toml"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
+
+	wskit "github.com/sathyassn/agent-workstation-kit"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform/linux"
 )
 
 const (
@@ -1350,6 +1355,14 @@ func validateFieldConstraints(k Key, val any) []Issue {
 		return validateIntRange(k, val, 0, 1024)
 	case KeyResourcesCPUWeight:
 		return validateIntRange(k, val, 1, 10000)
+	case KeyResourcesMacOSContainerVmMemoryGiB:
+		return validateIntRange(k, val, 1, 256)
+	case KeyResourcesDesktopServiceOverrides:
+		m, ok := asStringMap(val)
+		if !ok {
+			return []Issue{{Path: k.String(), Message: "must be a map of <service>.(memory_high|memory_max|cpu_quota) to string values"}}
+		}
+		return validateDesktopServiceOverrides(k, m)
 	case KeyBackupRetentionDays:
 		if days, ok := val.(int64); !ok || days < 1 {
 			return []Issue{{Path: k.String(), Message: msgPositiveInt}}
@@ -1375,6 +1388,117 @@ func validateIntRange(k Key, val any, lower, upper int64) []Issue {
 		return []Issue{{Path: k.String(), Message: fmt.Sprintf("must be an integer from %d through %d", lower, upper)}}
 	}
 	return nil
+}
+
+type presetDesktopService struct {
+	Unit       string `toml:"unit"`
+	MemoryHigh string `toml:"memory_high"`
+	MemoryMax  string `toml:"memory_max"`
+	CPUQuota   string `toml:"cpu_quota"`
+}
+
+var (
+	presetDesktopServicesOnce sync.Once
+	presetDesktopServices     []presetDesktopService
+)
+
+func knownDesktopServices() []presetDesktopService {
+	presetDesktopServicesOnce.Do(func() {
+		raw, err := fs.ReadFile(wskit.RegistryFS(), "registry/presets.toml")
+		if err != nil {
+			return
+		}
+		var env struct {
+			Defaults struct {
+				Resources struct {
+					DesktopServices []presetDesktopService `toml:"desktop_services"`
+				} `toml:"resources"`
+			} `toml:"defaults"`
+		}
+		if _, err := toml.Decode(string(raw), &env); err == nil {
+			presetDesktopServices = env.Defaults.Resources.DesktopServices
+		}
+	})
+	return presetDesktopServices
+}
+
+func validateDesktopServiceOverrides(k Key, m map[string]string) []Issue {
+	services := knownDesktopServices()
+	byName := make(map[string]presetDesktopService, len(services)*2)
+	for _, svc := range services {
+		byName[svc.Unit] = svc
+		byName[strings.TrimSuffix(svc.Unit, ".service")] = svc
+	}
+	effHigh := make(map[string]string, len(services))
+	effMax := make(map[string]string, len(services))
+	for _, svc := range services {
+		effHigh[svc.Unit] = svc.MemoryHigh
+		effMax[svc.Unit] = svc.MemoryMax
+	}
+
+	keys := make([]string, 0, len(m))
+	for ovKey := range m {
+		keys = append(keys, ovKey)
+	}
+	slices.Sort(keys)
+
+	var issues []Issue
+	seen := make(map[string]string, len(keys))
+	for _, ovKey := range keys {
+		ovVal := m[ovKey]
+		if strings.TrimSpace(ovKey) == "" || strings.TrimSpace(ovVal) == "" {
+			issues = append(issues, Issue{Path: k.String() + "." + ovKey, Message: msgNonEmptyString})
+			continue
+		}
+		dot := strings.LastIndexByte(ovKey, '.')
+		if dot <= 0 || dot >= len(ovKey)-1 {
+			issues = append(issues, Issue{Path: k.String() + "." + ovKey, Message: "must be keyed as <service>.(memory_high|memory_max|cpu_quota)"})
+			continue
+		}
+		svcName, field := ovKey[:dot], ovKey[dot+1:]
+		svc, ok := byName[svcName]
+		if !ok {
+			issues = append(issues, Issue{Path: k.String() + "." + ovKey, Message: fmt.Sprintf("unknown desktop service %q", svcName)})
+			continue
+		}
+		canonKey := svc.Unit + "." + field
+		if prevKey, dup := seen[canonKey]; dup {
+			issues = append(issues, Issue{Path: k.String() + "." + ovKey, Message: fmt.Sprintf("duplicate override for %s (already set by %q)", canonKey, prevKey)})
+			continue
+		}
+		seen[canonKey] = ovKey
+		switch field {
+		case "memory_high":
+			if _, err := linux.ParseSystemdSize(ovVal); err != nil {
+				issues = append(issues, Issue{Path: k.String() + "." + ovKey, Message: err.Error()})
+				continue
+			}
+			effHigh[svc.Unit] = ovVal
+		case "memory_max":
+			if _, err := linux.ParseSystemdSize(ovVal); err != nil {
+				issues = append(issues, Issue{Path: k.String() + "." + ovKey, Message: err.Error()})
+				continue
+			}
+			effMax[svc.Unit] = ovVal
+		case "cpu_quota":
+			if _, err := linux.ParseCPUQuotaPercent(ovVal); err != nil {
+				issues = append(issues, Issue{Path: k.String() + "." + ovKey, Message: err.Error()})
+			}
+		default:
+			issues = append(issues, Issue{Path: k.String() + "." + ovKey, Message: fmt.Sprintf("unknown override field %q (want memory_high, memory_max, or cpu_quota)", field)})
+		}
+	}
+	for _, svc := range services {
+		highB, herr := linux.ParseSystemdSize(effHigh[svc.Unit])
+		maxB, merr := linux.ParseSystemdSize(effMax[svc.Unit])
+		if herr == nil && merr == nil && highB > maxB {
+			issues = append(issues, Issue{
+				Path:    k.String() + "." + strings.TrimSuffix(svc.Unit, ".service"),
+				Message: fmt.Sprintf("memory_high (%s) exceeds memory_max (%s)", effHigh[svc.Unit], effMax[svc.Unit]),
+			})
+		}
+	}
+	return issues
 }
 
 func validatePackageListField(k Key, val any, re *regexp.Regexp) []Issue {

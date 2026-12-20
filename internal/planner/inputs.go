@@ -3,9 +3,13 @@ package planner
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform/darwin"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform/linux"
 )
 
 // ErrInput reports an invalid planning setting or document.
@@ -19,6 +23,129 @@ const (
 	EncryptionRequired EncryptionPolicy = "required"
 	EncryptionWarn     EncryptionPolicy = "warn"
 )
+
+// ResourceConfig holds optional resource-limits overrides in a planning file.
+type ResourceConfig struct {
+	DesktopServiceCeilings    *bool             `toml:"desktop_service_ceilings"`
+	AgentJobsInCeiling        *bool             `toml:"agent_jobs_in_ceiling"`
+	MacOSAgentQoS             string            `toml:"macos_agent_qos"`
+	MacOSContainerVMMemoryGiB *int              `toml:"macos_container_vm_memory_gib"`
+	DesktopServiceOverrides   map[string]string `toml:"desktop_service_overrides"`
+}
+
+// ResourceSettings holds the resolved and validated resource-limits settings
+// bound to a workflow plan so JSON and text inspection stay consistent across
+// export and --plan-file round trips.
+type ResourceSettings struct {
+	DesktopServiceCeilings    bool              `json:"desktop_service_ceilings"`
+	AgentJobsInCeiling        bool              `json:"agent_jobs_in_ceiling"`
+	MacOSAgentQoS             string            `json:"macos_agent_qos"`
+	MacOSContainerVMMemoryGiB int               `json:"macos_container_vm_memory_gib"`
+	DesktopServiceOverrides   map[string]string `json:"desktop_service_overrides,omitempty"`
+}
+
+func (c Config) resolveResources(defs resourceDefaults) (ResourceSettings, error) {
+	r := ResourceSettings{
+		DesktopServiceCeilings:    defs.DesktopServiceCeilings,
+		AgentJobsInCeiling:        defs.AgentJobsInCeiling,
+		MacOSAgentQoS:             defs.MacOSAgentQoS,
+		MacOSContainerVMMemoryGiB: defs.MacOSContainerVMMemoryGiB,
+	}
+	if c.Resources != nil {
+		if c.Resources.DesktopServiceCeilings != nil {
+			r.DesktopServiceCeilings = *c.Resources.DesktopServiceCeilings
+		}
+		if c.Resources.AgentJobsInCeiling != nil {
+			r.AgentJobsInCeiling = *c.Resources.AgentJobsInCeiling
+		}
+		if c.Resources.MacOSAgentQoS != "" {
+			r.MacOSAgentQoS = c.Resources.MacOSAgentQoS
+		}
+		if c.Resources.MacOSContainerVMMemoryGiB != nil {
+			r.MacOSContainerVMMemoryGiB = *c.Resources.MacOSContainerVMMemoryGiB
+		}
+		if len(c.Resources.DesktopServiceOverrides) > 0 {
+			r.DesktopServiceOverrides = maps.Clone(c.Resources.DesktopServiceOverrides)
+		}
+	}
+	if err := validateResourceSettings(r, defs); err != nil {
+		return ResourceSettings{}, err
+	}
+	return r, nil
+}
+
+func validateResourceSettings(r ResourceSettings, defs resourceDefaults) error {
+	if !darwin.QoSClass(r.MacOSAgentQoS).Valid() {
+		return fmt.Errorf("%w: invalid resources.macos_agent_qos %q", ErrInput, r.MacOSAgentQoS)
+	}
+	if r.MacOSContainerVMMemoryGiB < 1 || r.MacOSContainerVMMemoryGiB > 256 {
+		return fmt.Errorf("%w: resources.macos_container_vm_memory_gib %d must be from 1 through 256", ErrInput, r.MacOSContainerVMMemoryGiB)
+	}
+	if len(r.DesktopServiceOverrides) == 0 {
+		return nil
+	}
+	byName := make(map[string]desktopServiceDefault, len(defs.DesktopServices)*2)
+	effHigh := make(map[string]string, len(defs.DesktopServices))
+	effMax := make(map[string]string, len(defs.DesktopServices))
+	for _, svc := range defs.DesktopServices {
+		byName[svc.Unit] = svc
+		byName[strings.TrimSuffix(svc.Unit, ".service")] = svc
+		effHigh[svc.Unit] = svc.MemoryHigh
+		effMax[svc.Unit] = svc.MemoryMax
+	}
+	keys := make([]string, 0, len(r.DesktopServiceOverrides))
+	for k := range r.DesktopServiceOverrides {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	seen := make(map[string]string, len(keys))
+	for _, ovKey := range keys {
+		ovVal := r.DesktopServiceOverrides[ovKey]
+		if strings.TrimSpace(ovKey) == "" || strings.TrimSpace(ovVal) == "" {
+			return fmt.Errorf("%w: empty resources.desktop_service_overrides entry %q", ErrInput, ovKey)
+		}
+		dot := strings.LastIndexByte(ovKey, '.')
+		if dot <= 0 || dot >= len(ovKey)-1 {
+			return fmt.Errorf("%w: invalid resources.desktop_service_overrides key %q", ErrInput, ovKey)
+		}
+		svcName, field := ovKey[:dot], ovKey[dot+1:]
+		svc, ok := byName[svcName]
+		if !ok {
+			return fmt.Errorf("%w: unknown desktop service %q in resources.desktop_service_overrides", ErrInput, svcName)
+		}
+		canonKey := svc.Unit + "." + field
+		if prevKey, dup := seen[canonKey]; dup {
+			return fmt.Errorf("%w: duplicate resources.desktop_service_overrides for %s (%q and %q)", ErrInput, canonKey, prevKey, ovKey)
+		}
+		seen[canonKey] = ovKey
+		switch field {
+		case "memory_high":
+			if _, err := linux.ParseSystemdSize(ovVal); err != nil {
+				return fmt.Errorf("%w: %s: %w", ErrInput, ovKey, err)
+			}
+			effHigh[svc.Unit] = ovVal
+		case "memory_max":
+			if _, err := linux.ParseSystemdSize(ovVal); err != nil {
+				return fmt.Errorf("%w: %s: %w", ErrInput, ovKey, err)
+			}
+			effMax[svc.Unit] = ovVal
+		case "cpu_quota":
+			if _, err := linux.ParseCPUQuotaPercent(ovVal); err != nil {
+				return fmt.Errorf("%w: %s: %w", ErrInput, ovKey, err)
+			}
+		default:
+			return fmt.Errorf("%w: unknown override field %q in %q", ErrInput, field, ovKey)
+		}
+	}
+	for _, svc := range defs.DesktopServices {
+		highB, herr := linux.ParseSystemdSize(effHigh[svc.Unit])
+		maxB, merr := linux.ParseSystemdSize(effMax[svc.Unit])
+		if herr == nil && merr == nil && highB > maxB {
+			return fmt.Errorf("%w: %s memory_high (%s) exceeds memory_max (%s)", ErrInput, svc.Unit, effHigh[svc.Unit], effMax[svc.Unit])
+		}
+	}
+	return nil
+}
 
 // Config contains the planning inputs used before the layered profile loader
 // is available. An unset value takes its default from the presets.
@@ -34,6 +161,7 @@ type Config struct {
 	DiskEncryption    EncryptionPolicy `toml:"disk_encryption"`
 	SleepAwareBackups *bool            `toml:"sleep_aware_backups"`
 	Accounts          AccountNames
+	Resources         *ResourceConfig `toml:"resources"`
 	digest            contract.Digest
 }
 

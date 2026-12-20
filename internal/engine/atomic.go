@@ -125,7 +125,7 @@ func (e *Engine) atomicWriteAt(p parent, spec fileSpec) error {
 	}
 	// chown before chmod: chown clears the setuid and setgid bits.
 	if spec.owner != nil {
-		if err := chownFile(tmp, *spec.owner); err != nil {
+		if err := e.applyChown(tmp, p.path(), *spec.owner); err != nil {
 			return fail(err)
 		}
 	}
@@ -165,6 +165,11 @@ func (e *Engine) atomicWriteAt(p parent, spec fileSpec) error {
 
 // syncDir fsyncs p's folder and notes it for the durability model in tests.
 func (e *Engine) syncDir(p parent) error {
+	if e.opts.syncDirFn != nil {
+		if err := e.opts.syncDirFn(p.dir.Name(), p.name); err != nil {
+			return err
+		}
+	}
 	if err := p.sync(); err != nil {
 		return err
 	}
@@ -271,10 +276,36 @@ func (e *Engine) mkdirDurable(path string) error {
 }
 
 func (e *Engine) mkdirDurableAt(p parent) error {
-	err := unix.Mkdirat(p.fd(), p.name, privateMode)
+	return e.mkdirDurableModeAt(p, privateMode, nil)
+}
+
+func (e *Engine) mkdirDurableModeAt(p parent, mode uint32, owner *contract.Owner) error {
+	err := unix.Mkdirat(p.fd(), p.name, mode)
 	switch {
 	case err == nil:
 		e.trace(traceEntry, p.dir.Name(), p.name)
+		// Apply explicit owner/mode on the newly created directory descriptor so
+		// process umask (for example 077) cannot narrow a shared directory mode.
+		if mode != privateMode || owner != nil {
+			fd, oerr := unix.Openat(p.fd(), p.name, dirFlags, 0)
+			if oerr != nil {
+				return fmt.Errorf("open new folder %q: %w", p.path(), oerr)
+			}
+			d := os.NewFile(uintptr(fd), p.path())
+			if owner != nil {
+				if cerr := e.applyChown(d, p.path(), *owner); cerr != nil {
+					_ = d.Close()
+					return cerr
+				}
+			}
+			if cerr := unix.Fchmod(int(d.Fd()), mode); cerr != nil {
+				_ = d.Close()
+				return fmt.Errorf("chmod folder %q: %w", p.path(), cerr)
+			}
+			if cerr := d.Close(); cerr != nil {
+				return fmt.Errorf("close folder %q: %w", p.path(), cerr)
+			}
+		}
 	case errors.Is(err, unix.EEXIST):
 		st, statErr := p.lstat()
 		if statErr != nil {
@@ -292,6 +323,14 @@ func (e *Engine) mkdirDurableAt(p parent) error {
 // createTargetParents creates only missing ancestors of a declared file.
 // Empty directories can remain after undo so other files can safely use them.
 func (e *Engine) createTargetParents(dir string) error {
+	return e.createTargetParentsWithMode(dir, privateMode, nil)
+}
+
+func (e *Engine) createTargetParentsWithMode(dir string, dirPerm fs.FileMode, owner *contract.Owner) error {
+	mode := uint32(privateMode)
+	if dirPerm != 0 {
+		mode = uint32(dirPerm & fs.ModePerm)
+	}
 	d, err := e.openTargetDir(dir)
 	if err == nil {
 		_ = d.Close()
@@ -300,7 +339,7 @@ func (e *Engine) createTargetParents(dir string) error {
 	if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err := e.createTargetParents(filepath.Dir(dir)); err != nil {
+	if err := e.createTargetParentsWithMode(filepath.Dir(dir), dirPerm, owner); err != nil {
 		return err
 	}
 	p, err := e.openParent(dir)
@@ -308,7 +347,7 @@ func (e *Engine) createTargetParents(dir string) error {
 		return err
 	}
 	defer p.close()
-	return e.mkdirDurableAt(p)
+	return e.mkdirDurableModeAt(p, mode, owner)
 }
 
 // checkExistingAncestors checks the deepest existing folder of path and
@@ -361,6 +400,14 @@ func (e *Engine) mkdirAllDurable(path string) error {
 		}
 	}
 	return nil
+}
+
+func (e *Engine) applyChown(f *os.File, logicalPath string, o contract.Owner) error {
+	if e != nil && e.opts.OnChown != nil && e.opts.Root != "" && os.Geteuid() != 0 {
+		e.opts.OnChown(logicalPath, o)
+		return nil
+	}
+	return chownFile(f, o)
 }
 
 func chownFile(f *os.File, o contract.Owner) error {

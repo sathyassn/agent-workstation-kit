@@ -43,6 +43,97 @@ swappiness = "auto"
 zram_percent = 0
 tmp = "auto"
 disk_free_floor_percent = 10
+desktop_service_ceilings = true
+agent_jobs_in_ceiling = true
+macos_agent_qos = "utility"
+macos_container_vm_memory_gib = 8
+
+[[defaults.resources.desktop_services]]
+unit = "pipewire.service"
+display_name = "PipeWire"
+memory_high = "256M"
+memory_max = "512M"
+cpu_quota = "50%"
+restart = "on-failure"
+restart_safe = true
+reason = "Caps audio/video daemon leaks and restarts the helper cleanly on failure without disturbing the desktop session."
+source_id = "pipewire-systemd"
+
+[[defaults.resources.desktop_services]]
+unit = "pipewire-pulse.service"
+display_name = "PipeWire PulseAudio"
+memory_high = "256M"
+memory_max = "512M"
+cpu_quota = "50%"
+restart = "on-failure"
+restart_safe = true
+reason = "Caps PulseAudio compatibility server leaks while letting audio clients reconnect after a restart."
+source_id = "pipewire-systemd"
+
+[[defaults.resources.desktop_services]]
+unit = "wireplumber.service"
+display_name = "WirePlumber"
+memory_high = "256M"
+memory_max = "512M"
+cpu_quota = "50%"
+restart = "on-failure"
+restart_safe = true
+reason = "Prevents repeated multi-gigabyte WirePlumber memory leaks observed on Linux desktop pilots."
+source_id = "wireplumber-docs"
+
+[[defaults.resources.desktop_services]]
+unit = "ibus-daemon.service"
+display_name = "IBus"
+memory_high = "256M"
+memory_max = "512M"
+cpu_quota = "50%"
+restart = "on-failure"
+restart_safe = true
+reason = "Caps input-method daemon memory growth and restarts it automatically if it hits MemoryMax."
+source_id = "ibus-docs"
+
+[[defaults.resources.desktop_services]]
+unit = "xdg-desktop-portal.service"
+display_name = "XDG Desktop Portal"
+memory_high = "256M"
+memory_max = "512M"
+cpu_quota = "50%"
+restart = "on-failure"
+restart_safe = true
+reason = "Caps portal helper memory leaks while remaining safe to restart on demand."
+source_id = "xdg-desktop-portal-docs"
+
+[[defaults.resources.container_services]]
+unit = "docker.service"
+runtime = "docker"
+slice = "agent-work.slice"
+reason = "Places rootless Docker containers inside the shared agent-work cgroup ceiling instead of app.slice."
+source_id = "docker-rootless"
+
+[[defaults.resources.container_services]]
+unit = "podman.service"
+runtime = "podman"
+slice = "agent-work.slice"
+reason = "Places rootless Podman services and container scopes inside the shared agent-work cgroup ceiling."
+source_id = "podman-rootless-systemd"
+
+[[defaults.resources.macos_restart_allowlist]]
+label = "com.apple.Dock.agent"
+display_name = "Dock"
+reason = "Restart-safe macOS user agent in the gui domain."
+source_id = "apple-launchctl"
+
+[[defaults.resources.macos_restart_allowlist]]
+label = "com.apple.notificationcenterui.agent"
+display_name = "Notification Center"
+reason = "Restart-safe macOS user agent in the gui domain."
+source_id = "apple-launchctl"
+
+[[defaults.resources.macos_restart_allowlist]]
+label = "com.apple.TextInputMenuAgent"
+display_name = "Text Input Menu Agent"
+reason = "Restart-safe macOS input-method user agent in the gui domain."
+source_id = "apple-launchctl"
 
 [defaults.form_factor.portable]
 remote_access = false

@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/ui"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/catalog"
 	"github.com/sathyassn/agent-workstation-kit/internal/version"
@@ -74,9 +75,15 @@ type Options struct {
 	Stderr  io.Writer
 	Getenv  func(string) string
 	Version string
-	// ResolveRootStep loads the staged preview and unit for a root apply.
-	// A nil result leaves the request to the command's normal implementation.
+	// ResolveRootStep loads the staged preview and unit for a root apply or revert.
+	// When nil, Options.withDefaults wires the real default resolver.
 	ResolveRootStep func(context.Context, RootSelection) (*RootStep, error)
+	// ResourceLimitsRunner overrides the OS command runner used by
+	// `wskit resource-limits` actions and previews in tests.
+	ResourceLimitsRunner platform.CommandRunner
+	// RootRuntime overrides root journal, lock and filesystem paths in tests
+	// while exercising the real default root resolver.
+	RootRuntime     *RootRuntime
 	checkExecutable func() error
 }
 
@@ -98,6 +105,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.checkExecutable == nil {
 		o.checkExecutable = checkStagedExecutable
+	}
+	if o.ResolveRootStep == nil {
+		o.ResolveRootStep = o.defaultResolveRootStep
 	}
 	return o
 }
@@ -335,11 +345,17 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 	units := addUnitFlag(setup)
 	setup.Flags().String(flagPlanFile, "", "use an exported setup plan")
 	wireRootApply(setup, opts, flags, func() RootSelection {
-		return RootSelection{Stage: flags.stage.stage, Units: units.units, All: *all, Config: flags.config}
+		return RootSelection{
+			Stage:       flags.stage.stage,
+			Units:       units.units,
+			All:         *all,
+			Config:      flags.config,
+			Verb:        contract.VerbApply,
+			ApprovePlan: flags.approvePlan,
+		}
 	})
 
-	resume := newStubCommand(contract.VerbResume.String(), "Resume an interrupted run")
-	resume.Flags().Bool(flagRestore, false, "finish restoring the interrupted step without reapplying it")
+	resume := newResumeCommand(opts, flags)
 
 	revert := newStubCommand(contract.VerbRevert.String(), "Revert to a restore point or to the baseline")
 	revert.Flags().String(flagTo, "", "the restore point or baseline to revert to")
@@ -394,10 +410,21 @@ func addUnitCommands(root *cobra.Command, opts Options, flags *sharedFlags) {
 			cmd := newStubCommand(v.String(), fmt.Sprintf("%s the %s unit", v, name))
 			if v == contract.VerbApply {
 				wireRootApply(cmd, opts, flags, func() RootSelection {
-					return RootSelection{Units: []contract.UnitID{entry.ID}, Config: flags.config}
+					return RootSelection{
+						Units:       []contract.UnitID{entry.ID},
+						Config:      flags.config,
+						Verb:        contract.VerbApply,
+						ApprovePlan: flags.approvePlan,
+					}
 				})
 			}
 			unit.AddCommand(cmd)
+		}
+		if entry.ID == contract.UnitResourceLimits {
+			wireResourceLimitsCommands(unit, opts, flags)
+		}
+		if entry.ID == contract.UnitAgentSettings {
+			wireAgentSettingsCommands(unit, opts, flags)
 		}
 	}
 }

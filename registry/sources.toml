@@ -166,3 +166,103 @@ topics = ["containers", "security", "doctor"]
 purpose = "Podman host security metadata reference used to verify rootless execution."
 last_verified = "2026-11-19"
 next_review = "2027-05-19"
+
+[[source]]
+id = "pipewire-systemd"
+url = "https://docs.pipewire.org/"
+units = ["resource-limits"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["resource-limits", "desktop-services", "linux"]
+purpose = "PipeWire documentation for user-session media and PulseAudio compatibility daemons."
+last_verified = "2026-11-24"
+next_review = "2027-05-24"
+
+[[source]]
+id = "wireplumber-docs"
+url = "https://pipewire.pages.freedesktop.org/wireplumber/"
+units = ["resource-limits"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["resource-limits", "desktop-services", "linux"]
+purpose = "WirePlumber PipeWire session manager documentation for user-unit ceilings and restarts."
+last_verified = "2026-11-24"
+next_review = "2027-05-24"
+
+[[source]]
+id = "ibus-docs"
+url = "https://github.com/ibus/ibus"
+units = ["resource-limits"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["resource-limits", "desktop-services", "linux"]
+purpose = "IBus input-method framework reference for desktop session helper limits."
+last_verified = "2026-11-24"
+next_review = "2027-05-24"
+
+[[source]]
+id = "xdg-desktop-portal-docs"
+url = "https://flatpak.github.io/xdg-desktop-portal/"
+units = ["resource-limits"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["resource-limits", "desktop-services", "linux"]
+purpose = "XDG Desktop Portal documentation for user-session portal helper services."
+last_verified = "2026-11-24"
+next_review = "2027-05-24"
+
+[[source]]
+id = "docker-rootless"
+url = "https://docs.docker.com/engine/security/rootless/"
+units = ["resource-limits", "workloads"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["resource-limits", "containers", "cgroups", "linux"]
+purpose = "Docker rootless mode documentation for user systemd unit placement and cgroup v2 limits."
+last_verified = "2026-11-24"
+next_review = "2027-05-24"
+
+[[source]]
+id = "podman-rootless-systemd"
+url = "https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html"
+units = ["resource-limits", "workloads"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["resource-limits", "containers", "cgroups", "linux"]
+purpose = "Podman systemd user unit reference for rootless service and container scope placement."
+last_verified = "2026-11-24"
+next_review = "2027-05-24"
+
+[[source]]
+id = "docker-desktop-mac-resources"
+url = "https://docs.docker.com/desktop/settings-and-maintenance/settings/#resources"
+units = ["resource-limits"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["resource-limits", "containers", "macos"]
+purpose = "Docker Desktop macOS Resources settings reference for configuring the Linux VM memory cap."
+last_verified = "2026-11-24"
+next_review = "2027-05-24"
+
+[[source]]
+id = "orbstack-config"
+url = "https://docs.orbstack.dev/settings#memory-limit"
+units = ["resource-limits"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["resource-limits", "containers", "macos"]
+purpose = "OrbStack settings reference for configuring and verifying the Linux VM memory limit."
+last_verified = "2026-11-24"
+next_review = "2027-05-24"
+
+[[source]]
+id = "apple-launchctl"
+url = "https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html"
+units = ["resource-limits"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["resource-limits", "launchd", "macos"]
+purpose = "Apple launchd documentation covering user agents, gui domains, and process-type limits."
+last_verified = "2026-11-24"
+next_review = "2027-05-24"
+
+[[source]]
+id = "apple-taskpolicy"
+url = "https://developer.apple.com/library/archive/documentation/Performance/Conceptual/EnergyGuide-iOS/PrioritizeWorkWithQoS.html"
+units = ["resource-limits"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["resource-limits", "qos", "macos"]
+purpose = "Apple Quality of Service documentation for utility and background scheduling on macOS."
+last_verified = "2026-11-24"
+next_review = "2027-05-24"

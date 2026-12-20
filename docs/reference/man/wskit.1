@@ -117,10 +117,22 @@ Adopt existing machine state into a unit
 The agent-settings unit (agent)
 
 .SS wskit agent-settings apply
-\fBwskit agent-settings apply\fR
+\fBwskit agent-settings apply [flags]\fR
 
 .PP
 apply the agent-settings unit
+
+.PP
+\fB--settings string\fR
+
+.PP
+path to the agent settings.json file
+
+.PP
+\fB--tier string\fR
+
+.PP
+select minimal, standard or full
 
 .SS wskit agent-settings explain
 \fBwskit agent-settings explain\fR
@@ -129,10 +141,22 @@ apply the agent-settings unit
 explain the agent-settings unit
 
 .SS wskit agent-settings plan
-\fBwskit agent-settings plan\fR
+\fBwskit agent-settings plan [flags]\fR
 
 .PP
 plan the agent-settings unit
+
+.PP
+\fB--settings string\fR
+
+.PP
+path to the agent settings.json file
+
+.PP
+\fB--tier string\fR
+
+.PP
+select minimal, standard or full
 
 .SS wskit agent-settings revert
 \fBwskit agent-settings revert\fR
@@ -948,11 +972,35 @@ explain the resource-limits unit
 .PP
 plan the resource-limits unit
 
+.SS wskit resource-limits restart
+\fBwskit resource-limits restart SERVICE\fR
+
+.PP
+Restart an allowlisted restart-safe user service (previews unless --apply is given)
+
 .SS wskit resource-limits revert
 \fBwskit resource-limits revert\fR
 
 .PP
 revert the resource-limits unit
+
+.SS wskit resource-limits run-job
+\fBwskit resource-limits run-job -- COMMAND [ARGS...] [flags]\fR
+
+.PP
+Launch a command through the capped agent job runner (previews unless --apply is given)
+
+.PP
+\fB--scope-name string\fR
+
+.PP
+optional transient systemd scope name on Linux
+
+.PP
+\fB--settings string\fR
+
+.PP
+path to rendered agent settings.json bundle
 
 .SS wskit resource-limits status
 \fBwskit resource-limits status\fR

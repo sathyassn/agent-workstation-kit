@@ -183,6 +183,33 @@ For planning inputs, `--config FILE` reads TOML with `purpose`, `tier`,
 `topology`, `add` and `remove` keys. `wskit plan` does not read the
 layered configuration that `wskit config` manages yet; EPC-025 joins them.
 
+### Manage desktop-service ceilings and agent job limits (`wskit resource-limits`)
+
+- Preview ceilings and live measured usage: `wskit resource-limits plan` (add
+  `--platform ubuntu-24.04` or `--platform macos-26` for cross-OS previews, or
+  `--config FILE` for overrides).
+- Inspect defaults and status: `wskit resource-limits explain`,
+  `wskit resource-limits status`, and `wskit resource-limits verify` (exits 3
+  when manual container transitions or macOS VM caps remain pending).
+- Stage and apply as root from the staged binary:
+  1. Preview and stage: `sudo /opt/agent-workstation-kit/bin/wskit resource-limits apply`
+  2. Apply with the printed 12-character digest:
+     `sudo /opt/agent-workstation-kit/bin/wskit resource-limits apply --apply --approve-plan SHORT-DIGEST`
+- Stage and revert from the latest applied receipt:
+  1. Preview and stage: `sudo /opt/agent-workstation-kit/bin/wskit resource-limits revert`
+  2. Revert with the printed 12-character digest:
+     `sudo /opt/agent-workstation-kit/bin/wskit resource-limits revert --apply --approve-plan SHORT-DIGEST`
+- Recover an interrupted apply or revert (previews unless `--apply` is given):
+  `sudo /opt/agent-workstation-kit/bin/wskit resume [--restore-only] [--apply]`
+- Wire or opt out the agent settings resource runner bundle (previews unless
+  `--apply` is given):
+  `wskit agent-settings apply [--tier minimal|standard|full] [--settings FILE] [--config FILE] [--apply]`
+- Restart one allowlisted desktop helper (previews unless `--apply` is given):
+  `wskit resource-limits restart SERVICE [--apply]`
+- Run one agent command inside the Linux `agent-work.slice` ceiling or macOS
+  `taskpolicy` QoS class (previews unless `--apply` is given):
+  `wskit resource-limits run-job [--scope-name NAME] [--settings FILE] [--apply] -- COMMAND [ARGS...]`
+
 ### Run the doctor and act on its report
 
 1. Run the doctor. It changes nothing:

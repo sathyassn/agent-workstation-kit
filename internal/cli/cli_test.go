@@ -518,7 +518,6 @@ func TestDeclaredFlags(t *testing.T) {
 	}{
 		{args: []string{"setup", "--all"}, class: ClassNotImplemented},
 		{args: []string{"setup", "--unit", "shell,vpn"}, class: ClassNotImplemented},
-		{args: []string{"resume", "--restore-only"}, class: ClassNotImplemented},
 		{args: []string{"revert", "--to", "baseline"}, class: ClassNotImplemented},
 		{args: []string{"disarm", "--run", "run-1"}, class: ClassNotImplemented},
 		{args: []string{"setup", "--unit", "bogus"}, class: ClassUsage},

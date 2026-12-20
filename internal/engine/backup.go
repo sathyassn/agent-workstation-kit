@@ -509,9 +509,27 @@ func (e *Engine) restore(ctx context.Context, l *locks, rec *Record, m *Manifest
 	return nil
 }
 
+func restoreEntriesFor(rec *Record, entries []ManifestEntry) []ManifestEntry {
+	if rec == nil || !rec.RestrictRestore {
+		return entries
+	}
+	touched := make(map[string]bool, len(rec.TouchedPaths))
+	for _, p := range rec.TouchedPaths {
+		touched[p] = true
+	}
+	filtered := make([]ManifestEntry, 0, len(touched))
+	for _, en := range entries {
+		if touched[en.Path] {
+			filtered = append(filtered, en)
+		}
+	}
+	return filtered
+}
+
 func (e *Engine) restoreInner(ctx context.Context, l *locks, rec *Record, m *Manifest) error {
 	dir := e.backupDir(m.RunID)
-	if err := e.validateManifestForRestore(dir, m); err != nil {
+	entries := restoreEntriesFor(rec, m.Entries)
+	if err := e.validateManifestForRestore(dir, rec, m.Entries, entries, m.States); err != nil {
 		return err
 	}
 	for _, st := range slices.Backward(m.States) {
@@ -523,7 +541,7 @@ func (e *Engine) restoreInner(ctx context.Context, l *locks, rec *Record, m *Man
 		}
 		e.fault(PointRestoreEntry)
 	}
-	for _, en := range slices.Backward(m.Entries) {
+	for _, en := range slices.Backward(entries) {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("restore: %w", err)
 		}
@@ -552,11 +570,28 @@ func (e *Engine) restoreInner(ctx context.Context, l *locks, rec *Record, m *Man
 // target that became a directory, metadata validity, backup digests and state
 // provider registration) before replaying any state snapshot or file entry, so
 // pre-validation failure exits 4 with zero state or file mutations.
-func (e *Engine) validateManifestForRestore(dir string, m *Manifest) error {
-	for _, en := range m.Entries {
+func (e *Engine) validateManifestForRestore(dir string, rec *Record, allEntries, entries []ManifestEntry, states []ManifestState) error {
+	touched := make(map[string]bool, len(entries))
+	for _, en := range entries {
+		touched[en.Path] = true
+	}
+	for _, en := range allEntries {
 		if isPackageDBPath(en.Path) {
 			return fmt.Errorf("%w: %w: %q", ErrRestoreMismatch, ErrPackageDBPath, en.Path)
 		}
+		if rec != nil && rec.RestrictRestore && !touched[en.Path] && en.Kind == KindAbsent {
+			p, err := e.openParent(e.real(en.Path))
+			if err != nil {
+				continue
+			}
+			st, statErr := p.lstat()
+			p.close()
+			if statErr == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+				return fmt.Errorf("%w: %q became a folder", ErrUnsupportedTarget, en.Path)
+			}
+		}
+	}
+	for _, en := range entries {
 		for _, xa := range en.Xattrs {
 			if len(xa.Name) == 0 || bytes.IndexByte(xa.Name, 0) >= 0 {
 				return fmt.Errorf("%w: %q has invalid extended attribute name", ErrCorruptRecord, en.Path)
@@ -583,11 +618,19 @@ func (e *Engine) validateManifestForRestore(dir string, m *Manifest) error {
 		default:
 			return fmt.Errorf("%w: entry kind %q", ErrCorruptRecord, en.Kind)
 		}
-		if err := e.validateTargetRestorable(en); err != nil {
+		var expectedDigest, prevDigest contract.Digest
+		var hasExpected, hasPrev bool
+		if rec != nil && rec.ExpectedDigests != nil {
+			expectedDigest, hasExpected = rec.ExpectedDigests[en.Path]
+		}
+		if rec != nil && rec.PreviousDigests != nil {
+			prevDigest, hasPrev = rec.PreviousDigests[en.Path]
+		}
+		if err := e.validateTargetRestorable(en, expectedDigest, hasExpected, prevDigest, hasPrev); err != nil {
 			return err
 		}
 	}
-	for _, st := range m.States {
+	for _, st := range states {
 		data, err := readFileAt(filepath.Join(dir, st.Data))
 		if err != nil {
 			return fmt.Errorf("%w: read state backup %q: %w", ErrRestoreMismatch, st.Provider, err)
@@ -604,7 +647,7 @@ func (e *Engine) validateManifestForRestore(dir string, m *Manifest) error {
 
 // validateTargetRestorable checks live filesystem preconditions for en without
 // modifying anything on disk.
-func (e *Engine) validateTargetRestorable(en ManifestEntry) error {
+func (e *Engine) validateTargetRestorable(en ManifestEntry, expectedDigest contract.Digest, hasExpected bool, prevDigest contract.Digest, hasPrev bool) error {
 	p, err := e.openParent(e.real(en.Path))
 	if en.Kind == KindAbsent && errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -637,6 +680,11 @@ func (e *Engine) validateTargetRestorable(en ManifestEntry) error {
 		if exists && st.Mode&unix.S_IFMT == unix.S_IFDIR {
 			return fmt.Errorf("%w: %q became a folder", ErrUnsupportedTarget, en.Path)
 		}
+		if hasExpected {
+			if err := checkExpectedBeforeRestore(p, en, exists, st, expectedDigest, prevDigest, hasPrev); err != nil {
+				return err
+			}
+		}
 		if exists || stale {
 			return p.checkWritable()
 		}
@@ -645,10 +693,50 @@ func (e *Engine) validateTargetRestorable(en ManifestEntry) error {
 		if exists && st.Mode&unix.S_IFMT == unix.S_IFDIR {
 			return fmt.Errorf("%w: %q became a folder", ErrUnsupportedTarget, en.Path)
 		}
+		if hasExpected && en.Kind == KindFile {
+			if err := checkExpectedBeforeRestore(p, en, exists, st, expectedDigest, prevDigest, hasPrev); err != nil {
+				return err
+			}
+		}
 		return p.checkWritable()
 	default:
 		return fmt.Errorf("%w: entry kind %q", ErrCorruptRecord, en.Kind)
 	}
+}
+
+func checkExpectedBeforeRestore(p parent, en ManifestEntry, exists bool, st unix.Stat_t, expectedDigest, prevDigest contract.Digest, hasPrev bool) error {
+	if !exists {
+		if expectedDigest == "" || (hasPrev && prevDigest == "") || en.Kind == KindAbsent {
+			return nil
+		}
+		return fmt.Errorf("%w: %q was removed after transaction mutation", ErrTargetChanged, en.Path)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return fmt.Errorf("%w: %q changed type after transaction mutation", ErrTargetChanged, en.Path)
+	}
+	f, fst, err := p.openChecked(st)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return fmt.Errorf("read live target %q: %w", en.Path, err)
+	}
+	if int64(len(data)) != fst.Size {
+		return fmt.Errorf("%w: %q changed during rollback check", ErrTargetChanged, en.Path)
+	}
+	live := digest(data)
+	if expectedDigest != "" && live == expectedDigest {
+		return nil
+	}
+	if hasPrev && prevDigest != "" && live == prevDigest {
+		return nil
+	}
+	if en.Kind == KindFile && live == en.Digest {
+		return nil
+	}
+	return fmt.Errorf("%w: %q has a conflicting edit since transaction mutation", ErrTargetChanged, en.Path)
 }
 
 func (e *Engine) restoreState(ctx context.Context, l *locks, rec *Record, dir string, st ManifestState) error {

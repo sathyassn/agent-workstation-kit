@@ -252,7 +252,7 @@ func (c *Containment) launchEnv(user bool, tool []string) []string {
 	pinned := map[string]bool{}
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
-		pinned[k] = user && (k == "XDG_RUNTIME_DIR" || k == "DBUS_SESSION_BUS_ADDRESS")
+		pinned[k] = user && (k == envXDGRuntimeDir || k == envDBusSessionBusAddress)
 	}
 	env := make([]string, 0, len(base)+len(tool))
 	seen := map[string]bool{}

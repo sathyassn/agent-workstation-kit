@@ -39,4 +39,4 @@ reason = "The agent owns the private hook store, while the person connects over 
 [[gap]]
 unit = "resource-limits"
 os = "darwin"
-reason = "macOS has no per-group memory ceiling. The resource unit uses priority and process limits."
+reason = "macOS has no per-group memory ceiling: launchd agents cannot be memory-capped, and Docker Desktop and OrbStack VM memory caps do not form one shared agent-work ceiling with the rest of agent work."

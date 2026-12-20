@@ -34,8 +34,13 @@ type Operation string
 
 // Operations.
 const (
-	OpApply Operation = "apply"
+	OpApply  Operation = "apply"
+	OpRevert Operation = "revert"
 )
+
+func (o Operation) valid() bool {
+	return o == OpApply || o == OpRevert
+}
 
 // Status is where an operation stands.
 type Status string
@@ -108,22 +113,27 @@ func (k PlanDigestKind) valid() bool {
 
 // Record is the journal's intent record.
 type Record struct {
-	Version          int                      `json:"version"`
-	Op               Operation                `json:"op"`
-	Status           Status                   `json:"status"`
-	RunID            contract.RunID           `json:"run_id"`
-	Unit             contract.UnitID          `json:"unit"`
-	PlanID           contract.PlanID          `json:"plan_id"`
-	PlanDigest       contract.Digest          `json:"plan_digest"`
-	PlanDigestKind   PlanDigestKind           `json:"plan_digest_kind,omitempty"`
-	PlanDroppedNotes []string                 `json:"plan_dropped_notes,omitempty"`
-	Scope            contract.Scope           `json:"scope"`
-	Executor         platform.ProcessIdentity `json:"executor"`
-	CmdSeq           int                      `json:"cmd_seq,omitempty"`
-	Command          *CommandRecord           `json:"command,omitempty"`
-	Claim            *Claim                   `json:"claim,omitempty"`
-	RestoreOnly      bool                     `json:"restore_only,omitempty"`
-	RootApproval     *rootApproval            `json:"root_approval,omitempty"`
+	Version          int                        `json:"version"`
+	Op               Operation                  `json:"op"`
+	Status           Status                     `json:"status"`
+	RunID            contract.RunID             `json:"run_id"`
+	Unit             contract.UnitID            `json:"unit"`
+	PlanID           contract.PlanID            `json:"plan_id"`
+	PlanDigest       contract.Digest            `json:"plan_digest"`
+	PlanDigestKind   PlanDigestKind             `json:"plan_digest_kind,omitempty"`
+	PlanDroppedNotes []string                   `json:"plan_dropped_notes,omitempty"`
+	Scope            contract.Scope             `json:"scope"`
+	Executor         platform.ProcessIdentity   `json:"executor"`
+	CmdSeq           int                        `json:"cmd_seq,omitempty"`
+	Command          *CommandRecord             `json:"command,omitempty"`
+	Claim            *Claim                     `json:"claim,omitempty"`
+	RestoreOnly      bool                       `json:"restore_only,omitempty"`
+	RootApproval     *rootApproval              `json:"root_approval,omitempty"`
+	RevertReceiptID  contract.RunID             `json:"revert_receipt_id,omitempty"`
+	TouchedPaths     []string                   `json:"touched_paths,omitempty"`
+	ExpectedDigests  map[string]contract.Digest `json:"expected_digests,omitempty"`
+	PreviousDigests  map[string]contract.Digest `json:"previous_digests,omitempty"`
+	RestrictRestore  bool                       `json:"restrict_restore,omitempty"`
 }
 
 func (r *Record) unfinished() bool { return r != nil && r.Status != StatusIdle }
@@ -145,8 +155,11 @@ func (e *Engine) readRecord() (*Record, error) {
 	if err != nil || !found {
 		return nil, err
 	}
-	if (r.Version != recordVersionV1 && r.Version != recordVersion) || r.Op != OpApply || !r.Status.valid() || !r.PlanDigestKind.valid() || platform.ValidateRunID(r.RunID) != nil {
+	if (r.Version != recordVersionV1 && r.Version != recordVersion) || !r.Op.valid() || !r.Status.valid() || !r.PlanDigestKind.valid() || platform.ValidateRunID(r.RunID) != nil {
 		return nil, fmt.Errorf("%w: %q", ErrCorruptRecord, e.recordPath())
+	}
+	if r.Op == OpRevert && platform.ValidateRunID(r.RevertReceiptID) != nil {
+		return nil, fmt.Errorf("%w: invalid revert receipt ID", ErrCorruptRecord)
 	}
 	if a := r.RootApproval; a != nil && (r.Scope != contract.ScopeRoot ||
 		r.PlanDigestKind != PlanDigestCanonical || a.PlanDigest != r.PlanDigest ||
@@ -164,7 +177,9 @@ func (e *Engine) writeRecord(r *Record) error {
 		r.Claim.Expires = e.opts.Now().Add(e.opts.ClaimTTL).UTC()
 	}
 	r.Version = recordVersion
-	r.Op = OpApply
+	if r.Op == "" {
+		r.Op = OpApply
+	}
 	return e.writeJSON(e.recordPath(), r)
 }
 

@@ -89,15 +89,49 @@ type presetDefaults struct {
 }
 
 type resourceDefaults struct {
-	MemoryHighPercent    int    `toml:"memory_high_percent"`
-	MemoryMaxPercent     int    `toml:"memory_max_percent"`
-	SwapMaxPercent       int    `toml:"swap_max_percent"`
-	MemoryReservePercent int    `toml:"memory_reserve_percent"`
-	OOMDPressurePercent  int    `toml:"oomd_pressure_percent"`
-	Swappiness           any    `toml:"swappiness"`
-	ZramPercent          int    `toml:"zram_percent"`
-	Tmp                  string `toml:"tmp"`
-	DiskFreeFloorPercent int    `toml:"disk_free_floor_percent"`
+	MemoryHighPercent         int                       `toml:"memory_high_percent"`
+	MemoryMaxPercent          int                       `toml:"memory_max_percent"`
+	SwapMaxPercent            int                       `toml:"swap_max_percent"`
+	MemoryReservePercent      int                       `toml:"memory_reserve_percent"`
+	OOMDPressurePercent       int                       `toml:"oomd_pressure_percent"`
+	Swappiness                any                       `toml:"swappiness"`
+	ZramPercent               int                       `toml:"zram_percent"`
+	Tmp                       string                    `toml:"tmp"`
+	DiskFreeFloorPercent      int                       `toml:"disk_free_floor_percent"`
+	DesktopServiceCeilings    bool                      `toml:"desktop_service_ceilings"`
+	AgentJobsInCeiling        bool                      `toml:"agent_jobs_in_ceiling"`
+	MacOSAgentQoS             string                    `toml:"macos_agent_qos"`
+	MacOSContainerVMMemoryGiB int                       `toml:"macos_container_vm_memory_gib"`
+	DesktopServices           []desktopServiceDefault   `toml:"desktop_services"`
+	ContainerServices         []containerServiceDefault `toml:"container_services"`
+	MacOSRestartAllowlist     []macOSAgentDefault       `toml:"macos_restart_allowlist"`
+}
+
+type desktopServiceDefault struct {
+	Unit        string `toml:"unit"`
+	DisplayName string `toml:"display_name"`
+	MemoryHigh  string `toml:"memory_high"`
+	MemoryMax   string `toml:"memory_max"`
+	CPUQuota    string `toml:"cpu_quota"`
+	Restart     string `toml:"restart"`
+	RestartSafe bool   `toml:"restart_safe"`
+	Reason      string `toml:"reason"`
+	SourceID    string `toml:"source_id"`
+}
+
+type containerServiceDefault struct {
+	Unit     string `toml:"unit"`
+	Runtime  string `toml:"runtime"`
+	Slice    string `toml:"slice"`
+	Reason   string `toml:"reason"`
+	SourceID string `toml:"source_id"`
+}
+
+type macOSAgentDefault struct {
+	Label       string `toml:"label"`
+	DisplayName string `toml:"display_name"`
+	Reason      string `toml:"reason"`
+	SourceID    string `toml:"source_id"`
 }
 
 type formFactorDefaults struct {

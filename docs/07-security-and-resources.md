@@ -281,6 +281,137 @@ restarts inside the slice; `agentctl start` refuses while the server runs
 outside it. Replace the defaults with burn-in evidence, and check placement
 under load with `systemd-cgls` and `systemctl --user -M ACCOUNT@ status agent-work.slice`.
 
+### Desktop-service ceilings and agent jobs in the ceiling
+
+The Go `resource-limits` unit (`wskit resource-limits`,
+`internal/units/resourcelimits`) extends the machine-wide ceiling with three
+controls registered in `schema/profile.toml`, defined in
+`registry/presets.toml`, and backed by vendor references in
+`registry/sources.toml`. Preview with `wskit plan --unit resource-limits` or
+`wskit resource-limits plan` (and inspect defaults with
+`wskit resource-limits explain` or `wskit config explain resources.<key>`).
+On Linux, `agent-work.slice` itself is provisioned by `TSK-030`; if the slice
+is not yet loaded, `plan` reports that prerequisite explicitly.
+
+- **`resources.desktop_service_ceilings` (on by default).** On Linux, writes a
+  managed user-unit drop-in (`50-agent-workstation-kit.conf`) for each
+  leak-prone desktop helper in the registry (`pipewire.service`,
+  `pipewire-pulse.service`, `wireplumber.service`, `ibus-daemon.service`, and
+  `xdg-desktop-portal.service`) setting `MemoryHigh`, `MemoryMax`, `CPUQuota`,
+  and `Restart=on-failure`. Every limit is configurable through
+  `resources.desktop_service_overrides` (for example
+  `"wireplumber.memory_max" = "768M"`) and can be opted out with
+  `resources.desktop_service_ceilings = false`. `plan` shows each helper's
+  measured normal memory and CPU use beside its planned ceiling. `apply` and
+  `revert` update files through the guarded file transaction and reload the
+  user manager through recorded containment (`systemctl --user daemon-reload`);
+  `revert` removes only the kit's drop-ins (restoring any replaced file from
+  its verified backup and leaving sibling vendor drop-ins untouched). On macOS,
+  `plan` states that `launchd` agents cannot be memory-capped and writes no
+  drop-ins; runaway helpers are reported by `doctor`.
+- **`resources.agent_jobs_in_ceiling` (on by default).** On Linux, the capped
+  job runner (`wskit resource-limits run-job -- COMMAND [ARGS...]`) previews
+  the wrapped command by default and requires explicit `--apply`
+  (`wskit resource-limits run-job --apply -- COMMAND [ARGS...]`) to execute.
+  When `agent-work.slice` exists, it starts jobs with
+  `systemd-run --user --scope --slice=agent-work.slice` and injects
+  `--cgroup-parent=agent-work.slice` into `podman`/`docker` `run`/`create`
+  runtime options (before the image argument) when not already set. `apply`
+  writes user-unit drop-ins setting `Slice=agent-work.slice` on rootless Docker
+  (`docker.service`) and Podman (`podman.service`), sets
+  `"cgroup-parent": "agent-work.slice"` in the target account's per-user
+  rootless Docker config (`$XDG_CONFIG_HOME/docker/daemon.json`, default
+  `~/.config/docker/daemon.json`, preserving existing JSON keys and creating
+  missing user config folders owned by the target account), and writes a
+  managed per-user Podman drop-in under
+  `$XDG_CONFIG_HOME/containers/containers.conf.d/50-agent-workstation-kit.conf`
+  (default `~/.config/containers/containers.conf.d/50-agent-workstation-kit.conf`)
+  with the supported `cgroup_manager = "systemd"` and `cgroups = "enabled"`
+  keys (Podman container slice placement uses `--cgroup-parent=agent-work.slice`
+  on `podman run`/`create` and `Slice=agent-work.slice` on `podman.service`).
+  In separate-account setups, bind the target agent account through
+  `accounts.agent` so root staging, apply, revert, and `wskit resume` target
+  the agent's bus, cgroup tree, and home rather than the invoking
+  administrator's. An absolute `XDG_CONFIG_HOME` is honoured when targeting the
+  invoking account; when targeting a separate `accounts.agent` under `sudo`,
+  rootless Docker and Podman configs bind to that target account's
+  `$HOME/.config/...` instead of inheriting the administrator's
+  `XDG_CONFIG_HOME`. If a container service is already active outside
+  `agent-work.slice`, `plan` and `apply` surface a person-controlled restart
+  transition note rather than restarting running containers automatically.
+  `verify` inspects live `/proc` and cgroup v2 trees (including nested
+  subordinate-UID container payloads) to confirm that every running rootless
+  Docker and Podman container process descends from the one authoritative
+  `agent-work.slice` path and is charged to its finite aggregate `memory.max`
+  (with `memory` enabled in `cgroup.controllers`). When all drop-ins and
+  configs are in place and in-slice workloads are properly charged, existing
+  container workloads still running outside `agent-work.slice` return a
+  deferred outcome (exit 3) with person-controlled stop/restart/recreate
+  hand-over steps so the new drop-ins remain applied; unreadable cgroup
+  evidence or uncharged limits are reported as a failure. On macOS, the capped
+  job runner applies `resources.macos_agent_qos` (`taskpolicy -c utility` by
+  default, `taskpolicy -c background`, or direct execution without
+  `taskpolicy -c` for `default`), and Docker Desktop and OrbStack VM memory
+  limits are recorded through the guided manual steps below (`apply` emits
+  every numbered step to CLI output and `verify` keeps unconfirmed or unknown
+  applicable VM caps deferred until confirmed). Because Docker Desktop and
+  OrbStack run separate Linux VMs, `plan` states that these separately
+  configured VM caps do not form one shared agent-work ceiling with the rest of
+  agent work.
+- **Allowlisted service restarts (person-triggered only).**
+  `wskit resource-limits restart SERVICE` previews by default and requires
+  explicit `--apply` from a person to restart an allowlisted restart-safe user
+  helper (`systemctl --user restart` on Linux;
+  `launchctl kickstart -k gui/<uid>/<label>` on macOS). `apply` never restarts
+  services automatically, and system daemons or unlisted services are always
+  refused.
+
+#### Guided manual step: Docker Desktop VM memory cap (macOS)
+
+Linux uses automated `Slice=agent-work.slice` drop-ins for rootless Docker
+instead of this manual step. On macOS, set the Docker Desktop Linux VM memory
+limit to the configured cap (default `8 GiB` / `8192 MiB`, set by
+`resources.macos_container_vm_memory_gib`). Note that this VM memory cap is
+separate from native macOS processes and does not form one shared agent-work
+ceiling with the rest of agent work.
+
+- **Screenshot reference (TSK-049):**
+  `docs/images/manual-steps/docker-desktop-memory.macos.png` (follows
+  [manual-step screenshots](standards/screenshots.md)).
+- **Steps:**
+  1. Open Docker Desktop on macOS.
+  2. Open **Settings -> Resources -> Advanced**.
+  3. Set **Memory limit** to **8 GiB (8192 MiB)** (or your configured
+     `resources.macos_container_vm_memory_gib` value).
+  4. Select **Apply & Restart** and wait for the Linux VM to finish restarting.
+- **Verify:** run `docker --context desktop-linux info --format '{{.OperatingSystem}}\t{{.MemTotal}}'` and confirm the
+  endpoint reports `Docker Desktop` and memory matches the chosen cap (about `8589934592` bytes for `8 GiB`).
+- **Undo:** open **Docker Desktop -> Settings -> Resources -> Advanced**,
+  restore the earlier **Memory limit** value, and select **Apply & Restart**.
+
+#### Guided manual step: OrbStack VM memory cap (macOS)
+
+Linux uses automated `Slice=agent-work.slice` drop-ins for rootless containers
+instead of this manual step. On macOS, set the OrbStack Linux VM memory limit
+to the configured cap (default `8 GiB` / `8192 MiB`, set by
+`resources.macos_container_vm_memory_gib`). As with Docker Desktop, this VM
+memory cap does not form one shared agent-work ceiling with the rest of agent
+work.
+
+- **Screenshot reference (TSK-049):**
+  `docs/images/manual-steps/orbstack-memory.macos.png` (follows
+  [manual-step screenshots](standards/screenshots.md)).
+- **Steps:**
+  1. Open OrbStack on macOS.
+  2. Open **Settings -> System -> Memory limit** (or run
+     `orb config set memory_mib 8192`).
+  3. Set the memory limit to **8 GiB (8192 MiB)** (or your configured value)
+     and confirm the change.
+- **Verify:** run `orb config get memory_mib` and confirm it prints `8192` (or
+  your configured MiB value).
+- **Undo:** open **OrbStack -> Settings -> System -> Memory limit** and restore
+  the earlier value (or run `orb config set memory_mib <previous-mib>`).
+
 Rollback is phase-specific. The resource phase has an exact `--revert` from
 its receipt; the remote-hardening script restores its prior SSH/UFW state
 automatically if an apply fails. Account/package removal is intentionally not

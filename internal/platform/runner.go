@@ -22,8 +22,14 @@ type ExecSpec struct {
 	// never the caller's.
 	Env    []string
 	Dir    string
+	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
+	// DirectIO attaches Stdin, Stdout, and Stderr directly to the child process
+	// without teeing output into in-memory capture buffers. When streams are
+	// *os.File (for example a TTY/PTY), os/exec passes their descriptors
+	// directly so interactive shells keep terminal I/O and stream immediately.
+	DirectIO bool
 	// OnStart is called with the PID once the process has started.
 	OnStart func(pid int)
 	// KillAfter is how long the runner waits after SIGTERM, sent when ctx
@@ -123,6 +129,7 @@ func (OSCommandRunner) Run(ctx context.Context, spec ExecSpec) (ExecResult, erro
 	}
 	cmd.Dir = spec.Dir
 	cmd.Env = append([]string{}, spec.Env...)
+	cmd.Stdin = spec.Stdin
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = spec.KillAfter
 	if cmd.WaitDelay <= 0 {
@@ -131,12 +138,23 @@ func (OSCommandRunner) Run(ctx context.Context, spec ExecSpec) (ExecResult, erro
 
 	var outBuf, errBuf bytes.Buffer
 	stdoutW, stderrW := spec.Stdout, spec.Stderr
-	if stdoutW != nil && stderrW != nil && sameWriter(stdoutW, stderrW) {
-		shared := NewSyncWriter(stdoutW)
-		stdoutW, stderrW = shared, shared
+	if spec.DirectIO {
+		if stdoutW != nil && stderrW != nil && sameWriter(stdoutW, stderrW) {
+			if _, isFile := stdoutW.(*os.File); !isFile {
+				shared := NewSyncWriter(stdoutW)
+				stdoutW, stderrW = shared, shared
+			}
+		}
+		cmd.Stdout = stdoutW
+		cmd.Stderr = stderrW
+	} else {
+		if stdoutW != nil && stderrW != nil && sameWriter(stdoutW, stderrW) {
+			shared := NewSyncWriter(stdoutW)
+			stdoutW, stderrW = shared, shared
+		}
+		cmd.Stdout = teeWriter(&outBuf, stdoutW)
+		cmd.Stderr = teeWriter(&errBuf, stderrW)
 	}
-	cmd.Stdout = teeWriter(&outBuf, stdoutW)
-	cmd.Stderr = teeWriter(&errBuf, stderrW)
 
 	if err := cmd.Start(); err != nil {
 		if gateR != nil {

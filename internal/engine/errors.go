@@ -37,6 +37,11 @@ var (
 	ErrApplyFailed = errors.New("apply failed and was restored")
 	// ErrVerifyFailed reports a Verify that did not return verified.
 	ErrVerifyFailed = errors.New("verify did not pass")
+	// ErrVerifyDeferred reports that apply succeeded and remains on disk, while
+	// verification has pending person-controlled manual or transition steps. Exit 3.
+	ErrVerifyDeferred = errors.New("verify has pending manual steps")
+	// ErrNoReceiptToRevert reports that no applied, un-reverted receipt exists for the unit.
+	ErrNoReceiptToRevert = errors.New("no applied receipt available to revert")
 	// ErrEventLog reports that an event could not be written, so the step
 	// fails closed (SPC-001 "Events").
 	ErrEventLog = errors.New("event log write failed")
@@ -116,7 +121,8 @@ func ExitCode(err error) contract.ExitCode {
 		return contract.ExitDone
 	case errors.Is(err, ErrCancelled):
 		return contract.ExitCancelled
-	case errors.Is(err, ErrRootApprovalRequired):
+	case errors.Is(err, ErrRootApprovalRequired),
+		errors.Is(err, ErrVerifyDeferred):
 		return contract.ExitPersonMustAct
 	case errors.Is(err, ErrActiveExecutor),
 		errors.Is(err, ErrRecoveryClaimed),

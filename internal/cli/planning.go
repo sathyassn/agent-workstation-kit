@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -33,7 +34,7 @@ func checkPreviewSelectors(root, cmd *cobra.Command, f *sharedFlags) error {
 	if f.apply || cmd.Name() == contract.VerbApply.String() {
 		return NewRefusal("preview-selectors", errors.New("--platform and --form-factor cannot be used with apply"))
 	}
-	if cmd.Parent() != root || cmd.Name() != contract.VerbPlan.String() {
+	if cmd.Name() != contract.VerbPlan.String() {
 		return NewError(ClassUsage, errors.New("--platform and --form-factor are preview selectors for plan"))
 	}
 	for _, flag := range []string{flagPlatform, flagFormFactor} {
@@ -72,7 +73,7 @@ func newPlanCommand(opts Options, f *sharedFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return printPlan(configRenderer(cmd, f.json), p)
+			return printPlan(cmd.Context(), opts, f, configRenderer(cmd, f.json), p)
 		}
 		c, err := readPlanningConfig(f.config)
 		if err != nil {
@@ -103,7 +104,7 @@ func newPlanCommand(opts Options, f *sharedFlags) *cobra.Command {
 				return err
 			}
 		}
-		return printPlan(configRenderer(cmd, f.json), p)
+		return printPlan(cmd.Context(), opts, f, configRenderer(cmd, f.json), p)
 	})
 	return cmd
 }
@@ -207,7 +208,7 @@ func readPlan(path string) (planner.Plan, error) {
 	return p, planningError(err)
 }
 
-func printPlan(out ui.Renderer, p planner.Plan) error {
+func printPlan(ctx context.Context, opts Options, f *sharedFlags, out ui.Renderer, p planner.Plan) error {
 	text := make([]byte, 0, 4096)
 	text = fmt.Appendf(text, "Plan %s\nPlatform %s/%s (%s)\nPreset %s/%s (%s accounts)\n",
 		p.Digest, p.Target.ID, p.Target.Arch, p.FormFactor, p.Purpose, p.Tier, p.Topology)
@@ -255,6 +256,18 @@ func printPlan(out ui.Renderer, p planner.Plan) error {
 	for _, gap := range p.Gaps {
 		if selected[gap.Unit] {
 			text = fmt.Appendf(text, "Gap %s. %s\n", gap.Unit, gap.Reason)
+		}
+	}
+	if !f.json && selected[contract.UnitResourceLimits] {
+		detail, err := renderResourceLimitsSummaryForPlan(ctx, opts, f, p)
+		if err != nil {
+			return err
+		}
+		if detail != "" {
+			text = append(text, detail...)
+			if !strings.HasSuffix(detail, "\n") {
+				text = append(text, '\n')
+			}
 		}
 	}
 	for _, warning := range p.Warnings {

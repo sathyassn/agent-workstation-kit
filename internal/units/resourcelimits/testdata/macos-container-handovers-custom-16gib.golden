@@ -1,0 +1,28 @@
+HAND-OVER 1: Docker Desktop VM memory cap (macOS)
+  Machine:    lab-mac
+  Account:    lab-agent
+  OS:         macOS (Linux uses automated Slice=agent-work.slice drop-ins instead)
+  Exact cap:  16 GiB (16384 MiB)
+  Gap note:   Docker Desktop and OrbStack run separate Linux VMs; their VM memory caps do not form one shared agent-work ceiling with the rest of agent work.
+  Screenshot: docs/images/manual-steps/docker-desktop-memory.macos.png (TSK-049)
+  Steps:
+    1. Open Docker Desktop on macOS.
+    2. Open Settings -> Resources -> Advanced.
+    3. Set Memory limit to 16 GiB (16384 MiB).
+    4. Select Apply & Restart and wait for the Linux VM to finish restarting.
+  Verify:     docker --context desktop-linux info --format '{{.OperatingSystem}}\t{{.MemTotal}}'
+  Undo:       Open Docker Desktop -> Settings -> Resources -> Advanced, restore the earlier Memory limit value, and select Apply & Restart.
+
+HAND-OVER 2: OrbStack VM memory cap (macOS)
+  Machine:    lab-mac
+  Account:    lab-agent
+  OS:         macOS (Linux uses automated Slice=agent-work.slice drop-ins instead)
+  Exact cap:  16 GiB (16384 MiB)
+  Gap note:   Docker Desktop and OrbStack run separate Linux VMs; their VM memory caps do not form one shared agent-work ceiling with the rest of agent work.
+  Screenshot: docs/images/manual-steps/orbstack-memory.macos.png (TSK-049)
+  Steps:
+    1. Open OrbStack on macOS.
+    2. Open Settings -> System -> Memory limit (or run `orb config set memory_mib 16384`).
+    3. Set the memory limit to 16 GiB (16384 MiB) and confirm the change.
+  Verify:     orb config get memory_mib
+  Undo:       Open OrbStack -> Settings -> System -> Memory limit and restore the earlier value (or run `orb config set memory_mib <previous-mib>`).

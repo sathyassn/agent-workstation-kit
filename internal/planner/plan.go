@@ -70,6 +70,7 @@ type Plan struct {
 	FormFactor    contract.FormFactor        `json:"form_factor"`
 	Topology      contract.Topology          `json:"topology"`
 	Settings      Settings                   `json:"settings"`
+	Resources     *ResourceSettings          `json:"resources,omitempty"`
 	Accounts      Accounts                   `json:"accounts"`
 	Units         []Unit                     `json:"units"`
 	Phases        []Phase                    `json:"phases"`
@@ -115,6 +116,10 @@ func Build(ctx context.Context, c Config, s Selectors) (Plan, error) {
 	if err != nil {
 		return Plan{}, err
 	}
+	resources, err := c.resolveResources(reg.presets.Defaults.Resources)
+	if err != nil {
+		return Plan{}, err
+	}
 	tierUnits, all, err := reg.presets.tierUnits(c.Tier)
 	if err != nil {
 		return Plan{}, err
@@ -132,7 +137,7 @@ func Build(ctx context.Context, c Config, s Selectors) (Plan, error) {
 	p := Plan{
 		SchemaVersion: SchemaVersion, Target: target, Purpose: c.Purpose, Tier: c.Tier,
 		PreviewOnly: s.Platform != "" || s.FormFactor != "",
-		FormFactor:  factor, Topology: c.Topology, Settings: settings,
+		FormFactor:  factor, Topology: c.Topology, Settings: settings, Resources: &resources,
 		Warnings: warnings(c.Purpose, factor), Gaps: g.gaps, InputDigests: reg.hashes,
 	}
 	if c.digest != "" {
@@ -225,6 +230,30 @@ func Decode(data []byte) (Plan, error) {
 	return p, nil
 }
 
+// EffectiveResources returns the resolved resource settings recorded in the
+// plan, or the registry defaults when inspecting an older plan without the
+// optional resources block.
+func (p Plan) EffectiveResources() ResourceSettings {
+	if p.Resources != nil {
+		return *p.Resources
+	}
+	fallback := ResourceSettings{
+		DesktopServiceCeilings:    true,
+		AgentJobsInCeiling:        true,
+		MacOSAgentQoS:             "utility",
+		MacOSContainerVMMemoryGiB: 8,
+	}
+	reg, err := loadRegistries()
+	if err != nil {
+		return fallback
+	}
+	res, err := (Config{}).resolveResources(reg.presets.Defaults.Resources)
+	if err != nil {
+		return fallback
+	}
+	return res
+}
+
 // CheckHost verifies that an exported plan matches the current platform and
 // form factor. The preview-only marker never grants execution authority.
 func (p Plan) CheckHost(ctx context.Context) error {
@@ -255,6 +284,11 @@ func (p Plan) validateExport() error {
 	if (p.Settings.DiskEncryption != EncryptionRequired && p.Settings.DiskEncryption != EncryptionWarn) ||
 		(p.FormFactor == contract.FormFactorPortable && p.Settings.DiskEncryption != EncryptionRequired) {
 		return fmt.Errorf("%w: invalid exported disk encryption policy", ErrInput)
+	}
+	if p.Resources != nil {
+		if err := validateResourceSettings(*p.Resources, reg.presets.Defaults.Resources); err != nil {
+			return err
+		}
 	}
 	for path, hash := range reg.hashes {
 		if p.InputDigests[path] != hash {

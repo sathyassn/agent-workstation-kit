@@ -257,13 +257,20 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 		return res, err
 	}
 	// Receipts are the authority for what is done.
-	if receipt != nil && receipt.Outcome == contract.OutcomeVerified {
+	if receipt != nil && (receipt.Outcome == contract.OutcomeVerified || receipt.Outcome == contract.OutcomeDeferred) {
 		if err := k.stopRenewing(); err != nil {
 			return res, err
 		}
 		rec.Status, rec.Claim = StatusIdle, nil
 		res.Action = ResumeCompleted
-		return res, l.withJournal(bk, func() error { return e.writeRecord(rec) })
+		return res, l.withJournal(bk, func() error {
+			if rec.Op == OpRevert && rec.RevertReceiptID != "" {
+				if err := e.writeRevertMarker(rec.RevertReceiptID, rec.RunID, rec.Unit); err != nil {
+					return err
+				}
+			}
+			return e.writeRecord(rec)
+		})
 	}
 	next := StatusRestored
 	if o.RestoreOnly || rec.RestoreOnly {
@@ -294,8 +301,18 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 		return res, l.withJournal(bk, func() error { return e.writeRecord(rec) })
 	}
 
+	if rec.Op == OpRevert {
+		if err := e.reapplyRootRevert(ctx, l, self, rec, o); err != nil {
+			return res, err
+		}
+		res.Action = ResumeReapplied
+		return res, nil
+	}
 	if rec.RootApproval != nil {
 		if err := e.reapplyRoot(ctx, l, self, rec, o); err != nil {
+			if errors.Is(err, ErrVerifyDeferred) {
+				res.Action = ResumeReapplied
+			}
 			return res, err
 		}
 		res.Action = ResumeReapplied
@@ -371,10 +388,52 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 		}
 	}
 	if err := e.runApply(ctx, l, self, u, desc, p, nil); err != nil {
+		if errors.Is(err, ErrVerifyDeferred) {
+			res.Action = ResumeReapplied
+		}
 		return res, err
 	}
 	res.Action = ResumeReapplied
 	return res, nil
+}
+
+func (e *Engine) reapplyRootRevert(ctx context.Context, l *locks, self platform.ProcessIdentity, rec *Record, o ResumeOptions) error {
+	var u RootUnit
+	var p contract.Plan
+	var origReceipt contract.Receipt
+	var desc contract.Description
+	err := l.withJournal(ctx, func() error {
+		if o.ResolveRootUnit == nil {
+			return fmt.Errorf("%w: no root unit resolver for %s", ErrRecoveryPending, rec.Unit)
+		}
+		var err error
+		u, err = o.ResolveRootUnit(ctx, rec.Unit)
+		if err != nil {
+			return fmt.Errorf("resolve %s for revert resume: %w", rec.Unit, err)
+		}
+		desc, err = u.Describe(ctx)
+		if err != nil {
+			return fmt.Errorf("describe %s: %w", u.ID(), err)
+		}
+		if u.ID() != rec.Unit || desc.Unit != rec.Unit {
+			return ErrUnitMismatch
+		}
+		staged, err := e.readRootRevertBundle(rec.PlanDigest)
+		if err != nil {
+			return err
+		}
+		p = staged.Plan
+		d, err := planDigest(p)
+		if err != nil || d != rec.PlanDigest || p.Digest != rec.PlanDigest || p.Unit != rec.Unit || staged.Receipt.RunID != rec.RevertReceiptID {
+			return ErrRootInputsChanged
+		}
+		origReceipt = staged.Receipt
+		return nil
+	})
+	if err != nil {
+		return errors.Join(err, e.dropClaim(context.WithoutCancel(ctx), l, rec.RunID, self))
+	}
+	return e.runRevert(ctx, l, self, u, desc, p, origReceipt, rec.RootApproval)
 }
 
 // reapplyRoot reuses the durable approval after restore. Both locks protect

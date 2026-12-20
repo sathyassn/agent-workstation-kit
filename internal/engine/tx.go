@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,28 +55,38 @@ type tx struct {
 	env   map[string]bool
 
 	// opMu serialises mutating calls; mu guards the fields below it.
-	opMu         sync.Mutex
-	mu           sync.Mutex
-	rec          *Record
-	changes      []contract.AppliedChange
-	events       []contract.Event
-	droppedNoted map[string]bool
-	stateOpSeq   int
-	failed       error
+	opMu            sync.Mutex
+	mu              sync.Mutex
+	rec             *Record
+	changes         []contract.AppliedChange
+	events          []contract.Event
+	droppedNoted    map[string]bool
+	restrictRestore bool
+	touched         map[string]bool
+	expected        map[string]contract.Digest
+	previous        map[string]contract.Digest
+	stateOpSeq      int
+	failed          error
 }
 
 var (
-	_ contract.Tx     = (*tx)(nil)
-	_ contract.FileTx = (*tx)(nil)
+	_ contract.Tx              = (*tx)(nil)
+	_ contract.FileTx          = (*tx)(nil)
+	_ contract.GuardedCreateTx = (*tx)(nil)
+	_ contract.BackupRestoreTx = (*tx)(nil)
 )
 
 func newTx(e *Engine, l *locks, rec *Record, desc contract.Description, m *Manifest) *tx {
 	t := &tx{
 		e: e, l: l, rec: rec, desc: desc, m: m,
-		paths:        map[string]bool{},
-		keys:         map[contract.StateKey]bool{},
-		env:          map[string]bool{},
-		droppedNoted: map[string]bool{},
+		paths:           map[string]bool{},
+		keys:            map[contract.StateKey]bool{},
+		env:             map[string]bool{},
+		droppedNoted:    map[string]bool{},
+		restrictRestore: true,
+		touched:         map[string]bool{},
+		expected:        map[string]contract.Digest{},
+		previous:        map[string]contract.Digest{},
 	}
 	for _, en := range m.Entries {
 		t.paths[en.Path] = true
@@ -86,6 +98,186 @@ func newTx(e *Engine, l *locks, rec *Record, desc contract.Description, m *Manif
 		t.env[k] = true
 	}
 	return t
+}
+
+func (t *tx) markTouched(path string) {
+	t.mu.Lock()
+	t.touched[path] = true
+	t.mu.Unlock()
+}
+
+func (t *tx) setExpected(path string, d contract.Digest) {
+	t.mu.Lock()
+	t.expected[path] = d
+	t.mu.Unlock()
+}
+
+// RestrictRestore reports whether rollback/recovery should limit file restores
+// to TouchedPaths (true unless an unrestricted command did not finish cleanly).
+func (t *tx) RestrictRestore() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.restrictRestore
+}
+
+func (t *tx) syncRecordRestoreLocked() Record {
+	t.rec.RestrictRestore = t.restrictRestore
+	if len(t.touched) == 0 {
+		t.rec.TouchedPaths = nil
+	} else {
+		paths := make([]string, 0, len(t.touched))
+		for p := range t.touched {
+			paths = append(paths, p)
+		}
+		slices.Sort(paths)
+		t.rec.TouchedPaths = paths
+	}
+	if len(t.expected) == 0 {
+		t.rec.ExpectedDigests = nil
+	} else {
+		t.rec.ExpectedDigests = maps.Clone(t.expected)
+	}
+	if len(t.previous) == 0 {
+		t.rec.PreviousDigests = nil
+	} else {
+		t.rec.PreviousDigests = maps.Clone(t.previous)
+	}
+	return *t.rec
+}
+
+func (t *tx) persistRestoreState(ctx context.Context) error {
+	t.mu.Lock()
+	snap := t.syncRecordRestoreLocked()
+	t.mu.Unlock()
+	if err := t.l.withJournal(context.WithoutCancel(ctx), func() error {
+		return t.e.writeRecord(&snap)
+	}); err != nil {
+		return fmt.Errorf("persist restore scope: %w", err)
+	}
+	return nil
+}
+
+// persistGateCommand atomically records the supervisor identity and clears
+// RestrictRestore while the supervisor is still held at its pre-exec gate.
+// Until this write succeeds, the tool cannot start and the restricted restore
+// scope stays durable on disk. If the write fails (for example after rename on
+// directory fsync), it writes back the prior restricted scope with the
+// unfinished command before returning so recovery cannot over-restore untouched
+// files if Empty also fails.
+func (t *tx) persistGateCommand(ctx context.Context, cmd *CommandRecord) error {
+	t.mu.Lock()
+	prevCmd := t.rec.Command
+	prevRestrict := t.restrictRestore
+	t.rec.Command = cmd
+	t.restrictRestore = false
+	snap := t.syncRecordRestoreLocked()
+	t.mu.Unlock()
+	bk := context.WithoutCancel(ctx)
+	if err := t.l.withJournal(bk, func() error {
+		return t.e.writeRecord(&snap)
+	}); err != nil {
+		if !prevRestrict {
+			return err
+		}
+		t.mu.Lock()
+		if cmd != nil {
+			t.rec.Command = cmd
+		} else {
+			t.rec.Command = prevCmd
+		}
+		t.restrictRestore = prevRestrict
+		repair := t.syncRecordRestoreLocked()
+		t.mu.Unlock()
+		if repairErr := t.l.withJournal(bk, func() error {
+			return t.e.writeRecord(&repair)
+		}); repairErr != nil {
+			return errors.Join(err, fmt.Errorf("restore restricted journal record: %w", repairErr))
+		}
+		return err
+	}
+	return nil
+}
+
+func (t *tx) beginFileMutation(ctx context.Context, path string, targetDigest contract.Digest) error {
+	t.mu.Lock()
+	t.touched[path] = true
+	if prev, existed := t.expected[path]; existed {
+		t.previous[path] = prev
+	} else {
+		delete(t.previous, path)
+	}
+	// Persist the intended post-mutation digest (or "" for removal) before
+	// mutating the target so a crash at PointAtomicRenamed still enforces
+	// conflict detection on Resume rather than overwriting subsequent edits.
+	t.expected[path] = targetDigest
+	snap := t.syncRecordRestoreLocked()
+	t.mu.Unlock()
+	if err := t.l.withJournal(context.WithoutCancel(ctx), func() error {
+		return t.e.writeRecord(&snap)
+	}); err != nil {
+		return fmt.Errorf("persist mutation intent for %q: %w", path, err)
+	}
+	return nil
+}
+
+func (t *tx) finishFileMutation(ctx context.Context, path string, d contract.Digest) error {
+	t.mu.Lock()
+	t.touched[path] = true
+	_, hadPrev := t.previous[path]
+	delete(t.previous, path)
+	cur, hasCur := t.expected[path]
+	t.expected[path] = d
+	if !hadPrev && hasCur && cur == d {
+		t.mu.Unlock()
+		return nil
+	}
+	snap := t.syncRecordRestoreLocked()
+	t.mu.Unlock()
+	if err := t.l.withJournal(context.WithoutCancel(ctx), func() error {
+		return t.e.writeRecord(&snap)
+	}); err != nil {
+		return fmt.Errorf("persist mutation digest for %q: %w", path, err)
+	}
+	return nil
+}
+
+// TouchedPaths returns the sorted declared file paths this transaction actually
+// mutated. Untouched declared paths are excluded from in-process rollback,
+// preserving concurrent late edits.
+func (t *tx) TouchedPaths() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.touched) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(t.touched))
+	for p := range t.touched {
+		out = append(out, p)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// ExpectedDigests returns the post-mutation digest recorded for each completed
+// file mutation in this transaction (empty string denotes an unlinked file).
+func (t *tx) ExpectedDigests() map[string]contract.Digest {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.expected) == 0 {
+		return nil
+	}
+	return maps.Clone(t.expected)
+}
+
+// PreviousDigests returns any in-flight prior transaction digests for paths
+// currently undergoing a subsequent mutation.
+func (t *tx) PreviousDigests() map[string]contract.Digest {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.previous) == 0 {
+		return nil
+	}
+	return maps.Clone(t.previous)
 }
 
 // Changes returns the changes recorded for the receipt.
@@ -190,14 +382,21 @@ func (t *tx) WriteFile(ctx context.Context, path string, data []byte, perm fs.Fi
 	if err := p.refuseUnsafeTarget(); err != nil {
 		return err
 	}
+	d := digest(data)
+	if err := t.beginFileMutation(ctx, path, d); err != nil {
+		return err
+	}
 	if err := t.e.atomicWriteAt(p, fileSpec{data: data, perm: perm, owner: &owner}); err != nil {
+		return err
+	}
+	if err := t.finishFileMutation(ctx, path, d); err != nil {
 		return err
 	}
 	action := contract.ActionReplace
 	if en.Kind == KindAbsent {
 		action = contract.ActionCreate
 	}
-	t.record(en, action, digest(data))
+	t.record(en, action, d)
 	return nil
 }
 
@@ -212,7 +411,7 @@ func (t *tx) RemoveBlock(ctx context.Context, path string, id contract.BlockID) 
 }
 
 func (t *tx) editBlock(ctx context.Context, path string, edit func(string) (string, error)) error {
-	return t.editFile(ctx, path, false, func(cur []byte, _ ManifestEntry) ([]byte, error) {
+	return t.editFile(ctx, path, false, contract.FileCreateMode{}, func(cur []byte, _ ManifestEntry) ([]byte, error) {
 		next, err := edit(string(cur))
 		if next == string(cur) {
 			return cur, err
@@ -223,7 +422,13 @@ func (t *tx) editBlock(ctx context.Context, path string, edit func(string) (stri
 
 // ReplaceFile applies an approved file change while preserving existing metadata.
 func (t *tx) ReplaceFile(ctx context.Context, path string, before contract.Digest, data []byte) error {
-	return t.editFile(ctx, path, data != nil, func(cur []byte, en ManifestEntry) ([]byte, error) {
+	return t.ReplaceFileWithMode(ctx, path, before, data, contract.FileCreateMode{})
+}
+
+// ReplaceFileWithMode applies an approved file change while preserving existing
+// metadata and using create for missing files and newly created parent folders.
+func (t *tx) ReplaceFileWithMode(ctx context.Context, path string, before contract.Digest, data []byte, create contract.FileCreateMode) error {
+	return t.editFile(ctx, path, data != nil, create, func(cur []byte, en ManifestEntry) ([]byte, error) {
 		var live contract.Digest
 		if cur != nil {
 			live = digest(cur)
@@ -236,7 +441,7 @@ func (t *tx) ReplaceFile(ctx context.Context, path string, before contract.Diges
 }
 
 func (t *tx) editFile(
-	ctx context.Context, path string, createParents bool, edit func([]byte, ManifestEntry) ([]byte, error),
+	ctx context.Context, path string, createParents bool, create contract.FileCreateMode, edit func([]byte, ManifestEntry) ([]byte, error),
 ) error {
 	t.opMu.Lock()
 	defer t.opMu.Unlock()
@@ -255,7 +460,7 @@ func (t *tx) editFile(
 			return nil
 		}
 		if createParents {
-			if err := t.e.createTargetParents(filepath.Dir(real)); err != nil {
+			if err := t.e.createTargetParentsWithMode(filepath.Dir(real), create.DirPerm, create.Owner); err != nil {
 				return err
 			}
 			p, err = t.e.openParent(real)
@@ -277,24 +482,46 @@ func (t *tx) editFile(
 		return nil
 	}
 	if next == nil {
+		if err := t.beginFileMutation(ctx, path, ""); err != nil {
+			return err
+		}
 		if err := unix.Unlinkat(p.fd(), p.name, 0); err != nil {
 			return fmt.Errorf("remove %q: %w", path, err)
 		}
 		if err := t.e.syncDir(p); err != nil {
 			return err
 		}
+		if err := t.finishFileMutation(ctx, path, ""); err != nil {
+			return err
+		}
 		t.record(en, contract.ActionRemove, "")
 		return nil
 	}
+	if cur == nil {
+		if create.FilePerm != 0 {
+			spec.perm = create.FilePerm & modeBits
+		}
+		if create.Owner != nil {
+			owner := *create.Owner
+			spec.owner = &owner
+		}
+	}
 	spec.data = next
+	d := digest(next)
+	if err := t.beginFileMutation(ctx, path, d); err != nil {
+		return err
+	}
 	if err := t.e.atomicWriteAt(p, spec); err != nil {
+		return err
+	}
+	if err := t.finishFileMutation(ctx, path, d); err != nil {
 		return err
 	}
 	action := contract.ActionReplace
 	if cur == nil && createParents {
 		action = contract.ActionCreate
 	}
-	t.record(en, action, digest(next))
+	t.record(en, action, d)
 	return nil
 }
 
@@ -349,7 +576,8 @@ func (t *tx) ReadBackup(ctx context.Context, id contract.RunID, path string) ([]
 	if err != nil {
 		return nil, err
 	}
-	if r == nil || r.RunID != id || r.Unit != t.desc.Unit || r.Outcome != contract.OutcomeVerified {
+	if r == nil || r.RunID != id || r.Unit != t.desc.Unit ||
+		(r.Outcome != contract.OutcomeVerified && r.Outcome != contract.OutcomeDeferred) {
 		return nil, fmt.Errorf("%w: no verified receipt for run %q", ErrCorruptRecord, id)
 	}
 	m, err := t.e.readManifest(id)
@@ -381,6 +609,95 @@ func (t *tx) ReadBackup(ctx context.Context, id contract.RunID, path string) ([]
 	}
 }
 
+// RestoreBackup restores a declared file from a verified run's backup manifest,
+// preserving its original mode, owner, extended attributes and ACL.
+func (t *tx) RestoreBackup(ctx context.Context, id contract.RunID, path string, before contract.Digest) error {
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
+	curEn, err := t.begin(ctx, path)
+	if err != nil {
+		return err
+	}
+	if err := platform.ValidateRunID(id); err != nil {
+		return fmt.Errorf("backup run: %w", err)
+	}
+	r, err := t.e.readReceipt(id)
+	if err != nil {
+		return err
+	}
+	if r == nil || r.RunID != id || r.Unit != t.desc.Unit ||
+		(r.Outcome != contract.OutcomeVerified && r.Outcome != contract.OutcomeDeferred) {
+		return fmt.Errorf("%w: no verified receipt for run %q", ErrCorruptRecord, id)
+	}
+	m, err := t.e.readManifest(id)
+	if err != nil {
+		return err
+	}
+	en, ok := m.entry(path)
+	if !ok || m.Unit != r.Unit || en.Kind != KindFile {
+		return fmt.Errorf("%w: no file backup for %q in run %q", ErrCorruptRecord, path, id)
+	}
+	index, err := strconv.Atoi(en.Data)
+	if err != nil || index < 0 || strconv.Itoa(index) != en.Data || index >= len(m.Entries) || m.Entries[index].Path != path {
+		return fmt.Errorf("%w: invalid file backup for %q", ErrCorruptRecord, path)
+	}
+	data, err := readFileAt(filepath.Join(t.e.backupDir(id), en.Data))
+	if err != nil {
+		return err
+	}
+	if digest(data) != en.Digest {
+		return fmt.Errorf("%w: %q", ErrBackupMismatch, path)
+	}
+
+	real := t.e.real(path)
+	p, err := t.e.openParent(real)
+	if errors.Is(err, fs.ErrNotExist) {
+		if before != "" || curEn.Digest != "" {
+			return fmt.Errorf("restore %q: %w", path, ErrTargetChanged)
+		}
+		if err := t.e.createTargetParentsWithMode(filepath.Dir(real), 0o755, &contract.Owner{UID: en.UID, GID: en.GID}); err != nil {
+			return err
+		}
+		p, err = t.e.openParent(real)
+	}
+	if err != nil {
+		return err
+	}
+	defer p.close()
+	cur, _, err := t.readEditableFile(p)
+	if err != nil {
+		return err
+	}
+	var live contract.Digest
+	if cur != nil {
+		live = digest(cur)
+	}
+	if before != live || before != curEn.Digest {
+		return fmt.Errorf("restore %q: %w", path, ErrTargetChanged)
+	}
+	meta := en.fileMetadata()
+	if err := t.beginFileMutation(ctx, path, en.Digest); err != nil {
+		return err
+	}
+	if err := t.e.atomicWriteAt(p, fileSpec{
+		data:  data,
+		perm:  en.Mode,
+		owner: &contract.Owner{UID: en.UID, GID: en.GID},
+		meta:  &meta,
+	}); err != nil {
+		return err
+	}
+	if err := t.finishFileMutation(ctx, path, en.Digest); err != nil {
+		return err
+	}
+	action := contract.ActionReplace
+	if cur == nil {
+		action = contract.ActionCreate
+	}
+	t.record(curEn, action, en.Digest)
+	return nil
+}
+
 // Remove deletes path. A missing path is no change.
 func (t *tx) Remove(ctx context.Context, path string) error {
 	t.opMu.Lock()
@@ -402,10 +719,16 @@ func (t *tx) Remove(ctx context.Context, path string) error {
 	if err := p.refuseUnsafeTarget(); err != nil {
 		return err
 	}
+	if err := t.beginFileMutation(ctx, path, ""); err != nil {
+		return err
+	}
 	if err := unix.Unlinkat(p.fd(), p.name, 0); err != nil {
 		return fmt.Errorf("remove %q: %w", path, err)
 	}
 	if err := t.e.syncDir(p); err != nil {
+		return err
+	}
+	if err := t.finishFileMutation(ctx, path, ""); err != nil {
 		return err
 	}
 	t.record(en, contract.ActionRemove, "")
@@ -598,7 +921,7 @@ func (r containedCommandRunner) Run(ctx context.Context, spec platform.ExecSpec)
 		}
 	}
 	var outBuf, errBuf platform.SyncBuffer
-	res, err := r.e.runContained(ctx, r.l, r.rec, r.mu, spec.Argv, spec.Env, spec.Dir, 0, r.pkgTxn, &outBuf, &errBuf, r.onFail, r.sinkErr, r.emit)
+	res, _, err := r.e.runContained(ctx, r.l, r.rec, r.mu, spec.Argv, spec.Env, spec.Dir, 0, r.pkgTxn, &outBuf, &errBuf, nil, r.onFail, r.sinkErr, r.emit)
 	return platform.ExecResult{
 		ExitCode: res.ExitCode,
 		Stdout:   outBuf.String(),
@@ -620,6 +943,17 @@ func (t *tx) Run(ctx context.Context, c contract.Command) (contract.CommandResul
 			return contract.CommandResult{}, fmt.Errorf("%w: declared key %s (LD_*, DYLD_* and SYSTEMD_* are refused)", platform.ErrForbiddenEnv, k)
 		}
 	}
+	for k, v := range c.EnvOverrides {
+		if !t.env[k] {
+			return contract.CommandResult{}, &contract.UndeclaredTargetError{Kind: contract.TargetEnvKey, Target: k}
+		}
+		if platform.ForbiddenEnvKey(k) {
+			return contract.CommandResult{}, fmt.Errorf("%w: declared key %s (LD_*, DYLD_* and SYSTEMD_* are refused)", platform.ErrForbiddenEnv, k)
+		}
+		if strings.ContainsAny(v, "\x00\r\n") {
+			return contract.CommandResult{}, fmt.Errorf("%w: invalid override value for %s", platform.ErrForbiddenEnv, k)
+		}
+	}
 	if len(c.Argv) == 0 {
 		return contract.CommandResult{}, platform.ErrCommandEmpty
 	}
@@ -631,7 +965,104 @@ func (t *tx) Run(ctx context.Context, c contract.Command) (contract.CommandResul
 	if err := t.sinkErr(); err != nil {
 		return contract.CommandResult{}, err
 	}
-	return t.e.runContained(ctx, t.l, t.rec, &t.mu, c.Argv, t.toolEnv(c.EnvKeys), c.Dir, c.Timeout, c.PackageTransaction, t.e.opts.ToolLog, nil, t.fail, t.sinkErr, t.Emit)
+	if c.NoFileMutation {
+		res, _, err := t.e.runContained(ctx, t.l, t.rec, &t.mu, c.Argv, t.toolEnv(c.EnvKeys, c.EnvOverrides), c.Dir, c.Timeout, c.PackageTransaction, t.e.opts.ToolLog, nil, nil, t.fail, t.sinkErr, t.Emit)
+		return res, err
+	}
+	beforeCmd := t.snapshotDeclaredStates()
+	wasRestricted := t.RestrictRestore()
+	res, state, err := t.e.runContained(ctx, t.l, t.rec, &t.mu, c.Argv, t.toolEnv(c.EnvKeys, c.EnvOverrides), c.Dir, c.Timeout, c.PackageTransaction, t.e.opts.ToolLog, nil, t.persistGateCommand, t.fail, t.sinkErr, t.Emit)
+	if state.mayHaveRun {
+		t.recordCommandFileMutations(beforeCmd)
+	}
+	switch {
+	case state.settled && wasRestricted:
+		if !t.RestrictRestore() || state.mayHaveRun {
+			t.mu.Lock()
+			t.restrictRestore = true
+			t.mu.Unlock()
+			if perr := t.persistRestoreState(ctx); perr != nil {
+				t.mu.Lock()
+				t.restrictRestore = false
+				t.mu.Unlock()
+				return res, errors.Join(err, perr)
+			}
+		}
+	case state.settled && state.mayHaveRun:
+		if perr := t.persistRestoreState(ctx); perr != nil {
+			return res, errors.Join(err, perr)
+		}
+	case !state.settled && state.mayHaveRun && t.RestrictRestore():
+		// Defensive fallback if a Containment implementation ran without
+		// invoking onSupervisor and then failed to prove containment empty.
+		t.mu.Lock()
+		t.restrictRestore = false
+		t.mu.Unlock()
+		if perr := t.persistRestoreState(ctx); perr != nil {
+			return res, errors.Join(err, perr)
+		}
+	}
+	return res, err
+}
+
+type declaredFileState struct {
+	exists  bool
+	regular bool
+	digest  contract.Digest
+}
+
+func (t *tx) probeDeclaredState(path string) declaredFileState {
+	p, err := t.e.openParent(t.e.real(path))
+	if err != nil {
+		return declaredFileState{}
+	}
+	defer p.close()
+	st, err := p.lstat()
+	if err != nil {
+		return declaredFileState{}
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return declaredFileState{exists: true, regular: false}
+	}
+	f, fst, err := p.openChecked(st)
+	if err != nil {
+		return declaredFileState{exists: true, regular: false}
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(f)
+	if err != nil || int64(len(data)) != fst.Size {
+		return declaredFileState{exists: true, regular: true}
+	}
+	return declaredFileState{exists: true, regular: true, digest: digest(data)}
+}
+
+func (t *tx) snapshotDeclaredStates() map[string]declaredFileState {
+	out := make(map[string]declaredFileState, len(t.m.Entries))
+	for _, en := range t.m.Entries {
+		out[en.Path] = t.probeDeclaredState(en.Path)
+	}
+	return out
+}
+
+func (t *tx) recordCommandFileMutations(before map[string]declaredFileState) {
+	for _, en := range t.m.Entries {
+		after := t.probeDeclaredState(en.Path)
+		if after == before[en.Path] {
+			continue
+		}
+		t.markTouched(en.Path)
+		switch {
+		case !after.exists:
+			t.setExpected(en.Path, "")
+		case after.regular && after.digest != "":
+			t.setExpected(en.Path, after.digest)
+		default:
+			t.mu.Lock()
+			delete(t.expected, en.Path)
+			delete(t.previous, en.Path)
+			t.mu.Unlock()
+		}
+	}
 }
 
 func (e *Engine) nextCmdSeq(rec *Record, mu *sync.Mutex) int {
@@ -657,6 +1088,19 @@ func (e *Engine) setRecordCommand(ctx context.Context, l *locks, rec *Record, mu
 	return l.withJournal(ctx, func() error { return e.writeRecord(&snap) })
 }
 
+type commandRunState struct {
+	// settled is true whenever no process from this launch can still be running
+	// (either launch never started or containment emptiness was proven and
+	// persisted as Finished), so callers may safely restore RestrictRestore.
+	settled bool
+	// mayHaveRun is true whenever the contained command could have started
+	// executing (launch passed its supervisor gate, or succeeded). It is false
+	// on proven pre-launch errors so concurrent external edits are not
+	// attributed to a command that never ran.
+	mayHaveRun bool
+}
+
+// runContained executes argv inside a fresh containment.
 func (e *Engine) runContained(
 	ctx context.Context,
 	l *locks,
@@ -667,18 +1111,19 @@ func (e *Engine) runContained(
 	timeout time.Duration,
 	pkgTxn bool,
 	output, stderr io.Writer,
+	persistGate func(context.Context, *CommandRecord) error,
 	onFail func(error),
 	sinkErr func() error,
 	emit func(contract.Event),
-) (contract.CommandResult, error) {
+) (contract.CommandResult, commandRunState, error) {
 	bk := context.WithoutCancel(ctx)
 	seq := e.nextCmdSeq(rec, mu)
 	name, err := e.opts.Containment.NameFor(rec.RunID, seq)
 	if err != nil {
-		return contract.CommandResult{}, fmt.Errorf("containment name: %w", err)
+		return contract.CommandResult{}, commandRunState{settled: true, mayHaveRun: false}, fmt.Errorf("containment name: %w", err)
 	}
 	if err := e.setRecordCommand(bk, l, rec, mu, &CommandRecord{Name: name, PackageTransaction: pkgTxn}); err != nil {
-		return contract.CommandResult{}, err
+		return contract.CommandResult{}, commandRunState{settled: true, mayHaveRun: false}, err
 	}
 	e.fault(PointLaunch)
 
@@ -695,14 +1140,27 @@ func (e *Engine) runContained(
 	if emit != nil {
 		emit(contract.Event{Kind: contract.EventCommand, Data: map[contract.DataKey]string{contract.DataArgv0: argv[0]}})
 	}
+	var gateOpened bool
 	res, err := e.opts.Containment.Run(runCtx, platform.LaunchSpec{
 		Name: name, Scope: e.opts.Scope, Argv: argv, Env: env, Dir: dir,
 		PackageTransaction: pkgTxn, Output: output, Stderr: stderr,
 	}, func(ack platform.LaunchAck) error {
 		// The supervisor waits at its gate until this is durable.
 		sup = ack.Supervisor
-		return e.setRecordCommand(bk, l, rec, mu, &CommandRecord{Name: name, PackageTransaction: pkgTxn, Supervisor: sup})
+		cmd := &CommandRecord{Name: name, PackageTransaction: pkgTxn, Supervisor: sup}
+		var ackErr error
+		if persistGate != nil {
+			ackErr = persistGate(bk, cmd)
+		} else {
+			ackErr = e.setRecordCommand(bk, l, rec, mu, cmd)
+		}
+		if ackErr != nil {
+			return ackErr
+		}
+		gateOpened = true
+		return nil
 	})
+	mayHaveRun := gateOpened || err == nil
 	e.fault(PointCommandDone)
 	if err != nil {
 		err = fmt.Errorf("run %s: %w", argv[0], err)
@@ -715,13 +1173,13 @@ func (e *Engine) runContained(
 		if onFail != nil {
 			onFail(blocked)
 		}
-		return res, errors.Join(err, blocked)
+		return res, commandRunState{settled: false, mayHaveRun: mayHaveRun}, errors.Join(err, blocked)
 	}
 	if markErr := e.setRecordCommand(bk, l, rec, mu, &CommandRecord{Name: name, PackageTransaction: pkgTxn, Supervisor: sup, Finished: true}); markErr != nil {
 		if onFail != nil {
 			onFail(markErr)
 		}
-		return res, errors.Join(err, markErr)
+		return res, commandRunState{settled: false, mayHaveRun: mayHaveRun}, errors.Join(err, markErr)
 	}
 	e.fault(PointCommandEmptied)
 	if err == nil && runCtx.Err() != nil {
@@ -737,7 +1195,7 @@ func (e *Engine) runContained(
 			contract.DataArgv0: argv[0], contract.DataExitCode: strconv.Itoa(res.ExitCode),
 		}})
 	}
-	return res, err
+	return res, commandRunState{settled: true, mayHaveRun: mayHaveRun}, err
 }
 
 func (t *tx) fail(err error) {
@@ -748,14 +1206,35 @@ func (t *tx) fail(err error) {
 	}
 }
 
-func (t *tx) toolEnv(keys []string) []string {
+func (t *tx) toolEnv(keys []string, overrides map[string]string) []string {
 	env := []string{"PATH=" + systemPath}
 	if runtime.GOOS == "linux" {
 		env = append(env, "DEBIAN_FRONTEND=noninteractive")
 	}
+	seen := make(map[string]bool, len(keys)+len(overrides)+len(passEnv()))
 	for _, k := range append(passEnv(), keys...) {
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		if v, ok := overrides[k]; ok {
+			env = append(env, k+"="+v)
+			continue
+		}
 		if v, ok := t.e.opts.LookupEnv(k); ok {
 			env = append(env, k+"="+v)
+		}
+	}
+	if len(overrides) > 0 {
+		extra := make([]string, 0, len(overrides))
+		for k := range overrides {
+			if !seen[k] {
+				extra = append(extra, k)
+			}
+		}
+		slices.Sort(extra)
+		for _, k := range extra {
+			env = append(env, k+"="+overrides[k])
 		}
 	}
 	return env

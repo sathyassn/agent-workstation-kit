@@ -101,6 +101,11 @@ name = "ResourcePolicy"
 doc = "ResourcePolicy names the cgroup and memory-reserve policy profile."
 values = ["measured-balanced"]
 
+[[enum]]
+name = "MacOSAgentQoS"
+doc = "MacOSAgentQoS selects the macOS quality-of-service class for agent jobs."
+values = ["utility", "background", "default"]
+
 # ---------------------------------------------------------------------------
 # Safety floor (non-configurable invariants refused across every layer)
 # ---------------------------------------------------------------------------
@@ -1202,6 +1207,83 @@ risk = "Raising above 100 prioritises background agent work over interactive ses
 undo = "Remove cpu_weight and re-apply resource-limits."
 requires = []
 manual_equivalent = "CPUWeight= in /etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf."
+
+[[field]]
+key = "resources.desktop_service_ceilings"
+type = "bool"
+required = false
+default = true
+stage = "resources"
+what = "Apply per-service memory, CPU and Restart=on-failure ceilings to leak-prone Linux desktop helpers."
+why = "Caps and cleanly restarts helpers such as WirePlumber, PipeWire and IBus before multi-gigabyte leaks degrade the workstation."
+options = ["true: write managed systemd user drop-ins on Linux (default)", "false: opt out of desktop-service ceilings"]
+recommended = "true"
+risk = "Disabling leaves leak-prone desktop helpers uncapped; on macOS launchd agents cannot be memory-capped and are reported by doctor."
+undo = "Set to false and apply resource-limits to remove kit-managed drop-ins, or run wskit resource-limits revert to restore from the apply receipt."
+requires = []
+manual_equivalent = "Managed 50-agent-workstation-kit.conf drop-ins under /etc/systemd/user/<service>.d/."
+
+[[field]]
+key = "resources.agent_jobs_in_ceiling"
+type = "bool"
+required = false
+default = true
+stage = "resources"
+what = "Run agent-launched jobs and container runtimes inside the agent-work ceiling."
+why = "Prevents agent commands and rootless Docker/Podman containers from escaping into app.slice outside agent-work.slice."
+options = ["true: place jobs in agent-work.slice and configure Docker/Podman parents on Linux, apply agent QoS and VM cap hand-overs on macOS (default)", "false: opt out of job and container ceiling placement"]
+recommended = "true"
+risk = "Disabling allows agent jobs and containers to exhaust host memory outside the ceiling. Requires agent-work.slice (TSK-030) on Linux."
+undo = "Set to false and apply resource-limits to remove kit-managed container drop-ins and cgroup-parent, or run wskit resource-limits revert."
+requires = []
+manual_equivalent = "systemd-run --user --scope --slice=agent-work.slice, docker.service/podman.service Slice= drop-ins, ~/.config/docker/daemon.json cgroup-parent and ~/.config/containers/containers.conf.d/."
+
+[[field]]
+key = "resources.macos_agent_qos"
+type = "enum"
+enum = "MacOSAgentQoS"
+required = false
+default = "utility"
+stage = "resources"
+what = "macOS quality-of-service scheduling class applied by the capped agent job runner."
+why = "Keeps interactive desktop work responsive on macOS where per-group cgroup memory ceilings are unavailable."
+options = ["utility: run jobs via taskpolicy -c utility (default)", "background: run jobs via taskpolicy -c background", "default: run jobs with default scheduling without a taskpolicy -c clamp"]
+recommended = "utility"
+risk = "Using default removes QoS throttling on macOS agent jobs."
+undo = "Restore resources.macos_agent_qos to utility."
+requires = []
+manual_equivalent = "/usr/sbin/taskpolicy -c utility -- <command> on macOS."
+
+[[field]]
+key = "resources.macos_container_vm_memory_gib"
+type = "int"
+required = false
+default = 8
+min = 1
+max = 256
+stage = "resources"
+what = "Target Linux VM memory cap in GiB recorded in macOS Docker Desktop and OrbStack manual hand-overs."
+why = "Bounds container VM memory on macOS; note that separate VM caps do not form one shared agent-work ceiling with native agent processes."
+options = ["integer from 1 through 256"]
+recommended = "8"
+risk = "Setting too high can starve macOS host memory; too low can OOM container builds."
+undo = "Restore the previous Memory limit value in Docker Desktop or OrbStack settings."
+requires = []
+manual_equivalent = "Docker Desktop Settings -> Resources -> Advanced or `orb config set memory_mib <MiB>`."
+
+[[field]]
+key = "resources.desktop_service_overrides"
+type = "string_map"
+required = false
+stage = "resources"
+what = "Optional per-service overrides for Linux desktop-service ceilings keyed as <service>.<field>."
+why = "Lets operators tune MemoryHigh, MemoryMax or CPUQuota for an individual helper without disabling ceilings globally."
+options = ["table mapping <service>.(memory_high|memory_max|cpu_quota) to a valid systemd size or percentage, for example wireplumber.memory_max = 768M"]
+recommended = "Omit to use registry/presets.toml defaults"
+risk = "Invalid limits or MemoryHigh exceeding MemoryMax are rejected at plan time."
+undo = "Remove the override key and re-apply resource-limits."
+requires = []
+manual_equivalent = "Edit MemoryHigh, MemoryMax or CPUQuota in the service drop-in."
 
 # ---------------------------------------------------------------------------
 # [backup]

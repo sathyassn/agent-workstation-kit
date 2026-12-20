@@ -22,6 +22,42 @@ if [[ "$shell" -ef "${BASH_SOURCE[0]}" || ! -x "$shell" ]]; then
   shell=/bin/bash
 fi
 
+# Respect explicit opt-out from env or agent settings (resources.agent_jobs_in_ceiling = false).
+case "${WSKIT_RESOURCES_AGENT_JOBS_IN_CEILING:-}" in
+  0|false|FALSE|no|NO|off|OFF)
+    exec "$shell" -l "$@"
+    ;;
+esac
+settings_file=${WSKIT_AGENT_SETTINGS:-${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/settings.json}
+if [[ -z "${WSKIT_AGENT_JOBS_IN_CEILING:-}" && -r "$settings_file" ]]; then
+  if grep -Eq '"WSKIT_AGENT_JOBS_IN_CEILING"[[:space:]]*:[[:space:]]*"(0|false|FALSE|no|NO|off|OFF)"' "$settings_file" 2>/dev/null; then
+    WSKIT_AGENT_JOBS_IN_CEILING=false
+  fi
+fi
+case "${WSKIT_AGENT_JOBS_IN_CEILING:-}" in
+  0|false|FALSE|no|NO|off|OFF)
+    exec "$shell" -l "$@"
+    ;;
+esac
+
+# Prefer the wired Go resource runner when configured via WSKIT_BIN or WSKIT_RESOURCE_RUNNER.
+wskit_bin=${WSKIT_BIN:-}
+if [[ -z "$wskit_bin" && -n "${WSKIT_RESOURCE_RUNNER:-}" ]]; then
+  read -r wskit_bin _ <<<"$WSKIT_RESOURCE_RUNNER"
+fi
+if [[ -n "$wskit_bin" ]] && ! grep -Fq '/agent-work.slice/' "$cgroup_file" 2>/dev/null; then
+  if wskit_resolved=$(command -v "$wskit_bin" 2>/dev/null); then
+    runner_cmd=("$wskit_resolved" resource-limits run-job --apply --)
+    probe=("${runner_cmd[@]}" true)
+    if command -v timeout >/dev/null 2>&1; then
+      probe=(timeout 10 "${probe[@]}")
+    fi
+    if "${probe[@]}" >/dev/null 2>&1; then
+      exec "${runner_cmd[@]}" "$shell" -l "$@"
+    fi
+  fi
+fi
+
 if [[ -f "$slice_file" ]] && ! grep -Fq '/agent-work.slice/' "$cgroup_file" 2>/dev/null; then
   # Probe first: once exec'd, a failed systemd-run would close the terminal.
   probe=("${scope[@]}" true)

@@ -152,6 +152,42 @@
         }
       }
     },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "desktop_service_ceilings",
+        "agent_jobs_in_ceiling",
+        "macos_agent_qos",
+        "macos_container_vm_memory_gib"
+      ],
+      "properties": {
+        "desktop_service_ceilings": {
+          "type": "boolean"
+        },
+        "agent_jobs_in_ceiling": {
+          "type": "boolean"
+        },
+        "macos_agent_qos": {
+          "enum": [
+            "utility",
+            "background",
+            "default"
+          ]
+        },
+        "macos_container_vm_memory_gib": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "desktop_service_overrides": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
     "accounts": {
       "type": "object",
       "additionalProperties": false,

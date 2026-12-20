@@ -53,6 +53,15 @@ type Tx interface {
 	Run(ctx context.Context, c Command) (CommandResult, error)
 }
 
+// FileCreateMode specifies permissions and optional ownership used only when
+// creating a missing file or missing parent directories. Existing files and
+// directories keep their metadata intact.
+type FileCreateMode struct {
+	FilePerm fs.FileMode
+	DirPerm  fs.FileMode
+	Owner    *Owner
+}
+
 // FileTx is the transaction surface for units whose managed regions need
 // placement or validation beyond EnsureBlock.
 type FileTx interface {
@@ -62,6 +71,21 @@ type FileTx interface {
 	// ReadBackup reads a declared file as it was before a verified run of the
 	// same unit. Nil bytes represent absence.
 	ReadBackup(ctx context.Context, run RunID, path string) ([]byte, error)
+}
+
+// GuardedCreateTx extends FileTx with explicit modes and optional ownership for
+// newly created shared files and parent directories (for example /etc/systemd/user
+// drop-ins created by root that a distinct user service manager must read).
+type GuardedCreateTx interface {
+	FileTx
+	ReplaceFileWithMode(ctx context.Context, path string, before Digest, data []byte, create FileCreateMode) error
+}
+
+// BackupRestoreTx extends FileTx with metadata-preserving restoration from a
+// verified run's backup manifest (preserving original mode, owner, xattrs and ACL).
+type BackupRestoreTx interface {
+	FileTx
+	RestoreBackup(ctx context.Context, run RunID, path string, before Digest) error
 }
 
 // Sink receives events. Deliver never blocks; a slow sink is coalesced or
@@ -263,11 +287,16 @@ type Status struct {
 
 // Command is one process a kit unit runs through Tx.Run.
 type Command struct {
-	Argv               []string      `json:"argv"`
-	EnvKeys            []string      `json:"env_keys"`
-	Dir                string        `json:"dir"`
-	Timeout            time.Duration `json:"timeout"`
-	PackageTransaction bool          `json:"package_transaction"`
+	Argv               []string          `json:"argv"`
+	EnvKeys            []string          `json:"env_keys"`
+	EnvOverrides       map[string]string `json:"env_overrides,omitempty"`
+	Dir                string            `json:"dir"`
+	Timeout            time.Duration     `json:"timeout"`
+	PackageTransaction bool              `json:"package_transaction"`
+	// NoFileMutation declares that the command does not mutate declared
+	// OwnedPaths (for example systemctl --user daemon-reload), so concurrent
+	// edits arriving while it runs are never attributed to the command.
+	NoFileMutation bool `json:"no_file_mutation,omitempty"`
 }
 
 // CommandResult is how a Command ended. Output is reported through events,

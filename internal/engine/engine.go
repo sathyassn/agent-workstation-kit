@@ -140,9 +140,16 @@ type Options struct {
 	// afterLstat, set only by tests in this package, runs between lstat and
 	// open in backupOne to exercise the TOCTOU window deterministically.
 	afterLstat func(path string)
+	// syncDirFn, set only by tests in this package, runs before p.sync in
+	// syncDir so tests can inject post-rename directory fsync failures.
+	syncDirFn func(dir, name string) error
 	// Fault is called at every Point. Nil uses the build's default, which
 	// is no hook unless the binary is built with the faultinject tag.
 	Fault FaultFunc
+	// OnChown, used only with NewForRootTest against a non-empty test Root when
+	// running unprivileged, observes requested owner changes instead of calling
+	// OS fchown (which requires CAP_CHOWN). Production runs against "/" ignore it.
+	OnChown func(path string, owner contract.Owner)
 }
 
 // Engine runs unit transactions against one journal.
@@ -199,6 +206,20 @@ func (e *Engine) lookupProvider(name contract.StateProviderName) (contract.State
 	defer e.provMu.RUnlock()
 	p, ok := e.opts.Providers[name]
 	return p, ok
+}
+
+// NewForRootTest constructs a root-scoped Engine against a non-empty isolated
+// test Root so cross-package CLI integration tests can exercise StageRootPlan,
+// ApplyRoot, StageRootRevert and RevertRoot without running as real UID 0.
+// It refuses an empty Root so production calls against "/" always enforce
+// os.Geteuid() == 0.
+func NewForRootTest(opts Options) (*Engine, error) {
+	if opts.Root == "" {
+		return nil, fmt.Errorf("%w: NewForRootTest requires a non-empty test Root", ErrInvalidOptions)
+	}
+	opts.Scope = contract.ScopeRoot
+	opts.isRoot = func() bool { return true }
+	return New(opts)
 }
 
 // New checks opts and fills in defaults.
@@ -689,7 +710,8 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 		Status: StatusApplying, RunID: runID, Unit: desc.Unit, PlanID: p.ID,
 		PlanDigest: p.Digest, PlanDigestKind: digestKind, PlanDroppedNotes: droppedNotes,
 		Scope: e.opts.Scope, Executor: self,
-		RootApproval: approval,
+		RootApproval:    approval,
+		RestrictRestore: true,
 	}
 	if err := l.withJournal(bk, func() error {
 		if approval != nil {
@@ -706,7 +728,7 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 	t := newTx(e, l, rec, desc, m)
 	step, stop := e.withGrace(ctx)
 	defer stop()
-	preflight, stepErr := e.step(step, t, u, p)
+	preflight, outcome, stepErr := e.step(step, t, u, p)
 	if errors.Is(stepErr, ErrEmptinessUnknown) {
 		// Restoring over processes that may still run could be undone by
 		// them; leave the record for a start that can empty the containment.
@@ -728,11 +750,18 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 		return errors.Join(stepErr, err)
 	}
 	if stepErr != nil {
+		rec.RestrictRestore = t.RestrictRestore()
+		rec.TouchedPaths = t.TouchedPaths()
+		rec.ExpectedDigests = t.ExpectedDigests()
+		rec.PreviousDigests = t.PreviousDigests()
 		return e.failRun(bk, l, rec, m, stepErr)
+	}
+	if outcome == "" {
+		outcome = contract.OutcomeVerified
 	}
 	if err := e.writeReceipt(contract.Receipt{
 		RunID: runID, Unit: desc.Unit, PlanDigest: p.Digest, Changes: t.Changes(),
-		Time: e.opts.Now().UTC(), Outcome: contract.OutcomeVerified,
+		Time: e.opts.Now().UTC(), Outcome: outcome,
 	}); err != nil {
 		return err
 	}
@@ -742,11 +771,14 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 		return err
 	}
 	e.fault(PointIdle)
+	if outcome == contract.OutcomeDeferred {
+		return fmt.Errorf("%w: %s reported %q", ErrVerifyDeferred, desc.Unit, outcome)
+	}
 	return nil
 }
 
 // step runs the unit's Apply and Verify.
-func (e *Engine) step(ctx context.Context, t *tx, u contract.Unit, p contract.Plan) (preflight bool, err error) {
+func (e *Engine) step(ctx context.Context, t *tx, u contract.Unit, p contract.Plan) (preflight bool, outcome contract.Outcome, err error) {
 	// A latched failure (a failed event write, or a containment not proven
 	// empty) is always joined to the unit's own result, so a unit error can
 	// never hide it and let a restore run over surviving processes.
@@ -754,17 +786,17 @@ func (e *Engine) step(ctx context.Context, t *tx, u contract.Unit, p contract.Pl
 	preflight = errors.Is(err, contract.ErrApplyPreflight)
 	e.fault(PointApplied)
 	if err = errors.Join(err, t.sinkErr()); err != nil {
-		return preflight, fmt.Errorf("apply %s: %w", u.ID(), err)
+		return preflight, "", fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
 	res, err := u.Verify(ctx, p)
 	e.fault(PointVerified)
-	if err == nil && res.Outcome != contract.OutcomeVerified {
+	if err == nil && res.Outcome != contract.OutcomeVerified && res.Outcome != contract.OutcomeDeferred {
 		err = fmt.Errorf("%w: %s reported %q", ErrVerifyFailed, u.ID(), res.Outcome)
 	}
 	if err = errors.Join(err, t.sinkErr()); err != nil {
-		return false, fmt.Errorf("verify %s: %w", u.ID(), err)
+		return false, "", fmt.Errorf("verify %s: %w", u.ID(), err)
 	}
-	return false, nil
+	return false, res.Outcome, nil
 }
 
 // failRun restores a failed run and closes it with a failed receipt. If the
