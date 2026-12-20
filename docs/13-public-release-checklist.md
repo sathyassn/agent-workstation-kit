@@ -162,8 +162,9 @@ a contributor when changed prose looks like it contains a person's name:
 - **Changed prose only**: scans only added or modified prose lines in the
   pushed commits (Markdown and text docs outside fenced code blocks, `#` and
   `//`/`/* ... */` code comments, commit messages, and an optional PR body file
-  via `--pr-body-file` or `PUBLIC_SCAN_PR_BODY_FILE`). Unchanged lines, code,
-  and data files are not scanned.
+  via `--pr-body-file`, or `PUBLIC_SCAN_PR_BODY_FILE` once during commit scans
+  so a push uses one budget). Unchanged lines, code, and data files are not
+  scanned.
 - **Pinned NLP stack**: uses Microsoft Presidio (`presidio-analyzer`) backed by
   spaCy (`spacy`) and its small English model (`en_core_web_sm`, never
   `en_core_web_lg` by default). All three are pinned with exact versions,

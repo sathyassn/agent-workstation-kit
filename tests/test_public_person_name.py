@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -22,6 +23,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_module(name: str, rel_path: str):
+    tests_dir = str(ROOT / "tests")
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
     spec = importlib.util.spec_from_file_location(name, ROOT / rel_path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
@@ -60,7 +64,7 @@ def _git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> subprocess
 
 
 def _clean_local_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    """Return an environment with all CI variables cleared for local tests."""
+    """Return an environment with all CI and host Python leakage variables cleared."""
     env = os.environ.copy()
     for key in person_name.CI_ENV_VARS:
         env.pop(key, None)
@@ -69,11 +73,26 @@ def _clean_local_env(extra: dict[str, str] | None = None) -> dict[str, str]:
         person_name.BUDGET_ENV_VAR,
         person_name.PYTHON_ENV_VAR,
         person_name.PR_BODY_ENV_VAR,
+        "PYTHONPATH",
+        "PYTHONUSERBASE",
+        "PYTHONSTARTUP",
     ):
         env.pop(key, None)
     if extra:
         env.update(extra)
     return env
+
+
+def _make_isolated_python(tmp_path: Path, name: str = "isolated-python.sh") -> Path:
+    """Create a Python launcher using `-S` so host site-packages cannot leak into tests."""
+    wrapper = tmp_path / name
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f"exec {shlex.quote(sys.executable)} -S \"$@\"\n",
+        encoding="utf-8",
+    )
+    os.chmod(wrapper, 0o755)
+    return wrapper
 
 
 def _install_fake_nlp_site(
@@ -120,7 +139,8 @@ def _install_fake_nlp_site(
         "        self.nlp_engine = nlp_engine\n"
         "        self.supported_languages = supported_languages\n"
         "        if MARKER is not None:\n"
-        "            Path(MARKER).write_text('ran', encoding='utf-8')\n"
+        "            with open(MARKER, 'a', encoding='utf-8') as _mf:\n"
+        "                _mf.write('ran\\n')\n"
         "    def analyze(self, text, entities=None, language='en'):\n"
         "        if SLEEP_SECONDS:\n"
         "            time.sleep(SLEEP_SECONDS)\n"
@@ -222,17 +242,22 @@ class PersonNameRegistryAndInstallTests(unittest.TestCase):
     def test_builder_configures_en_core_web_sm_never_lg(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             site = _install_fake_nlp_site(Path(tmp) / "site")
+            saved = {
+                mod_name: sys.modules.pop(mod_name, None)
+                for mod_name in ("presidio_analyzer", "presidio_analyzer.nlp_engine")
+            }
             sys.path.insert(0, str(site))
             try:
-                for mod_name in ("presidio_analyzer", "presidio_analyzer.nlp_engine"):
-                    sys.modules.pop(mod_name, None)
                 engine = person_name.build_presidio_analyzer()
                 models = engine.nlp_engine["config"]["models"]
                 self.assertEqual(models, [{"lang_code": "en", "model_name": "en_core_web_sm"}])
             finally:
                 sys.path.remove(str(site))
-                for mod_name in ("presidio_analyzer", "presidio_analyzer.nlp_engine"):
-                    sys.modules.pop(mod_name, None)
+                for mod_name, original in saved.items():
+                    if original is None:
+                        sys.modules.pop(mod_name, None)
+                    else:
+                        sys.modules[mod_name] = original
 
     def test_checksum_verified_install_succeeds_and_rejects_tampered_artifact(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -362,7 +387,12 @@ class PersonNameChangedProseTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            env = _clean_local_env({"PYTHONPATH": str(site)})
+            env = _clean_local_env(
+                {
+                    "PYTHONPATH": str(site),
+                    person_name.PYTHON_ENV_VAR: str(_make_isolated_python(tmp_path)),
+                }
+            )
             result = person_name.run_person_name_check(
                 repo,
                 configured_mode="warn",
@@ -415,7 +445,12 @@ class PersonNameChangedProseTests(unittest.TestCase):
             _git(repo, "commit", "-m", "docs: add plus-prefixed markdown lines")
             sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
 
-            env = _clean_local_env({"PYTHONPATH": str(site)})
+            env = _clean_local_env(
+                {
+                    "PYTHONPATH": str(site),
+                    person_name.PYTHON_ENV_VAR: str(_make_isolated_python(tmp_path)),
+                }
+            )
             result = person_name.run_person_name_check(
                 repo,
                 configured_mode="warn",
@@ -446,7 +481,12 @@ class PersonNameChangedProseTests(unittest.TestCase):
             _git(repo, "commit", "-m", "chore: add multiline string fixture")
             sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
 
-            env = _clean_local_env({"PYTHONPATH": str(site)})
+            env = _clean_local_env(
+                {
+                    "PYTHONPATH": str(site),
+                    person_name.PYTHON_ENV_VAR: str(_make_isolated_python(tmp_path)),
+                }
+            )
             result = person_name.run_person_name_check(
                 repo,
                 configured_mode="warn",
@@ -457,6 +497,124 @@ class PersonNameChangedProseTests(unittest.TestCase):
             warnings = set(result.warnings)
             self.assertNotIn("script.py:2: matched rule 'person-name'", warnings)
             self.assertIn("script.py:4: matched rule 'person-name'", warnings)
+
+    def test_filenames_with_spaces_and_quoted_paths_are_scanned_accurately(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            _init_scan_repo(repo)
+            isolated_py = _make_isolated_python(tmp_path)
+            site = _install_fake_nlp_site(tmp_path / "site")
+
+            (repo / "docs").mkdir(exist_ok=True)
+            (repo / "docs/team notes.md").write_text(
+                f"Meeting summary with {SAMPLE_NAME_A}.\n"
+                "```text\n"
+                f"Fenced code naming {SAMPLE_NAME_C}.\n"
+                "```\n",
+                encoding="utf-8",
+            )
+            (repo / "docs/caf\u00e9 notes.md").write_text(
+                f"Follow up with {SAMPLE_NAME_B}.\n",
+                encoding="utf-8",
+            )
+            (repo / "src").mkdir(exist_ok=True)
+            (repo / "src/my script.py").write_text(
+                f"code_only = '{SAMPLE_NAME_C}'\n"
+                f"# Comment naming {SAMPLE_NAME_A}\n",
+                encoding="utf-8",
+            )
+            (repo / "pkg").mkdir(exist_ok=True)
+            (repo / "pkg/my file.go").write_text(
+                "package pkg\n"
+                f"// Go comment naming {SAMPLE_NAME_B}\n"
+                f'const codeVal = "{SAMPLE_NAME_C}"\n',
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "docs: add files with spaces")
+            sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+            env = _clean_local_env(
+                {
+                    "PYTHONPATH": str(site),
+                    person_name.PYTHON_ENV_VAR: str(isolated_py),
+                }
+            )
+            result = person_name.run_person_name_check(
+                repo,
+                configured_mode="warn",
+                commits=[sha],
+                env=env,
+            )
+            self.assertTrue(result.ran_analyzer)
+            warnings = set(result.warnings)
+            self.assertIn("docs/team notes.md:1: matched rule 'person-name'", warnings)
+            self.assertNotIn("docs/team notes.md:3: matched rule 'person-name'", warnings)
+            self.assertIn("docs/caf\u00e9 notes.md:1: matched rule 'person-name'", warnings)
+            self.assertIn("src/my script.py:2: matched rule 'person-name'", warnings)
+            self.assertNotIn("src/my script.py:1: matched rule 'person-name'", warnings)
+            self.assertIn("pkg/my file.go:2: matched rule 'person-name'", warnings)
+            self.assertNotIn("pkg/my file.go:3: matched rule 'person-name'", warnings)
+            self.assertFalse(any("\t" in w for w in warnings), warnings)
+
+    def test_multiline_raw_strings_do_not_leak_code_into_comment_lexer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            _init_scan_repo(repo)
+            isolated_py = _make_isolated_python(tmp_path)
+            site = _install_fake_nlp_site(tmp_path / "site")
+
+            (repo / "raw.go").write_text(
+                "package main\n"
+                "const tmpl = `\n"
+                f"// Fake line comment inside raw string: {SAMPLE_NAME_A}\n"
+                f"/* Fake block comment inside raw string: {SAMPLE_NAME_B}\n"
+                f"C:\\path\\` // Real comment after Go raw string: {SAMPLE_NAME_C}\n"
+                f"const afterCode = \"{SAMPLE_NAME_A}\"\n"
+                f"// Real comment on following line: {SAMPLE_NAME_B}\n",
+                encoding="utf-8",
+            )
+            (repo / "tmpl.js").write_text(
+                "const msg = `\n"
+                f"escaped \\` // Still inside JS template literal: {SAMPLE_NAME_A}\n"
+                f"/* Still inside JS template literal: {SAMPLE_NAME_B}\n"
+                f"end`; // Real JS comment: {SAMPLE_NAME_C}\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "raw.go", "tmpl.js")
+            _git(repo, "commit", "-m", "chore: add multiline raw string fixtures")
+            sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+            env = _clean_local_env(
+                {
+                    "PYTHONPATH": str(site),
+                    person_name.PYTHON_ENV_VAR: str(isolated_py),
+                }
+            )
+            result = person_name.run_person_name_check(
+                repo,
+                configured_mode="warn",
+                commits=[sha],
+                env=env,
+            )
+            self.assertTrue(result.ran_analyzer)
+            warnings = set(result.warnings)
+            # Inside Go raw string and regular code lines: MUST NOT warn.
+            self.assertNotIn("raw.go:3: matched rule 'person-name'", warnings)
+            self.assertNotIn("raw.go:4: matched rule 'person-name'", warnings)
+            self.assertNotIn("raw.go:6: matched rule 'person-name'", warnings)
+            # Real comments after closing backtick: MUST warn.
+            self.assertIn("raw.go:5: matched rule 'person-name'", warnings)
+            self.assertIn("raw.go:7: matched rule 'person-name'", warnings)
+            # Inside JS template literal (including escaped backtick): MUST NOT warn.
+            self.assertNotIn("tmpl.js:2: matched rule 'person-name'", warnings)
+            self.assertNotIn("tmpl.js:3: matched rule 'person-name'", warnings)
+            # Real JS comment after closing backtick: MUST warn.
+            self.assertIn("tmpl.js:4: matched rule 'person-name'", warnings)
 
 
 class PersonNameBudgetFailureAndCITests(unittest.TestCase):
@@ -514,7 +672,12 @@ class PersonNameBudgetFailureAndCITests(unittest.TestCase):
                 time.sleep(0.25)
                 raise person_name._BudgetExceededError()
 
-            env = _clean_local_env({"PYTHONPATH": str(site)})
+            env = _clean_local_env(
+                {
+                    "PYTHONPATH": str(site),
+                    person_name.PYTHON_ENV_VAR: str(_make_isolated_python(tmp_path)),
+                }
+            )
             original_git_text = person_name._git_text
             person_name._git_text = slow_git
             try:
@@ -581,7 +744,12 @@ class PersonNameBudgetFailureAndCITests(unittest.TestCase):
             sha = self._make_single_doc_commit(repo)
             site = _install_fake_nlp_site(tmp_path / "site", sleep_seconds=10.0)
 
-            env = _clean_local_env({"PYTHONPATH": str(site)})
+            env = _clean_local_env(
+                {
+                    "PYTHONPATH": str(site),
+                    person_name.PYTHON_ENV_VAR: str(_make_isolated_python(tmp_path)),
+                }
+            )
             start = time.monotonic()
             result = person_name.run_person_name_check(
                 repo,
@@ -605,13 +773,35 @@ class PersonNameBudgetFailureAndCITests(unittest.TestCase):
             repo = tmp_path / "repo"
             repo.mkdir()
             sha = self._make_single_doc_commit(repo)
+            isolated_py = _make_isolated_python(tmp_path)
 
-            # Case 1: no presidio/spacy/model installed (empty site, no PYTHONPATH).
+            # Confirm the isolated launcher excludes host site-packages even if
+            # the host Python has presidio_analyzer, spacy, or en_core_web_sm installed.
+            probe = subprocess.run(
+                [
+                    str(isolated_py),
+                    "-B",
+                    "-c",
+                    "import json, sys; print(json.dumps(sys.path))",
+                ],
+                env=_clean_local_env(),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            isolated_paths = json.loads(probe.stdout)
+            self.assertFalse(
+                any("site-packages" in entry or "dist-packages" in entry for entry in isolated_paths),
+                isolated_paths,
+            )
+
+            # Case 1: no presidio/spacy/model installed (isolated interpreter + empty site).
             env = _clean_local_env({"PYTHONPATH": str(tmp_path / "empty-site")})
             result = person_name.run_person_name_check(
                 repo,
                 configured_mode="warn",
                 commits=[sha],
+                python_executable=str(isolated_py),
                 env=env,
             )
             self.assertEqual(result.warnings, ())
@@ -619,19 +809,83 @@ class PersonNameBudgetFailureAndCITests(unittest.TestCase):
             self.assertEqual(len(skip_notes), 1)
             self.assertIn("not installed", skip_notes[0])
 
-            # Case 2: presidio + spacy installed, en_core_web_sm missing.
+            # Case 2: presidio + spacy installed, en_core_web_sm missing (isolated from host model).
             site_no_model = _install_fake_nlp_site(tmp_path / "site-no-model", include_model=False)
             env2 = _clean_local_env({"PYTHONPATH": str(site_no_model)})
             result2 = person_name.run_person_name_check(
                 repo,
                 configured_mode="warn",
                 commits=[sha],
+                python_executable=str(isolated_py),
                 env=env2,
             )
             self.assertEqual(result2.warnings, ())
             skip_notes2 = [n for n in result2.notes if n.startswith("Person-name check skipped:")]
             self.assertEqual(len(skip_notes2), 1)
             self.assertIn("en_core_web_sm", skip_notes2[0])
+
+    def test_parsers_enforce_explicit_bounds_and_deadlines(self) -> None:
+        expired = time.monotonic() - 1.0
+
+        # Python tokenizer bounds and deadline.
+        with self.assertRaises(person_name._BudgetExceededError):
+            person_name._extract_python_comments_by_line("# comment\n", deadline=expired)
+        with self.assertRaises(person_name._ParseLimitExceededError):
+            person_name._extract_python_comments_by_line("x = 1\n" * 10, max_bytes=16)
+        with self.assertRaises(person_name._ParseLimitExceededError):
+            person_name._extract_python_comments_by_line("x = 1\n" * 20, max_tokens=10)
+
+        # Slash-comment lexer bounds and deadline.
+        with self.assertRaises(person_name._BudgetExceededError):
+            person_name._extract_slash_comments_by_line(["// comment"], deadline=expired)
+        with self.assertRaises(person_name._ParseLimitExceededError):
+            person_name._extract_slash_comments_by_line(["// a"] * 10, max_lines=5)
+        with self.assertRaises(person_name._ParseLimitExceededError):
+            person_name._extract_slash_comments_by_line(["// " + "a" * 50], max_chars=20)
+
+        # Diff parser bounds and deadline.
+        sample_diff = "+++ b/docs/a.md\n@@ -0,0 +1,1 @@\n+hello\n"
+        with self.assertRaises(person_name._BudgetExceededError):
+            person_name._parse_added_diff_lines(sample_diff, deadline=expired)
+        with self.assertRaises(person_name._ParseLimitExceededError):
+            person_name._parse_added_diff_lines(sample_diff, max_bytes=10)
+        with self.assertRaises(person_name._ParseLimitExceededError):
+            person_name._parse_added_diff_lines(sample_diff, max_lines=2)
+
+        # Oversized PR body skips cleanly with one note and never launches the analyzer.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            _init_scan_repo(repo)
+            marker = tmp_path / "analyzer.ran"
+            isolated_py = _make_isolated_python(tmp_path)
+            site = _install_fake_nlp_site(tmp_path / "site", marker_file=marker)
+            huge_pr = tmp_path / "huge-pr.md"
+            huge_pr.write_text(
+                f"Oversized prose mentioning {SAMPLE_NAME_A}.\n"
+                + ("x" * (person_name.MAX_PR_BODY_BYTES + 1024)),
+                encoding="utf-8",
+            )
+            env = _clean_local_env(
+                {
+                    "PYTHONPATH": str(site),
+                    person_name.PYTHON_ENV_VAR: str(isolated_py),
+                }
+            )
+            result = person_name.run_person_name_check(
+                repo,
+                configured_mode="warn",
+                pr_body_file=huge_pr,
+                env=env,
+            )
+            self.assertFalse(result.ran_analyzer)
+            self.assertFalse(marker.exists())
+            self.assertEqual(result.warnings, ())
+            skip_notes = [n for n in result.notes if n.startswith("Person-name check skipped:")]
+            self.assertEqual(len(skip_notes), 1)
+            self.assertIn("parsing", skip_notes[0])
+            self.assertNotIn(SAMPLE_NAME_A, "\n".join(result.notes))
 
     def test_crashing_analyzer_prints_one_note_and_never_leaks_prose(self) -> None:
         for crash_mode, expected_fragment in (
@@ -645,7 +899,12 @@ class PersonNameBudgetFailureAndCITests(unittest.TestCase):
                 sha = self._make_single_doc_commit(repo)
                 site = _install_fake_nlp_site(tmp_path / "site", crash_mode=crash_mode)
 
-                env = _clean_local_env({"PYTHONPATH": str(site)})
+                env = _clean_local_env(
+                    {
+                        "PYTHONPATH": str(site),
+                        person_name.PYTHON_ENV_VAR: str(_make_isolated_python(tmp_path)),
+                    }
+                )
                 result = person_name.run_person_name_check(
                     repo,
                     configured_mode="warn",
@@ -668,7 +927,13 @@ class PersonNameBudgetFailureAndCITests(unittest.TestCase):
                 marker = tmp_path / "analyzer.ran"
                 site = _install_fake_nlp_site(tmp_path / "site", marker_file=marker)
 
-                env = _clean_local_env({"PYTHONPATH": str(site), ci_var: "true"})
+                env = _clean_local_env(
+                    {
+                        "PYTHONPATH": str(site),
+                        person_name.PYTHON_ENV_VAR: str(_make_isolated_python(tmp_path)),
+                        ci_var: "true",
+                    }
+                )
                 proc = subprocess.run(
                     [
                         sys.executable,
@@ -729,7 +994,12 @@ class PersonNameConfigExemptionAndJourneyTests(unittest.TestCase):
 
             marker = tmp_path / "analyzer.ran"
             site = _install_fake_nlp_site(tmp_path / "site", marker_file=marker)
-            env = _clean_local_env({"PYTHONPATH": str(site)})
+            env = _clean_local_env(
+                {
+                    "PYTHONPATH": str(site),
+                    person_name.PYTHON_ENV_VAR: str(_make_isolated_python(tmp_path)),
+                }
+            )
             proc = subprocess.run(
                 [
                     sys.executable,
@@ -794,7 +1064,12 @@ class PersonNameConfigExemptionAndJourneyTests(unittest.TestCase):
             sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
 
             site = _install_fake_nlp_site(tmp_path / "site")
-            env = _clean_local_env({"PYTHONPATH": str(site)})
+            env = _clean_local_env(
+                {
+                    "PYTHONPATH": str(site),
+                    person_name.PYTHON_ENV_VAR: str(_make_isolated_python(tmp_path)),
+                }
+            )
             proc = subprocess.run(
                 [
                     sys.executable,
@@ -865,7 +1140,12 @@ class PersonNameConfigExemptionAndJourneyTests(unittest.TestCase):
                 tmp_path / "site",
                 names_to_detect=(SAMPLE_NAME_ACCENTED,),
             )
-            env = _clean_local_env({"PYTHONPATH": str(site)})
+            env = _clean_local_env(
+                {
+                    "PYTHONPATH": str(site),
+                    person_name.PYTHON_ENV_VAR: str(_make_isolated_python(tmp_path)),
+                }
+            )
             proc = subprocess.run(
                 [
                     sys.executable,
@@ -938,9 +1218,16 @@ class PersonNameConfigExemptionAndJourneyTests(unittest.TestCase):
             # tailscale) so the pre-push identity check never reads this host.
             hardening = _load_module("test_public_scan_hardening_ac7", "tests/test_public_scan_hardening.py")
             hook_env = hardening._install_fake_identity_bin(tmp_path, repo=repo)
+            isolated_py = _make_isolated_python(tmp_path)
 
             site = _install_fake_nlp_site(tmp_path / "site")
-            env = _clean_local_env({"PYTHONPATH": str(site), **hook_env})
+            env = _clean_local_env(
+                {
+                    "PYTHONPATH": str(site),
+                    person_name.PYTHON_ENV_VAR: str(isolated_py),
+                    **hook_env,
+                }
+            )
             push_proc = subprocess.run(
                 ["git", "push", "origin", "docs/add-review-note"],
                 cwd=repo,
@@ -958,6 +1245,125 @@ class PersonNameConfigExemptionAndJourneyTests(unittest.TestCase):
             # Confirm the commit actually reached the remote.
             remote_head = _git(remote, "rev-parse", "refs/heads/docs/add-review-note").stdout.strip()
             self.assertEqual(remote_head, pushed_sha)
+
+    def test_env_pr_body_runs_once_per_push_and_not_during_worktree_scan(self) -> None:
+        """PUBLIC_SCAN_PR_BODY_FILE runs once on the pushed commit scan, not twice across ci-check + push."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote = tmp_path / "remote.git"
+            repo = tmp_path / "work"
+            remote.mkdir()
+            repo.mkdir()
+            _git(remote, "init", "--bare", "-b", "main")
+            _init_scan_repo(repo)
+
+            (repo / ".codeflow/git-hooks").mkdir(parents=True, exist_ok=True)
+            (repo / "scripts").mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / ".codeflow/policy.json", repo / ".codeflow/policy.json")
+            shutil.copyfile(ROOT / ".codeflow/git-hooks/pre-push", repo / ".codeflow/git-hooks/pre-push")
+            shutil.copyfile(ROOT / "scripts/check_git_discipline.py", repo / "scripts/check_git_discipline.py")
+            os.chmod(repo / ".codeflow/git-hooks/pre-push", 0o755)
+            os.chmod(repo / "scripts/check_git_discipline.py", 0o755)
+            (repo / "Makefile").write_text(
+                "ci-check:\n"
+                "\t@python3 -I -B tests/check_public_release.py --allow-missing-license --identity-source ci\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "chore: wire pre-push hook")
+            _git(repo, "remote", "add", "origin", str(remote))
+            _git(repo, "push", "-u", "origin", "main")
+
+            _git(repo, "config", "core.hooksPath", ".codeflow/git-hooks")
+            _git(repo, "checkout", "-b", "docs/add-pr-body-note")
+            (repo / "docs").mkdir(exist_ok=True)
+            (repo / "docs/clean.md").write_text("# Clean\n\nNo names here.\n", encoding="utf-8")
+            _git(repo, "add", "docs/clean.md")
+            _git(repo, "commit", "-m", "docs: add clean note")
+
+            pr_body = tmp_path / "pr-body.md"
+            pr_body.write_text(f"Reviewed with {SAMPLE_NAME_A}.\n", encoding="utf-8")
+
+            hardening = _load_module("test_public_scan_hardening_pr_once", "tests/test_public_scan_hardening.py")
+            hook_env = hardening._install_fake_identity_bin(tmp_path, repo=repo)
+            isolated_py = _make_isolated_python(tmp_path)
+            marker = tmp_path / "analyzer.runs"
+            site = _install_fake_nlp_site(tmp_path / "site", marker_file=marker)
+
+            # 1. Plain worktree scan ignores PUBLIC_SCAN_PR_BODY_FILE when --pr-body-file is not passed.
+            env = _clean_local_env(
+                {
+                    "PYTHONPATH": str(site),
+                    person_name.PYTHON_ENV_VAR: str(isolated_py),
+                    person_name.PR_BODY_ENV_VAR: str(pr_body),
+                    **hook_env,
+                }
+            )
+            wt_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(repo / "tests/check_public_release.py"),
+                    "--root",
+                    str(repo),
+                    "--allow-missing-license",
+                    "--identity-source",
+                    "ci",
+                ],
+                cwd=repo,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(wt_proc.returncode, 0, wt_proc.stdout + wt_proc.stderr)
+            self.assertFalse(marker.exists(), "worktree scan must not run analyzer on env PR body")
+
+            # 2. Explicit --pr-body-file in worktree mode DOES run once.
+            explicit_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(repo / "tests/check_public_release.py"),
+                    "--root",
+                    str(repo),
+                    "--allow-missing-license",
+                    "--identity-source",
+                    "ci",
+                    "--pr-body-file",
+                    str(pr_body),
+                ],
+                cwd=repo,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(explicit_proc.returncode, 0, explicit_proc.stdout + explicit_proc.stderr)
+            self.assertIn("pr-body:1: matched rule 'person-name'", explicit_proc.stdout)
+            self.assertEqual(len(marker.read_text(encoding="utf-8").splitlines()), 1)
+            marker.unlink()
+
+            # 3. Full git push runs ci-check (worktree) + commit scan: analyzer runs ONCE total.
+            push_proc = subprocess.run(
+                ["git", "push", "origin", "docs/add-pr-body-note"],
+                cwd=repo,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            transcript = push_proc.stdout + push_proc.stderr
+            self.assertEqual(push_proc.returncode, 0, transcript)
+            self.assertEqual(transcript.count("pr-body:1: matched rule 'person-name'"), 1, transcript)
+            self.assertTrue(marker.exists())
+            self.assertEqual(
+                len(marker.read_text(encoding="utf-8").splitlines()),
+                1,
+                "pre-push must enforce one analyzer run and one budget for PUBLIC_SCAN_PR_BODY_FILE",
+            )
 
 
 if __name__ == "__main__":

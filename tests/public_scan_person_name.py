@@ -24,6 +24,7 @@ import json
 import math
 import os
 import re
+import selectors
 import stat
 import subprocess
 import sys
@@ -44,6 +45,17 @@ DISALLOWED_DEFAULT_MODEL = "en_core_web_lg"
 REQUIRED_TOOL_IDS = ("presidio-analyzer", "spacy", "en-core-web-sm")
 TOOLS_REGISTRY_PATH = Path("registry/tools.toml")
 MAX_KILL_REAP_SECONDS = 0.2
+MAX_GIT_OUTPUT_BYTES = 4 * 1024 * 1024
+MAX_DIFF_BYTES = 4 * 1024 * 1024
+MAX_DIFF_LINES = 100_000
+MAX_BLOB_BYTES = 2 * 1024 * 1024
+MAX_PARSE_LINES = 50_000
+MAX_LINE_CHARS = 65_536
+MAX_PYTHON_TOKENS = 200_000
+MAX_PR_BODY_BYTES = 512 * 1024
+MAX_PROSE_ITEMS = 5_000
+MAX_PROSE_BYTES = 1 * 1024 * 1024
+MAX_WORKER_INPUT_BYTES = 2 * 1024 * 1024
 
 MODE_ENV_VAR = "PUBLIC_SCAN_PERSON_NAME_MODE"
 BUDGET_ENV_VAR = "PUBLIC_SCAN_PERSON_NAME_BUDGET"
@@ -93,6 +105,9 @@ SLASH_COMMENT_EXTENSIONS = frozenset(
     }
 )
 
+BACKTICK_RAW_STRING_EXTENSIONS = frozenset({".go", ".js", ".ts", ".jsx", ".tsx"})
+BACKTICK_ESCAPE_EXTENSIONS = frozenset({".js", ".ts", ".jsx", ".tsx"})
+
 HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 SHA256_SUM_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
@@ -103,6 +118,10 @@ _SHARED_FOLD_FN: Callable[[str, str], str] | None = None
 
 class _BudgetExceededError(Exception):
     """Internal signal that the overall wall-clock budget has been exhausted."""
+
+
+class _ParseLimitExceededError(Exception):
+    """Internal signal that an explicit parsing size or count bound was exceeded."""
 
 
 @dataclass(frozen=True)
@@ -365,8 +384,12 @@ def _markdown_fenced_lines(
     lines: Sequence[str],
     *,
     deadline: float | None = None,
+    max_lines: int = MAX_PARSE_LINES,
 ) -> set[int]:
     """Return 1-based line numbers that lie on or inside Markdown code fences."""
+    _remaining_budget(deadline)
+    if len(lines) > max_lines:
+        raise _ParseLimitExceededError("Markdown file exceeds parsing line bound")
     fenced: set[int] = set()
     active_char = ""
     active_len = 0
@@ -388,15 +411,28 @@ def _markdown_fenced_lines(
     return fenced
 
 
-def _extract_python_comments_by_line(source: str) -> dict[int, str]:
+def _extract_python_comments_by_line(
+    source: str,
+    *,
+    deadline: float | None = None,
+    max_bytes: int = MAX_BLOB_BYTES,
+    max_tokens: int = MAX_PYTHON_TOKENS,
+) -> dict[int, str]:
     """Return 1-based line_no -> comment text for Python using the real tokenizer.
 
     Ignores `#` inside single-line and multiline strings (including triple-quoted
     strings) and skips line-1 shebangs.
     """
+    _remaining_budget(deadline)
+    if len(source) > max_bytes:
+        raise _ParseLimitExceededError("Python file exceeds parsing size bound")
     comments: dict[int, str] = {}
     try:
-        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+        for tok_idx, tok in enumerate(tokenize.generate_tokens(io.StringIO(source).readline), start=1):
+            if tok_idx > max_tokens:
+                raise _ParseLimitExceededError("Python file exceeds parsing token bound")
+            if tok_idx % 256 == 0:
+                _remaining_budget(deadline)
             if tok.type != tokenize.COMMENT:
                 continue
             line_no = tok.start[0]
@@ -410,12 +446,22 @@ def _extract_python_comments_by_line(source: str) -> dict[int, str]:
     return comments
 
 
-def _extract_hash_comment(line: str) -> str:
+def _extract_hash_comment(
+    line: str,
+    *,
+    deadline: float | None = None,
+    max_line_chars: int = MAX_LINE_CHARS,
+) -> str:
     """Return the `#` comment text on a single shell/script line, ignoring `#` in quotes."""
+    _remaining_budget(deadline)
+    if len(line) > max_line_chars:
+        raise _ParseLimitExceededError("source line exceeds parsing length bound")
     in_single = False
     in_double = False
     escaped = False
     for idx, ch in enumerate(line):
+        if idx and idx % 4096 == 0:
+            _remaining_budget(deadline)
         if escaped:
             escaped = False
             continue
@@ -433,19 +479,40 @@ def _extract_hash_comment(line: str) -> str:
     return ""
 
 
-def _extract_slash_comments_by_line(lines: Sequence[str]) -> dict[int, str]:
+def _extract_slash_comments_by_line(
+    lines: Sequence[str],
+    *,
+    deadline: float | None = None,
+    max_lines: int = MAX_PARSE_LINES,
+    max_chars: int = MAX_BLOB_BYTES,
+    allow_backtick: bool = True,
+    allow_backtick_escape: bool = False,
+) -> dict[int, str]:
     """Return 1-based line_no -> comment text for `//` and `/* ... */` comments."""
+    _remaining_budget(deadline)
+    if len(lines) > max_lines:
+        raise _ParseLimitExceededError("source file exceeds parsing line bound")
     comments: dict[int, str] = {}
     in_block = False
+    in_backtick = False
+    total_chars = 0
     for line_no, line in enumerate(lines, start=1):
+        if line_no % 256 == 0:
+            _remaining_budget(deadline)
+        n = len(line)
+        total_chars += n
+        if total_chars > max_chars:
+            raise _ParseLimitExceededError("source file exceeds parsing size bound")
         parts: list[str] = []
         i = 0
-        n = len(line)
+        steps = 0
         in_single = False
         in_double = False
-        in_backtick = False
         escaped = False
         while i < n:
+            steps += 1
+            if steps % 4096 == 0:
+                _remaining_budget(deadline)
             if in_block:
                 end = line.find("*/", i)
                 if end == -1:
@@ -460,6 +527,28 @@ def _extract_slash_comments_by_line(lines: Sequence[str]) -> dict[int, str]:
                     in_block = False
                     i = end + 2
                 continue
+            if in_backtick:
+                if not allow_backtick_escape:
+                    end = line.find("`", i)
+                    if end == -1:
+                        i = n
+                    else:
+                        in_backtick = False
+                        i = end + 1
+                    continue
+                ch = line[i]
+                if escaped:
+                    escaped = False
+                    i += 1
+                    continue
+                if ch == "\\":
+                    escaped = True
+                    i += 1
+                    continue
+                if ch == "`":
+                    in_backtick = False
+                i += 1
+                continue
             ch = line[i]
             if escaped:
                 escaped = False
@@ -469,19 +558,19 @@ def _extract_slash_comments_by_line(lines: Sequence[str]) -> dict[int, str]:
                 escaped = True
                 i += 1
                 continue
-            if ch == "'" and not in_double and not in_backtick:
+            if ch == "'" and not in_double:
                 in_single = not in_single
                 i += 1
                 continue
-            if ch == '"' and not in_single and not in_backtick:
+            if ch == '"' and not in_single:
                 in_double = not in_double
                 i += 1
                 continue
-            if ch == "`" and not in_single and not in_double:
-                in_backtick = not in_backtick
+            if allow_backtick and ch == "`" and not in_single and not in_double:
+                in_backtick = True
                 i += 1
                 continue
-            if not in_single and not in_double and not in_backtick:
+            if not in_single and not in_double:
                 if line[i : i + 2] == "//":
                     chunk = line[i + 2 :].strip()
                     if chunk:
@@ -510,19 +599,32 @@ def _file_kind(path: str) -> str | None:
     return None
 
 
-def _parse_added_diff_lines(diff_text: str) -> dict[str, list[tuple[int, str]]]:
+def _parse_added_diff_lines(
+    diff_text: str,
+    *,
+    deadline: float | None = None,
+    max_bytes: int = MAX_DIFF_BYTES,
+    max_lines: int = MAX_DIFF_LINES,
+) -> dict[str, list[tuple[int, str]]]:
     """Parse `git diff -U0` output into {rel_path: [(new_line_no, line_text), ...]}.
 
     Tracks exact hunk line counts so added content lines starting with `++ `,
     `-- `, `@@ `, or `diff --git ` are never mistaken for patch headers.
     """
+    _remaining_budget(deadline)
+    if len(diff_text) > max_bytes:
+        raise _ParseLimitExceededError("commit diff exceeds parsing size bound")
     added: dict[str, list[tuple[int, str]]] = {}
     current_path: str | None = None
     current_line = 0
     old_remaining = 0
     new_remaining = 0
 
-    for raw_line in diff_text.splitlines():
+    for line_idx, raw_line in enumerate(diff_text.splitlines(), start=1):
+        if line_idx > max_lines:
+            raise _ParseLimitExceededError("commit diff exceeds parsing line bound")
+        if line_idx % 256 == 0:
+            _remaining_budget(deadline)
         if old_remaining > 0 or new_remaining > 0:
             if raw_line.startswith("+") and new_remaining > 0:
                 if current_path is not None and current_line > 0:
@@ -546,7 +648,10 @@ def _parse_added_diff_lines(diff_text: str) -> dict[str, list[tuple[int, str]]]:
             continue
 
         if raw_line.startswith("+++ "):
-            target = raw_line[4:]
+            # Git appends a literal tab separator on unified diff headers (for
+            # example when a path contains spaces); strip that delimiter before
+            # unquoting so spaces in filenames are preserved without a trailing tab.
+            target = raw_line[4:].split("\t", 1)[0]
             if target == "/dev/null":
                 current_path = None
             else:
@@ -567,25 +672,83 @@ def _parse_added_diff_lines(diff_text: str) -> dict[str, list[tuple[int, str]]]:
     return added
 
 
-def _git_text(root: Path, args: Sequence[str], *, deadline: float | None = None) -> str | None:
-    timeout = _remaining_budget(deadline)
+def _git_text(
+    root: Path,
+    args: Sequence[str],
+    *,
+    deadline: float | None = None,
+    max_bytes: int = MAX_GIT_OUTPUT_BYTES,
+) -> str | None:
+    _remaining_budget(deadline)
     try:
-        result = subprocess.run(
+        proc = subprocess.Popen(
             ["git", "--no-optional-locks", *args],
             cwd=root,
-            capture_output=True,
-            check=False,
-            timeout=timeout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise _BudgetExceededError() from exc
     except OSError:
         return None
-    if result.returncode != 0:
+    assert proc.stdout is not None
+    chunks: list[bytes] = []
+    total = 0
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(proc.stdout, selectors.EVENT_READ)
+        fd = proc.stdout.fileno()
+        while True:
+            timeout = _remaining_budget(deadline)
+            events = sel.select(timeout)
+            if not events:
+                raise _BudgetExceededError()
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            if b"\x00" in chunk:
+                proc.kill()
+                try:
+                    proc.wait(timeout=MAX_KILL_REAP_SECONDS)
+                except subprocess.TimeoutExpired:
+                    pass
+                return None
+            total += len(chunk)
+            if total > max_bytes:
+                raise _ParseLimitExceededError("git output exceeds parsing size bound")
+            chunks.append(chunk)
+        wait_timeout = _remaining_budget(deadline)
+        try:
+            proc.wait(timeout=wait_timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise _BudgetExceededError() from exc
+    except (_BudgetExceededError, _ParseLimitExceededError):
+        proc.kill()
+        try:
+            proc.wait(timeout=MAX_KILL_REAP_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    finally:
+        sel.close()
+        proc.stdout.close()
+    if proc.returncode != 0:
         return None
-    if b"\x00" in result.stdout:
-        return None
-    return result.stdout.decode("utf-8", errors="replace")
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def _append_prose_item(
+    prose: list[ProseLine],
+    item: ProseLine,
+    *,
+    total_bytes: list[int],
+    max_items: int = MAX_PROSE_ITEMS,
+    max_bytes: int = MAX_PROSE_BYTES,
+) -> None:
+    if len(prose) >= max_items:
+        raise _ParseLimitExceededError("changed prose exceeds parsing line bound")
+    total_bytes[0] += len(item.text)
+    if total_bytes[0] > max_bytes:
+        raise _ParseLimitExceededError("changed prose exceeds parsing size bound")
+    prose.append(item)
 
 
 def extract_prose_from_commit(
@@ -593,78 +756,172 @@ def extract_prose_from_commit(
     commit: str,
     *,
     deadline: float | None = None,
+    max_items: int = MAX_PROSE_ITEMS,
+    max_bytes: int = MAX_PROSE_BYTES,
 ) -> list[ProseLine]:
     """Return only changed prose lines (docs, code comments, commit message) for one commit."""
     _remaining_budget(deadline)
     prose: list[ProseLine] = []
+    total_bytes = [0]
 
-    msg = _git_text(root, ["show", "-s", "--format=%B", commit], deadline=deadline)
+    msg = _git_text(root, ["show", "-s", "--format=%B", commit], deadline=deadline, max_bytes=MAX_PR_BODY_BYTES)
     if msg:
         msg_path = f"commit:{commit[:12]}:message"
         for line_no, line in enumerate(msg.splitlines(), start=1):
+            if line_no % 256 == 0:
+                _remaining_budget(deadline)
             stripped = line.strip()
             if stripped:
-                prose.append(ProseLine(msg_path, line_no, stripped, is_synthetic_path=True))
+                _append_prose_item(
+                    prose,
+                    ProseLine(msg_path, line_no, stripped, is_synthetic_path=True),
+                    total_bytes=total_bytes,
+                    max_items=max_items,
+                    max_bytes=max_bytes,
+                )
 
     diff = _git_text(
         root,
-        ["diff-tree", "--no-commit-id", "--root", "-m", "--first-parent", "-p", "-U0", "--no-ext-diff", "--no-color", commit],
+        [
+            "-c",
+            "diff.noprefix=false",
+            "diff-tree",
+            "--no-commit-id",
+            "--root",
+            "-m",
+            "--first-parent",
+            "-p",
+            "-U0",
+            "--no-ext-diff",
+            "--no-color",
+            commit,
+        ],
         deadline=deadline,
+        max_bytes=MAX_DIFF_BYTES,
     )
     if not diff:
         return prose
 
-    added_by_file = _parse_added_diff_lines(diff)
+    added_by_file = _parse_added_diff_lines(diff, deadline=deadline)
     for rel_path, changed_lines in added_by_file.items():
         _remaining_budget(deadline)
         kind = _file_kind(rel_path)
         if kind is None:
             continue
         if kind == "prose":
-            for line_no, line in changed_lines:
+            for idx, (line_no, line) in enumerate(changed_lines, start=1):
+                if idx % 256 == 0:
+                    _remaining_budget(deadline)
                 stripped = line.strip()
                 if stripped:
-                    prose.append(ProseLine(rel_path, line_no, stripped))
+                    _append_prose_item(
+                        prose,
+                        ProseLine(rel_path, line_no, stripped),
+                        total_bytes=total_bytes,
+                        max_items=max_items,
+                        max_bytes=max_bytes,
+                    )
         elif kind == "markdown":
-            blob = _git_text(root, ["show", f"{commit}:{rel_path}"], deadline=deadline)
+            blob = _git_text(root, ["show", f"{commit}:{rel_path}"], deadline=deadline, max_bytes=MAX_BLOB_BYTES)
             fenced = _markdown_fenced_lines(blob.splitlines(), deadline=deadline) if blob is not None else set()
-            for line_no, line in changed_lines:
+            for idx, (line_no, line) in enumerate(changed_lines, start=1):
+                if idx % 256 == 0:
+                    _remaining_budget(deadline)
                 if line_no in fenced:
                     continue
                 stripped = line.strip()
                 if stripped:
-                    prose.append(ProseLine(rel_path, line_no, stripped))
+                    _append_prose_item(
+                        prose,
+                        ProseLine(rel_path, line_no, stripped),
+                        total_bytes=total_bytes,
+                        max_items=max_items,
+                        max_bytes=max_bytes,
+                    )
         elif kind == "python-comment":
-            blob = _git_text(root, ["show", f"{commit}:{rel_path}"], deadline=deadline)
+            blob = _git_text(root, ["show", f"{commit}:{rel_path}"], deadline=deadline, max_bytes=MAX_BLOB_BYTES)
             if blob is not None:
-                comment_map = _extract_python_comments_by_line(blob)
-                for line_no, _line in changed_lines:
+                comment_map = _extract_python_comments_by_line(blob, deadline=deadline)
+                for idx, (line_no, _line) in enumerate(changed_lines, start=1):
+                    if idx % 256 == 0:
+                        _remaining_budget(deadline)
                     comment = comment_map.get(line_no, "")
                     if comment:
-                        prose.append(ProseLine(rel_path, line_no, comment))
+                        _append_prose_item(
+                            prose,
+                            ProseLine(rel_path, line_no, comment),
+                            total_bytes=total_bytes,
+                            max_items=max_items,
+                            max_bytes=max_bytes,
+                        )
             else:
-                for line_no, line in changed_lines:
-                    comment = _extract_hash_comment(line)
+                for idx, (line_no, line) in enumerate(changed_lines, start=1):
+                    if idx % 256 == 0:
+                        _remaining_budget(deadline)
+                    comment = _extract_hash_comment(line, deadline=deadline)
                     if comment:
-                        prose.append(ProseLine(rel_path, line_no, comment))
+                        _append_prose_item(
+                            prose,
+                            ProseLine(rel_path, line_no, comment),
+                            total_bytes=total_bytes,
+                            max_items=max_items,
+                            max_bytes=max_bytes,
+                        )
         elif kind == "hash-comment":
-            for line_no, line in changed_lines:
-                comment = _extract_hash_comment(line)
+            for idx, (line_no, line) in enumerate(changed_lines, start=1):
+                if idx % 256 == 0:
+                    _remaining_budget(deadline)
+                comment = _extract_hash_comment(line, deadline=deadline)
                 if comment:
-                    prose.append(ProseLine(rel_path, line_no, comment))
+                    _append_prose_item(
+                        prose,
+                        ProseLine(rel_path, line_no, comment),
+                        total_bytes=total_bytes,
+                        max_items=max_items,
+                        max_bytes=max_bytes,
+                    )
         elif kind == "slash-comment":
-            blob = _git_text(root, ["show", f"{commit}:{rel_path}"], deadline=deadline)
+            suffix = Path(rel_path).suffix.lower()
+            allow_bt = suffix in BACKTICK_RAW_STRING_EXTENSIONS
+            allow_bt_esc = suffix in BACKTICK_ESCAPE_EXTENSIONS
+            blob = _git_text(root, ["show", f"{commit}:{rel_path}"], deadline=deadline, max_bytes=MAX_BLOB_BYTES)
             if blob is not None:
-                comment_map = _extract_slash_comments_by_line(blob.splitlines())
-                for line_no, _line in changed_lines:
+                comment_map = _extract_slash_comments_by_line(
+                    blob.splitlines(),
+                    deadline=deadline,
+                    allow_backtick=allow_bt,
+                    allow_backtick_escape=allow_bt_esc,
+                )
+                for idx, (line_no, _line) in enumerate(changed_lines, start=1):
+                    if idx % 256 == 0:
+                        _remaining_budget(deadline)
                     comment = comment_map.get(line_no, "")
                     if comment:
-                        prose.append(ProseLine(rel_path, line_no, comment))
+                        _append_prose_item(
+                            prose,
+                            ProseLine(rel_path, line_no, comment),
+                            total_bytes=total_bytes,
+                            max_items=max_items,
+                            max_bytes=max_bytes,
+                        )
             else:
-                for line_no, line in changed_lines:
-                    comment = _extract_slash_comments_by_line([line]).get(1, "")
+                for idx, (line_no, line) in enumerate(changed_lines, start=1):
+                    if idx % 256 == 0:
+                        _remaining_budget(deadline)
+                    comment = _extract_slash_comments_by_line(
+                        [line],
+                        deadline=deadline,
+                        allow_backtick=allow_bt,
+                        allow_backtick_escape=allow_bt_esc,
+                    ).get(1, "")
                     if comment:
-                        prose.append(ProseLine(rel_path, line_no, comment))
+                        _append_prose_item(
+                            prose,
+                            ProseLine(rel_path, line_no, comment),
+                            total_bytes=total_bytes,
+                            max_items=max_items,
+                            max_bytes=max_bytes,
+                        )
     return prose
 
 
@@ -673,10 +930,14 @@ def extract_prose_from_pr_body(
     *,
     root: Path | None = None,
     deadline: float | None = None,
+    max_bytes: int = MAX_PR_BODY_BYTES,
+    max_lines: int = MAX_PARSE_LINES,
+    max_items: int = MAX_PROSE_ITEMS,
 ) -> list[ProseLine]:
     """Return prose lines from a PR body file (skipping Markdown code fences)."""
     _remaining_budget(deadline)
     chunks: list[bytes] = []
+    total_read = 0
     with pr_body_file.open("rb") as handle:
         while True:
             _remaining_budget(deadline)
@@ -685,13 +946,18 @@ def extract_prose_from_pr_body(
                 break
             if b"\x00" in chunk:
                 return []
+            total_read += len(chunk)
+            if total_read > max_bytes:
+                raise _ParseLimitExceededError("PR body exceeds parsing size bound")
             chunks.append(chunk)
     _remaining_budget(deadline)
     raw = b"".join(chunks)
     text = raw.decode("utf-8", errors="replace")
     lines = text.splitlines()
+    if len(lines) > max_lines:
+        raise _ParseLimitExceededError("PR body exceeds parsing line bound")
     _remaining_budget(deadline)
-    fenced = _markdown_fenced_lines(lines, deadline=deadline)
+    fenced = _markdown_fenced_lines(lines, deadline=deadline, max_lines=max_lines)
     label = "pr-body"
     is_synthetic = True
     if root is not None:
@@ -702,6 +968,7 @@ def extract_prose_from_pr_body(
             label = "pr-body"
             is_synthetic = True
     prose: list[ProseLine] = []
+    total_bytes = [0]
     for line_no, line in enumerate(lines, start=1):
         if line_no % 256 == 0:
             _remaining_budget(deadline)
@@ -709,7 +976,13 @@ def extract_prose_from_pr_body(
             continue
         stripped = line.strip()
         if stripped:
-            prose.append(ProseLine(label, line_no, stripped, is_synthetic_path=is_synthetic))
+            _append_prose_item(
+                prose,
+                ProseLine(label, line_no, stripped, is_synthetic_path=is_synthetic),
+                total_bytes=total_bytes,
+                max_items=max_items,
+                max_bytes=max_bytes,
+            )
     _remaining_budget(deadline)
     return prose
 
@@ -906,6 +1179,7 @@ def run_person_name_check(
     cli_mode: str | None = None,
     commits: Sequence[str] = (),
     pr_body_file: Path | None = None,
+    allow_env_pr_body: bool | None = None,
     exemptions: Sequence[object] = (),
     budget_seconds: float | None = None,
     model_name: str = DEFAULT_SPACY_MODEL,
@@ -959,7 +1233,8 @@ def run_person_name_check(
     deadline = time.monotonic() + effective_budget
 
     effective_pr_body = pr_body_file
-    if effective_pr_body is None:
+    use_env_pr_body = bool(commits) if allow_env_pr_body is None else allow_env_pr_body
+    if effective_pr_body is None and use_env_pr_body:
         env_pr = source_env.get(PR_BODY_ENV_VAR, "").strip()
         if env_pr:
             effective_pr_body = Path(env_pr)
@@ -975,13 +1250,25 @@ def run_person_name_check(
 
     try:
         prose_items: list[ProseLine] = []
+        total_prose_bytes = 0
         for commit in commits:
-            prose_items.extend(extract_prose_from_commit(root, commit, deadline=deadline))
+            commit_items = extract_prose_from_commit(
+                root,
+                commit,
+                deadline=deadline,
+                max_items=MAX_PROSE_ITEMS - len(prose_items),
+                max_bytes=MAX_PROSE_BYTES - total_prose_bytes,
+            )
+            prose_items.extend(commit_items)
+            total_prose_bytes += sum(len(item.text) for item in commit_items)
         if effective_pr_body is not None:
             if effective_pr_body.is_file():
                 try:
-                    prose_items.extend(
-                        extract_prose_from_pr_body(effective_pr_body, root=root, deadline=deadline)
+                    pr_items = extract_prose_from_pr_body(
+                        effective_pr_body,
+                        root=root,
+                        deadline=deadline,
+                        max_items=MAX_PROSE_ITEMS - len(prose_items),
                     )
                 except OSError:
                     return PersonNameCheckResult(
@@ -991,6 +1278,10 @@ def run_person_name_check(
                         applied_exemptions=frozenset(),
                         ran_analyzer=False,
                     )
+                total_prose_bytes += sum(len(item.text) for item in pr_items)
+                if total_prose_bytes > MAX_PROSE_BYTES:
+                    raise _ParseLimitExceededError("changed prose exceeds parsing size bound")
+                prose_items.extend(pr_items)
             else:
                 return PersonNameCheckResult(
                     mode=mode,
@@ -1087,6 +1378,14 @@ def run_person_name_check(
             applied_exemptions=frozenset(),
             ran_analyzer=False,
         )
+    except _ParseLimitExceededError as exc:
+        return PersonNameCheckResult(
+            mode=mode,
+            warnings=(),
+            notes=(mode_note, f"Person-name check skipped: {exc}."),
+            applied_exemptions=frozenset(),
+            ran_analyzer=False,
+        )
     except Exception as exc:  # noqa: BLE001 - warn-only check never fails or leaks prose
         return PersonNameCheckResult(
             mode=mode,
@@ -1103,7 +1402,10 @@ def _worker_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--model", default=DEFAULT_SPACY_MODEL)
     args = parser.parse_args(argv)
     try:
-        raw = sys.stdin.read()
+        raw = sys.stdin.read(MAX_WORKER_INPUT_BYTES + 1)
+        if len(raw) > MAX_WORKER_INPUT_BYTES:
+            print(json.dumps({"status": "error", "reason": "input exceeds parsing size bound"}))
+            return 0
         payload = json.loads(raw) if raw.strip() else {"items": []}
     except Exception as exc:  # noqa: BLE001
         print(json.dumps({"status": "error", "reason": type(exc).__name__}))

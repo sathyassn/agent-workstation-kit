@@ -369,6 +369,13 @@ open until the operator provides evidence that the required step is complete.
   marked "planned: issue #5".
 - Run `make check` while working and `make ci-check` plus `make public-check`
   before review. List live-machine gaps in the pull request.
+- `tests/check_public_release.py` runs the optional local warn-only person-name
+  check (`tests/public_scan_person_name.py`, never in CI) during commit scans
+  and supports `--person-name-mode {warn,off}`, `--person-name-budget SECONDS`
+  (default `2.5`), `--person-name-python PATH`, and `--pr-body-file PATH` (env
+  overrides: `PUBLIC_SCAN_PERSON_NAME_MODE`, `PUBLIC_SCAN_PERSON_NAME_BUDGET`,
+  `PUBLIC_SCAN_PERSON_NAME_PYTHON`, and `PUBLIC_SCAN_PR_BODY_FILE` for commit
+  scans). See [the release checklist](docs/13-public-release-checklist.md).
 - Run `go generate ./internal/cli` after changing CLI help. See the
   [wskit manual reference](docs/reference/README.md) for
   `make stage-wskit-release` and manual lookup.
