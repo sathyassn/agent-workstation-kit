@@ -427,3 +427,242 @@ func TestFaultKillRevertEveryBoundary(t *testing.T) {
 		})
 	}
 }
+
+// TestResumedRevertToBaselineEnforcesVerifyBaselineMatch covers M4: resuming an
+// interrupted revert to baseline runs verifyBaselineMatch before closing the
+// revert as OutcomeVerified; an unexplained difference fails closed with
+// ErrMatchFailed without writing a verified RevertReceipt, and once resolved a
+// subsequent Resume verifies and closes cleanly.
+func TestResumedRevertToBaselineEnforcesVerifyBaselineMatch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	w := worldAt(t.TempDir())
+	if err := os.MkdirAll(filepath.Join(w.root, "etc", "wskit-test"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(w.root, revertShellPath), []byte(revertOriginalShell), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	unexplainedPkg := false
+	collectState := func(_ context.Context) (contract.StateView, error) {
+		var files []contract.FileEntry
+		for _, p := range []string{revertShellPath, revertRuntimesPath, revertToolsPath} {
+			data, rerr := os.ReadFile(filepath.Join(w.root, p)) //nolint:gosec // test temp root
+			if errors.Is(rerr, os.ErrNotExist) {
+				files = append(files, contract.FileEntry{Path: p, Kind: contract.StateFileAbsent})
+				continue
+			}
+			if rerr != nil {
+				return contract.StateView{}, rerr
+			}
+			files = append(files, contract.FileEntry{
+				Path:   p,
+				Kind:   contract.StateFileRegular,
+				Mode:   0o600,
+				Digest: sha256Hex(data),
+			})
+		}
+		var pkgs []contract.PackageEntry
+		if unexplainedPkg {
+			pkgs = append(pkgs, contract.PackageEntry{Manager: contract.PackageManagerAPT, Name: "stray-pkg", Version: "1.0", Mark: contract.PackageMarkManual})
+		}
+		return contract.StateView{Files: files, Packages: pkgs}, nil
+	}
+
+	eng, _ := w.engine(t)
+	if err := os.Remove(filepath.Join(w.journal, engine.BaselineRecordFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	baseState, err := collectState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.RecordBaselinePoint(ctx, engine.BaselinePointSpec{
+		Record:     &contract.BaselineRecord{Label: contract.BaselineLabelPreKit, Scope: contract.ScopeUser, State: baseState},
+		KitVersion: "1.0.0",
+	}); err != nil {
+		t.Fatalf("RecordBaselinePoint: %v", err)
+	}
+	units := threeStepUnits()
+	for _, id := range []contract.UnitID{contract.UnitShell, contract.UnitRuntimes, contract.UnitTools} {
+		u := units[id]
+		if err := eng.Apply(ctx, u, u.plan()); err != nil {
+			t.Fatalf("Apply %s: %v", id, err)
+		}
+	}
+
+	// Crash mid-revert after step 1 finishes.
+	killEng, killSelf := w.engine(t, func(o *engine.Options) {
+		o.Fault = func(p engine.Point) {
+			if p == engine.PointRevertStepDone {
+				panic(panicKill{point: p})
+			}
+		}
+	})
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if _, ok := r.(panicKill); !ok {
+					panic(r)
+				}
+			}
+		}()
+		_, _ = killEng.RevertTo(ctx, engine.PointBaseline, mapResolver(threeStepUnits()), engine.RevertOptions{CollectState: collectState})
+	}()
+	w.table.Kill(killSelf)
+
+	// Introduce an unexplained post-revert difference before resuming.
+	unexplainedPkg = true
+	resumeEng1, _ := w.engine(t)
+	res1, err := resumeEng1.Resume(ctx, mapResolver(threeStepUnits()), engine.ResumeOptions{CollectState: collectState})
+	if !errors.Is(err, engine.ErrMatchFailed) {
+		t.Fatalf("Resume with unexplained baseline diff err = %v, want ErrMatchFailed", err)
+	}
+	if res1.MatchReport == nil || res1.MatchReport.Matched || len(res1.MatchReport.Unexplained) != 1 {
+		t.Fatalf("Resume MatchReport = %+v, want unmatched with 1 unexplained diff", res1.MatchReport)
+	}
+	// Must NOT have closed the revert as OutcomeVerified or written a RevertReceipt.
+	if rr, rerr := resumeEng1.ReadRevertReceipt(res1.RunID); rerr != nil || rr != nil {
+		t.Fatalf("RevertReceipt should not exist after failed baseline match: (%+v, %v)", rr, rerr)
+	}
+	if rec := w.record(t); rec == nil || rec.Status != engine.StatusReverting {
+		t.Fatalf("record after failed baseline match = %+v, want StatusReverting", rec)
+	}
+
+	// Resolve the unexplained difference and resume again -> verifies and closes cleanly.
+	unexplainedPkg = false
+	resumeEng2, _ := w.engine(t)
+	res2, err := resumeEng2.Resume(ctx, mapResolver(threeStepUnits()), engine.ResumeOptions{CollectState: collectState})
+	if err != nil {
+		t.Fatalf("second Resume after fixing diff: %v", err)
+	}
+	if res2.Action != engine.ResumeReverted || res2.MatchReport == nil || !res2.MatchReport.Matched {
+		t.Fatalf("second Resume result = %+v, want ResumeReverted with matched report", res2)
+	}
+	assertRevertedToBaseline(t, w, "resumed baseline match verified")
+}
+
+// TestResumedRevertMergesStaleMarkedIntoRevertReceipt covers M4: when a
+// multi-step revert crashes after marking dependants stale in an earlier step,
+// resuming merges previously-recorded and newly-marked stale units into the
+// final RevertReceipt.StaleMarked.
+func TestResumedRevertMergesStaleMarkedIntoRevertReceipt(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	w := worldAt(t.TempDir())
+	if err := os.MkdirAll(filepath.Join(w.root, "etc", "wskit-test"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 11, 21, 16, 0, 0, 0, time.UTC)
+	advance := func() time.Time {
+		now = now.Add(time.Minute)
+		return now
+	}
+	eng, _ := w.engine(t, func(o *engine.Options) { o.Now = advance })
+	if _, err := eng.RecordBaselinePoint(ctx, engine.BaselinePointSpec{KitVersion: "1.0.0"}); err != nil {
+		t.Fatalf("RecordBaselinePoint: %v", err)
+	}
+
+	const (
+		toolsF    = "/etc/wskit-test/m4-tools.conf"
+		settingsF = "/etc/wskit-test/m4-settings.conf"
+		tunnelF   = "/etc/wskit-test/m4-tunnel.conf"
+		doctorF   = "/etc/wskit-test/m4-doctor.conf"
+	)
+	owner := testOwner()
+	toolsVer := "v1\n"
+	tunnelVer := "v1\n"
+
+	makeUnits := func() map[contract.UnitID]*fixtureUnit {
+		return map[contract.UnitID]*fixtureUnit{
+			contract.UnitTools: {
+				id: contract.UnitTools, ownedPaths: []string{toolsF},
+				applyFn: func(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+					return tx.WriteFile(ctx, toolsF, []byte(toolsVer), 0o600, owner)
+				},
+			},
+			contract.UnitAgentSettings: {
+				id: contract.UnitAgentSettings, deps: []contract.UnitID{contract.UnitTools}, ownedPaths: []string{settingsF},
+				applyFn: func(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+					return tx.WriteFile(ctx, settingsF, []byte("settings\n"), 0o600, owner)
+				},
+			},
+			contract.UnitBrowserTunnel: {
+				id: contract.UnitBrowserTunnel, ownedPaths: []string{tunnelF},
+				applyFn: func(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+					return tx.WriteFile(ctx, tunnelF, []byte(tunnelVer), 0o600, owner)
+				},
+			},
+			contract.UnitDoctor: {
+				id: contract.UnitDoctor, deps: []contract.UnitID{contract.UnitBrowserTunnel}, ownedPaths: []string{doctorF},
+				applyFn: func(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+					return tx.WriteFile(ctx, doctorF, []byte("doctor\n"), 0o600, owner)
+				},
+			},
+		}
+	}
+
+	units := makeUnits()
+	for _, id := range []contract.UnitID{contract.UnitTools, contract.UnitAgentSettings, contract.UnitBrowserTunnel, contract.UnitDoctor} {
+		u := units[id]
+		if err := eng.Apply(ctx, u, u.plan()); err != nil {
+			t.Fatalf("Apply %s: %v", id, err)
+		}
+	}
+	pt1, err := eng.RecordPoint(ctx, engine.PointSpec{ID: "sp-agent-m4", Stage: contract.StageAgent, Stable: true})
+	if err != nil {
+		t.Fatalf("RecordPoint: %v", err)
+	}
+
+	// Apply v2 to tools first, then v2 to browser-tunnel (newer, so browser-tunnel undoes in step 0, tools in step 1).
+	toolsVer = "v2\n"
+	if err := eng.Apply(ctx, units[contract.UnitTools], units[contract.UnitTools].plan()); err != nil {
+		t.Fatalf("Apply tools v2: %v", err)
+	}
+	tunnelVer = "v2\n"
+	if err := eng.Apply(ctx, units[contract.UnitBrowserTunnel], units[contract.UnitBrowserTunnel].plan()); err != nil {
+		t.Fatalf("Apply browser-tunnel v2: %v", err)
+	}
+
+	// Crash right after step 0 completes (marking doctor stale).
+	killEng, killSelf := w.engine(t, func(o *engine.Options) {
+		o.Now = advance
+		o.Fault = func(p engine.Point) {
+			if p == engine.PointRevertStepDone {
+				panic(panicKill{point: p})
+			}
+		}
+	})
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if _, ok := r.(panicKill); !ok {
+					panic(r)
+				}
+			}
+		}()
+		_, _ = killEng.RevertTo(ctx, pt1.ID, mapResolver(makeUnits()), engine.RevertOptions{})
+	}()
+	w.table.Kill(killSelf)
+
+	// Fresh Engine resumes and executes step 1 (marking agent-settings stale).
+	resumeEng, _ := w.engine(t, func(o *engine.Options) { o.Now = advance })
+	res, err := resumeEng.Resume(ctx, mapResolver(makeUnits()), engine.ResumeOptions{})
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if res.Action != engine.ResumeReverted {
+		t.Fatalf("Resume action = %s, want reverted", res.Action)
+	}
+
+	rr, err := resumeEng.ReadRevertReceipt(res.RunID)
+	if err != nil || rr == nil || rr.Outcome != contract.OutcomeVerified {
+		t.Fatalf("ReadRevertReceipt = (%+v, %v), want verified", rr, err)
+	}
+	wantStale := []contract.UnitID{contract.UnitAgentSettings, contract.UnitDoctor}
+	if !slices.Equal(rr.StaleMarked, wantStale) {
+		t.Fatalf("RevertReceipt.StaleMarked = %v, want %v", rr.StaleMarked, wantStale)
+	}
+}

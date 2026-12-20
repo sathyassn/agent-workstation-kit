@@ -23,6 +23,19 @@ type ResumeOptions struct {
 	// DowngradeDeb is invoked with each verified kept .deb path when resuming
 	// an interrupted revert that includes a package downgrade step.
 	DowngradeDeb func(ctx context.Context, deb KeptDeb, debPath string) error
+	// BaselinePath overrides the baseline record file used when verifying the
+	// baseline match digest on a resumed revert to baseline (default
+	// JournalDir/baseline.json).
+	BaselinePath string
+	// CollectState, when non-nil and resuming a revert to baseline, collects
+	// the live post-revert StateView and checks CompareMatchDigest against
+	// baseline before closing the revert as verified.
+	CollectState func(ctx context.Context) (contract.StateView, error)
+	// MatchOptions supplies provenance and accepted exceptions for the
+	// post-revert baseline match digest check on a resumed revert.
+	// ProtectedAccess is populated automatically from the persisted revert
+	// state.
+	MatchOptions MatchOptions
 }
 
 // ResumeAction is what Resume did.
@@ -52,6 +65,9 @@ type ResumeResult struct {
 	RunID contract.RunID
 	// Target is the revert target point when resuming an interrupted revert.
 	Target PointID
+	// MatchReport is populated when a resumed revert to baseline ran
+	// post-revert baseline match verification.
+	MatchReport *MatchReport `json:"match_report,omitempty"`
 }
 
 // Resume recovers an interrupted apply (SPC-001 "Intent, recovery and

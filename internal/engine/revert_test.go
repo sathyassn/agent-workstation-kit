@@ -1010,6 +1010,415 @@ func TestRevertSafeguardsDriftAndSingleUnit(t *testing.T) {
 	}
 }
 
+type rootRevertFixtureUnit struct {
+	fixtureUnit
+}
+
+func (u *rootRevertFixtureUnit) CheckPreconditions(_ context.Context, _ contract.Plan) error {
+	return nil
+}
+
+// TestRevertRootAdmissionAndApprovalDigest covers M1: RevertPlan carries a
+// deterministic digest, root-scope reverts enforce rootAdmissionError and
+// ApprovePlan digest verification before any mutation (both RevertTo and
+// RevertUnit), and approved root reverts succeed and survive resume.
+func TestRevertRootAdmissionAndApprovalDigest(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	w := newWorld(t)
+	seedPublicBaselineReceipt(t, w.pubDir)
+	const confPath = "/etc/wskit-test/root-revert.conf"
+	if err := os.MkdirAll(filepath.Join(w.root, "etc", "wskit-test"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(w.root, confPath), []byte("before-root\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rootEng, _ := w.engine(t, func(o *engine.Options) {
+		o.Scope = contract.ScopeRoot
+		o.PublicExportDir = w.pubDir
+		engine.SetIsRootForTest(o, true)
+	})
+	if _, err := rootEng.RecordBaselinePoint(ctx, engine.BaselinePointSpec{
+		Record:     &contract.BaselineRecord{Label: contract.BaselineLabelPreKit, Scope: contract.ScopeRoot},
+		KitVersion: "1.0.0",
+	}); err != nil {
+		t.Fatalf("RecordBaselinePoint: %v", err)
+	}
+
+	owner := testOwner()
+	u := &rootRevertFixtureUnit{
+		fixtureUnit: fixtureUnit{
+			id:         contract.UnitPackages,
+			scope:      contract.ScopeRoot,
+			ownedPaths: []string{confPath},
+			applyFn: func(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+				return tx.WriteFile(ctx, confPath, []byte("after-root\n"), 0o600, owner)
+			},
+		},
+	}
+	resolve := func(_ context.Context, id contract.UnitID) (contract.Unit, contract.Plan, error) {
+		if id != u.id {
+			return nil, contract.Plan{}, errors.New("unexpected unit: " + string(id))
+		}
+		return u, u.plan(), nil
+	}
+
+	staged, err := rootEng.StageRootPlan(ctx, u, contract.Inputs{}, "rev-commit")
+	if err != nil {
+		t.Fatalf("StageRootPlan: %v", err)
+	}
+	if err := rootEng.ApplyRoot(ctx, u, staged, engine.ApprovalPhrase(staged.Digest)); err != nil {
+		t.Fatalf("ApplyRoot: %v", err)
+	}
+
+	// PlanRevert produces a deterministic 64-char SHA-256 digest and renders its approval phrase.
+	plan1, err := rootEng.PlanRevert(ctx, engine.PointBaseline, engine.RevertOptions{})
+	if err != nil {
+		t.Fatalf("PlanRevert 1: %v", err)
+	}
+	plan2, err := rootEng.PlanRevert(ctx, engine.PointBaseline, engine.RevertOptions{})
+	if err != nil {
+		t.Fatalf("PlanRevert 2: %v", err)
+	}
+	if len(plan1.Digest) != 64 || plan1.Digest != plan2.Digest {
+		t.Fatalf("non-deterministic or empty RevertPlan.Digest: %q vs %q", plan1.Digest, plan2.Digest)
+	}
+	phrase := engine.ApprovalPhrase(plan1.Digest)
+	if len(phrase) != 12 {
+		t.Fatalf("ApprovalPhrase(%q) = %q, want 12 chars", plan1.Digest, phrase)
+	}
+	if !strings.Contains(plan1.Format(), phrase) {
+		t.Fatalf("RevertPlan.Format() missing approval phrase %q:\n%s", phrase, plan1.Format())
+	}
+
+	// 1. Unapproved root RevertTo (empty ApprovePlan) is refused with exit 3 and mutates nothing.
+	if _, err := rootEng.RevertTo(ctx, engine.PointBaseline, resolve, engine.RevertOptions{}); !errors.Is(err, engine.ErrRootApprovalRequired) {
+		t.Fatalf("unapproved root RevertTo err = %v, want ErrRootApprovalRequired", err)
+	} else if engine.ExitCode(err) != contract.ExitPersonMustAct {
+		t.Fatalf("ExitCode = %d, want %d", engine.ExitCode(err), contract.ExitPersonMustAct)
+	}
+	// 2. Mismatched approval phrase is refused with exit 3.
+	if _, err := rootEng.RevertTo(ctx, engine.PointBaseline, resolve, engine.RevertOptions{ApprovePlan: "000000000000"}); !errors.Is(err, engine.ErrRootApprovalRequired) {
+		t.Fatalf("mismatched root RevertTo err = %v, want ErrRootApprovalRequired", err)
+	} else if engine.ExitCode(err) != contract.ExitPersonMustAct {
+		t.Fatalf("ExitCode = %d, want %d", engine.ExitCode(err), contract.ExitPersonMustAct)
+	}
+	// 3. Unapproved root RevertUnit is refused with exit 3.
+	if _, err := rootEng.RevertUnit(ctx, u.id, resolve, engine.RevertOptions{}); !errors.Is(err, engine.ErrRootApprovalRequired) {
+		t.Fatalf("unapproved root RevertUnit err = %v, want ErrRootApprovalRequired", err)
+	}
+	// 4. Non-root process cannot run root RevertTo even with the matching approval phrase.
+	nonRootEng, _ := w.engine(t, func(o *engine.Options) {
+		o.Scope = contract.ScopeRoot
+		o.PublicExportDir = w.pubDir
+		engine.SetIsRootForTest(o, false)
+	})
+	if _, err := nonRootEng.RevertTo(ctx, engine.PointBaseline, resolve, engine.RevertOptions{ApprovePlan: phrase}); !errors.Is(err, engine.ErrRootApprovalRequired) {
+		t.Fatalf("non-root RevertTo err = %v, want ErrRootApprovalRequired", err)
+	}
+	// Disk file must remain completely untouched after every refusal.
+	if got, rerr := os.ReadFile(filepath.Join(w.root, confPath)); rerr != nil || string(got) != "after-root\n" {
+		t.Fatalf("root file mutated despite refusal: (%q, %v)", string(got), rerr)
+	}
+
+	// 5. Drift changes the plan digest, invalidating the earlier approval phrase.
+	if err := os.WriteFile(filepath.Join(w.root, confPath), []byte("drifted-root\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rootEng.RevertTo(ctx, engine.PointBaseline, resolve, engine.RevertOptions{
+		DriftPolicy: engine.DriftOverwrite,
+		ApprovePlan: phrase,
+	}); !errors.Is(err, engine.ErrRootApprovalRequired) {
+		t.Fatalf("stale approval phrase after drift err = %v, want ErrRootApprovalRequired", err)
+	}
+	// Restore applied bytes and run with the valid approval phrase -> succeeds!
+	if err := os.WriteFile(filepath.Join(w.root, confPath), []byte("after-root\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := rootEng.RevertTo(ctx, engine.PointBaseline, resolve, engine.RevertOptions{ApprovePlan: phrase})
+	if err != nil {
+		t.Fatalf("approved root RevertTo failed: %v", err)
+	}
+	if len(res.StepsUndone) != 1 || res.StepsUndone[0].Unit != contract.UnitPackages {
+		t.Fatalf("StepsUndone = %+v, want [packages]", res.StepsUndone)
+	}
+	if got, rerr := os.ReadFile(filepath.Join(w.root, confPath)); rerr != nil || string(got) != "before-root\n" {
+		t.Fatalf("file after approved root revert = (%q, %v), want before-root", string(got), rerr)
+	}
+	if _, statErr := os.Stat(filepath.Join(w.journal, "root-approvals", string(res.RunID)+".json")); statErr != nil {
+		t.Fatalf("expected persisted root approval record for revert run %s: %v", res.RunID, statErr)
+	}
+
+	// 6. Interrupted approved root revert resumes cleanly under root and refuses non-root resume.
+	staged2, err := rootEng.StageRootPlan(ctx, u, contract.Inputs{}, "rev-commit-2")
+	if err != nil {
+		t.Fatalf("StageRootPlan 2: %v", err)
+	}
+	if err := rootEng.ApplyRoot(ctx, u, staged2, engine.ApprovalPhrase(staged2.Digest)); err != nil {
+		t.Fatalf("ApplyRoot 2: %v", err)
+	}
+	planResume, err := rootEng.PlanRevert(ctx, engine.PointBaseline, engine.RevertOptions{})
+	if err != nil {
+		t.Fatalf("PlanRevert for resume: %v", err)
+	}
+	killEng, killSelf := w.engine(t, func(o *engine.Options) {
+		o.Scope = contract.ScopeRoot
+		o.PublicExportDir = w.pubDir
+		engine.SetIsRootForTest(o, true)
+		o.Fault = func(p engine.Point) {
+			if p == engine.PointRevertStepStart {
+				panic(panicKill{point: p})
+			}
+		}
+	})
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if _, ok := r.(panicKill); !ok {
+					panic(r)
+				}
+			}
+		}()
+		_, _ = killEng.RevertTo(ctx, engine.PointBaseline, resolve, engine.RevertOptions{
+			ApprovePlan: engine.ApprovalPhrase(planResume.Digest),
+		})
+	}()
+	w.table.Kill(killSelf)
+
+	if _, err := nonRootEng.Resume(ctx, resolve, engine.ResumeOptions{}); !errors.Is(err, engine.ErrRootApprovalRequired) {
+		t.Fatalf("non-root Resume of root revert err = %v, want ErrRootApprovalRequired", err)
+	}
+	resumeRootEng, _ := w.engine(t, func(o *engine.Options) {
+		o.Scope = contract.ScopeRoot
+		o.PublicExportDir = w.pubDir
+		engine.SetIsRootForTest(o, true)
+	})
+	resumeRes, err := resumeRootEng.Resume(ctx, resolve, engine.ResumeOptions{})
+	if err != nil || resumeRes.Action != engine.ResumeReverted {
+		t.Fatalf("root Resume = (%+v, %v), want ResumeReverted", resumeRes, err)
+	}
+	if got, rerr := os.ReadFile(filepath.Join(w.root, confPath)); rerr != nil || string(got) != "before-root\n" {
+		t.Fatalf("file after resumed root revert = (%q, %v), want before-root", string(got), rerr)
+	}
+}
+
+// TestRevertDriftKeepProtectsFilesFromUnitRevert covers M2: DriftKeep paths
+// are included in undoTx.protectedPaths so a unit's Revert cannot destroy or
+// overwrite a kept drifted file via tx.Remove or tx.WriteFile.
+func TestRevertDriftKeepProtectsFilesFromUnitRevert(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	cases := []struct {
+		name     string
+		revertFn func(ctx context.Context, tx contract.Tx, path string, owner contract.Owner) error
+	}{
+		{
+			name: "unit Revert attempts tx.Remove",
+			revertFn: func(ctx context.Context, tx contract.Tx, path string, _ contract.Owner) error {
+				return tx.Remove(ctx, path)
+			},
+		},
+		{
+			name: "unit Revert attempts tx.WriteFile",
+			revertFn: func(ctx context.Context, tx contract.Tx, path string, owner contract.Owner) error {
+				return tx.WriteFile(ctx, path, []byte("clobbered-by-revert\n"), 0o600, owner)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t)
+			eng, _ := w.engine(t)
+
+			const driftedPath = "/etc/wskit-test/kept-drift.conf"
+			if err := os.MkdirAll(filepath.Join(w.root, "etc", "wskit-test"), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := eng.RecordBaselinePoint(ctx, engine.BaselinePointSpec{KitVersion: "1.0.0"}); err != nil {
+				t.Fatalf("RecordBaselinePoint: %v", err)
+			}
+			owner := testOwner()
+			u := &fixtureUnit{
+				id:         contract.UnitShell,
+				ownedPaths: []string{driftedPath},
+				applyFn: func(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+					return tx.WriteFile(ctx, driftedPath, []byte("kit-v1\n"), 0o600, owner)
+				},
+				revertFn: func(ctx context.Context, tx contract.Tx, _ contract.Receipt) error {
+					return tc.revertFn(ctx, tx, driftedPath, owner)
+				},
+			}
+			if err := eng.Apply(ctx, u, u.plan()); err != nil {
+				t.Fatalf("Apply: %v", err)
+			}
+
+			// Operator edits the file after apply, creating drift.
+			const operatorContent = "operator-custom-edit\n"
+			if err := os.WriteFile(filepath.Join(w.root, driftedPath), []byte(operatorContent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := eng.RevertTo(ctx, engine.PointBaseline, mapResolver(map[contract.UnitID]*fixtureUnit{u.id: u}), engine.RevertOptions{
+				DriftPolicy: engine.DriftKeep,
+			})
+			if !errors.Is(err, engine.ErrRevertFailed) || !errors.Is(err, engine.ErrDriftFound) {
+				t.Fatalf("RevertTo(DriftKeep) err = %v, want ErrRevertFailed wrapping ErrDriftFound", err)
+			}
+			got, rerr := os.ReadFile(filepath.Join(w.root, driftedPath))
+			if rerr != nil || string(got) != operatorContent {
+				t.Fatalf("kept drifted file was not preserved: (%q, %v), want %q", string(got), rerr, operatorContent)
+			}
+		})
+	}
+}
+
+// TestRevertRefusesNewerPointAndZeroStepStateMismatch covers M3: reverting to a
+// point newer than current state (for example after reverting to baseline) or
+// whose receipts are no longer applied fails closed with ErrPointUnreachable
+// instead of reporting "machine is already at this point", and zero-step plans
+// verify the live state digest when CollectState is provided.
+func TestRevertRefusesNewerPointAndZeroStepStateMismatch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	w := newWorld(t)
+	eng, _ := w.engine(t)
+
+	const (
+		shellPath = "/etc/wskit-test/m3-shell.conf"
+		rtPath    = "/etc/wskit-test/m3-rt.conf"
+	)
+	if err := os.MkdirAll(filepath.Join(w.root, "etc", "wskit-test"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	extraPkg := false
+	collectState := func(_ context.Context) (contract.StateView, error) {
+		var files []contract.FileEntry
+		for _, p := range []string{shellPath, rtPath} {
+			data, rerr := os.ReadFile(filepath.Join(w.root, p)) //nolint:gosec // test temp root
+			if errors.Is(rerr, os.ErrNotExist) {
+				files = append(files, contract.FileEntry{Path: p, Kind: contract.StateFileAbsent})
+				continue
+			}
+			if rerr != nil {
+				return contract.StateView{}, rerr
+			}
+			files = append(files, contract.FileEntry{
+				Path:   p,
+				Kind:   contract.StateFileRegular,
+				Mode:   0o600,
+				Digest: sha256Hex(data),
+			})
+		}
+		var pkgs []contract.PackageEntry
+		if extraPkg {
+			pkgs = append(pkgs, contract.PackageEntry{Manager: contract.PackageManagerAPT, Name: "unexpected", Version: "1.0", Mark: contract.PackageMarkManual})
+		}
+		return contract.StateView{Files: files, Packages: pkgs}, nil
+	}
+
+	if err := os.Remove(filepath.Join(w.journal, engine.BaselineRecordFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	baseView, err := collectState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.RecordBaselinePoint(ctx, engine.BaselinePointSpec{
+		Record:     &contract.BaselineRecord{Label: contract.BaselineLabelPreKit, Scope: contract.ScopeUser, State: baseView},
+		KitVersion: "1.0.0",
+	}); err != nil {
+		t.Fatalf("RecordBaselinePoint: %v", err)
+	}
+
+	owner := testOwner()
+	uShell := &fixtureUnit{
+		id: contract.UnitShell, ownedPaths: []string{shellPath},
+		applyFn: func(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+			return tx.WriteFile(ctx, shellPath, []byte("shell\n"), 0o600, owner)
+		},
+	}
+	uRT := &fixtureUnit{
+		id: contract.UnitRuntimes, deps: []contract.UnitID{contract.UnitShell}, ownedPaths: []string{rtPath},
+		applyFn: func(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+			return tx.WriteFile(ctx, rtPath, []byte("rt\n"), 0o600, owner)
+		},
+	}
+	units := map[contract.UnitID]*fixtureUnit{uShell.id: uShell, uRT.id: uRT}
+	for _, u := range []*fixtureUnit{uShell, uRT} {
+		if err := eng.Apply(ctx, u, u.plan()); err != nil {
+			t.Fatalf("Apply %s: %v", u.id, err)
+		}
+	}
+
+	afterView, err := collectState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newerPt, err := eng.RecordPoint(ctx, engine.PointSpec{
+		ID:         "sp-agent-newer",
+		Stage:      contract.StageAgent,
+		Stable:     true,
+		KitVersion: "1.0.0",
+		State:      &afterView,
+	})
+	if err != nil {
+		t.Fatalf("RecordPoint: %v", err)
+	}
+
+	// While at newerPt with matching live state, 0-step PlanRevert and RevertTo succeed.
+	zeroPlan, err := eng.PlanRevert(ctx, newerPt.ID, engine.RevertOptions{CollectState: collectState})
+	if err != nil || len(zeroPlan.Steps) != 0 {
+		t.Fatalf("PlanRevert at exact point = (%+v, %v), want 0 steps", zeroPlan, err)
+	}
+	if _, err := eng.RevertTo(ctx, newerPt.ID, mapResolver(units), engine.RevertOptions{CollectState: collectState}); err != nil {
+		t.Fatalf("RevertTo at exact point: %v", err)
+	}
+
+	// When live state diverges while at 0 undo steps, both PlanRevert and RevertTo fail closed.
+	extraPkg = true
+	if _, err := eng.PlanRevert(ctx, newerPt.ID, engine.RevertOptions{CollectState: collectState}); !errors.Is(err, engine.ErrPointUnreachable) {
+		t.Fatalf("PlanRevert with mismatched zero-step state digest err = %v, want ErrPointUnreachable", err)
+	}
+	if _, err := eng.RevertTo(ctx, newerPt.ID, mapResolver(units), engine.RevertOptions{CollectState: collectState}); !errors.Is(err, engine.ErrPointUnreachable) {
+		t.Fatalf("RevertTo with mismatched zero-step state digest err = %v, want ErrPointUnreachable", err)
+	}
+	extraPkg = false
+
+	// Revert to baseline.
+	if _, err := eng.RevertTo(ctx, engine.PointBaseline, mapResolver(units), engine.RevertOptions{CollectState: collectState}); err != nil {
+		t.Fatalf("RevertTo baseline: %v", err)
+	}
+
+	// Attempting to revert to newerPt after reverting to baseline MUST fail closed (never "already at this point").
+	if plan, err := eng.PlanRevert(ctx, newerPt.ID, engine.RevertOptions{}); !errors.Is(err, engine.ErrPointUnreachable) {
+		t.Fatalf("PlanRevert(newerPt after baseline) = (%+v, %v), want ErrPointUnreachable", plan, err)
+	} else if engine.ExitCode(err) != contract.ExitRefused {
+		t.Fatalf("ExitCode = %d, want %d", engine.ExitCode(err), contract.ExitRefused)
+	}
+	if _, err := eng.RevertTo(ctx, newerPt.ID, mapResolver(units), engine.RevertOptions{}); !errors.Is(err, engine.ErrPointUnreachable) {
+		t.Fatalf("RevertTo(newerPt after baseline) err = %v, want ErrPointUnreachable", err)
+	} else if engine.ExitCode(err) != contract.ExitRefused {
+		t.Fatalf("ExitCode = %d, want %d", engine.ExitCode(err), contract.ExitRefused)
+	}
+
+	// Even if shell and runtimes are re-applied with NEW receipts, newerPt's older receipts are no longer applied.
+	for _, u := range []*fixtureUnit{uShell, uRT} {
+		if err := eng.Apply(ctx, u, u.plan()); err != nil {
+			t.Fatalf("re-Apply %s: %v", u.id, err)
+		}
+	}
+	if _, err := eng.PlanRevert(ctx, newerPt.ID, engine.RevertOptions{}); !errors.Is(err, engine.ErrPointUnreachable) {
+		t.Fatalf("PlanRevert(newerPt with diverged receipts) err = %v, want ErrPointUnreachable", err)
+	}
+}
+
 func sha256Hex(b []byte) contract.Digest {
 	sum := sha256.Sum256(b)
 	return contract.Digest(hex.EncodeToString(sum[:]))

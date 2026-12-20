@@ -138,6 +138,9 @@ func newRevertCommand(opts Options, f *sharedFlags) *cobra.Command {
 			if cmd.Flags().Changed(flagDrift) || revOpts.DriftPolicy == "" {
 				revOpts.DriftPolicy = policy
 			}
+			if cmd.Flags().Changed(flagApprovePlan) || (f.approvePlan != "" && revOpts.ApprovePlan == "") {
+				revOpts.ApprovePlan = f.approvePlan
+			}
 			out := configRenderer(cmd, f.json)
 			if !f.apply {
 				plan, err := resolved.Engine.PlanRevert(cmd.Context(), target, revOpts)

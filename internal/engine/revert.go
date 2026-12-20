@@ -3,14 +3,21 @@ package engine
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/gowebpki/jcs"
 	"golang.org/x/sys/unix"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
@@ -109,6 +116,7 @@ type RevertState struct {
 	Completed       []int                   `json:"completed"`
 	ProtectedAccess *ProtectedAccessClosure `json:"protected_access,omitempty"`
 	KeepPaths       []string                `json:"keep_paths,omitempty"`
+	StaleMarked     []contract.UnitID       `json:"stale_marked,omitempty"`
 }
 
 func (s *RevertState) validate() error {
@@ -140,6 +148,11 @@ func (s *RevertState) validate() error {
 	if s.ProtectedAccess != nil {
 		if err := s.ProtectedAccess.Validate(); err != nil {
 			return err
+		}
+	}
+	for _, id := range s.StaleMarked {
+		if id == "" {
+			return errors.New("revert state contains empty stale unit ID")
 		}
 	}
 	return nil
@@ -223,6 +236,9 @@ type RevertOptions struct {
 	// DowngradeDeb is invoked with each verified kept .deb path during a
 	// package downgrade undo step.
 	DowngradeDeb func(ctx context.Context, deb KeptDeb, debPath string) error
+	// ApprovePlan is the 12-character approval phrase (ApprovalPhrase(plan.Digest))
+	// required to execute a root-scope revert.
+	ApprovePlan string
 }
 
 // RevertPlan is the dry-run preview produced by PlanRevert.
@@ -231,6 +247,7 @@ type RevertPlan struct {
 	Target          PointID                 `json:"target"`
 	TargetPoint     RestorePoint            `json:"target_point"`
 	AsFoundWarning  string                  `json:"as_found_warning,omitempty"`
+	DriftPolicy     DriftPolicy             `json:"drift_policy,omitempty"`
 	Steps           []RevertStep            `json:"steps"`
 	StaleAfter      []contract.UnitID       `json:"stale_after,omitempty"`
 	ProtectedAccess *ProtectedAccessClosure `json:"protected_access,omitempty"`
@@ -238,6 +255,7 @@ type RevertPlan struct {
 	KeptDebs        []KeptDeb               `json:"kept_debs,omitempty"`
 	DriftConflicts  []DriftConflict         `json:"drift_conflicts,omitempty"`
 	SafeguardBlocks []string                `json:"safeguard_blocks,omitempty"`
+	Digest          contract.Digest         `json:"digest,omitempty"`
 }
 
 func appendFormat(b *strings.Builder, format string, args ...any) {
@@ -302,6 +320,9 @@ func (p RevertPlan) Format() string {
 	}
 	if p.ProtectedAccess != nil && !p.ProtectedAccess.IsEmpty() {
 		b.WriteString(p.ProtectedAccess.Format())
+	}
+	if p.Digest != "" {
+		appendFormat(&b, "Plan digest: %s (approval phrase: %s)\n", p.Digest, ApprovalPhrase(p.Digest))
 	}
 	return b.String()
 }
@@ -390,12 +411,17 @@ func (e *Engine) PlanRevert(ctx context.Context, target PointID, o RevertOptions
 	}
 	l := &locks{e: e}
 	var plan RevertPlan
-	err := l.withJournal(ctx, func() error {
+	if err := l.withJournal(ctx, func() error {
 		var perr error
 		plan, perr = e.planRevertLocked(target, o)
 		return perr
-	})
-	return plan, err
+	}); err != nil {
+		return RevertPlan{}, err
+	}
+	if _, err := e.verifyZeroStepStateMatch(ctx, plan, o); err != nil {
+		return RevertPlan{}, err
+	}
+	return plan, nil
 }
 
 // PlanRevertFromJournal computes a read-only RevertPlan directly from
@@ -427,7 +453,14 @@ func PlanRevertFromJournal(journalDir, rootDir string, target PointID, o RevertO
 		}
 	}
 	ro := &Engine{opts: Options{JournalDir: resolvedJournal, Root: resolvedRoot}}
-	return ro.planRevertLocked(target, o)
+	plan, err := ro.planRevertLocked(target, o)
+	if err != nil {
+		return RevertPlan{}, err
+	}
+	if _, err := ro.verifyZeroStepStateMatch(context.Background(), plan, o); err != nil {
+		return RevertPlan{}, err
+	}
+	return plan, nil
 }
 
 func (e *Engine) planRevertLocked(target PointID, o RevertOptions) (RevertPlan, error) {
@@ -444,6 +477,27 @@ func (e *Engine) planRevertLocked(target PointID, o RevertOptions) (RevertPlan, 
 		return RevertPlan{}, err
 	}
 	catalog := e.catalogGraph(o.PlatformOS)
+
+	// Every receipt recorded in the target point must still be applied in
+	// matching order; revert can only step backward, never forward to a newer
+	// or diverged point.
+	for _, pu := range pt.Units {
+		en := idx.find(pu.Unit)
+		if en == nil || !en.applied() {
+			return RevertPlan{}, fmt.Errorf("%w: target %s requires unit %s (receipt %s) which is not currently applied",
+				ErrPointUnreachable, pt.ID, pu.Unit, pu.Receipts[0])
+		}
+		if len(en.Receipts) < len(pu.Receipts) || !slices.Equal(en.Receipts[:len(pu.Receipts)], pu.Receipts) {
+			for _, r := range pu.Receipts {
+				if !slices.Contains(en.Receipts, r) {
+					return RevertPlan{}, fmt.Errorf("%w: target %s requires receipt %s for unit %s which is no longer applied",
+						ErrPointUnreachable, pt.ID, r, pu.Unit)
+				}
+			}
+			return RevertPlan{}, fmt.Errorf("%w: target %s receipt history for unit %s diverges from current applied state",
+				ErrPointUnreachable, pt.ID, pu.Unit)
+		}
+	}
 
 	// Determine which receipts each unit must undo to reach pt.
 	undoByUnit := make(map[contract.UnitID][]contract.RunID)
@@ -596,14 +650,27 @@ func (e *Engine) planRevertLocked(target PointID, o RevertOptions) (RevertPlan, 
 		asFoundWarn = "baseline is labelled as-found; reverting to it does not return to a pre-kit state"
 	}
 
+	if len(steps) == 0 && len(pt.Units) == 0 && pt.ID != PointBaseline {
+		if basePt, berr := resolvePointFromList(points, PointBaseline); berr == nil && basePt != nil && basePt.StateDigest != pt.StateDigest {
+			return RevertPlan{}, fmt.Errorf("%w: target %s has state digest %s which does not match baseline digest %s",
+				ErrPointUnreachable, pt.ID, pt.StateDigest, basePt.StateDigest)
+		}
+	}
+
 	slices.Sort(cannotUndo)
 	cannotUndo = slices.Compact(cannotUndo)
 
-	return RevertPlan{
+	policy := o.DriftPolicy
+	if policy == "" {
+		policy = DriftStop
+	}
+
+	plan := RevertPlan{
 		RequestedTarget: target,
 		Target:          pt.ID,
 		TargetPoint:     *pt,
 		AsFoundWarning:  asFoundWarn,
+		DriftPolicy:     policy,
 		Steps:           steps,
 		StaleAfter:      staleAfter,
 		ProtectedAccess: closure,
@@ -611,7 +678,105 @@ func (e *Engine) planRevertLocked(target PointID, o RevertOptions) (RevertPlan, 
 		KeptDebs:        allDebs,
 		DriftConflicts:  conflicts,
 		SafeguardBlocks: blocks,
-	}, nil
+	}
+	dig, err := revertPlanDigest(plan)
+	if err != nil {
+		return RevertPlan{}, err
+	}
+	plan.Digest = dig
+	return plan, nil
+}
+
+func revertPlanDigest(p RevertPlan) (contract.Digest, error) {
+	steps := make([]RevertStep, len(p.Steps))
+	for i, st := range p.Steps {
+		st.Run = ""
+		if st.KeptDebs == nil {
+			st.KeptDebs = []KeptDeb{}
+		}
+		steps[i] = st
+	}
+	staleAfter := p.StaleAfter
+	if staleAfter == nil {
+		staleAfter = []contract.UnitID{}
+	}
+	cannotUndo := p.CannotUndo
+	if cannotUndo == nil {
+		cannotUndo = []string{}
+	}
+	keptDebs := p.KeptDebs
+	if keptDebs == nil {
+		keptDebs = []KeptDeb{}
+	}
+	driftConflicts := p.DriftConflicts
+	if driftConflicts == nil {
+		driftConflicts = []DriftConflict{}
+	}
+	safeguardBlocks := p.SafeguardBlocks
+	if safeguardBlocks == nil {
+		safeguardBlocks = []string{}
+	}
+	policy := p.DriftPolicy
+	if policy == "" {
+		policy = DriftStop
+	}
+	raw, err := json.Marshal(struct {
+		Target          PointID                 `json:"target"`
+		TargetDigest    contract.Digest         `json:"target_digest"`
+		AsFoundWarning  string                  `json:"as_found_warning,omitempty"`
+		DriftPolicy     DriftPolicy             `json:"drift_policy"`
+		Steps           []RevertStep            `json:"steps"`
+		StaleAfter      []contract.UnitID       `json:"stale_after"`
+		ProtectedAccess *ProtectedAccessClosure `json:"protected_access,omitempty"`
+		CannotUndo      []string                `json:"cannot_undo"`
+		KeptDebs        []KeptDeb               `json:"kept_debs"`
+		DriftConflicts  []DriftConflict         `json:"drift_conflicts"`
+		SafeguardBlocks []string                `json:"safeguard_blocks"`
+	}{
+		Target:          p.Target,
+		TargetDigest:    p.TargetPoint.StateDigest,
+		AsFoundWarning:  p.AsFoundWarning,
+		DriftPolicy:     policy,
+		Steps:           steps,
+		StaleAfter:      staleAfter,
+		ProtectedAccess: p.ProtectedAccess,
+		CannotUndo:      cannotUndo,
+		KeptDebs:        keptDebs,
+		DriftConflicts:  driftConflicts,
+		SafeguardBlocks: safeguardBlocks,
+	})
+	if err != nil {
+		return "", fmt.Errorf("marshal revert plan for digest: %w", err)
+	}
+	canon, err := jcs.Transform(raw)
+	if err != nil {
+		return "", fmt.Errorf("canonicalise revert plan JSON: %w", err)
+	}
+	sum := sha256.Sum256(canon)
+	return contract.Digest(hex.EncodeToString(sum[:])), nil
+}
+
+func (e *Engine) verifyZeroStepStateMatch(ctx context.Context, plan RevertPlan, o RevertOptions) (*MatchReport, error) {
+	if len(plan.Steps) != 0 || o.CollectState == nil {
+		return nil, nil
+	}
+	if plan.Target == PointBaseline {
+		mr, err := e.verifyBaselineMatch(ctx, o)
+		return &mr, err
+	}
+	current, err := o.CollectState(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("collect state to verify target %s: %w", plan.Target, err)
+	}
+	curDigest, err := StateDigest(current)
+	if err != nil {
+		return nil, err
+	}
+	if curDigest != plan.TargetPoint.StateDigest {
+		return nil, fmt.Errorf("%w: target %s has no receipts to undo, but live state digest %s does not match target digest %s",
+			ErrPointUnreachable, plan.Target, curDigest, plan.TargetPoint.StateDigest)
+	}
+	return nil, nil
 }
 
 // orderRevertUnits returns units in reverse stage order and, within and across
@@ -897,7 +1062,7 @@ func (e *Engine) RevertTo(ctx context.Context, target PointID, resolve Resolver,
 		}
 	}
 
-	// Nothing to undo: still run baseline match check if requested.
+	// Nothing to undo: verify live state digest / baseline match if requested.
 	if len(plan.Steps) == 0 {
 		res := RevertResult{
 			Target:          plan.Target,
@@ -905,14 +1070,17 @@ func (e *Engine) RevertTo(ctx context.Context, target PointID, resolve Resolver,
 			ProtectedAccess: plan.ProtectedAccess,
 			KeptPaths:       keepPaths,
 		}
-		if plan.Target == PointBaseline && o.CollectState != nil {
-			mr, merr := e.verifyBaselineMatch(ctx, o)
-			res.MatchReport = &mr
-			if merr != nil {
-				return res, merr
-			}
+		mr, merr := e.verifyZeroStepStateMatch(ctx, plan, o)
+		res.MatchReport = mr
+		if merr != nil {
+			return res, merr
 		}
 		return res, nil
+	}
+
+	approval, err := e.admitRevertSteps(ctx, plan.Steps, plan.Digest, resolve, o.ApprovePlan)
+	if err != nil {
+		return RevertResult{}, err
 	}
 
 	revertRunID, err := newRunID()
@@ -943,8 +1111,18 @@ func (e *Engine) RevertTo(ctx context.Context, target PointID, resolve Resolver,
 		Executor: self,
 		Revert:   state,
 	}
+	if approval != nil {
+		revertRec.PlanDigest = plan.Digest
+		revertRec.PlanDigestKind = PlanDigestCanonical
+		revertRec.RootApproval = approval
+	}
 	bk := context.WithoutCancel(ctx)
 	if err := l.withJournal(bk, func() error {
+		if approval != nil {
+			if err := e.writeRootApproval(revertRunID, approval); err != nil {
+				return err
+			}
+		}
 		return e.writeRecord(revertRec)
 	}); err != nil {
 		return RevertResult{}, err
@@ -961,9 +1139,6 @@ func (e *Engine) RevertTo(ctx context.Context, target PointID, resolve Resolver,
 			KeptPaths:       keptPaths,
 		}, walkErr
 	}
-	if err := e.closeRevert(bk, l, revertRec, contract.OutcomeVerified, staleMarked, nil); err != nil {
-		return RevertResult{}, err
-	}
 
 	res := RevertResult{
 		RunID:           revertRunID,
@@ -979,6 +1154,9 @@ func (e *Engine) RevertTo(ctx context.Context, target PointID, resolve Resolver,
 		if merr != nil {
 			return res, merr
 		}
+	}
+	if err := e.closeRevert(bk, l, revertRec, contract.OutcomeVerified, staleMarked, nil); err != nil {
+		return RevertResult{}, err
 	}
 	return res, nil
 }
@@ -1080,8 +1258,25 @@ func (e *Engine) RevertUnit(ctx context.Context, unitID contract.UnitID, resolve
 			for _, c := range conflicts {
 				keepPaths = append(keepPaths, c.Path)
 			}
+			keepPaths = sortUniqueStrings(keepPaths)
 		case DriftOverwrite:
 		}
+	}
+
+	targetID := PointID("unit-" + string(unitID))
+	unitPlanDigest, err := revertPlanDigest(RevertPlan{
+		Target:          targetID,
+		DriftPolicy:     o.DriftPolicy,
+		Steps:           []RevertStep{step},
+		ProtectedAccess: closure,
+		DriftConflicts:  conflicts,
+	})
+	if err != nil {
+		return RevertResult{}, err
+	}
+	approval, err := e.admitRevertSteps(ctx, []RevertStep{step}, unitPlanDigest, resolve, o.ApprovePlan)
+	if err != nil {
+		return RevertResult{}, err
 	}
 
 	revertRunID, err := newRunID()
@@ -1094,7 +1289,6 @@ func (e *Engine) RevertUnit(ctx context.Context, unitID contract.UnitID, resolve
 	}
 	step.Run = stepRunID
 
-	targetID := PointID("unit-" + string(unitID))
 	revertRec := &Record{
 		Op:       OpRevert,
 		Status:   StatusReverting,
@@ -1109,8 +1303,18 @@ func (e *Engine) RevertUnit(ctx context.Context, unitID contract.UnitID, resolve
 			KeepPaths:       keepPaths,
 		},
 	}
+	if approval != nil {
+		revertRec.PlanDigest = unitPlanDigest
+		revertRec.PlanDigestKind = PlanDigestCanonical
+		revertRec.RootApproval = approval
+	}
 	bk := context.WithoutCancel(ctx)
 	if err := l.withJournal(bk, func() error {
+		if approval != nil {
+			if err := e.writeRootApproval(revertRunID, approval); err != nil {
+				return err
+			}
+		}
 		return e.writeRecord(revertRec)
 	}); err != nil {
 		return RevertResult{}, err
@@ -1134,6 +1338,91 @@ func (e *Engine) RevertUnit(ctx context.Context, unitID contract.UnitID, resolve
 	}, nil
 }
 
+// admitRevertSteps enforces rootAdmissionError on every revert step and
+// verifies the operator's approval phrase against planDigest when any step
+// requires root admission.
+func (e *Engine) admitRevertSteps(
+	ctx context.Context,
+	steps []RevertStep,
+	planDigest contract.Digest,
+	resolve Resolver,
+	phrase string,
+) (*rootApproval, error) {
+	var needsRootApproval bool
+	var firstRootUnit contract.UnitID
+	for _, st := range steps {
+		u, _, err := resolve(ctx, st.Unit)
+		if err != nil {
+			return nil, fmt.Errorf("resolve %s for revert: %w", st.Unit, err)
+		}
+		desc, err := u.Describe(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("describe %s for revert: %w", st.Unit, err)
+		}
+		if u.ID() != st.Unit || desc.Unit != st.Unit {
+			return nil, fmt.Errorf("%w: resolver returned %q for %q", ErrUnitMismatch, u.ID(), st.Unit)
+		}
+		admErr := e.rootAdmissionError(desc.Scope)
+		if admErr == nil {
+			continue
+		}
+		if errors.Is(admErr, errRootUserScope) {
+			return nil, admErr
+		}
+		if e.opts.Scope != contract.ScopeRoot {
+			return nil, admErr
+		}
+		if desc.Scope != contract.ScopeRoot {
+			return nil, fmt.Errorf("%w: %s needs a root unit and root journal", ErrInvalidOptions, st.Unit)
+		}
+		if !needsRootApproval {
+			needsRootApproval = true
+			firstRootUnit = st.Unit
+		}
+	}
+	if !needsRootApproval {
+		return nil, nil
+	}
+	if !e.opts.isRoot() {
+		return nil, e.recordBlockedRootStep(firstRootUnit, planDigest, reasonRootPrivilegesRequired)
+	}
+	short := ApprovalPhrase(planDigest)
+	if !validDigest(planDigest) || short == "" ||
+		subtle.ConstantTimeCompare([]byte(short), []byte(phrase)) != 1 {
+		return nil, e.BlockRootStep(firstRootUnit, planDigest, false)
+	}
+	uidText, _ := e.opts.LookupEnv("SUDO_UID")
+	uid, err := strconv.ParseUint(uidText, 10, 32)
+	if err != nil {
+		uid = uint64(os.Getuid()) //nolint:gosec // OS user IDs are non-negative uint32 values.
+	}
+	return &rootApproval{
+		PlanDigest: planDigest,
+		AccountUID: uint32(uid),
+		Time:       e.opts.Now().UTC(),
+	}, nil
+}
+
+func (e *Engine) checkUndoStepRootAdmission(scope contract.Scope, rec *Record) error {
+	admErr := e.rootAdmissionError(scope)
+	if admErr == nil {
+		return nil
+	}
+	if errors.Is(admErr, errRootUserScope) {
+		return admErr
+	}
+	if e.opts.Scope != contract.ScopeRoot || scope != contract.ScopeRoot || !e.opts.isRoot() {
+		return admErr
+	}
+	if rec == nil || rec.RootApproval == nil ||
+		rec.PlanDigestKind != PlanDigestCanonical ||
+		!validDigest(rec.RootApproval.PlanDigest) ||
+		rec.RootApproval.PlanDigest != rec.PlanDigest {
+		return ErrRootApprovalRequired
+	}
+	return nil
+}
+
 // walkRevert executes every uncompleted undo step in rec.Revert in order.
 // The caller holds the host lock.
 func (e *Engine) walkRevert(
@@ -1145,8 +1434,33 @@ func (e *Engine) walkRevert(
 	k *claimKeeper,
 ) ([]contract.UnitID, []string, error) {
 	bk := context.WithoutCancel(ctx)
-	staleSet := make(map[contract.UnitID]bool)
+	staleSet := make(map[contract.UnitID]bool, len(rec.Revert.StaleMarked))
+	for _, id := range rec.Revert.StaleMarked {
+		staleSet[id] = true
+	}
 	keptSet := make(map[string]bool)
+	for _, idx := range rec.Revert.Completed {
+		if idx >= 0 && idx < len(rec.Revert.Steps) {
+			if ur, uerr := e.readUndoReceipt(rec.Revert.Steps[idx].Run); uerr == nil && ur != nil {
+				for _, kp := range ur.KeptPaths {
+					keptSet[kp] = true
+				}
+			}
+		}
+	}
+	var priorIdx *unitIndex
+	if err := l.withJournal(bk, func() error {
+		var ierr error
+		priorIdx, ierr = e.readUnitIndex()
+		return ierr
+	}); err != nil {
+		return sortedUnitSet(staleSet), sortedStringSet(keptSet), err
+	}
+	for _, en := range priorIdx.Units {
+		if en.applied() && en.Stale != nil && rec.revertRun(en.Stale.CauseRunID) {
+			staleSet[en.Unit] = true
+		}
+	}
 
 	for i := rec.Revert.next(); i < len(rec.Revert.Steps); i = rec.Revert.next() {
 		if k != nil {
@@ -1218,6 +1532,9 @@ func (e *Engine) executeUndoStep(
 	if u.ID() != step.Unit || desc.Unit != step.Unit {
 		return nil, fmt.Errorf("%w: resolver returned %q for %q", ErrUnitMismatch, u.ID(), step.Unit)
 	}
+	if err := e.checkUndoStepRootAdmission(desc.Scope, rec); err != nil {
+		return nil, err
+	}
 
 	// Verify kept .deb packages before mutating anything.
 	debPaths := make([]string, len(step.KeptDebs))
@@ -1251,15 +1568,22 @@ func (e *Engine) executeUndoStep(
 	for _, p := range rec.Revert.KeepPaths {
 		keepPaths[p] = true
 	}
-	protectedPaths := make(map[string]bool)
+	protectedPaths := make(map[string]bool, len(keepPaths))
+	keptDriftPaths := make(map[string]bool, len(keepPaths))
+	for p := range keepPaths {
+		protectedPaths[p] = true
+		keptDriftPaths[p] = true
+	}
 	if closure != nil {
 		for _, p := range closure.KeyPaths {
 			protectedPaths[p] = true
+			delete(keptDriftPaths, p)
 		}
 	}
 
 	undoTx := newTx(e, l, rec, desc, stepManifest)
 	undoTx.protectedPaths = protectedPaths
+	undoTx.keptDriftPaths = keptDriftPaths
 	undoCtx := withProtectedAccess(ctx, closure)
 	stepCtx, stop := e.withGrace(undoCtx)
 	defer stop()
@@ -1416,6 +1740,12 @@ func (e *Engine) finishRevertStep(ctx context.Context, l *locks, rec *Record, st
 		if !slices.Contains(rec.Revert.Completed, stepIdx) {
 			rec.Revert.Completed = append(rec.Revert.Completed, stepIdx)
 		}
+		if len(marked) > 0 {
+			combined := make([]contract.UnitID, 0, len(rec.Revert.StaleMarked)+len(marked))
+			combined = append(combined, rec.Revert.StaleMarked...)
+			combined = append(combined, marked...)
+			rec.Revert.StaleMarked = uniqueUnitIDs(combined)
+		}
 		return e.writeRecord(rec)
 	})
 	return marked, err
@@ -1525,10 +1855,24 @@ func (e *Engine) resumeRevert(
 	revertOpts := RevertOptions{
 		ProtectedAccess: rec.Revert.ProtectedAccess,
 		DowngradeDeb:    o.DowngradeDeb,
+		BaselinePath:    o.BaselinePath,
+		CollectState:    o.CollectState,
+		MatchOptions:    o.MatchOptions,
 	}
 	staleMarked, _, walkErr := e.walkRevert(ctx, l, rec, resolve, revertOpts, k)
 	if walkErr != nil {
 		return res, walkErr
+	}
+	if rec.Revert.Target == PointBaseline && revertOpts.CollectState != nil {
+		mr, merr := e.verifyBaselineMatch(ctx, revertOpts)
+		res.MatchReport = &mr
+		if merr != nil {
+			_ = k.stopRenewing()
+			if rec.Claim != nil {
+				return res, errors.Join(merr, e.dropClaim(bk, l, rec.RunID, rec.Claim.Claimant))
+			}
+			return res, merr
+		}
 	}
 	if err := e.closeRevert(bk, l, rec, contract.OutcomeVerified, staleMarked, k); err != nil {
 		return res, err

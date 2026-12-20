@@ -127,6 +127,10 @@ var (
 	// ErrPointNotFound reports a requested restore point or alias that does
 	// not exist.
 	ErrPointNotFound = errors.New("restore point not found")
+	// ErrPointUnreachable reports a target restore point that cannot be reached
+	// by reverting (for example a point newer than current state or whose
+	// recorded receipts are no longer applied).
+	ErrPointUnreachable = errors.New("restore point cannot be reached by revert")
 	// ErrPointExists reports an attempt to record a restore point whose ID
 	// already exists.
 	ErrPointExists = errors.New("restore point already exists")
@@ -202,6 +206,7 @@ func ExitCode(err error) contract.ExitCode {
 		errors.Is(err, ErrInvalidClosure),
 		errors.Is(err, ErrInvalidPoint),
 		errors.Is(err, ErrPointNotFound),
+		errors.Is(err, ErrPointUnreachable),
 		errors.Is(err, ErrPointExists),
 		errors.Is(err, ErrHasDependants),
 		errors.Is(err, ErrSafeguardRequired),

@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	approvalPhraseLength = 12
-	rootPlansDir         = "root-plans"
-	handoversDir         = "handovers"
-	rootApprovalsDir     = "root-approvals"
+	approvalPhraseLength         = 12
+	rootPlansDir                 = "root-plans"
+	handoversDir                 = "handovers"
+	rootApprovalsDir             = "root-approvals"
+	reasonRootPrivilegesRequired = "root privileges required"
 )
 
 // RootUnit checks the live facts its plan depends on. The engine calls the
@@ -217,7 +218,7 @@ func (e *Engine) ApplyRoot(ctx context.Context, u RootUnit, p contract.Plan, phr
 		return fmt.Errorf("%w: %s needs a root unit and root journal", ErrInvalidOptions, u.ID())
 	}
 	if !e.opts.isRoot() {
-		return e.recordBlockedRootStep(u.ID(), p.Digest, "root privileges required")
+		return e.recordBlockedRootStep(u.ID(), p.Digest, reasonRootPrivilegesRequired)
 	}
 	if err := e.CheckBaselineGate(u.ID(), desc.Scope); err != nil {
 		return err

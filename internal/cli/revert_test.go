@@ -278,4 +278,41 @@ func TestRevertAndResumeCLI(t *testing.T) {
 	if jPlan.Target != engine.PointBaseline || len(jPlan.Steps) != 1 || jPlan.Steps[0].Unit != contract.UnitShell {
 		t.Fatalf("journal revert preview = %+v, want 1 shell step", jPlan)
 	}
+	if len(jPlan.Digest) != 64 {
+		t.Fatalf("journal revert preview digest = %q, want 64-char sha256 hex", jPlan.Digest)
+	}
+}
+
+func TestRevertCLIApprovePlanFlagForwarded(t *testing.T) {
+	t.Parallel()
+	eng, _, _, resolver := setupCLIEngineFixture(t)
+
+	var seenApprove string
+	cliOpts := Options{
+		ResolveRevert: func(_ context.Context, sel RevertSelection) (*RevertTarget, error) {
+			seenApprove = sel.ApprovePlan
+			return &RevertTarget{Engine: eng, Resolver: resolver}, nil
+		},
+	}
+
+	rPrev := runCLIWithOpts(cliOpts, "revert", "--to", "baseline", "--json")
+	if rPrev.err != nil {
+		t.Fatalf("revert preview: err=%v stderr=%q", rPrev.err, rPrev.stderr)
+	}
+	var plan engine.RevertPlan
+	if err := json.Unmarshal([]byte(rPrev.stdout), &plan); err != nil {
+		t.Fatalf("decode revert preview: %v", err)
+	}
+	phrase := engine.ApprovalPhrase(plan.Digest)
+	if len(phrase) != 12 {
+		t.Fatalf("expected 12-char approval phrase, got %q (digest=%q)", phrase, plan.Digest)
+	}
+
+	rApply := runCLIWithOpts(cliOpts, "revert", "--to", "baseline", "--apply", "--approve-plan", phrase, "--json")
+	if rApply.err != nil {
+		t.Fatalf("revert --apply --approve-plan: err=%v stderr=%q", rApply.err, rApply.stderr)
+	}
+	if seenApprove != phrase {
+		t.Fatalf("RevertSelection.ApprovePlan = %q, want %q", seenApprove, phrase)
+	}
 }

@@ -52,6 +52,7 @@ type tx struct {
 	keys           map[contract.StateKey]bool
 	env            map[string]bool
 	protectedPaths map[string]bool
+	keptDriftPaths map[string]bool
 
 	// opMu serialises mutating calls; mu guards the fields below it.
 	opMu         sync.Mutex
@@ -121,14 +122,18 @@ func (t *tx) sinkErr() error {
 }
 
 // begin checks that a mutation may start: the target is declared, is not
-// protected by an active revert's protected-access closure, the step is not
-// cancelled, and no earlier event or journal write has failed.
+// protected by an active revert's protected-access closure or drift-keep
+// policy, the step is not cancelled, and no earlier event or journal write has
+// failed.
 func (t *tx) begin(ctx context.Context, path string) (ManifestEntry, error) {
 	en, ok := t.m.entry(path)
 	if !ok || !t.paths[path] {
 		return ManifestEntry{}, &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
 	}
 	if t.protectedPaths[path] {
+		if t.keptDriftPaths[path] {
+			return ManifestEntry{}, fmt.Errorf("%w: path %q is preserved by drift-keep policy", ErrDriftFound, path)
+		}
 		return ManifestEntry{}, fmt.Errorf("%w: path %q is in the protected-access closure", ErrProtectedAccessBroken, path)
 	}
 	if err := ctx.Err(); err != nil {
