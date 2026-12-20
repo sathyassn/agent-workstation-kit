@@ -121,6 +121,7 @@ TOML file, never this table. The same table appears in SPC-001 and in ADR
 | `browser-tunnel` | remote | agent | user | agent | user | none; none | EPC-006 | alpha |
 | `workspace` | workspace | agent | agent | agent | agent | tools, git-identity; tools, git-identity | EPC-021 | alpha |
 | `resource-limits` | ops | resources | root | resources | root | baseline; baseline | EPC-010 | alpha |
+| `agent-placement` | ops | agent | agent | agent | agent | shell; shell | EPC-010 | alpha |
 | `indexing` | system | none | none | resources | root | none; baseline | EPC-033 | alpha |
 | `snapshots` | data | resources | root | none | none | baseline; none | EPC-020 | alpha |
 | `doctor` | ops | audit | root | audit | root | none; none | EPC-022 | alpha |

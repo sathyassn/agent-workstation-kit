@@ -16,7 +16,7 @@ units = ["shell", "git-identity", "runtimes", "doctor"]
 
 [tier.standard]
 extends = "minimal"
-units = ["tools", "agent-settings", "mcp", "resource-limits", "browser-tunnel", "indexing", "audit-agent"]
+units = ["tools", "agent-settings", "mcp", "resource-limits", "agent-placement", "browser-tunnel", "indexing", "audit-agent"]
 
 [tier.full]
 extends = "standard"
@@ -30,7 +30,7 @@ units = []
 [purpose.agent-host]
 topology = "separate"
 remote_access = true
-units = ["mesh-vpn", "firewall", "ssh", "remote-desktop", "agentctl", "workloads", "resource-limits"]
+units = ["mesh-vpn", "firewall", "ssh", "remote-desktop", "agentctl", "workloads", "resource-limits", "agent-placement"]
 
 # Best-practice defaults. Shares are percentages, read at run time.
 [defaults.resources]

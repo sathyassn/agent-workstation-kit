@@ -324,6 +324,34 @@ func TestTopologyRolesAndCapabilityGaps(t *testing.T) {
 	}
 }
 
+// TSK-046 AC-1 and AC-6: the standard tier selects agent placement; plan
+// states the macOS gap, and in the single topology offers the shell hook
+// with the reason it is off.
+func TestAgentPlacementGaps(t *testing.T) {
+	t.Parallel()
+	const (
+		macGap    = "macOS has no group memory ceiling. Agent placement sets the utility QoS and nice 5 only."
+		singleGap = "The shell hook is off by default because your own shells share this account."
+	)
+	hasGap := func(p Plan, prefix string) bool {
+		return slices.ContainsFunc(p.Gaps, func(g Gap) bool {
+			return g.Unit == contract.UnitAgentPlacement && strings.HasPrefix(g.Reason, prefix)
+		})
+	}
+	mac := build(t, Config{}, Selectors{Platform: "macos-26"})
+	if findUnit(t, mac, contract.UnitAgentPlacement).Outcome != nil {
+		t.Fatal("the standard tier does not select agent-placement")
+	}
+	if !hasGap(mac, macGap) || !hasGap(mac, singleGap) {
+		t.Fatalf("macOS single-account gaps: %+v", mac.Gaps)
+	}
+	linux := build(t, Config{Topology: contract.TopologySeparate, Accounts: AccountNames{Setup: "operator", Agent: "agent"}},
+		Selectors{Platform: "ubuntu-26.04"})
+	if hasGap(linux, macGap) || hasGap(linux, singleGap) {
+		t.Fatalf("Linux dedicated-account plan states placement gaps: %+v", linux.Gaps)
+	}
+}
+
 func TestExportDigest(t *testing.T) {
 	t.Parallel()
 	a, err := ReadConfig([]byte("tier = 'minimal'\n"))
