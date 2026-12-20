@@ -45,9 +45,18 @@ type fakeEnv struct {
 	failLaunchctl    bool
 }
 
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp dir symlinks: %v", err)
+	}
+	return dir
+}
+
 func newFakeEnv(t *testing.T) *fakeEnv {
 	t.Helper()
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	const stateDir = "/private/var/db/agent-workstation-kit/indexing"
 	if err := os.MkdirAll(filepath.Join(root, stateDir), 0o700); err != nil {
 		t.Fatalf("mkdir stateDir: %v", err)
@@ -564,7 +573,7 @@ func TestAC2_EngineApplyAndRollbackOnFailure(t *testing.T) {
 	t.Parallel()
 	newEngine := func(t *testing.T, env *fakeEnv, u *indexing.Unit) *engine.Engine {
 		t.Helper()
-		baseDir := t.TempDir()
+		baseDir := canonicalTempDir(t)
 		if err := os.Chmod(baseDir, 0o700); err != nil { //nolint:gosec // 0700 required for private directory
 			t.Fatalf("chmod baseDir: %v", err)
 		}

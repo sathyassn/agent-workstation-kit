@@ -45,9 +45,18 @@ type fakeIndexingHost struct {
 	fseventsRestarts       int
 }
 
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp dir symlinks: %v", err)
+	}
+	return dir
+}
+
 func newFakeIndexingHost(t *testing.T) *fakeIndexingHost {
 	t.Helper()
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	return &fakeIndexingHost{
 		root:          root,
 		apfsPlist:     sampleAPFSPlistWithDev("/Volumes/Dev", "11111111-2222-3333-4444-555555555555"),

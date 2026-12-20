@@ -159,7 +159,7 @@ func diskInfoPlist(dev, parent, uuid, name, mount string) string {
 // Also covers unmounted volumes and post-create validation.
 func TestRegressionB3_APFSVolumeUUIDAndMissingMountPointResolvedViaInfo(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	if err := os.MkdirAll(filepath.Join(root, "/Volumes/Dev/repo/.git"), 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +222,7 @@ func TestRegressionB3_APFSVolumeUUIDAndMissingMountPointResolvedViaInfo(t *testi
 // H1: External macOS installation listed before boot container must NOT be chosen.
 func TestRegressionH1_ExternalInstallationListedFirstAndAmbiguity(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	if err := os.MkdirAll(filepath.Join(root, "/Volumes/ExtDev/.git"), 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +290,7 @@ func TestRegressionH1_ExternalInstallationListedFirstAndAmbiguity(t *testing.T) 
 // fails closed on unsupported commands & ambiguity, and retains discovered roots on incomplete scans.
 func TestRegressionH2_FileProviderDumpCaseMismatchAndPartialScanRetention(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	if err := os.MkdirAll(filepath.Join(root, "/Volumes/Dev/proj/.git"), 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +348,7 @@ func TestRegressionH2_FileProviderDumpCaseMismatchAndPartialScanRetention(t *tes
 	}
 
 	// 4. Case-insensitive .cloudstorage folder detected.
-	rootCase := t.TempDir()
+	rootCase := canonicalTempDir(t)
 	if err := os.MkdirAll(filepath.Join(rootCase, "/Volumes/Dev/sync/.cloudstorage"), 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +359,7 @@ func TestRegressionH2_FileProviderDumpCaseMismatchAndPartialScanRetention(t *tes
 	}
 
 	// 5. Incomplete scan retains already-discovered fs roots AND fileproviderctl roots.
-	rootPartial := t.TempDir()
+	rootPartial := canonicalTempDir(t)
 	if err := os.MkdirAll(filepath.Join(rootPartial, "/Volumes/Dev/a/.CloudStorage"), 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +388,7 @@ func TestRegressionH2_FileProviderDumpCaseMismatchAndPartialScanRetention(t *tes
 // and refuse incomplete undo when destination disappears.
 func TestRegressionH3_TimeMachineVolumeFlagUnknownOutputAndDisappearingDest(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	if err := os.MkdirAll(filepath.Join(root, "/Volumes/Dev/.git"), 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -461,7 +461,7 @@ func TestRegressionH3_TimeMachineVolumeFlagUnknownOutputAndDisappearingDest(t *t
 // while rejecting populated index data.
 func TestRegressionH7_SpotlightCleanupUsesXAndAcceptsEmptyLeftoverDir(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	storeFile := filepath.Join(root, "/Volumes/Dev/.Spotlight-V100/Store-V2/index.db")
 	if err := os.MkdirAll(filepath.Dir(storeFile), 0o750); err != nil {
 		t.Fatal(err)
@@ -494,7 +494,7 @@ func TestRegressionH7_SpotlightCleanupUsesXAndAcceptsEmptyLeftoverDir(t *testing
 // and oversized no_log reads must fail closed.
 func TestRegressionM1_NoLogMode0000AndBoundedRead(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	if err := os.MkdirAll(filepath.Join(root, "/Volumes/Dev/.fseventsd"), 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -570,7 +570,7 @@ func TestRegressionM1_NoLogMode0000AndBoundedRead(t *testing.T) {
 // creation during initial write preserves the concurrently created marker.
 func TestRegressionM1_ConcurrentReplacementAndNoReplaceCreation(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	fsDir := filepath.Join(root, "/Volumes/Dev/.fseventsd")
 	if err := os.MkdirAll(fsDir, 0o750); err != nil {
 		t.Fatal(err)
@@ -635,7 +635,7 @@ func TestRegressionM1_ConcurrentReplacementAndNoReplaceCreation(t *testing.T) {
 // H2: Unsupported-command output and domain-only output both fail closed.
 func TestRegressionH2_UnsupportedCommandAndDomainOnlyFailClosed(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	if err := os.MkdirAll(filepath.Join(root, "/Volumes/Dev"), 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -663,7 +663,7 @@ func TestRegressionH2_UnsupportedCommandAndDomainOnlyFailClosed(t *testing.T) {
 // reverts later operator changes to Spotlight or Time Machine.
 func TestRegressionM3_ScopedRestorePreservesUnmanagedSettings(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	if err := os.MkdirAll(filepath.Join(root, "/Volumes/Dev/.git"), 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -715,7 +715,7 @@ func TestRegressionM3_ScopedRestorePreservesUnmanagedSettings(t *testing.T) {
 // and reject malformed DeviceIdentifier values fail-closed.
 func TestRegressionM6_DeviceOnlyBootContainerFallbackAndMalformed(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	if err := os.MkdirAll(filepath.Join(root, "/Volumes/Dev/proj/.git"), 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -802,7 +802,7 @@ func TestRegressionM6_DeviceOnlyBootContainerFallbackAndMalformed(t *testing.T) 
 // distinguish different devices, and fail closed when mount identity is unavailable.
 func TestRegressionH10_FileProviderDeviceMatchDistinctAndUnavailableIdentity(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	if err := os.MkdirAll(filepath.Join(root, "/Volumes/Dev/proj/.git"), 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -919,7 +919,7 @@ func TestRegressionH10_FileProviderDeviceMatchDistinctAndUnavailableIdentity(t *
 // (e.g. SpotlightEnabled=false) as captured baseline values.
 func TestRegressionH9_ProviderRefusesUncapturedKeyRestoreAndVerify(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	if err := os.MkdirAll(filepath.Join(root, "/Volumes/Dev/.git"), 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -960,7 +960,7 @@ func TestRegressionH9_ProviderRefusesUncapturedKeyRestoreAndVerify(t *testing.T)
 // already removed before the restart failure.
 func TestRegressionH11_ProviderRestorePersistsPendingRestartAcrossFreshProvider(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	stateDir := "/private/var/db/agent-workstation-kit/indexing"
 	if err := os.MkdirAll(filepath.Join(root, "/Volumes/Dev/.git"), 0o750); err != nil {
 		t.Fatal(err)
