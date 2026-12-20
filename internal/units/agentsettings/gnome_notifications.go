@@ -430,21 +430,21 @@ func (u *GnomeNotificationsUnit) Revert(ctx context.Context, tx contract.Tx, r c
 		return fmt.Errorf("revert gnome notifications: %w", err)
 	}
 	if r.Unit != u.ID() {
-		return fmt.Errorf("%w: receipt belongs to unit %q", ErrGnomeNotificationsConfig, r.Unit)
+		return fmt.Errorf("%w: %w: receipt belongs to unit %q", contract.ErrApplyPreflight, ErrGnomeNotificationsConfig, r.Unit)
 	}
 	if len(r.Changes) == 0 {
 		return nil
 	}
 	if u.geteuid() == 0 {
-		return ErrGnomeNotificationsRoot
+		return fmt.Errorf("%w: %w", contract.ErrApplyPreflight, ErrGnomeNotificationsRoot)
 	}
 	rep, err := u.Check(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", contract.ErrApplyPreflight, err)
 	}
 	if !rep.Applicable {
-		return fmt.Errorf("%w: cannot revert when GNOME notification support is unavailable (%s)",
-			ErrGnomeNotificationsDrift, rep.SkipReason)
+		return fmt.Errorf("%w: %w: cannot revert when GNOME notification support is unavailable (%s)",
+			contract.ErrApplyPreflight, ErrGnomeNotificationsDrift, rep.SkipReason)
 	}
 
 	reader, _ := tx.(NotificationBackupReader)
@@ -459,11 +459,11 @@ func (u *GnomeNotificationsUnit) Revert(ctx context.Context, tx contract.Tx, r c
 		}
 		entry, ok := u.entryForTarget(ch.Target)
 		if !ok {
-			return fmt.Errorf("%w: unknown revert target %q", ErrGnomeNotificationsConfig, ch.Target)
+			return fmt.Errorf("%w: %w: unknown revert target %q", contract.ErrApplyPreflight, ErrGnomeNotificationsConfig, ch.Target)
 		}
 		prior, err := resolvePriorBool(entry, ch, reader)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", contract.ErrApplyPreflight, err)
 		}
 		ops = append(ops, revertOp{key: entry.key, want: prior})
 	}
@@ -472,17 +472,17 @@ func (u *GnomeNotificationsUnit) Revert(ctx context.Context, tx contract.Tx, r c
 	for _, op := range ops {
 		cur, err := u.provider.Read(ctx, op.key)
 		if err != nil {
-			return fmt.Errorf("revert read %s: %w", op.key, err)
+			return fmt.Errorf("%w: revert read %s: %w", contract.ErrApplyPreflight, op.key, err)
 		}
 		if cur.Value == op.want {
 			continue
 		}
 		writable, err := u.provider.Writable(ctx, op.key)
 		if err != nil {
-			return fmt.Errorf("revert check writability of %s: %w", op.key, err)
+			return fmt.Errorf("%w: revert check writability of %s: %w", contract.ErrApplyPreflight, op.key, err)
 		}
 		if !writable {
-			return fmt.Errorf("%w: %s", ErrGnomeNotificationsLocked, op.key)
+			return fmt.Errorf("%w: %w: %s", contract.ErrApplyPreflight, ErrGnomeNotificationsLocked, op.key)
 		}
 		pending = append(pending, op)
 	}

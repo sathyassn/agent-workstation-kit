@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
@@ -47,11 +50,14 @@ const (
 	gsettingsCmdListSchemas         = "list-schemas"
 	gsettingsCmdListRelocSchemas    = "list-relocatable-schemas"
 	gsettingsLocaleEnv              = "LANG=C"
+	envHome                         = "HOME"
+	envXDGConfigHome                = "XDG_CONFIG_HOME"
 	envXDGCurrentDesktop            = "XDG_CURRENT_DESKTOP"
 	envDisplay                      = "DISPLAY"
 	envWaylandDisplay               = "WAYLAND_DISPLAY"
 	envXDGSessionType               = "XDG_SESSION_TYPE"
 	dbusUnixPathPrefix              = "unix:path="
+	dbusProbeTimeout                = 2 * time.Second
 	gsettingsUnavailableBinReason   = "gsettings binary not found (headless or non-GNOME host)"
 	gsettingsUnavailableBusReason   = "no usable user D-Bus session bus (headless or busless session)"
 	gsettingsUnavailableDeskReason  = "no active GNOME desktop session (headless or non-GNOME session)"
@@ -113,6 +119,13 @@ type GSettingsProvider struct {
 	// Geteuid reports the effective UID used for ownership checks on runtime
 	// files and sockets; nil uses os.Geteuid.
 	Geteuid func() int
+	// RunUserRoot holds each user's canonical runtime directory (matching
+	// Containment.RunUserRoot); empty uses /run/user.
+	RunUserRoot string
+	// TempDir is the parent directory used for disposable private scratch
+	// XDG_RUNTIME_DIR directories during read-only gsettings queries; empty
+	// uses os.TempDir().
+	TempDir string
 }
 
 var _ contract.StateProvider = (*GSettingsProvider)(nil)
@@ -165,9 +178,17 @@ func (p *GSettingsProvider) euid() int {
 	return os.Geteuid()
 }
 
+func canonicalRuntimeDir(runUserRoot string, uid int) string {
+	root := runUserRoot
+	if root == "" {
+		root = defaultRunUser
+	}
+	return filepath.Join(root, strconv.Itoa(uid))
+}
+
 func (p *GSettingsProvider) env() []string {
 	env := []string{supervisorPath, gsettingsLocaleEnv}
-	for _, key := range []string{"HOME", "XDG_CONFIG_HOME", envXDGRuntimeDir, envDBusSessionBusAddress} {
+	for _, key := range []string{envHome, envXDGConfigHome, envXDGRuntimeDir, envDBusSessionBusAddress} {
 		if val, ok := p.lookupEnv(key); ok && val != "" {
 			env = append(env, key+"="+val)
 		}
@@ -175,12 +196,56 @@ func (p *GSettingsProvider) env() []string {
 	return env
 }
 
+// readEnv builds a side-effect-free environment for read-only gsettings
+// queries (get, writable). libdconf opens $XDG_RUNTIME_DIR/dconf/user with
+// O_RDWR|O_CREAT and pwrite64 even for reads, so Read and Writable redirect
+// XDG_RUNTIME_DIR to a private disposable directory while still reading the
+// user's real dconf database from XDG_CONFIG_HOME/HOME and system profiles.
+func (p *GSettingsProvider) readEnv() ([]string, func(), error) {
+	scratch, err := os.MkdirTemp(p.TempDir, "wskit-dconf-read-*")
+	if err != nil {
+		return nil, nil, fmt.Errorf("create read-only dconf runtime dir: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(scratch) }
+	if err := os.Chmod(scratch, 0o700); err != nil { //nolint:gosec // private disposable runtime directory
+		cleanup()
+		return nil, nil, fmt.Errorf("chmod read-only dconf runtime dir: %w", err)
+	}
+	if realRunDir, ok := p.lookupEnv(envXDGRuntimeDir); ok && realRunDir != "" && filepath.IsAbs(realRunDir) {
+		profileSrc := filepath.Join(realRunDir, "dconf", "profile")
+		if checkOwnedRegularFile(profileSrc, p.euid()) {
+			data, rerr := os.ReadFile(profileSrc) //nolint:gosec // user's own runtime dconf profile
+			if rerr != nil {
+				cleanup()
+				return nil, nil, fmt.Errorf("read runtime dconf profile: %w", rerr)
+			}
+			dconfDir := filepath.Join(scratch, "dconf")
+			if merr := os.Mkdir(dconfDir, 0o700); merr != nil {
+				cleanup()
+				return nil, nil, fmt.Errorf("create scratch dconf dir: %w", merr)
+			}
+			if werr := os.WriteFile(filepath.Join(dconfDir, "profile"), data, 0o600); werr != nil { //nolint:gosec // fixed profile file inside private scratch dir from os.MkdirTemp
+				cleanup()
+				return nil, nil, fmt.Errorf("stage runtime dconf profile: %w", werr)
+			}
+		}
+	}
+	env := []string{supervisorPath, gsettingsLocaleEnv}
+	for _, key := range []string{envHome, envXDGConfigHome, envDBusSessionBusAddress} {
+		if val, ok := p.lookupEnv(key); ok && val != "" {
+			env = append(env, key+"="+val)
+		}
+	}
+	env = append(env, envXDGRuntimeDir+"="+scratch)
+	return env, cleanup, nil
+}
+
 func parseDBusUnixPath(addr string) (string, bool) {
-	if !strings.HasPrefix(addr, dbusUnixPathPrefix) {
+	if !strings.HasPrefix(addr, dbusUnixPathPrefix) || strings.Contains(addr, ";") {
 		return "", false
 	}
 	rest := strings.TrimPrefix(addr, dbusUnixPathPrefix)
-	if idx := strings.IndexAny(rest, ",;"); idx >= 0 {
+	if idx := strings.IndexByte(rest, ','); idx >= 0 {
 		rest = rest[:idx]
 	}
 	if rest == "" || !filepath.IsAbs(rest) {
@@ -207,6 +272,21 @@ func checkOwnedSocket(path string, uid int) bool {
 	return ok && int(st.Uid) == uid
 }
 
+// checkLiveOwnedSocket verifies that path is a Unix socket owned by uid and
+// has an active listener accepting connections, rejecting stale socket files.
+func checkLiveOwnedSocket(ctx context.Context, path string, uid int) bool {
+	if !checkOwnedSocket(path, uid) {
+		return false
+	}
+	dialer := net.Dialer{Timeout: dbusProbeTimeout}
+	conn, err := dialer.DialContext(ctx, "unix", path)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
 func checkOwnedRegularFile(path string, uid int) bool {
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
@@ -225,24 +305,31 @@ func hasGnomeDesktopToken(desktop string) bool {
 	return false
 }
 
-// checkDesktopSession verifies that a usable user D-Bus bus, an active GNOME
-// graphical desktop session, and already-initialised dconf runtime state exist
-// before any gsettings command runs. Checking dconf runtime state prevents
-// gsettings get from creating $XDG_RUNTIME_DIR/dconf during read-only preview.
-func (p *GSettingsProvider) checkDesktopSession() (bool, string) {
+// checkDesktopSession verifies that the canonical user manager runtime
+// directory and D-Bus socket used by Containment are active and match the
+// session environment, that a GNOME graphical desktop session is active, and
+// that dconf runtime state is already initialised before any gsettings command
+// runs.
+func (p *GSettingsProvider) checkDesktopSession(ctx context.Context) (bool, string) {
 	uid := p.euid()
+	canonRunDir := filepath.Clean(canonicalRuntimeDir(p.RunUserRoot, uid))
+	canonBus := filepath.Join(canonRunDir, "bus")
+
 	runDir, ok := p.lookupEnv(envXDGRuntimeDir)
-	if !ok || runDir == "" || !filepath.IsAbs(runDir) || !checkOwnedPrivateDir(runDir, uid) {
+	if !ok || runDir == "" || !filepath.IsAbs(runDir) || filepath.Clean(runDir) != canonRunDir {
 		return false, gsettingsUnavailableBusReason
 	}
-	if !checkOwnedSocket(filepath.Join(runDir, "bus"), uid) {
+	if !checkOwnedPrivateDir(canonRunDir, uid) {
 		return false, gsettingsUnavailableBusReason
 	}
 	if addr, hasAddr := p.lookupEnv(envDBusSessionBusAddress); hasAddr && addr != "" {
 		sockPath, valid := parseDBusUnixPath(addr)
-		if !valid || !checkOwnedSocket(sockPath, uid) {
+		if !valid || filepath.Clean(sockPath) != canonBus {
 			return false, gsettingsUnavailableBusReason
 		}
+	}
+	if !checkLiveOwnedSocket(ctx, canonBus, uid) {
+		return false, gsettingsUnavailableBusReason
 	}
 	if sessType, _ := p.lookupEnv(envXDGSessionType); strings.EqualFold(strings.TrimSpace(sessType), "tty") {
 		return false, gsettingsUnavailableDeskReason
@@ -256,7 +343,7 @@ func (p *GSettingsProvider) checkDesktopSession() (bool, string) {
 	if !hasGnomeDesktopToken(desktop) {
 		return false, gsettingsUnavailableDeskReason
 	}
-	dconfDir := filepath.Join(runDir, "dconf")
+	dconfDir := filepath.Join(canonRunDir, "dconf")
 	if !checkOwnedPrivateDir(dconfDir, uid) || !checkOwnedRegularFile(filepath.Join(dconfDir, "user"), uid) {
 		return false, gsettingsUnavailableDconfReason
 	}
@@ -309,7 +396,7 @@ func (p *GSettingsProvider) Available(ctx context.Context) (bool, string, error)
 			return false, reason, nil
 		}
 	} else {
-		ok, reason := p.checkDesktopSession()
+		ok, reason := p.checkDesktopSession(ctx)
 		if !ok {
 			return false, reason, nil
 		}
@@ -360,9 +447,14 @@ func (p *GSettingsProvider) Read(ctx context.Context, key contract.StateKey) (co
 	if err != nil {
 		return contract.State{}, err
 	}
+	env, cleanup, err := p.readEnv()
+	if err != nil {
+		return contract.State{}, fmt.Errorf("read %s: %w", key, err)
+	}
+	defer cleanup()
 	res, err := p.runner(ctx).Run(ctx, platform.ExecSpec{
 		Argv: []string{p.bin(), gsettingsCmdGet, schemaSpec, gsKey},
-		Env:  p.env(),
+		Env:  env,
 	})
 	if err != nil {
 		return contract.State{}, fmt.Errorf("read %s: %w", key, err)
@@ -392,9 +484,14 @@ func (p *GSettingsProvider) Writable(ctx context.Context, key contract.StateKey)
 	if err != nil {
 		return false, err
 	}
+	env, cleanup, err := p.readEnv()
+	if err != nil {
+		return false, fmt.Errorf("check writable %s: %w", key, err)
+	}
+	defer cleanup()
 	res, err := p.runner(ctx).Run(ctx, platform.ExecSpec{
 		Argv: []string{p.bin(), gsettingsCmdWritable, schemaSpec, gsKey},
-		Env:  p.env(),
+		Env:  env,
 	})
 	if err != nil {
 		return false, fmt.Errorf("check writable %s: %w", key, err)

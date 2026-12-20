@@ -17,25 +17,36 @@ import (
 )
 
 const (
-	recordVersionV1 = 1
-	recordVersion   = 2
-	recordFile      = "record.json"
-	journalLock     = "journal.lock"
-	receiptsDir     = "receipts"
-	backupsDir      = "backups"
-	manifestFile    = "manifest.json"
-	privateMode     = 0o700
-	jsonExt         = ".json"
+	recordVersionV1   = 1
+	recordVersion     = 2
+	recordFile        = "record.json"
+	journalLock       = "journal.lock"
+	receiptsDir       = "receipts"
+	backupsDir        = "backups"
+	manifestFile      = "manifest.json"
+	privateMode       = 0o700
+	jsonExt           = ".json"
+	revertRunIDPrefix = "rev-"
 )
 
 // Operation names what a record is for (SPC-001 "Intent, recovery and
-// revert"). This engine writes apply records; revert is TSK-020.
+// revert").
 type Operation string
 
 // Operations.
 const (
-	OpApply Operation = "apply"
+	OpApply  Operation = "apply"
+	OpRevert Operation = "revert"
 )
+
+func (op Operation) valid() bool {
+	return op == OpApply || op == OpRevert
+}
+
+// IsRevertRunID reports whether id was issued for an Engine.Revert transaction.
+func IsRevertRunID(id contract.RunID) bool {
+	return strings.HasPrefix(string(id), revertRunIDPrefix)
+}
 
 // Status is where an operation stands.
 type Status string
@@ -145,7 +156,7 @@ func (e *Engine) readRecord() (*Record, error) {
 	if err != nil || !found {
 		return nil, err
 	}
-	if (r.Version != recordVersionV1 && r.Version != recordVersion) || r.Op != OpApply || !r.Status.valid() || !r.PlanDigestKind.valid() || platform.ValidateRunID(r.RunID) != nil {
+	if (r.Version != recordVersionV1 && r.Version != recordVersion) || !r.Op.valid() || !r.Status.valid() || !r.PlanDigestKind.valid() || platform.ValidateRunID(r.RunID) != nil {
 		return nil, fmt.Errorf("%w: %q", ErrCorruptRecord, e.recordPath())
 	}
 	if a := r.RootApproval; a != nil && (r.Scope != contract.ScopeRoot ||
@@ -164,7 +175,9 @@ func (e *Engine) writeRecord(r *Record) error {
 		r.Claim.Expires = e.opts.Now().Add(e.opts.ClaimTTL).UTC()
 	}
 	r.Version = recordVersion
-	r.Op = OpApply
+	if r.Op == "" {
+		r.Op = OpApply
+	}
 	return e.writeJSON(e.recordPath(), r)
 }
 

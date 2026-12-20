@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -680,29 +681,45 @@ func TestGnomeNotificationsHeadlessWithInstalledSchemasSkipsEngineApply(t *testi
 	t.Parallel()
 
 	cases := []struct {
-		name    string
-		withBus bool
-		desktop string
-		display string
+		name     string
+		withBus  bool
+		staleBus bool
+		dconf    bool
+		desktop  string
+		display  string
 	}{
 		{name: "installed schemas without user bus", withBus: false},
 		{name: "installed schemas with headless user manager and no desktop", withBus: true},
+		{name: "stale bus socket with complete GNOME desktop metadata", withBus: true, staleBus: true, dconf: true, desktop: "ubuntu:GNOME", display: ":0"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
-			runDir, err := os.MkdirTemp("/tmp", "wskit-hl-*")
+			runRoot, err := os.MkdirTemp("/tmp", "wskit-hl-*")
 			if err != nil {
 				t.Fatalf("mkdirtemp: %v", err)
 			}
-			if err := os.Chmod(runDir, 0o700); err != nil { //nolint:gosec // private test runtime directory
-				_ = os.RemoveAll(runDir)
+			if err := os.Chmod(runRoot, 0o700); err != nil { //nolint:gosec // private test runtime directory
+				_ = os.RemoveAll(runRoot)
 				t.Fatalf("chmod: %v", err)
 			}
-			t.Cleanup(func() { _ = os.RemoveAll(runDir) })
+			t.Cleanup(func() { _ = os.RemoveAll(runRoot) })
+			runDir := filepath.Join(runRoot, strconv.Itoa(os.Geteuid()))
+			if err := os.MkdirAll(runDir, 0o700); err != nil {
+				t.Fatalf("mkdir runDir: %v", err)
+			}
 
+			if tc.dconf {
+				dconfDir := filepath.Join(runDir, "dconf")
+				if err := os.MkdirAll(dconfDir, 0o700); err != nil {
+					t.Fatalf("mkdir dconf: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(dconfDir, "user"), []byte{0, 0}, 0o600); err != nil {
+					t.Fatalf("write dconf user: %v", err)
+				}
+			}
 			var busAddr string
 			if tc.withBus {
 				sock := filepath.Join(runDir, "bus")
@@ -710,7 +727,16 @@ func TestGnomeNotificationsHeadlessWithInstalledSchemasSkipsEngineApply(t *testi
 				if lerr != nil {
 					t.Fatalf("listen unix: %v", lerr)
 				}
-				t.Cleanup(func() { _ = ln.Close() })
+				if tc.staleBus {
+					if uln, ok := ln.(*net.UnixListener); ok {
+						uln.SetUnlinkOnClose(false)
+					}
+					if cerr := ln.Close(); cerr != nil {
+						t.Fatalf("close stale unix listener: %v", cerr)
+					}
+				} else {
+					t.Cleanup(func() { _ = ln.Close() })
+				}
 				busAddr = "unix:path=" + sock
 			}
 
@@ -723,6 +749,7 @@ func TestGnomeNotificationsHeadlessWithInstalledSchemasSkipsEngineApply(t *testi
 			prov := &linux.GSettingsProvider{
 				Runner:      runner,
 				CheckBinary: func(string) error { return nil },
+				RunUserRoot: runRoot,
 				LookupEnv: func(k string) (string, bool) {
 					switch k {
 					case "HOME":

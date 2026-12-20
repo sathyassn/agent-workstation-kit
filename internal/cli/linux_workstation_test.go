@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -161,6 +163,12 @@ func TestAgentSettingsCLILifecycle(t *testing.T) {
 		cont := platformtest.NewContainment(table)
 		cont.SetRun(func(runCtx context.Context, spec platform.LaunchSpec) (contract.CommandResult, error) {
 			res, err := runner.Run(runCtx, platform.ExecSpec{Argv: spec.Argv, Env: spec.Env, Dir: spec.Dir})
+			if spec.Output != nil && res.Stdout != "" {
+				_, _ = spec.Output.Write([]byte(res.Stdout))
+			}
+			if spec.Stderr != nil && res.Stderr != "" {
+				_, _ = spec.Stderr.Write([]byte(res.Stderr))
+			}
 			return contract.CommandResult{ExitCode: res.ExitCode, Duration: res.Duration}, err
 		})
 		return engine.New(engine.Options{
@@ -269,4 +277,537 @@ func TestAgentSettingsCLILifecycle(t *testing.T) {
 	if st := runner.State(); st.ShowInLockScreen != "true" || st.SettingsDaemonEnable != "true" {
 		t.Fatalf("state after revert --apply = %+v, want both true", st)
 	}
+}
+
+func newCLIAgentSettingsFixture(t *testing.T, initial platformtest.GSettingsState, wrapRunner func(*platformtest.GSettingsRunner) platform.CommandRunner) (Options, *platformtest.GSettingsRunner, string, *platformtest.ProcessTable, *engine.Engine) {
+	t.Helper()
+	baseRunner := platformtest.NewGSettingsRunner(initial)
+	var cmdRunner platform.CommandRunner = baseRunner
+	if wrapRunner != nil {
+		cmdRunner = wrapRunner(baseRunner)
+	}
+	prov := &linux.GSettingsProvider{
+		Runner:       cmdRunner,
+		CheckBinary:  func(string) error { return nil },
+		CheckSession: func(context.Context) (bool, string, error) { return true, "", nil },
+	}
+	tmp := t.TempDir()
+	if err := os.Chmod(tmp, 0o700); err != nil { //nolint:gosec // private test directory for engine journal
+		t.Fatalf("chmod tmp: %v", err)
+	}
+	stateHome := filepath.Join(tmp, "state")
+	if err := os.MkdirAll(stateHome, 0o700); err != nil {
+		t.Fatalf("mkdir stateHome: %v", err)
+	}
+	journalDir := filepath.Join(stateHome, "agent-workstation-kit", "journal", "agent-settings")
+	table := platformtest.NewProcessTable("boot-1")
+	self := table.Spawn()
+	cont := platformtest.NewContainment(table)
+	cont.SetRun(func(runCtx context.Context, spec platform.LaunchSpec) (contract.CommandResult, error) {
+		res, err := cmdRunner.Run(runCtx, platform.ExecSpec{Argv: spec.Argv, Env: spec.Env, Dir: spec.Dir})
+		if spec.Output != nil && res.Stdout != "" {
+			_, _ = spec.Output.Write([]byte(res.Stdout))
+		}
+		if spec.Stderr != nil && res.Stderr != "" {
+			_, _ = spec.Stderr.Write([]byte(res.Stderr))
+		}
+		return contract.CommandResult{ExitCode: res.ExitCode, Duration: res.Duration}, err
+	})
+	eng, err := engine.New(engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    filepath.Join(stateHome, "agent-workstation-kit", "host.lock"),
+		Scope:       contract.ScopeUser,
+		Containment: cont,
+		Inspector:   table.Inspector(self),
+		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderGSettings: prov},
+		Sink:        contracttest.NewFakeSink(64),
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	opts := Options{
+		Getenv: func(k string) string {
+			if k == "XDG_STATE_HOME" {
+				return stateHome
+			}
+			return ""
+		},
+		AgentSettingsOS:       "linux",
+		AgentSettingsProvider: prov,
+		AgentSettingsGeteuid:  func() int { return 1000 },
+		AgentSettingsEngine: func(agentsettings.NotificationProvider) (*engine.Engine, error) {
+			return eng, nil
+		},
+	}
+	return opts, baseRunner, journalDir, table, eng
+}
+
+func TestAgentSettingsRevertHistoryHandling(t *testing.T) {
+	t.Parallel()
+
+	t.Run("first no-op apply followed by revert preserves false settings", func(t *testing.T) {
+		t.Parallel()
+		opts, runner, _, _, _ := newCLIAgentSettingsFixture(t, platformtest.GSettingsState{
+			ShowInLockScreen:     "false",
+			SettingsDaemonEnable: "false",
+			HasBaseSchema:        true,
+			HasAppSchema:         true,
+		}, nil)
+
+		applyRes := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbApply.String(), "--apply")
+		if applyRes.err != nil {
+			t.Fatalf("no-op apply --apply: err=%v stderr=%q", applyRes.err, applyRes.stderr)
+		}
+
+		prevRes := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String(), "--json")
+		if prevRes.err != nil {
+			t.Fatalf("revert preview after no-op apply: err=%v stderr=%q", prevRes.err, prevRes.stderr)
+		}
+		var prev unitRevertWire
+		if err := json.Unmarshal([]byte(prevRes.stdout), &prev); err != nil {
+			t.Fatalf("decode revert preview %q: %v", prevRes.stdout, err)
+		}
+		if len(prev.Targets) != 0 {
+			t.Fatalf("revert preview targets after no-op apply = %v, want 0 targets", prev.Targets)
+		}
+
+		callsBefore := len(runner.Calls())
+		revRes := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String(), "--apply")
+		if revRes.err != nil {
+			t.Fatalf("revert --apply after no-op apply: err=%v stderr=%q", revRes.err, revRes.stderr)
+		}
+		for _, argv := range runner.Calls()[callsBefore:] {
+			if len(argv) >= 2 && argv[1] == "set" {
+				t.Fatalf("revert after no-op apply invoked set: %v", argv)
+			}
+		}
+		if st := runner.State(); st.ShowInLockScreen != "false" || st.SettingsDaemonEnable != "false" {
+			t.Fatalf("state after no-op revert = %+v, want both false", st)
+		}
+	})
+
+	t.Run("mixed pair preserves untouched false setting across repeat apply and revert", func(t *testing.T) {
+		t.Parallel()
+		opts, runner, _, _, _ := newCLIAgentSettingsFixture(t, platformtest.GSettingsState{
+			ShowInLockScreen:     "false",
+			SettingsDaemonEnable: "true",
+			HasBaseSchema:        true,
+			HasAppSchema:         true,
+		}, nil)
+
+		if r := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbApply.String(), "--apply"); r.err != nil {
+			t.Fatalf("first apply: err=%v", r.err)
+		}
+		// Second idempotent apply produces a verified no-op receipt.
+		if r := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbApply.String(), "--apply"); r.err != nil {
+			t.Fatalf("second no-op apply: err=%v", r.err)
+		}
+
+		prevRes := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String(), "--json")
+		if prevRes.err != nil {
+			t.Fatalf("revert preview: err=%v", prevRes.err)
+		}
+		var prev unitRevertWire
+		if err := json.Unmarshal([]byte(prevRes.stdout), &prev); err != nil {
+			t.Fatalf("decode revert preview %q: %v", prevRes.stdout, err)
+		}
+		wantTarget := string(contract.ProviderGSettings) + ":" + string(platform.GSettingsKeyNotificationsSettingsDaemonEnable)
+		if len(prev.Targets) != 1 || prev.Targets[0] != wantTarget {
+			t.Fatalf("mixed-pair revert targets = %v, want [%s]", prev.Targets, wantTarget)
+		}
+
+		if r := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String(), "--apply"); r.err != nil {
+			t.Fatalf("revert --apply: err=%v", r.err)
+		}
+		if st := runner.State(); st.ShowInLockScreen != "false" || st.SettingsDaemonEnable != "true" {
+			t.Fatalf("state after mixed-pair revert = %+v, want (false, true)", st)
+		}
+
+		// Repeat revert must be a clean no-op (never un-reverting the prior revert).
+		repeatPrev := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String(), "--json")
+		if repeatPrev.err != nil {
+			t.Fatalf("repeat revert preview: err=%v", repeatPrev.err)
+		}
+		var repeatWire unitRevertWire
+		if err := json.Unmarshal([]byte(repeatPrev.stdout), &repeatWire); err != nil {
+			t.Fatalf("decode repeat revert preview: %v", err)
+		}
+		if len(repeatWire.Targets) != 0 {
+			t.Fatalf("repeat revert preview targets = %v, want 0", repeatWire.Targets)
+		}
+	})
+
+	t.Run("malformed receipt history is refused on preview and apply", func(t *testing.T) {
+		t.Parallel()
+		opts, runner, journalDir, _, _ := newCLIAgentSettingsFixture(t, platformtest.GSettingsState{
+			ShowInLockScreen:     "false",
+			SettingsDaemonEnable: "false",
+			HasBaseSchema:        true,
+			HasAppSchema:         true,
+		}, nil)
+		receiptsDir := filepath.Join(journalDir, "receipts")
+		if err := os.MkdirAll(receiptsDir, 0o700); err != nil {
+			t.Fatalf("mkdir receipts: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(receiptsDir, "corrupt.json"), []byte("{not valid json"), 0o600); err != nil {
+			t.Fatalf("write corrupt receipt: %v", err)
+		}
+
+		prevRes := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String())
+		if ExitCodeFor(prevRes.err) != contract.ExitRefused {
+			t.Fatalf("revert preview on corrupt receipt exit = %d (err=%v, stdout=%q), want 2",
+				ExitCodeFor(prevRes.err), prevRes.err, prevRes.stdout)
+		}
+		applyRes := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String(), "--apply")
+		if ExitCodeFor(applyRes.err) != contract.ExitRefused {
+			t.Fatalf("revert --apply on corrupt receipt exit = %d (err=%v), want 2",
+				ExitCodeFor(applyRes.err), applyRes.err)
+		}
+		if st := runner.State(); st.ShowInLockScreen != "false" || st.SettingsDaemonEnable != "false" {
+			t.Fatalf("corrupt history revert mutated state: %+v", st)
+		}
+	})
+
+	t.Run("missing history does not invent fallback mutations", func(t *testing.T) {
+		t.Parallel()
+		opts, runner, _, _, _ := newCLIAgentSettingsFixture(t, platformtest.GSettingsState{
+			ShowInLockScreen:     "false",
+			SettingsDaemonEnable: "false",
+			HasBaseSchema:        true,
+			HasAppSchema:         true,
+		}, nil)
+
+		prevRes := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String(), "--json")
+		if prevRes.err != nil {
+			t.Fatalf("revert preview with no history: err=%v", prevRes.err)
+		}
+		var prev unitRevertWire
+		if err := json.Unmarshal([]byte(prevRes.stdout), &prev); err != nil {
+			t.Fatalf("decode revert preview: %v", err)
+		}
+		if len(prev.Targets) != 0 {
+			t.Fatalf("revert preview with no history targets = %v, want 0", prev.Targets)
+		}
+		revRes := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String(), "--apply")
+		if revRes.err != nil {
+			t.Fatalf("revert --apply with no history: err=%v", revRes.err)
+		}
+		if st := runner.State(); st.ShowInLockScreen != "false" || st.SettingsDaemonEnable != "false" {
+			t.Fatalf("no-history revert mutated state: %+v", st)
+		}
+	})
+
+	t.Run("recorded change with missing prior value falls back to true for that key only", func(t *testing.T) {
+		t.Parallel()
+		opts, runner, journalDir, _, _ := newCLIAgentSettingsFixture(t, platformtest.GSettingsState{
+			ShowInLockScreen:     "false",
+			SettingsDaemonEnable: "false",
+			HasBaseSchema:        true,
+			HasAppSchema:         true,
+		}, nil)
+		receiptsDir := filepath.Join(journalDir, "receipts")
+		if err := os.MkdirAll(receiptsDir, 0o700); err != nil {
+			t.Fatalf("mkdir receipts: %v", err)
+		}
+		rec := contract.Receipt{
+			RunID:   contract.RunID("rmissingprior01"),
+			Unit:    contract.UnitAgentSettings,
+			Outcome: contract.OutcomeVerified,
+			Changes: []contract.AppliedChange{
+				{
+					Change: contract.Change{
+						Target: string(contract.ProviderGSettings) + ":" + string(platform.GSettingsKeyNotificationsSettingsDaemonEnable),
+						Action: contract.ActionSet,
+						Risk:   contract.RiskLow,
+					},
+				},
+			},
+		}
+		raw, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatalf("marshal receipt: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(receiptsDir, "rmissingprior01.json"), raw, 0o600); err != nil {
+			t.Fatalf("write receipt: %v", err)
+		}
+
+		if r := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String(), "--apply"); r.err != nil {
+			t.Fatalf("revert --apply missing-prior case: err=%v stderr=%q", r.err, r.stderr)
+		}
+		if st := runner.State(); st.ShowInLockScreen != "false" || st.SettingsDaemonEnable != "true" {
+			t.Fatalf("state after missing-prior revert = %+v, want (false, true)", st)
+		}
+	})
+
+	t.Run("corrupt backup referenced by verified receipt is refused", func(t *testing.T) {
+		t.Parallel()
+		opts, runner, journalDir, _, _ := newCLIAgentSettingsFixture(t, platformtest.GSettingsState{
+			ShowInLockScreen:     "true",
+			SettingsDaemonEnable: "true",
+			HasBaseSchema:        true,
+			HasAppSchema:         true,
+		}, nil)
+		if r := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbApply.String(), "--apply"); r.err != nil {
+			t.Fatalf("initial apply: err=%v", r.err)
+		}
+		// Corrupt every backup file under journalDir/backups.
+		backupsRoot := filepath.Join(journalDir, "backups")
+		entries, err := os.ReadDir(backupsRoot)
+		if err != nil || len(entries) == 0 {
+			t.Fatalf("readdir backups: entries=%v err=%v", entries, err)
+		}
+		corrupted := false
+		for _, d := range entries {
+			p := filepath.Join(backupsRoot, d.Name(), "state-op-1")
+			if _, serr := os.Stat(p); serr == nil {
+				if werr := os.WriteFile(p, []byte("{corrupt backup"), 0o600); werr != nil {
+					t.Fatalf("corrupt backup: %v", werr)
+				}
+				corrupted = true
+			}
+		}
+		if !corrupted {
+			t.Fatal("did not find state-op-1 backup to corrupt")
+		}
+		prevRes := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String())
+		if ExitCodeFor(prevRes.err) != contract.ExitRefused {
+			t.Fatalf("revert preview with corrupt backup exit = %d (err=%v), want 2", ExitCodeFor(prevRes.err), prevRes.err)
+		}
+		revRes := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String(), "--apply")
+		if ExitCodeFor(revRes.err) != contract.ExitRefused {
+			t.Fatalf("revert --apply with corrupt backup exit = %d (err=%v), want 2", ExitCodeFor(revRes.err), revRes.err)
+		}
+		if st := runner.State(); st.ShowInLockScreen != "false" || st.SettingsDaemonEnable != "false" {
+			t.Fatalf("corrupt backup revert mutated state: %+v", st)
+		}
+	})
+}
+
+type failSecondRevertWriteRunner struct {
+	base               *platformtest.GSettingsRunner
+	failLockScreenOn   bool
+	failRestoreGSDDown bool
+}
+
+func (r *failSecondRevertWriteRunner) Run(ctx context.Context, spec platform.ExecSpec) (platform.ExecResult, error) {
+	if r.failLockScreenOn && len(spec.Argv) >= 5 && spec.Argv[1] == "set" &&
+		spec.Argv[2] == linux.GSettingsSchemaNotifications &&
+		spec.Argv[3] == linux.GSettingsKeyShowInLockScreen &&
+		spec.Argv[4] == "true" {
+		return platform.ExecResult{ExitCode: 1, Stderr: "The key is not writable\n"}, nil
+	}
+	if r.failRestoreGSDDown && len(spec.Argv) >= 5 && spec.Argv[1] == "set" &&
+		spec.Argv[2] == linux.GSettingsSettingsDaemonSpec &&
+		spec.Argv[3] == linux.GSettingsKeyEnable &&
+		spec.Argv[4] == "false" {
+		return platform.ExecResult{ExitCode: 1, Stderr: "transient restore write failure\n"}, nil
+	}
+	return r.base.Run(ctx, spec)
+}
+
+func TestAgentSettingsCLIRevertTransactionAndRecovery(t *testing.T) {
+	t.Parallel()
+
+	t.Run("second revert write failure rolls back first write to pre-revert pair", func(t *testing.T) {
+		t.Parallel()
+		var wrapper *failSecondRevertWriteRunner
+		opts, runner, journalDir, _, _ := newCLIAgentSettingsFixture(t, platformtest.GSettingsState{
+			ShowInLockScreen:     "true",
+			SettingsDaemonEnable: "true",
+			HasBaseSchema:        true,
+			HasAppSchema:         true,
+		}, func(base *platformtest.GSettingsRunner) platform.CommandRunner {
+			wrapper = &failSecondRevertWriteRunner{base: base}
+			return wrapper
+		})
+
+		// First apply cleanly sets both keys to false.
+		if r := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbApply.String(), "--apply"); r.err != nil {
+			t.Fatalf("initial apply: err=%v", r.err)
+		}
+		if st := runner.State(); st.ShowInLockScreen != "false" || st.SettingsDaemonEnable != "false" {
+			t.Fatalf("state after apply = %+v, want (false, false)", st)
+		}
+
+		// Fail the second write of revert (show-in-lock-screen=true) after preflight writable passes.
+		wrapper.failLockScreenOn = true
+		revRes := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String(), "--apply")
+		if revRes.err == nil {
+			t.Fatal("revert --apply succeeded despite failing second write, want error")
+		}
+		// Both keys must be restored to their exact pre-revert pair (false, false).
+		if st := runner.State(); st.ShowInLockScreen != "false" || st.SettingsDaemonEnable != "false" {
+			t.Fatalf("state after failed revert = %+v, want pre-revert pair (false, false)", st)
+		}
+		recBytes, err := os.ReadFile(filepath.Join(journalDir, "record.json")) //nolint:gosec // test journal record
+		if err != nil {
+			t.Fatalf("read journal record: %v", err)
+		}
+		var rec engine.Record
+		if err := json.Unmarshal(recBytes, &rec); err != nil {
+			t.Fatalf("decode journal record: %v", err)
+		}
+		if rec.Status != engine.StatusIdle {
+			t.Fatalf("journal record status = %q, want %q", rec.Status, engine.StatusIdle)
+		}
+	})
+
+	t.Run("unfinished journal blocks revert and competing writes until recovered", func(t *testing.T) {
+		t.Parallel()
+		opts, runner, journalDir, table, eng := newCLIAgentSettingsFixture(t, platformtest.GSettingsState{
+			ShowInLockScreen:     "true",
+			SettingsDaemonEnable: "true",
+			HasBaseSchema:        true,
+			HasAppSchema:         true,
+		}, nil)
+
+		if r := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbApply.String(), "--apply"); r.err != nil {
+			t.Fatalf("initial apply: err=%v", r.err)
+		}
+		// Simulate a crashed prior run with a dead executor, manifest holding
+		// pre-revert ("false", "false") and live state holding partial ("false", "true").
+		dead := table.Spawn()
+		table.Kill(dead)
+		crashedRunID := contract.RunID("rdead0001")
+		backupDir := filepath.Join(journalDir, "backups", string(crashedRunID))
+		if err := os.MkdirAll(backupDir, 0o700); err != nil {
+			t.Fatalf("mkdir backup dir: %v", err)
+		}
+		snapData := []byte(`{"version":1,"show_in_lock_screen":"false","settings_daemon_enable":"false"}`)
+		if err := os.WriteFile(filepath.Join(backupDir, "state-op-1"), snapData, 0o600); err != nil {
+			t.Fatalf("write state backup: %v", err)
+		}
+		snapSum := linuxStateDigestForTest(snapData)
+		manifest := engine.Manifest{
+			Version: 2,
+			RunID:   crashedRunID,
+			Unit:    contract.UnitAgentSettings,
+			Entries: []engine.ManifestEntry{},
+			States: []engine.ManifestState{
+				{Provider: contract.ProviderGSettings, Digest: snapSum, Data: "state-op-1"},
+			},
+		}
+		mBytes, err := json.Marshal(manifest)
+		if err != nil {
+			t.Fatalf("marshal manifest: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(backupDir, "manifest.json"), mBytes, 0o600); err != nil {
+			t.Fatalf("write manifest: %v", err)
+		}
+		rec := engine.Record{
+			Version:     2,
+			Op:          engine.OpApply,
+			Status:      engine.StatusApplying,
+			RunID:       crashedRunID,
+			Unit:        contract.UnitAgentSettings,
+			Scope:       contract.ScopeUser,
+			Executor:    dead,
+			RestoreOnly: true,
+		}
+		recBytes, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatalf("marshal record: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(journalDir, "record.json"), recBytes, 0o600); err != nil {
+			t.Fatalf("write unfinished record: %v", err)
+		}
+		// Put live state in a partial state to prove neither revert nor apply
+		// mutates it while recovery is pending, and Resume restores it.
+		if _, err := runner.Run(context.Background(), platform.ExecSpec{
+			Argv: []string{linux.DefaultGSettingsBin, "set", linux.GSettingsSettingsDaemonSpec, linux.GSettingsKeyEnable, "true"},
+			Env:  []string{"PATH=/usr/bin:/bin", "LANG=C"},
+		}); err != nil {
+			t.Fatalf("seed partial live state: %v", err)
+		}
+
+		// Competing revert --apply must be refused with exit 4 (ExitRecoveryBlocks).
+		revRes := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String(), "--apply")
+		if ExitCodeFor(revRes.err) != contract.ExitRecoveryBlocks {
+			t.Fatalf("revert --apply with unfinished journal exit = %d (err=%v), want 4", ExitCodeFor(revRes.err), revRes.err)
+		}
+		// Competing apply --apply must also be refused with exit 4.
+		appRes := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbApply.String(), "--apply")
+		if ExitCodeFor(appRes.err) != contract.ExitRecoveryBlocks {
+			t.Fatalf("apply --apply with unfinished journal exit = %d (err=%v), want 4", ExitCodeFor(appRes.err), appRes.err)
+		}
+		// Neither competing call mutated live state.
+		if st := runner.State(); st.ShowInLockScreen != "false" || st.SettingsDaemonEnable != "true" {
+			t.Fatalf("competing write mutated state while recovery pending: %+v", st)
+		}
+
+		// Recovery restores the pre-revert pair ("false", "false") and closes the journal.
+		resumed, err := eng.Resume(context.Background(), nil, engine.ResumeOptions{RestoreOnly: true})
+		if err != nil {
+			t.Fatalf("engine.Resume: %v", err)
+		}
+		if resumed.Action != engine.ResumeRestored {
+			t.Fatalf("Resume action = %q, want %q", resumed.Action, engine.ResumeRestored)
+		}
+		if st := runner.State(); st.ShowInLockScreen != "false" || st.SettingsDaemonEnable != "false" {
+			t.Fatalf("state after Resume = %+v, want pre-revert pair (false, false)", st)
+		}
+	})
+
+	t.Run("failed rollback during revert leaves recoverable journal and blocks competing writes", func(t *testing.T) {
+		t.Parallel()
+		var wrapper *failSecondRevertWriteRunner
+		opts, runner, journalDir, _, eng := newCLIAgentSettingsFixture(t, platformtest.GSettingsState{
+			ShowInLockScreen:     "true",
+			SettingsDaemonEnable: "true",
+			HasBaseSchema:        true,
+			HasAppSchema:         true,
+		}, func(base *platformtest.GSettingsRunner) platform.CommandRunner {
+			wrapper = &failSecondRevertWriteRunner{base: base}
+			return wrapper
+		})
+
+		if r := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbApply.String(), "--apply"); r.err != nil {
+			t.Fatalf("initial apply: err=%v", r.err)
+		}
+		// Fail both the second revert write AND the immediate rollback write
+		// so the journal stays StatusRestoring (OpRevert, RestoreOnly=true).
+		wrapper.failLockScreenOn = true
+		wrapper.failRestoreGSDDown = true
+		revRes := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String(), "--apply")
+		if ExitCodeFor(revRes.err) != contract.ExitRecoveryBlocks {
+			t.Fatalf("revert with failed rollback exit = %d (err=%v), want 4", ExitCodeFor(revRes.err), revRes.err)
+		}
+		recBytes, err := os.ReadFile(filepath.Join(journalDir, "record.json")) //nolint:gosec // test journal record
+		if err != nil {
+			t.Fatalf("read journal record: %v", err)
+		}
+		var rec engine.Record
+		if err := json.Unmarshal(recBytes, &rec); err != nil {
+			t.Fatalf("decode journal record: %v", err)
+		}
+		if rec.Op != engine.OpRevert || rec.Status != engine.StatusRestoring || !rec.RestoreOnly {
+			t.Fatalf("journal record = %+v, want Op=revert Status=restoring RestoreOnly=true", rec)
+		}
+
+		// Competing revert and apply must both refuse with exit 4 while recovery is pending.
+		if r := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String(), "--apply"); ExitCodeFor(r.err) != contract.ExitRecoveryBlocks {
+			t.Fatalf("competing revert exit = %d (err=%v), want 4", ExitCodeFor(r.err), r.err)
+		}
+		if r := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbApply.String(), "--apply"); ExitCodeFor(r.err) != contract.ExitRecoveryBlocks {
+			t.Fatalf("competing apply exit = %d (err=%v), want 4", ExitCodeFor(r.err), r.err)
+		}
+
+		// Once the transient failure clears, Resume recovers cleanly to ("false", "false") and StatusIdle.
+		wrapper.failRestoreGSDDown = false
+		resumed, err := eng.Resume(context.Background(), nil, engine.ResumeOptions{})
+		if err != nil {
+			t.Fatalf("engine.Resume: %v", err)
+		}
+		if resumed.Action != engine.ResumeRestored {
+			t.Fatalf("Resume action = %q, want %q", resumed.Action, engine.ResumeRestored)
+		}
+		if st := runner.State(); st.ShowInLockScreen != "false" || st.SettingsDaemonEnable != "false" {
+			t.Fatalf("state after Resume = %+v, want pre-revert pair (false, false)", st)
+		}
+	})
+}
+
+func linuxStateDigestForTest(data []byte) contract.Digest {
+	sum := sha256.Sum256(data)
+	return contract.Digest(hex.EncodeToString(sum[:]))
 }

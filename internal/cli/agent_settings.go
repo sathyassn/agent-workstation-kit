@@ -1,16 +1,17 @@
 package cli
 
 import (
-	"context"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/spf13/cobra"
 
@@ -22,12 +23,13 @@ import (
 )
 
 const (
-	unitSchemaVersion       = 1
-	ruleNonRootAgentSetting = "non-root-agent-settings"
-	ruleReadOnlyVerb        = "verb-is-read-only"
-	agentSettingsJournalSub = "agent-settings"
-	journalDirName          = "journal"
-	hostLockFileName        = "host.lock"
+	unitSchemaVersion        = 1
+	ruleNonRootAgentSetting  = "non-root-agent-settings"
+	ruleReadOnlyVerb         = "verb-is-read-only"
+	ruleAgentSettingsHistory = "agent-settings-history"
+	agentSettingsJournalSub  = "agent-settings"
+	journalDirName           = "journal"
+	hostLockFileName         = "host.lock"
 )
 
 type unitPlanWire struct {
@@ -248,6 +250,9 @@ func runAgentSettingsApply(cmd *cobra.Command, opts Options, f *sharedFlags) err
 		return err
 	}
 	if err := eng.Apply(cmd.Context(), u, p); err != nil {
+		if engine.ExitCode(err) == contract.ExitRecoveryBlocks {
+			return rootStepError(err)
+		}
 		if errors.Is(err, agentsettings.ErrGnomeNotificationsRoot) ||
 			errors.Is(err, agentsettings.ErrGnomeNotificationsLocked) ||
 			errors.Is(err, agentsettings.ErrGnomeNotificationsDrift) {
@@ -340,141 +345,117 @@ func runAgentSettingsStatus(cmd *cobra.Command, opts Options, f *sharedFlags) er
 	return nil
 }
 
-type directStateRevertTx struct {
-	provider agentsettings.NotificationProvider
-	backups  map[contract.BackupRef][]byte
+func hasChangingAppliedOp(rec contract.Receipt) bool {
+	for _, ch := range rec.Changes {
+		if ch.Action != contract.ActionNone {
+			return true
+		}
+	}
+	return false
 }
 
-func (*directStateRevertTx) WriteFile(context.Context, string, []byte, os.FileMode, contract.Owner) error {
-	return errors.New("file writes unsupported in direct state revert")
+func decodeReceiptFile(path string) (contract.Receipt, error) {
+	data, err := os.ReadFile(path) //nolint:gosec // user's own journal receipt
+	if err != nil {
+		return contract.Receipt{}, fmt.Errorf("read receipt %q: %w", filepath.Base(path), err)
+	}
+	var rec contract.Receipt
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&rec); err != nil {
+		return contract.Receipt{}, fmt.Errorf("corrupt receipt %q: %w", filepath.Base(path), err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return contract.Receipt{}, fmt.Errorf("corrupt receipt %q: trailing data", filepath.Base(path))
+	}
+	if rec.RunID == "" || rec.Unit == "" || !rec.Outcome.Valid() {
+		return contract.Receipt{}, fmt.Errorf("corrupt receipt %q: missing required fields", filepath.Base(path))
+	}
+	return rec, nil
 }
 
-func (*directStateRevertTx) RenderTemplate(context.Context, string, contract.TemplateID, contract.TemplateVars, os.FileMode, contract.Owner) error {
-	return errors.New("templates unsupported in direct state revert")
-}
-
-func (*directStateRevertTx) EnsureBlock(context.Context, string, contract.ManagedBlock) error {
-	return errors.New("blocks unsupported in direct state revert")
-}
-
-func (*directStateRevertTx) RemoveBlock(context.Context, string, contract.BlockID) error {
-	return errors.New("blocks unsupported in direct state revert")
-}
-
-func (*directStateRevertTx) Remove(context.Context, string) error {
-	return errors.New("remove unsupported in direct state revert")
-}
-
-func (*directStateRevertTx) Package(context.Context, contract.PackageState) error {
-	return errors.New("packages unsupported in direct state revert")
-}
-
-func (*directStateRevertTx) Service(context.Context, contract.ServiceState) error {
-	return errors.New("services unsupported in direct state revert")
-}
-
-func (*directStateRevertTx) UserGroup(context.Context, contract.UserGroupState) error {
-	return errors.New("groups unsupported in direct state revert")
-}
-
-func (*directStateRevertTx) Check(context.Context, contract.CheckSpec) (contract.CheckResult, error) {
-	return contract.CheckResult{}, errors.New("checks unsupported in direct state revert")
-}
-
-func (*directStateRevertTx) Emit(contract.Event) {}
-
-func (*directStateRevertTx) Run(context.Context, contract.Command) (contract.CommandResult, error) {
-	return contract.CommandResult{}, errors.New("run unsupported in direct state revert")
-}
-
-func (t *directStateRevertTx) SetState(ctx context.Context, p contract.StateProvider, key contract.StateKey, want contract.State) error {
-	if err := p.Write(ctx, key, want); err != nil {
-		return fmt.Errorf("write state %s: %w", key, err)
+func validateReceiptBackups(journalDir string, rec contract.Receipt) error {
+	for _, ch := range rec.Changes {
+		if ch.Action == contract.ActionNone || ch.Backup == "" {
+			continue
+		}
+		runID, fileName, ok := strings.Cut(string(ch.Backup), ":")
+		if !ok || fileName == "" || fileName == "." || fileName == ".." || strings.ContainsAny(fileName, "/\\") {
+			return fmt.Errorf("corrupt backup reference %q in receipt %s", ch.Backup, rec.RunID)
+		}
+		if err := platform.ValidateRunID(contract.RunID(runID)); err != nil {
+			return fmt.Errorf("invalid backup run ID in %q: %w", ch.Backup, err)
+		}
+		p := filepath.Join(journalDir, "backups", runID, fileName)
+		data, err := os.ReadFile(p) //nolint:gosec // user's own journal backup
+		if err != nil {
+			return fmt.Errorf("read backup %q for receipt %s: %w", ch.Backup, rec.RunID, err)
+		}
+		if _, err := linux.DecodeGSettingsSnapshot(data); err != nil {
+			return fmt.Errorf("corrupt backup %q for receipt %s: %w", ch.Backup, rec.RunID, err)
+		}
 	}
 	return nil
 }
 
-func (t *directStateRevertTx) Backup(ref contract.BackupRef) ([]byte, bool) {
-	if t.backups == nil {
-		return nil, false
-	}
-	data, ok := t.backups[ref]
-	return data, ok
-}
-
-func fallbackAgentSettingsReceipt() contract.Receipt {
-	prefix := string(contract.ProviderGSettings) + ":"
-	return contract.Receipt{
-		RunID:   contract.RunID("revert-fallback"),
-		Unit:    contract.UnitAgentSettings,
-		Time:    time.Now().UTC(),
-		Outcome: contract.OutcomeVerified,
-		Changes: []contract.AppliedChange{
-			{
-				Change: contract.Change{
-					Target: prefix + string(platform.GSettingsKeyNotificationsShowInLockScreen),
-					Action: contract.ActionSet,
-					Risk:   contract.RiskLow,
-				},
-			},
-			{
-				Change: contract.Change{
-					Target: prefix + string(platform.GSettingsKeyNotificationsSettingsDaemonEnable),
-					Action: contract.ActionSet,
-					Risk:   contract.RiskLow,
-				},
-			},
-		},
-	}
-}
-
-func loadLatestAgentSettingsReceipt(opts Options) (contract.Receipt, map[contract.BackupRef][]byte) {
+// loadLatestAgentSettingsReceipt resolves the latest un-reverted verified
+// agent-settings apply receipt from the user journal. Unreadable or corrupt
+// receipt files (or corrupt referenced backups) fail closed with an error.
+// When no history exists, when the only recorded apply was a no-op, or when
+// the latest verified operation was already a revert, it returns an empty
+// receipt (0 targets) instead of inventing fallback mutations.
+func loadLatestAgentSettingsReceipt(opts Options) (contract.Receipt, error) {
+	empty := contract.Receipt{Unit: contract.UnitAgentSettings}
 	stateDir := planStateDir(opts)
 	if stateDir == "" {
-		return fallbackAgentSettingsReceipt(), nil
+		return empty, nil
 	}
-	receiptsPath := filepath.Join(stateDir, journalDirName, agentSettingsJournalSub, "receipts")
+	journalDir := filepath.Join(stateDir, journalDirName, agentSettingsJournalSub)
+	receiptsPath := filepath.Join(journalDir, "receipts")
 	entries, err := os.ReadDir(receiptsPath)
-	if err != nil {
-		return fallbackAgentSettingsReceipt(), nil
+	if errors.Is(err, fs.ErrNotExist) {
+		return empty, nil
 	}
-	var latest contract.Receipt
-	found := false
+	if err != nil {
+		return contract.Receipt{}, fmt.Errorf("read agent-settings receipt history: %w", err)
+	}
+
+	type indexedReceipt struct {
+		name    string
+		receipt contract.Receipt
+	}
+	var verified []indexedReceipt
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
-		data, rerr := os.ReadFile(filepath.Join(receiptsPath, entry.Name())) //nolint:gosec // user's own journal receipt
-		if rerr != nil {
+		rec, derr := decodeReceiptFile(filepath.Join(receiptsPath, entry.Name()))
+		if derr != nil {
+			return contract.Receipt{}, derr
+		}
+		if rec.Unit != contract.UnitAgentSettings || rec.Outcome != contract.OutcomeVerified {
 			continue
 		}
-		var rec contract.Receipt
-		if json.Unmarshal(data, &rec) != nil || rec.Unit != contract.UnitAgentSettings || rec.Outcome != contract.OutcomeVerified || len(rec.Changes) == 0 {
-			continue
+		verified = append(verified, indexedReceipt{name: entry.Name(), receipt: rec})
+	}
+	slices.SortFunc(verified, func(a, b indexedReceipt) int {
+		if cmp := b.receipt.Time.Compare(a.receipt.Time); cmp != 0 {
+			return cmp
 		}
-		if !found || rec.Time.After(latest.Time) {
-			latest = rec
-			found = true
+		return strings.Compare(b.name, a.name)
+	})
+	for _, item := range verified {
+		if engine.IsRevertRunID(item.receipt.RunID) {
+			return empty, nil
+		}
+		if hasChangingAppliedOp(item.receipt) {
+			if err := validateReceiptBackups(journalDir, item.receipt); err != nil {
+				return contract.Receipt{}, err
+			}
+			return item.receipt, nil
 		}
 	}
-	if !found {
-		return fallbackAgentSettingsReceipt(), nil
-	}
-	backups := map[contract.BackupRef][]byte{}
-	for _, ch := range latest.Changes {
-		if ch.Backup == "" {
-			continue
-		}
-		runID, fileName, ok := strings.Cut(string(ch.Backup), ":")
-		if !ok || runID == "" || fileName == "" || strings.Contains(fileName, "/") {
-			continue
-		}
-		p := filepath.Join(stateDir, journalDirName, agentSettingsJournalSub, "backups", runID, fileName)
-		if data, rerr := os.ReadFile(p); rerr == nil { //nolint:gosec // user's own journal backup
-			backups[ch.Backup] = data
-		}
-	}
-	return latest, backups
+	return empty, nil
 }
 
 func runAgentSettingsRevert(cmd *cobra.Command, opts Options, f *sharedFlags) error {
@@ -499,16 +480,22 @@ func runAgentSettingsRevert(cmd *cobra.Command, opts Options, f *sharedFlags) er
 		}
 		return nil
 	}
-	receipt, backups := loadLatestAgentSettingsReceipt(opts)
-	if !f.apply {
-		targets := make([]string, 0, len(receipt.Changes))
-		for _, ch := range slices.Backward(receipt.Changes) {
-			if ch.Action != contract.ActionNone {
-				targets = append(targets, ch.Target)
-			}
+	receipt, err := loadLatestAgentSettingsReceipt(opts)
+	if err != nil {
+		return NewRefusal(ruleAgentSettingsHistory, err)
+	}
+	targets := make([]string, 0, len(receipt.Changes))
+	for _, ch := range slices.Backward(receipt.Changes) {
+		if ch.Action != contract.ActionNone {
+			targets = append(targets, ch.Target)
 		}
-		plain := fmt.Sprintf("Unit %s revert preview (%d target(s)): %s\nPreview only; pass --apply to revert.",
-			u.ID(), len(targets), strings.Join(targets, ", "))
+	}
+	if !f.apply {
+		plain := fmt.Sprintf("Unit %s revert preview (0 target(s)): nothing to revert.\nPreview only; pass --apply to revert.", u.ID())
+		if len(targets) > 0 {
+			plain = fmt.Sprintf("Unit %s revert preview (%d target(s)): %s\nPreview only; pass --apply to revert.",
+				u.ID(), len(targets), strings.Join(targets, ", "))
+		}
 		out := configRenderer(cmd, f.json)
 		if werr := out.WriteResult(unitRevertWire{
 			SchemaVersion: unitSchemaVersion,
@@ -523,21 +510,32 @@ func runAgentSettingsRevert(cmd *cobra.Command, opts Options, f *sharedFlags) er
 	if geteuid() == 0 {
 		return NewRefusal(ruleNonRootAgentSetting, agentsettings.ErrGnomeNotificationsRoot)
 	}
-	tx := &directStateRevertTx{provider: prov, backups: backups}
-	if err := u.Revert(cmd.Context(), tx, receipt); err != nil {
+	eng, err := newAgentSettingsEngine(opts, prov)
+	if err != nil {
+		return err
+	}
+	if err := eng.Revert(cmd.Context(), u, receipt); err != nil {
+		if engine.ExitCode(err) == contract.ExitRecoveryBlocks {
+			return rootStepError(err)
+		}
 		if errors.Is(err, agentsettings.ErrGnomeNotificationsRoot) ||
 			errors.Is(err, agentsettings.ErrGnomeNotificationsLocked) ||
 			errors.Is(err, agentsettings.ErrGnomeNotificationsDrift) {
 			return NewRefusal(ruleNonRootAgentSetting, err)
 		}
-		return fmt.Errorf("revert agent-settings: %w", err)
+		return rootStepError(err)
 	}
-	plain := fmt.Sprintf("Reverted %s GNOME notification settings", u.ID())
+	reverted := len(targets) > 0
+	plain := fmt.Sprintf("Unit %s revert: nothing to revert.", u.ID())
+	if reverted {
+		plain = fmt.Sprintf("Reverted %s GNOME notification settings", u.ID())
+	}
 	out := configRenderer(cmd, f.json)
 	if err := out.WriteResult(unitRevertWire{
 		SchemaVersion: unitSchemaVersion,
 		Unit:          u.ID(),
-		Reverted:      true,
+		Reverted:      reverted,
+		Targets:       targets,
 	}, plain); err != nil {
 		return fmt.Errorf("write agent-settings revert result: %w", err)
 	}
