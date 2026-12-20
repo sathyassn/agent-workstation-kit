@@ -257,8 +257,11 @@ func TestNewClientAllowsResolvedPublic(t *testing.T) {
 	checker.retryDelay, checker.timeout = 0, 5*time.Second
 
 	got := checkOne(t, checker, "https://docs.example.com/x")
-	if got.Status != StatusBroken || got.Rule != RuleNone || !strings.Contains(got.Reason, errStopped.Error()) {
-		t.Errorf("got %q rule %q reason %q, want broken by the test hook", got.Status, got.Rule, got.Reason)
+	if got.Status != StatusBroken || got.Rule != RuleNone || !strings.Contains(got.Reason, reasonTransportError) {
+		t.Errorf("got %q rule %q reason %q, want broken with %q", got.Status, got.Rule, got.Reason, reasonTransportError)
+	}
+	if strings.Contains(got.Reason, errStopped.Error()) {
+		t.Errorf("reason %q leaked raw unclassified error text", got.Reason)
 	}
 	if want := netip.AddrPortFrom(public, 443).String(); passed.Load() != want {
 		t.Errorf("the guard allowed %v, want %s", passed.Load(), want)

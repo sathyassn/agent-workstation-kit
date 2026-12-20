@@ -9,15 +9,19 @@ package linkcheck
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/textproto"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -364,7 +368,7 @@ func (r Result) failed(err error) Result {
 		return r.unsafe(r.HTTPStatus, ue.Rule, "connection refused to "+ue.Addr.String())
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return r.broken("request timed out")
+		return r.broken(reasonRequestTimedOut)
 	}
 	return r.broken("request failed: " + redactError(err))
 }
@@ -378,7 +382,7 @@ type requestError struct {
 }
 
 func (e *requestError) Error() string {
-	return fmt.Sprintf("%s %s: %s", e.method, e.url, redactError(e.err))
+	return fmt.Sprintf("%s %s: %s", e.method, e.url, classifyTransportError(e.err))
 }
 
 func (e *requestError) Unwrap() error { return e.err }
@@ -401,17 +405,27 @@ func redactURL(u *url.URL) string {
 	return clean.String()
 }
 
+var errEmptyResponse = errors.New(reasonEmptyResponse)
+
 const (
 	reasonUnparseableLocation = "unparseable redirect location"
 	reasonMalformedHeader     = "malformed response header"
 	reasonMalformedResponse   = "malformed HTTP response"
 	reasonHeaderTimeout       = "timeout awaiting response headers"
+	reasonRequestTimedOut     = "request timed out"
+	reasonEmptyResponse       = "empty response"
+	reasonConnectionReset     = "connection reset"
+	reasonConnectionRefused   = "connection refused"
+	reasonUnexpectedEOF       = "unexpected EOF"
+	reasonTLSCertificate      = "TLS certificate error"
+	reasonTLSHandshake        = "TLS handshake failed"
+	reasonTransportError      = "transport error"
 	headerKeyword             = "header"
 )
 
-// redactError turns a request or transport error into a diagnostic message
-// that omits URLs, credentials, raw Location headers and malformed response
-// lines or header values.
+// redactError turns a request or transport error into a closed, safe
+// diagnostic reason that never forwards raw URLs, credentials, headers, or
+// unclassified error text.
 func redactError(err error) string {
 	if err == nil {
 		return ""
@@ -419,21 +433,73 @@ func redactError(err error) string {
 	if re, ok := errors.AsType[*requestError](err); ok {
 		return re.Error()
 	}
+	return classifyTransportError(err)
+}
+
+// classifyTransportError maps a transport error to a fixed reason from a
+// closed set, falling back to reasonTransportError for anything unclassified.
+func classifyTransportError(err error) string {
 	for {
 		ue, ok := errors.AsType[*url.Error](err)
 		if !ok {
 			break
 		}
 		if ue.Err == nil {
-			return "request error"
+			return reasonTransportError
 		}
 		err = ue.Err
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return reasonRequestTimedOut
+	case errors.Is(err, context.Canceled):
+		return "request cancelled"
+	case errors.Is(err, errEmptyResponse):
+		return reasonEmptyResponse
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return reasonUnexpectedEOF
+	case errors.Is(err, syscall.ECONNRESET):
+		return reasonConnectionReset
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return reasonConnectionRefused
+	case errors.Is(err, syscall.EPIPE):
+		return "broken pipe"
+	case errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.ENETUNREACH):
+		return "network unreachable"
 	}
 	if pe, ok := errors.AsType[textproto.ProtocolError](err); ok {
 		if strings.Contains(strings.ToLower(string(pe)), headerKeyword) {
 			return reasonMalformedHeader
 		}
 		return reasonMalformedResponse
+	}
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return reasonTLSCertificate
+	}
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return reasonTLSCertificate
+	}
+	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
+		return reasonTLSCertificate
+	}
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return reasonTLSCertificate
+	}
+	if _, ok := errors.AsType[tls.RecordHeaderError](err); ok {
+		return reasonTLSHandshake
+	}
+	if _, ok := errors.AsType[tls.AlertError](err); ok {
+		return reasonTLSHandshake
+	}
+	if dnsErr, ok := errors.AsType[*net.DNSError](err); ok {
+		switch {
+		case dnsErr.IsTimeout:
+			return "DNS lookup timed out"
+		case dnsErr.IsNotFound:
+			return "host not found"
+		default:
+			return "DNS lookup failed"
+		}
 	}
 	msg := err.Error()
 	lower := strings.ToLower(msg)
@@ -455,115 +521,18 @@ func redactError(err error) string {
 		strings.ContainsAny(msg, "\r\n"):
 		return reasonMalformedResponse
 	case strings.Contains(lower, "http/1.x transport connection broken"):
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return "unexpected EOF"
-		}
 		return reasonMalformedResponse
-	case containsSensitiveHeaderText(lower):
-		return reasonMalformedHeader
+	case strings.Contains(lower, reasonConnectionReset):
+		return reasonConnectionReset
+	case strings.Contains(lower, reasonConnectionRefused):
+		return reasonConnectionRefused
+	case strings.Contains(lower, "tls:"):
+		return reasonTLSHandshake
 	}
-	return redactErrorText(msg)
-}
-
-func containsSensitiveHeaderText(lower string) bool {
-	for _, marker := range []string{
-		"authorization:",
-		"proxy-authorization:",
-		"set-cookie:",
-		"cookie:",
-		"location:",
-		"bearer ",
-	} {
-		if strings.Contains(lower, marker) {
-			return true
-		}
+	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+		return reasonRequestTimedOut
 	}
-	return false
-}
-
-// redactRawURL removes userinfo, query parameters and fragments from a raw
-// URL string, even when the string fails strict url.Parse.
-func redactRawURL(raw string) string {
-	if u, err := url.Parse(raw); err == nil {
-		return redactURL(u)
-	}
-	clean := withoutUserinfo(raw)
-	if cut := strings.IndexAny(clean, "?#"); cut >= 0 {
-		clean = clean[:cut]
-	}
-	return clean
-}
-
-// redactErrorText redacts embedded URLs (userinfo, query and fragment) and
-// credential tokens from free-form transport error text.
-func redactErrorText(msg string) string {
-	fields := strings.Fields(msg)
-	changed := false
-	for i, field := range fields {
-		redacted := redactErrorToken(field)
-		if redacted != field {
-			fields[i] = redacted
-			changed = true
-		}
-	}
-	if !changed {
-		return msg
-	}
-	return strings.Join(fields, " ")
-}
-
-func redactErrorToken(tok string) string {
-	const (
-		leadChars  = `"'([<`
-		trailChars = `"')]>,;:`
-	)
-	start := 0
-	for start < len(tok) && strings.ContainsRune(leadChars, rune(tok[start])) {
-		start++
-	}
-	end := len(tok)
-	for end > start && strings.ContainsRune(trailChars, rune(tok[end-1])) {
-		end--
-	}
-	if start >= end {
-		return tok
-	}
-	core := tok[start:end]
-	if sep := strings.Index(core, "://"); sep >= 0 {
-		schemeStart := sep
-		for schemeStart > 0 && isSchemeChar(core[schemeStart-1]) {
-			schemeStart--
-		}
-		return tok[:start] + core[:schemeStart] + redactRawURL(core[schemeStart:]) + tok[end:]
-	}
-	if hasOpaqueURLPrefix(core) {
-		return tok[:start] + redactRawURL(core) + tok[end:]
-	}
-	if at := strings.LastIndex(core, "@"); at >= 0 && strings.Contains(core[:at], ":") {
-		return tok[:start] + core[at+1:] + tok[end:]
-	}
-	return tok
-}
-
-func isSchemeChar(c byte) bool {
-	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.'
-}
-
-func hasOpaqueURLPrefix(s string) bool {
-	colon := strings.IndexByte(s, ':')
-	if colon <= 0 {
-		return false
-	}
-	for i := range colon {
-		c := s[i]
-		isAlpha := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
-		isExtra := i > 0 && isSchemeChar(c)
-		if !isAlpha && !isExtra {
-			return false
-		}
-	}
-	rest := s[colon+1:]
-	return strings.Contains(rest, "@") || strings.Contains(rest, "?") || strings.Contains(rest, "#")
+	return reasonTransportError
 }
 
 type statusObserverKey struct{}
@@ -704,7 +673,7 @@ func (c *Checker) send(ctx context.Context, method string, u *url.URL) (response
 		return response{status: status}, &requestError{method: method, url: redactURL(u), err: err}
 	}
 	if resp == nil {
-		return response{}, &requestError{method: method, url: redactURL(u), err: errors.New("empty response")}
+		return response{}, &requestError{method: method, url: redactURL(u), err: errEmptyResponse}
 	}
 	if resp.Body != nil {
 		defer func() { _ = resp.Body.Close() }()

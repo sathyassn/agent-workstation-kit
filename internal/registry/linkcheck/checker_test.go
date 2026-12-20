@@ -873,13 +873,19 @@ func TestCheckRedactsWrappedTransportErrors(t *testing.T) {
 	t.Parallel()
 
 	const (
-		secretHeader = "hdrsecret99"
-		secretQuery  = "s3cr3tval"
-		secretFrag   = "privfrag"
+		secretHeader       = "hdrsecret99"
+		secretCustomHeader = "X-Custom-Secret"
+		secretCustomValue  = "top-secret-token-123"
+		secretQuery        = "s3cr3tval"
+		secretFrag         = "privfrag"
 	)
 	credLoc := credentialURL("/next") + "?session=" + secretQuery + "#" + secretFrag
 	opaqueLoc := opaqueCredentialURL("/next") + "?session=" + secretQuery + "#" + secretFrag
-	forbidden := []string{"token", "hunter2", "session", secretQuery, secretFrag, secretHeader, "X-Debug-Secret"}
+	forbidden := []string{
+		"token", "hunter2", "session",
+		secretQuery, secretFrag, secretHeader, "X-Debug-Secret",
+		secretCustomHeader, secretCustomValue,
+	}
 
 	cases := []struct {
 		name string
@@ -922,22 +928,36 @@ func TestCheckRedactsWrappedTransportErrors(t *testing.T) {
 		{
 			name: "wrapped raw bearer auth text",
 			err:  errors.New("upstream rejected: Authorization: Bearer " + secretHeader),
-			want: "malformed response header",
+			want: reasonTransportError,
 		},
 		{
 			name: "wrapped error embedding credential URL",
 			err:  fmt.Errorf("proxy dial %s: connection refused", credLoc),
-			want: "https://docs.example.com/next",
+			want: reasonConnectionRefused,
 		},
 		{
 			name: "wrapped error embedding opaque credential URL",
 			err:  fmt.Errorf("proxy dial %s: connection refused", opaqueLoc),
-			want: "https:docs.example.com/next",
+			want: reasonConnectionRefused,
+		},
+		{
+			name: "unclassified wrapped transport error with custom secret header",
+			err:  fmt.Errorf("roundtrip failed: %w", errors.New(secretCustomHeader+": "+secretCustomValue)),
+			want: reasonTransportError,
+		},
+		{
+			name: "unclassified wrapped url.Error with custom secret header",
+			err: fmt.Errorf("transport wrapper: %w", &url.Error{
+				Op:  http.MethodHead,
+				URL: credLoc,
+				Err: errors.New(secretCustomHeader + ": " + secretCustomValue),
+			}),
+			want: reasonTransportError,
 		},
 		{
 			name: "benign wrapped transport error preserved",
 			err:  fmt.Errorf("dial tcp: %w", errors.New("connection reset")),
-			want: "connection reset",
+			want: reasonConnectionReset,
 		},
 	}
 
