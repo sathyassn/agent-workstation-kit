@@ -34,12 +34,20 @@ func (s *recordingSink) Deliver(e contract.Event) { s.events = append(s.events, 
 
 type fakeHost struct {
 	*workloads.OSHost
+	root          string
 	groups        []string
 	hasSubIDs     bool
 	subIDErr      error
 	runtimeReady  bool
 	readyCalls    int
 	lastReadyPath string
+}
+
+func (f *fakeHost) ReadFile(ctx context.Context, path string) (workloads.FileState, error) {
+	if f.root != "" {
+		return f.OSHost.ReadFile(ctx, filepath.Join(f.root, path))
+	}
+	return f.OSHost.ReadFile(ctx, path)
 }
 
 func (f *fakeHost) Owner(context.Context) (contract.Owner, error) {
@@ -76,12 +84,20 @@ type backupMetaEntry struct {
 // revertTx is a unit-local revert harness exercising Unit.Revert directly until
 // EPC-005 wires full engine-driven revert transactions.
 type revertTx struct {
+	root       string
 	declared   map[string]bool
 	backups    map[contract.BackupRef][]byte
 	backupMeta map[contract.BackupRef]backupMetaEntry
 	failPath   string
 	failedOnce map[string]bool
 	events     []contract.Event
+}
+
+func (r *revertTx) resolve(path string) string {
+	if r.root == "" {
+		return path
+	}
+	return filepath.Join(r.root, path)
 }
 
 var (
@@ -124,7 +140,8 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 	if r.shouldFail(path) {
 		return errors.New("injected mid-revert write interruption")
 	}
-	tmp := path + ".revert-tmp"
+	realPath := r.resolve(path)
+	tmp := realPath + ".revert-tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
@@ -132,7 +149,7 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 		_ = os.Remove(tmp)
 		return fmt.Errorf("chmod %s: %w", path, err)
 	}
-	return os.Rename(tmp, path)
+	return os.Rename(tmp, realPath)
 }
 
 func (r *revertTx) Remove(_ context.Context, path string) error {
@@ -142,7 +159,7 @@ func (r *revertTx) Remove(_ context.Context, path string) error {
 	if r.shouldFail(path) {
 		return errors.New("injected mid-revert remove interruption")
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(r.resolve(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
 	return nil
@@ -370,7 +387,8 @@ func TestLinuxRootAndMacOSUserPlanSideEffectFreeHandoverVerifyAndInterruptedReve
 			if err != nil {
 				t.Fatalf("EvalSymlinks: %v", err)
 			}
-			cfgDir := filepath.Join(realTmp, "cfg")
+			fsRoot := filepath.Join(realTmp, "fsroot")
+			cfgDir := filepath.Join(fsRoot, "cfg")
 			journalDir := filepath.Join(realTmp, "journal")
 			lockPath := filepath.Join(realTmp, "host.lock")
 			for _, d := range []string{cfgDir, journalDir} {
@@ -378,13 +396,14 @@ func TestLinuxRootAndMacOSUserPlanSideEffectFreeHandoverVerifyAndInterruptedReve
 					t.Fatalf("mkdir %s: %v", d, err)
 				}
 			}
-			configPath := filepath.Join(cfgDir, "workloads.toml")
+			configPath := "/cfg/workloads.toml"
 			osHost, err := workloads.NewOSHost(workloads.WithOS(tc.goos), workloads.WithConfigPath(configPath))
 			if err != nil {
 				t.Fatalf("NewOSHost: %v", err)
 			}
 			fh := &fakeHost{
 				OSHost:       osHost,
+				root:         fsRoot,
 				groups:       []string{"agent-01"},
 				hasSubIDs:    true,
 				runtimeReady: true,
@@ -399,7 +418,8 @@ func TestLinuxRootAndMacOSUserPlanSideEffectFreeHandoverVerifyAndInterruptedReve
 			eng, err := engine.New(engine.Options{
 				JournalDir:  journalDir,
 				HostLock:    lockPath,
-				Scope:       tc.wantScope,
+				Root:        fsRoot,
+				Scope:       contract.ScopeUser,
 				Sink:        sink,
 				Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc019-" + tc.name)),
 				Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc019-" + tc.name}},
@@ -495,7 +515,7 @@ func TestLinuxRootAndMacOSUserPlanSideEffectFreeHandoverVerifyAndInterruptedReve
 			if receipt.RunID == "" {
 				t.Fatalf("did not find verified receipt")
 			}
-			rtx := &revertTx{declared: map[string]bool{configPath: true}, failPath: configPath}
+			rtx := &revertTx{root: fsRoot, declared: map[string]bool{configPath: true}, failPath: configPath}
 			if err := workloads.New(fh).Revert(ctx, rtx, receipt); err == nil {
 				t.Fatalf("expected injected revert interruption")
 			}
@@ -503,7 +523,7 @@ func TestLinuxRootAndMacOSUserPlanSideEffectFreeHandoverVerifyAndInterruptedReve
 			if err := workloads.New(fh).Revert(ctx, rtx, receipt); err != nil {
 				t.Fatalf("resumed Revert: %v", err)
 			}
-			if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Stat(filepath.Join(fsRoot, configPath)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("expected configPath removed on Revert, got err=%v", err)
 			}
 			if err := workloads.New(fh).Revert(ctx, rtx, receipt); err != nil {
