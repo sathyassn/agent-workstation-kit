@@ -192,12 +192,7 @@ func TestRevertRefusesForeignTargets(t *testing.T) {
 		{name: "xattr", suffix: "#xattr:com.apple.macl"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			var writes int
-			home, e, journal := setupEngine(t, func(p engine.Point) {
-				if p == engine.PointMutation {
-					writes++
-				}
-			})
+			home, e, journal := setupEngine(t)
 			u := newUnit(t, Options{Home: home, HostChanges: []HostChange{{Action: HostSet, Alias: lab, HostName: labName}}})
 			foreign := newUnit(t, Options{Home: t.TempDir()})
 			run(t, e, u, plan(t, e, u))
@@ -212,8 +207,8 @@ func TestRevertRefusesForeignTargets(t *testing.T) {
 				Target: foreign.hostFile + tt.suffix, Action: contract.ActionRemove,
 			}}
 			r.Changes = append([]contract.AppliedChange{foreignChange}, r.Changes...)
-			step := revertStep{Unit: u, receipt: r}
-			writes = 0
+			var writes int
+			step := revertStep{Unit: u, receipt: r, writes: &writes}
 			err = e.Apply(t.Context(), step, contract.Plan{Unit: u.ID()})
 			if !errors.Is(err, ErrConfig) {
 				t.Errorf("revert error = %v, want ErrConfig", err)
@@ -338,20 +333,21 @@ func TestRemoveManagedBlockPreservesExistingFiles(t *testing.T) {
 }
 
 func TestRefusesEditAfterBackupWithoutOverwritingIt(t *testing.T) {
-	var path string
 	foreign := []byte("# Updated while apply was starting\n")
 	var editErr error
-	home, e, _ := setupEngine(t, func(point engine.Point) {
-		if point == engine.PointIntent {
-			// #nosec G703 -- the test writes only to its temporary path.
-			editErr = os.WriteFile(path, foreign, 0o600)
-		}
-	})
+	home, e, _ := setupEngine(t)
 	u := newUnit(t, Options{Home: home, OS: linuxOS, Hook: HookEnable})
-	path = u.zshenv
+	path := u.zshenv
 	write(t, path, []byte("# Original\n"))
 	p := plan(t, e, u)
-	if err := e.Apply(t.Context(), u, p); !errors.Is(err, ErrDrift) {
+	step := beforeApplyStep{
+		Unit: u,
+		before: func() {
+			// #nosec G703 -- the test writes only to its temporary path.
+			editErr = os.WriteFile(path, foreign, 0o600)
+		},
+	}
+	if err := e.Apply(t.Context(), step, p); !errors.Is(err, ErrDrift) {
 		t.Fatalf("stale preview after backup: got %v", err)
 	}
 	must(t, editErr)
@@ -453,7 +449,7 @@ func FuzzValidateAlias(f *testing.F) {
 	})
 }
 
-func setupEngine(t *testing.T, faults ...engine.FaultFunc) (string, *engine.Engine, string) {
+func setupEngine(t *testing.T) (string, *engine.Engine, string) {
 	t.Helper()
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	must(t, err)
@@ -461,13 +457,9 @@ func setupEngine(t *testing.T, faults ...engine.FaultFunc) (string, *engine.Engi
 	must(t, os.Mkdir(home, 0o700))
 	table := platformtest.NewProcessTable("boot")
 	journal := filepath.Join(root, "journal")
-	var fault engine.FaultFunc
-	if len(faults) > 0 {
-		fault = faults[0]
-	}
 	e, err := engine.New(engine.Options{
 		JournalDir: journal, HostLock: filepath.Join(root, "host.lock"), Scope: contract.ScopeUser,
-		Containment: platformtest.NewContainment(table), Inspector: table.Inspector(table.Spawn()), Fault: fault,
+		Containment: platformtest.NewContainment(table), Inspector: table.Inspector(table.Spawn()),
 	})
 	must(t, err)
 	return home, e, journal
@@ -512,12 +504,61 @@ func lastReceipt(t *testing.T, journal string) contract.Receipt {
 	return r
 }
 
+type beforeApplyStep struct {
+	*Unit
+	before func()
+}
+
+func (s beforeApplyStep) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error {
+	if s.before != nil {
+		s.before()
+	}
+	return s.Unit.Apply(ctx, tx, p)
+}
+
+type countingFileTx struct {
+	contract.Tx
+	contract.FileTx
+	writes *int
+}
+
+func (c countingFileTx) WriteFile(ctx context.Context, path string, data []byte, perm fs.FileMode, owner contract.Owner) error {
+	*c.writes++
+	return c.Tx.WriteFile(ctx, path, data, perm, owner)
+}
+
+func (c countingFileTx) EnsureBlock(ctx context.Context, path string, block contract.ManagedBlock) error {
+	*c.writes++
+	return c.Tx.EnsureBlock(ctx, path, block)
+}
+
+func (c countingFileTx) RemoveBlock(ctx context.Context, path string, id contract.BlockID) error {
+	*c.writes++
+	return c.Tx.RemoveBlock(ctx, path, id)
+}
+
+func (c countingFileTx) Remove(ctx context.Context, path string) error {
+	*c.writes++
+	return c.Tx.Remove(ctx, path)
+}
+
+func (c countingFileTx) ReplaceFile(ctx context.Context, path string, before contract.Digest, data []byte) error {
+	*c.writes++
+	return c.FileTx.ReplaceFile(ctx, path, before, data)
+}
+
 type revertStep struct {
 	*Unit
 	receipt contract.Receipt
+	writes  *int
 }
 
 func (s revertStep) Apply(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+	if s.writes != nil {
+		if ftx, ok := tx.(contract.FileTx); ok {
+			tx = countingFileTx{Tx: tx, FileTx: ftx, writes: s.writes}
+		}
+	}
 	return s.Revert(ctx, tx, s.receipt)
 }
 
