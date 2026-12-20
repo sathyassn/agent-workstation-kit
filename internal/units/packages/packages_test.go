@@ -28,7 +28,18 @@ func (f fakeInspector) Alive(context.Context, platform.ProcessIdentity) (bool, e
 	return true, nil
 }
 
+// rootedHost reads declared paths under the test root, as the engine does.
+type rootedHost struct {
+	*packages.OSHost
+	root string
+}
+
+func (h *rootedHost) ReadFile(ctx context.Context, path string) (packages.FileState, error) {
+	return h.OSHost.ReadFile(ctx, filepath.Join(h.root, path))
+}
+
 type revertTx struct {
+	root          string
 	declared      map[string]bool
 	backups       map[contract.BackupRef][]byte
 	failWriteOnce bool
@@ -49,6 +60,13 @@ func (r *revertTx) Backup(ref contract.BackupRef) ([]byte, bool) {
 	return bytes.Clone(b), true
 }
 
+func (r *revertTx) resolve(path string) string {
+	if r.root == "" {
+		return path
+	}
+	return filepath.Join(r.root, path)
+}
+
 func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm fs.FileMode, _ contract.Owner) error {
 	if !r.declared[path] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
@@ -57,7 +75,7 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 		r.failWriteOnce = false
 		return errors.New("injected write interruption")
 	}
-	if err := os.WriteFile(path, data, perm); err != nil {
+	if err := os.WriteFile(r.resolve(path), data, perm); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
 	return nil
@@ -67,7 +85,7 @@ func (r *revertTx) Remove(_ context.Context, path string) error {
 	if !r.declared[path] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(r.resolve(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
 	return nil
@@ -436,20 +454,21 @@ func TestApplyVerifyIdempotentReplanAndInterruptedRevertThroughRealEngine(t *tes
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	stateDir := filepath.Join(realTmp, "state")
-	aptDir := filepath.Join(realTmp, "apt")
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	stateRel := packages.DefaultStateDir
+	aptRel := packages.DefaultAPTPrefsDir
 	systemdDir := filepath.Join(realTmp, "systemd")
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
-	for _, d := range []string{stateDir, aptDir, systemdDir, journalDir} {
+	for _, d := range []string{filepath.Join(fsRoot, stateRel), filepath.Join(fsRoot, aptRel), systemdDir, journalDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
 
 	// Pre-existing guard manifest so Apply replaces it and creates APT pins file.
-	manifestPath := filepath.Join(stateDir, packages.GuardManifestFilename)
-	aptPinsPath := filepath.Join(aptDir, packages.APTPinsFilename)
+	manifestPath := filepath.Join(fsRoot, stateRel, packages.GuardManifestFilename)
+	aptPinsPath := filepath.Join(fsRoot, aptRel, packages.APTPinsFilename)
 	origManifest := []byte("{\"prior\":true}\n")
 	if err := os.WriteFile(manifestPath, origManifest, 0o600); err != nil {
 		t.Fatalf("write orig manifest: %v", err)
@@ -465,9 +484,9 @@ func TestApplyVerifyIdempotentReplanAndInterruptedRevertThroughRealEngine(t *tes
 	}
 	var installedReady atomic.Bool
 
-	host := packages.NewOSHost(packages.OSLinux,
-		packages.WithStateDir(stateDir),
-		packages.WithAPTPrefsDir(aptDir),
+	host := &rootedHost{root: fsRoot, OSHost: packages.NewOSHost(packages.OSLinux,
+		packages.WithStateDir(stateRel),
+		packages.WithAPTPrefsDir(aptRel),
 		packages.WithSystemdDir(systemdDir),
 		packages.WithPackageManagerBinary(aptStub),
 		packages.WithPinChecker(func(context.Context, packages.PackageSpec) error { return nil }),
@@ -477,7 +496,7 @@ func TestApplyVerifyIdempotentReplanAndInterruptedRevertThroughRealEngine(t *tes
 			}
 			return "", nil
 		}),
-	)
+	)}
 
 	unit := packages.New(host)
 	plan, err := unit.Plan(ctx, contract.Inputs{Platform: contract.PlatformFacts{OS: packages.OSLinux}})
@@ -505,10 +524,13 @@ func TestApplyVerifyIdempotentReplanAndInterruptedRevertThroughRealEngine(t *tes
 		return contract.CommandResult{ExitCode: 0}, nil
 	})
 
+	// A test Root with ScopeUser passes the Wave 1 root admission check; the
+	// unit still describes its own scope.
 	eng, err := engine.New(engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Containment: cont,
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc013-pkg"}},
 	})
@@ -571,7 +593,7 @@ func TestApplyVerifyIdempotentReplanAndInterruptedRevertThroughRealEngine(t *tes
 	}
 
 	desc, _ := unit.Describe(ctx)
-	rtx := &revertTx{declared: map[string]bool{}, backups: map[contract.BackupRef][]byte{}, failWriteOnce: true}
+	rtx := &revertTx{root: fsRoot, declared: map[string]bool{}, backups: map[contract.BackupRef][]byte{}, failWriteOnce: true}
 	for _, p := range desc.OwnedPaths {
 		rtx.declared[p] = true
 	}
