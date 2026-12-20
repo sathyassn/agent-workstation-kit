@@ -30,7 +30,18 @@ func (f fakeInspector) Alive(context.Context, platform.ProcessIdentity) (bool, e
 	return true, nil
 }
 
+// rootedHost reads declared paths under the test root, as the engine does.
+type rootedHost struct {
+	*machineidentity.OSHost
+	root string
+}
+
+func (h *rootedHost) ReadFile(ctx context.Context, path string) (machineidentity.FileState, error) {
+	return h.OSHost.ReadFile(ctx, filepath.Join(h.root, path))
+}
+
 type revertTx struct {
+	root         string
 	declared     map[string]bool
 	backups      map[contract.BackupRef][]byte
 	backupMeta   map[contract.BackupRef]machineidentity.FileMetadata
@@ -57,14 +68,22 @@ func (r *revertTx) BackupMeta(ref contract.BackupRef) (machineidentity.FileMetad
 	return m, ok
 }
 
+func (r *revertTx) resolve(path string) string {
+	if r.root == "" {
+		return path
+	}
+	return filepath.Join(r.root, path)
+}
+
 func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm fs.FileMode, owner contract.Owner) error {
 	if !r.declared[path] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
 	}
-	if err := os.WriteFile(path, data, perm); err != nil {
+	realPath := r.resolve(path)
+	if err := os.WriteFile(realPath, data, perm); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
-	if err := os.Chmod(path, perm); err != nil {
+	if err := os.Chmod(realPath, perm); err != nil {
 		return fmt.Errorf("chmod %s: %w", path, err)
 	}
 	if r.writtenPerms == nil {
@@ -82,7 +101,7 @@ func (r *revertTx) Remove(_ context.Context, path string) error {
 	if !r.declared[path] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(r.resolve(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
 	return nil
@@ -169,7 +188,7 @@ func wireHostnameRunner(cont *platformtest.Containment, runner platform.CommandR
 	})
 }
 
-func loadReceiptAndBackups(t *testing.T, journalDir string, desc contract.Description) (contract.Receipt, *revertTx, engine.Manifest) {
+func loadReceiptAndBackups(t *testing.T, journalDir, root string, desc contract.Description) (contract.Receipt, *revertTx, engine.Manifest) {
 	t.Helper()
 	receiptEntries, err := os.ReadDir(filepath.Join(journalDir, "receipts"))
 	if err != nil || len(receiptEntries) == 0 {
@@ -213,6 +232,7 @@ func loadReceiptAndBackups(t *testing.T, journalDir string, desc contract.Descri
 	}
 
 	rtx := &revertTx{
+		root:       root,
 		declared:   map[string]bool{},
 		backups:    map[contract.BackupRef][]byte{},
 		backupMeta: map[contract.BackupRef]machineidentity.FileMetadata{},
@@ -334,15 +354,16 @@ func TestRevertPreflightRefusesDriftAndCorruptSnapshotWithoutMutatingHosts(t *te
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	etcDir := filepath.Join(realTmp, "etc")
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	hostsRel := machineidentity.DefaultHostsPath
+	hostsPath := filepath.Join(fsRoot, hostsRel)
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
-	for _, d := range []string{etcDir, journalDir} {
+	for _, d := range []string{filepath.Dir(hostsPath), journalDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
-	hostsPath := filepath.Join(etcDir, "hosts")
 	if err := os.WriteFile(hostsPath, []byte("127.0.0.1 localhost\n"), 0o600); err != nil {
 		t.Fatalf("write hosts: %v", err)
 	}
@@ -353,10 +374,10 @@ func TestRevertPreflightRefusesDriftAndCorruptSnapshotWithoutMutatingHosts(t *te
 		t.Fatalf("runner: %v", err)
 	}
 	prov := &linux.HostnameProvider{Runner: runner}
-	host := machineidentity.NewOSHost(machineidentity.OSLinux,
-		machineidentity.WithHostsPath(hostsPath),
+	host := &rootedHost{root: fsRoot, OSHost: machineidentity.NewOSHost(machineidentity.OSLinux,
+		machineidentity.WithHostsPath(hostsRel),
 		machineidentity.WithHostnameProvider(prov),
-	)
+	)}
 	u := machineidentity.New(host)
 	plan, err := u.Plan(ctx, contract.Inputs{
 		Platform: contract.PlatformFacts{OS: machineidentity.OSLinux},
@@ -370,10 +391,13 @@ func TestRevertPreflightRefusesDriftAndCorruptSnapshotWithoutMutatingHosts(t *te
 	}
 	cont := platformtest.NewContainment(platformtest.NewProcessTable("boot-epc014-preflight"))
 	wireHostnameRunner(cont, runner)
+	// A test Root with ScopeUser passes the Wave 1 root admission check; the
+	// unit still describes its own scope.
 	eng, err := engine.New(engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Containment: cont,
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-preflight"}},
 		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: prov},
@@ -390,10 +414,11 @@ func TestRevertPreflightRefusesDriftAndCorruptSnapshotWithoutMutatingHosts(t *te
 	}
 
 	desc, _ := u.Describe(ctx)
-	receipt, rtx, _ := loadReceiptAndBackups(t, journalDir, desc)
+	receipt, rtx, _ := loadReceiptAndBackups(t, journalDir, fsRoot, desc)
 
 	// 1. Corrupt hostname snapshot must fail preflight WITHOUT mutating /etc/hosts.
 	corruptTx := &revertTx{
+		root:       fsRoot,
 		declared:   rtx.declared,
 		backups:    map[contract.BackupRef][]byte{},
 		backupMeta: rtx.backupMeta,
@@ -435,16 +460,17 @@ func TestLinuxApplyVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	etcDir := filepath.Join(realTmp, "etc")
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	hostsRel := machineidentity.DefaultHostsPath
+	hostsPath := filepath.Join(fsRoot, hostsRel)
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
-	for _, d := range []string{etcDir, journalDir} {
+	for _, d := range []string{filepath.Dir(hostsPath), journalDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
 
-	hostsPath := filepath.Join(etcDir, "hosts")
 	origHosts := []byte("127.0.0.1 localhost\n::1 localhost ip6-localhost\n")
 	const origMode fs.FileMode = 0o640
 	if err := os.WriteFile(hostsPath, origHosts, 0o600); err != nil {
@@ -470,10 +496,10 @@ func TestLinuxApplyVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) {
 		contract.ProviderHostname: prov,
 	}
 
-	host := machineidentity.NewOSHost(machineidentity.OSLinux,
-		machineidentity.WithHostsPath(hostsPath),
+	host := &rootedHost{root: fsRoot, OSHost: machineidentity.NewOSHost(machineidentity.OSLinux,
+		machineidentity.WithHostsPath(hostsRel),
 		machineidentity.WithHostnameProvider(prov),
-	)
+	)}
 	u := machineidentity.New(host)
 	in := contract.Inputs{
 		Platform: contract.PlatformFacts{OS: machineidentity.OSLinux},
@@ -497,7 +523,8 @@ func TestLinuxApplyVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) {
 	eng, err := engine.New(engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Containment: cont,
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-mi-linux"}},
 		Providers:   providers,
@@ -537,10 +564,10 @@ func TestLinuxApplyVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) {
 	}
 
 	desc, _ := u.Describe(ctx)
-	receipt, rtx, manifest := loadReceiptAndBackups(t, journalDir, desc)
+	receipt, rtx, manifest := loadReceiptAndBackups(t, journalDir, fsRoot, desc)
 	var manifestEntry engine.ManifestEntry
 	for _, en := range manifest.Entries {
-		if en.Path == hostsPath {
+		if en.Path == hostsRel {
 			manifestEntry = en
 		}
 	}
@@ -587,7 +614,7 @@ func TestLinuxApplyVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) {
 		t.Fatalf("restored /etc/hosts mode = %o (err=%v), want %o", info.Mode().Perm(), err, origMode)
 	}
 	wantOwner := contract.Owner{UID: manifestEntry.UID, GID: manifestEntry.GID}
-	if gotOwner := rtx.writtenOwner[hostsPath]; gotOwner != wantOwner {
+	if gotOwner := rtx.writtenOwner[hostsRel]; gotOwner != wantOwner {
 		t.Fatalf("restored /etc/hosts owner = %+v, want %+v", gotOwner, wantOwner)
 	}
 	gotStatic, err := prov.Read(ctx, platform.HostnameKeyStatic)
@@ -626,7 +653,7 @@ func TestLinuxApplyVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) {
 			if err := resumedUnit.Revert(ctx, rtx, receipt); err != nil {
 				t.Fatalf("Revert with recorded mode 0000: %v", err)
 			}
-			if gotPerm := rtx.writtenPerms[hostsPath]; gotPerm != 0 {
+			if gotPerm := rtx.writtenPerms[hostsRel]; gotPerm != 0 {
 				t.Fatalf("Revert treated recorded mode 0000 as missing: wrote perm %o, want 0000", gotPerm)
 			}
 			_ = os.Chmod(hostsPath, origMode)
@@ -643,10 +670,13 @@ func TestMacOSApplyVerifyStatusAndInterruptedRevertThroughRealEngine(t *testing.
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
+	fsRoot := filepath.Join(realTmp, "fsroot")
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
-	if err := os.MkdirAll(journalDir, 0o700); err != nil {
-		t.Fatalf("mkdir journal: %v", err)
+	for _, d := range []string{fsRoot, journalDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
 	}
 
 	backing := filepath.Join(realTmp, "macos-hostname.json")
@@ -701,7 +731,8 @@ func TestMacOSApplyVerifyStatusAndInterruptedRevertThroughRealEngine(t *testing.
 	eng, err := engine.New(engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Containment: cont,
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-mi-macos"}},
 		Providers:   providers,
@@ -738,7 +769,7 @@ func TestMacOSApplyVerifyStatusAndInterruptedRevertThroughRealEngine(t *testing.
 	}
 
 	desc, _ := u.Describe(ctx)
-	receipt, rtx, _ := loadReceiptAndBackups(t, journalDir, desc)
+	receipt, rtx, _ := loadReceiptAndBackups(t, journalDir, fsRoot, desc)
 
 	// Interrupt macOS Revert AFTER 1st scutil --set succeeds and BEFORE 2nd completes.
 	fr.armed = true
@@ -821,10 +852,13 @@ func TestRevertClearsOnlyPreviouslyUnsetKeyWithoutTouchingOthers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
+	fsRoot := filepath.Join(realTmp, "fsroot")
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
-	if err := os.MkdirAll(journalDir, 0o700); err != nil {
-		t.Fatalf("mkdir journal: %v", err)
+	for _, d := range []string{fsRoot, journalDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
 	}
 
 	// HostName starts unset (""); ComputerName and LocalHostName already match target.
@@ -863,7 +897,8 @@ func TestRevertClearsOnlyPreviouslyUnsetKeyWithoutTouchingOthers(t *testing.T) {
 	eng, err := engine.New(engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
-		Scope:       contract.ScopeRoot,
+		Root:        fsRoot,
+		Scope:       contract.ScopeUser,
 		Containment: cont,
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-unset"}},
 		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: prov},
@@ -881,7 +916,7 @@ func TestRevertClearsOnlyPreviouslyUnsetKeyWithoutTouchingOthers(t *testing.T) {
 	rec.mu.Unlock()
 
 	desc, _ := u.Describe(ctxWithRunner)
-	receipt, rtx, _ := loadReceiptAndBackups(t, journalDir, desc)
+	receipt, rtx, _ := loadReceiptAndBackups(t, journalDir, fsRoot, desc)
 	if err := u.Revert(ctxWithRunner, rtx, receipt); err != nil {
 		t.Fatalf("Revert(unset key): %v", err)
 	}
