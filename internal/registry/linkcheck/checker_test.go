@@ -2,6 +2,7 @@ package linkcheck
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net/http"
@@ -687,6 +688,149 @@ func TestCheckNeverEchoesCredentials(t *testing.T) {
 			t.Errorf("got %q, want broken", got.Status)
 		}
 		leaks(t, got)
+	})
+}
+
+// wrappedClientDoer delegates to an *http.Client without having concrete type
+// *http.Client, exercising the generic Doer error handling path in Checker.
+type wrappedClientDoer struct {
+	client *http.Client
+}
+
+func (w wrappedClientDoer) Do(req *http.Request) (*http.Response, error) {
+	return w.client.Do(req)
+}
+
+// AC-1: with the real production HTTP client against an httptest TLS server,
+// redirect errors and blocks preserve the redirect HTTP status and never copy
+// sensitive redirect userinfo, query parameters, fragments or headers into
+// Result.Reason.
+func TestCheckRealClientRedirectErrors(t *testing.T) {
+	t.Parallel()
+
+	const (
+		secretQueryKey = "session"
+		secretQueryVal = "s3cr3tval"
+		secretFrag     = "privfrag"
+		secretHeader   = "hdrsecret99"
+	)
+	checkNoLeaks := func(t *testing.T, got Result) {
+		t.Helper()
+		forbidden := []string{"token", "hunter2", secretQueryKey, secretQueryVal, secretFrag, secretHeader}
+		for _, field := range []string{got.URL, got.Reason, got.NewURL} {
+			for _, bad := range forbidden {
+				if strings.Contains(field, bad) {
+					t.Errorf("result %+v leaked %q", got, bad)
+				}
+			}
+		}
+	}
+
+	unparseableLoc := credentialURL("/%zz") + "?" + secretQueryKey + "=" + secretQueryVal + "#" + secretFrag
+	credLoc := credentialURL("/next") + "?" + secretQueryKey + "=" + secretQueryVal + "#" + secretFrag
+	dropLoc := "https://example.com/drop?" + secretQueryKey + "=" + secretQueryVal + "#" + secretFrag
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/unparseable", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Debug-Secret", secretHeader)
+		w.Header().Set("Location", unparseableLoc)
+		w.WriteHeader(http.StatusFound)
+	})
+	mux.HandleFunc("/cred", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Debug-Secret", secretHeader)
+		w.Header().Set("Location", credLoc)
+		w.WriteHeader(http.StatusFound)
+	})
+	mux.HandleFunc("/to-drop", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Debug-Secret", secretHeader)
+		w.Header().Set("Location", dropLoc)
+		w.WriteHeader(http.StatusFound)
+	})
+	mux.HandleFunc("/drop", func(w http.ResponseWriter, _ *http.Request) {
+		if hj, ok := w.(http.Hijacker); ok {
+			conn, _, err := hj.Hijack()
+			if err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	srv, pool := tlsServer(t, mux, tls.VersionTLS12, 0)
+
+	newTestClient := func() *http.Client {
+		c := newClient(clientConfig{rootCAs: pool, dialTo: srv.Listener.Addr().String(), unguarded: true})
+		t.Cleanup(c.CloseIdleConnections)
+		return c
+	}
+
+	t.Run("production client unparseable redirect location", func(t *testing.T) {
+		t.Parallel()
+
+		got := checkOne(t, testChecker(newTestClient()), "https://example.com/unparseable")
+		if got.Status != StatusBroken {
+			t.Fatalf("status = %q, want broken (reason %q)", got.Status, got.Reason)
+		}
+		if got.HTTPStatus != http.StatusFound {
+			t.Errorf("HTTPStatus = %d, want %d (reason %q)", got.HTTPStatus, http.StatusFound, got.Reason)
+		}
+		if !strings.Contains(got.Reason, "unparseable") {
+			t.Errorf("reason = %q, want it to mention unparseable", got.Reason)
+		}
+		checkNoLeaks(t, got)
+	})
+
+	t.Run("production client transport failure after redirect with sensitive query", func(t *testing.T) {
+		t.Parallel()
+
+		got := checkOne(t, testChecker(newTestClient()), "https://example.com/to-drop")
+		if got.Status != StatusBroken {
+			t.Fatalf("status = %q, want broken (reason %q)", got.Status, got.Reason)
+		}
+		if got.HTTPStatus != http.StatusFound {
+			t.Errorf("HTTPStatus = %d, want %d (reason %q)", got.HTTPStatus, http.StatusFound, got.Reason)
+		}
+		checkNoLeaks(t, got)
+	})
+
+	t.Run("production client redirect with credentials and sensitive query", func(t *testing.T) {
+		t.Parallel()
+
+		got := checkOne(t, testChecker(newTestClient()), "https://example.com/cred")
+		if got.Status != StatusBroken {
+			t.Fatalf("status = %q, want broken (reason %q)", got.Status, got.Reason)
+		}
+		if got.HTTPStatus != http.StatusFound {
+			t.Errorf("HTTPStatus = %d, want %d (reason %q)", got.HTTPStatus, http.StatusFound, got.Reason)
+		}
+		checkNoLeaks(t, got)
+	})
+
+	t.Run("wrapped doer with blocking CheckRedirect preserves status and omits location", func(t *testing.T) {
+		t.Parallel()
+
+		c := newTestClient()
+		c.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return errors.New("redirect blocked by policy")
+		}
+		got := checkOne(t, testChecker(wrappedClientDoer{client: c}), "https://example.com/cred")
+		if got.Status != StatusBroken {
+			t.Fatalf("status = %q, want broken (reason %q)", got.Status, got.Reason)
+		}
+		if got.HTTPStatus != http.StatusFound {
+			t.Errorf("HTTPStatus = %d, want %d (reason %q)", got.HTTPStatus, http.StatusFound, got.Reason)
+		}
+		checkNoLeaks(t, got)
+	})
+
+	t.Run("wrapped doer unparseable location error redacts raw location", func(t *testing.T) {
+		t.Parallel()
+
+		got := checkOne(t, testChecker(wrappedClientDoer{client: newTestClient()}), "https://example.com/unparseable")
+		if got.Status != StatusBroken {
+			t.Fatalf("status = %q, want broken (reason %q)", got.Status, got.Reason)
+		}
+		checkNoLeaks(t, got)
 	})
 }
 

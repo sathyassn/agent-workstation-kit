@@ -365,7 +365,71 @@ func (r Result) failed(err error) Result {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return r.broken("request timed out")
 	}
-	return r.broken(fmt.Sprintf("request failed: %v", err))
+	return r.broken("request failed: " + redactError(err))
+}
+
+// requestError pairs a failed request's method and redacted URL (without
+// userinfo, query or fragment) with its underlying error.
+type requestError struct {
+	method string
+	url    string
+	err    error
+}
+
+func (e *requestError) Error() string {
+	return fmt.Sprintf("%s %s: %s", e.method, e.url, redactError(e.err))
+}
+
+func (e *requestError) Unwrap() error { return e.err }
+
+// redactURL returns u without userinfo, query parameters or fragment so
+// error reasons never echo credentials or sensitive redirect parameters.
+func redactURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	clean := *u
+	clean.User = nil
+	if strings.Contains(clean.Opaque, "@") {
+		clean.Opaque = afterLastAt(clean.Opaque, "")
+	}
+	clean.RawQuery = ""
+	clean.ForceQuery = false
+	clean.Fragment = ""
+	clean.RawFragment = ""
+	return clean.String()
+}
+
+// redactError turns a request or transport error into a diagnostic message
+// that omits URLs, raw Location headers and malformed response lines that may
+// carry credentials, tokens or header values.
+func redactError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if re, ok := errors.AsType[*requestError](err); ok {
+		return re.Error()
+	}
+	for {
+		ue, ok := errors.AsType[*url.Error](err)
+		if !ok {
+			break
+		}
+		if ue.Err == nil {
+			return "request error"
+		}
+		err = ue.Err
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "failed to parse Location header"):
+		return "unparseable redirect location"
+	case strings.HasPrefix(msg, "malformed MIME header"):
+		return "malformed response header"
+	case strings.HasPrefix(msg, "malformed HTTP "):
+		return "malformed HTTP response"
+	}
+	return msg
 }
 
 // final turns the last, non-redirect status into a verdict.
@@ -430,29 +494,65 @@ func (c *Checker) retrying(ctx context.Context, method string, u *url.URL) (resp
 	}
 	second, err := c.send(ctx, method, u)
 	if err != nil {
+		if second.status != 0 {
+			return response{status: second.status}, err
+		}
 		return response{status: first.status}, err
 	}
 	return second, nil
 }
 
 // send sends one request with its own timeout and reads at most
-// MaxBodyBytes of the body.
+// MaxBodyBytes of the body. With an error it keeps the response's status code
+// when the doer returned both a response and an error.
 func (c *Checker) send(ctx context.Context, method string, u *url.URL) (response, error) {
 	if err := ctx.Err(); err != nil {
 		return response{}, fmt.Errorf("before %s: %w", method, err)
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	timeout := c.timeout
+	if hc, ok := c.doer.(*http.Client); ok && hc.Timeout > 0 && (timeout <= 0 || hc.Timeout < timeout) {
+		timeout = hc.Timeout
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, method, u.String(), http.NoBody)
 	if err != nil {
 		return response{}, fmt.Errorf("build %s request: %w", method, err)
 	}
 	req.Header = http.Header{"User-Agent": {UserAgent}, "Accept": {"*/*"}}
-	resp, err := c.doer.Do(req)
+	resp, err := c.doSingle(req)
 	if err != nil {
-		return response{}, fmt.Errorf("%s %s: %w", method, u.Redacted(), err)
+		var status int
+		if resp != nil {
+			status = resp.StatusCode
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+		}
+		return response{status: status}, &requestError{method: method, url: redactURL(u), err: err}
 	}
-	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxBodyBytes))
+	if resp == nil {
+		return response{}, &requestError{method: method, url: redactURL(u), err: errors.New("empty response")}
+	}
+	if resp.Body != nil {
+		defer func() { _ = resp.Body.Close() }()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxBodyBytes))
+	}
 	return response{status: resp.StatusCode, location: resp.Header.Get("Location")}, nil
+}
+
+// doSingle sends one HTTP hop. For *http.Client it calls the underlying
+// RoundTripper directly so net/http.Client.Do does not parse Location headers
+// ahead of CheckRedirect (which discards the redirect status and quotes raw
+// Location values in its error), follow redirects, or attach cookies.
+func (c *Checker) doSingle(req *http.Request) (*http.Response, error) {
+	hc, ok := c.doer.(*http.Client)
+	if !ok {
+		return c.doer.Do(req)
+	}
+	rt := hc.Transport
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	return rt.RoundTrip(req) //nolint:wrapcheck // caller wraps in requestError
 }
