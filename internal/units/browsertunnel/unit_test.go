@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
@@ -470,7 +471,27 @@ func setupEngine(t *testing.T, faults ...engine.FaultFunc) (string, *engine.Engi
 		Containment: platformtest.NewContainment(table), Inspector: table.Inspector(table.Spawn()), Fault: fault,
 	})
 	must(t, err)
+	seedAccountBaseline(t, journal)
 	return home, e, journal
+}
+
+func seedAccountBaseline(t *testing.T, journalDir string) {
+	t.Helper()
+	view := contract.StateView{}
+	dig, err := engine.StateDigest(view)
+	must(t, err)
+	rec := contract.BaselineRecord{
+		Version:     engine.BaselineRecordVersion,
+		Label:       contract.BaselineLabelPreKit,
+		Scope:       contract.ScopeUser,
+		CapturedAt:  time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC),
+		Coverage:    contract.BaselineCoverage(),
+		StateDigest: dig,
+		State:       view,
+	}
+	data, err := json.MarshalIndent(rec, "", "  ")
+	must(t, err)
+	must(t, os.WriteFile(filepath.Join(journalDir, engine.BaselineRecordFile), append(data, '\n'), 0o600))
 }
 
 func newUnit(t *testing.T, o Options) *Unit {

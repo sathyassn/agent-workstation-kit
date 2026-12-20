@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
@@ -358,6 +359,7 @@ func TestFreshHomeWithoutMiseDirAndPlanIDReflectsNeedsInstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
 	}
+	seedRuntimesAccountBaseline(t, journalDir)
 	if err := eng.Apply(ctx, unit, plan); err != nil {
 		t.Fatalf("engine.Apply on fresh home: %v", err)
 	}
@@ -460,6 +462,7 @@ func TestApplyVerifyInterruptedRevertAndBackupDigestCheckThroughRealEngine(t *te
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
 	}
+	seedRuntimesAccountBaseline(t, journalDir)
 	if err := eng.Apply(ctx, unit, plan); err != nil {
 		t.Fatalf("engine.Apply: %v", err)
 	}
@@ -552,5 +555,30 @@ func TestApplyVerifyInterruptedRevertAndBackupDigestCheckThroughRealEngine(t *te
 	}
 	if err := freshUnit.Revert(ctx, rtx, receipt); err != nil {
 		t.Fatalf("idempotent repeat Revert: %v", err)
+	}
+}
+
+func seedRuntimesAccountBaseline(t *testing.T, journalDir string) {
+	t.Helper()
+	view := contract.StateView{}
+	dig, err := engine.StateDigest(view)
+	if err != nil {
+		t.Fatalf("StateDigest: %v", err)
+	}
+	rec := contract.BaselineRecord{
+		Version:     engine.BaselineRecordVersion,
+		Label:       contract.BaselineLabelPreKit,
+		Scope:       contract.ScopeUser,
+		CapturedAt:  time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC),
+		Coverage:    contract.BaselineCoverage(),
+		StateDigest: dig,
+		State:       view,
+	}
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal baseline: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(journalDir, engine.BaselineRecordFile), append(data, '\n'), 0o600); err != nil {
+		t.Fatalf("write baseline: %v", err)
 	}
 }

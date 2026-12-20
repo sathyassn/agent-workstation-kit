@@ -82,6 +82,11 @@ type Options struct {
 	// Root is the test root: every declared path is resolved under it. Empty
 	// means the real filesystem root.
 	Root string
+	// PublicExportDir is the public export folder holding the exported root
+	// baseline receipt (ADR 0005 section 11). Machine-changing root units and
+	// macOS packages-user fail closed when PublicExportDir is empty or lacks a
+	// verified root baseline receipt.
+	PublicExportDir string
 	// Scope is the journal's scope; it selects the service manager.
 	Scope       contract.Scope
 	Containment Containment
@@ -210,6 +215,8 @@ func New(opts Options) (*Engine, error) {
 		return nil, fmt.Errorf("%w: HostLock must be absolute", ErrInvalidOptions)
 	case opts.Root != "" && !filepath.IsAbs(opts.Root):
 		return nil, fmt.Errorf("%w: Root must be absolute", ErrInvalidOptions)
+	case opts.PublicExportDir != "" && !filepath.IsAbs(opts.PublicExportDir):
+		return nil, fmt.Errorf("%w: PublicExportDir must be absolute", ErrInvalidOptions)
 	case opts.Containment == nil || opts.Inspector == nil:
 		return nil, fmt.Errorf("%w: Containment and Inspector are required", ErrInvalidOptions)
 	case !opts.Scope.Valid():
@@ -261,6 +268,11 @@ func New(opts Options) (*Engine, error) {
 	if opts.Root != "" {
 		if opts.Root, err = canonical(opts.Root); err != nil {
 			return nil, err
+		}
+	}
+	if opts.PublicExportDir != "" {
+		if opts.PublicExportDir, err = canonicalPathOrAncestor(opts.PublicExportDir); err != nil {
+			return nil, fmt.Errorf("public export folder: %w", err)
 		}
 	}
 	setDefault(&opts.Grace, DefaultGrace)
@@ -608,6 +620,9 @@ func (e *Engine) Apply(ctx context.Context, u contract.Unit, p contract.Plan) er
 	if err := e.rootAdmissionError(desc.Scope); err != nil {
 		return err
 	}
+	if err := e.CheckBaselineGate(u.ID(), desc.Scope); err != nil {
+		return err
+	}
 	if p.Outcome != nil && *p.Outcome == contract.OutcomeSkipped && len(p.Changes) == 0 {
 		return nil
 	}
@@ -627,6 +642,9 @@ func (e *Engine) apply(ctx context.Context, u contract.Unit, desc contract.Descr
 	var rec *Record
 	if err := l.withJournal(ctx, func() error {
 		if rec, err = e.readRecord(); err != nil || rec.unfinished() {
+			return err
+		}
+		if err := e.CheckBaselineGate(u.ID(), desc.Scope); err != nil {
 			return err
 		}
 		if approval != nil {
