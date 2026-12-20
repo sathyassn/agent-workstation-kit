@@ -15,39 +15,55 @@ import (
 // lines added after apply), the wrapper and the launcher files the run
 // created, and restores files the run changed or removed.
 func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) error {
-	if r.Unit != u.ID() || r.Outcome != contract.OutcomeVerified || r.RunID == "" {
-		return fmt.Errorf("%w: revert requires a verified agent-placement receipt", ErrConfig)
+	return u.RevertReceipts(ctx, tx, []contract.Receipt{r})
+}
+
+// RevertReceipts restores every file touched by a chronological sequence of
+// verified agent-placement apply receipts back to its state before the
+// earliest receipt in the sequence that modified each file, while validating
+// the live file against the latest receipt's resulting digest.
+func (u *Unit) RevertReceipts(ctx context.Context, tx contract.Tx, receipts []contract.Receipt) error {
+	if len(receipts) == 0 {
+		return fmt.Errorf("%w: revert requires at least one verified agent-placement receipt", ErrConfig)
 	}
 	files, ok := tx.(contract.FileTx)
 	if !ok {
 		return ErrTx
 	}
 	startup := u.startupKinds()
-	// One target can be recorded twice in a run (the wrapper is written, then
-	// given its mode). Fold each target to its first before and last after.
+	// One target can be recorded multiple times across a run or across
+	// incremental applies (for example, wrapper create + mode set, or an
+	// apply followed by a repair or config update). Fold each target to its
+	// earliest runID/before and latest after.
 	type fold struct {
+		runID         contract.RunID
 		before, after contract.Digest
 	}
 	var order []string
 	folded := map[string]*fold{}
-	for _, ch := range r.Changes {
-		if path, attr, ok := strings.Cut(ch.Target, "#xattr:"); ok && attr != "" && !strings.ContainsRune(attr, '/') && u.known(path, startup) {
-			continue
+	for _, r := range receipts {
+		if r.Unit != u.ID() || r.Outcome != contract.OutcomeVerified || r.RunID == "" {
+			return fmt.Errorf("%w: revert requires a verified agent-placement receipt", ErrConfig)
 		}
-		if !u.known(ch.Target, startup) {
-			return fmt.Errorf("%w: receipt has an unknown file %q", ErrConfig, ch.Target)
+		for _, ch := range r.Changes {
+			if path, attr, ok := strings.Cut(ch.Target, "#xattr:"); ok && attr != "" && !strings.ContainsRune(attr, '/') && u.known(path, startup) {
+				continue
+			}
+			if !u.known(ch.Target, startup) {
+				return fmt.Errorf("%w: receipt has an unknown file %q", ErrConfig, ch.Target)
+			}
+			if f, ok := folded[ch.Target]; ok {
+				f.after = ch.After
+				continue
+			}
+			folded[ch.Target] = &fold{runID: r.RunID, before: ch.Before, after: ch.After}
+			order = append(order, ch.Target)
 		}
-		if f, ok := folded[ch.Target]; ok {
-			f.after = ch.After
-			continue
-		}
-		folded[ch.Target] = &fold{before: ch.Before, after: ch.After}
-		order = append(order, ch.Target)
 	}
 	var edits []fileEdit
 	for _, path := range slices.Backward(order) {
 		f := folded[path]
-		backup, err := files.ReadBackup(ctx, r.RunID, path)
+		backup, err := files.ReadBackup(ctx, f.runID, path)
 		if err != nil {
 			return fmt.Errorf("revert %q: %w", path, err)
 		}
@@ -76,14 +92,26 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 // current files plus every file the receipt changed, such as a launcher the
 // current request no longer names and that is no longer on disk.
 func (u *Unit) DescribeRevert(ctx context.Context, r contract.Receipt) (contract.Description, error) {
+	return u.DescribeRevertReceipts(ctx, []contract.Receipt{r})
+}
+
+// DescribeRevertReceipts declares the files touched when reverting a sequence
+// of agent-placement receipts.
+func (u *Unit) DescribeRevertReceipts(ctx context.Context, receipts []contract.Receipt) (contract.Description, error) {
 	d, err := u.Describe(ctx)
 	if err != nil {
 		return d, err
 	}
 	startup := u.startupKinds()
-	for _, ch := range r.Changes {
-		if u.known(ch.Target, startup) && !slices.Contains(d.OwnedPaths, ch.Target) {
-			d.OwnedPaths = append(d.OwnedPaths, ch.Target)
+	for _, r := range receipts {
+		for _, ch := range r.Changes {
+			target := ch.Target
+			if path, attr, ok := strings.Cut(target, "#xattr:"); ok && attr != "" && !strings.ContainsRune(attr, '/') {
+				target = path
+			}
+			if u.known(target, startup) && !slices.Contains(d.OwnedPaths, target) {
+				d.OwnedPaths = append(d.OwnedPaths, target)
+			}
 		}
 	}
 	return d, nil

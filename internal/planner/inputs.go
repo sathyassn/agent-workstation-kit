@@ -27,6 +27,28 @@ type AgentPlacementConfig struct {
 	Launchers []string `toml:"launchers"`
 }
 
+// AgentPlacementSettings holds the resolved agent-placement settings persisted
+// in a workflow plan so exported plans display and apply identically.
+type AgentPlacementSettings struct {
+	ShellHook         bool     `json:"shell_hook"`
+	ShellHookExplicit bool     `json:"shell_hook_explicit,omitempty"`
+	Launchers         []string `json:"launchers,omitempty"`
+}
+
+func (c AgentPlacementConfig) resolve(topology contract.Topology) *AgentPlacementSettings {
+	s := &AgentPlacementSettings{
+		ShellHook: topology == contract.TopologySeparate,
+	}
+	if c.ShellHook != nil {
+		s.ShellHook = *c.ShellHook
+		s.ShellHookExplicit = true
+	}
+	if len(c.Launchers) > 0 {
+		s.Launchers = slices.Clone(c.Launchers)
+	}
+	return s
+}
+
 // Config contains the planning inputs used before the layered profile loader
 // is available. An unset value takes its default from the presets.
 type Config struct {
@@ -117,6 +139,13 @@ func (c Config) validate(s Selectors) error {
 				return fmt.Errorf("%w: unknown unit %q", ErrInput, id)
 			}
 		}
+	}
+	seenLaunchers := make(map[string]bool, len(c.AgentPlacement.Launchers))
+	for _, launcher := range c.AgentPlacement.Launchers {
+		if !printableReason(launcher) || seenLaunchers[launcher] {
+			return fmt.Errorf("%w: invalid or duplicate agent-placement launcher %q", ErrInput, launcher)
+		}
+		seenLaunchers[launcher] = true
 	}
 	return nil
 }

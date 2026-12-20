@@ -54,6 +54,7 @@ type AgentPlacementHooks struct {
 	Processes     func(context.Context) ([]agentplacement.Process, error)
 	MoveScope     func(context.Context, []int) error
 	MoveProcess   func(context.Context, int) error
+	CheckHost     func(context.Context, planner.Plan) error
 	JournalDir    string
 	HostLock      string
 	StateDir      string
@@ -199,18 +200,35 @@ func wireAgentPlacementUnit(unitCmd *cobra.Command, opts Options, flags *sharedF
 	unitCmd.AddCommand(planCmd, applyCmd, verifyCmd, revertCmd, statusCmd, explainCmd)
 }
 
-func resolveAgentPlacement(opts Options, flags *sharedFlags, topologyFlag, planFile string) (resolvedAgentPlacement, error) {
+func resolveAgentPlacement(ctx context.Context, opts Options, flags *sharedFlags, topologyFlag, planFile string) (resolvedAgentPlacement, error) {
 	var (
 		cfg      planner.Config
 		planData *planner.Plan
 		err      error
 	)
+	if planFile != "" && flags.config != "" {
+		return resolvedAgentPlacement{}, NewError(ClassUsage, errors.New("--plan-file cannot be combined with --config"))
+	}
 	if planFile != "" {
 		p, rerr := readPlan(planFile)
 		if rerr != nil {
 			return resolvedAgentPlacement{}, rerr
 		}
 		planData = &p
+		if flags.apply {
+			checkHost := func(c context.Context, plan planner.Plan) error {
+				return plan.CheckHost(c)
+			}
+			if opts.AgentPlacement != nil && opts.AgentPlacement.CheckHost != nil {
+				checkHost = opts.AgentPlacement.CheckHost
+			}
+			if cerr := checkHost(ctx, *planData); cerr != nil {
+				return resolvedAgentPlacement{}, planningError(cerr)
+			}
+			if planData.PreviewOnly {
+				return resolvedAgentPlacement{}, NewRefusal("preview-only-plan", errors.New("exported plan is preview-only; build a plan on the target before applying"))
+			}
+		}
 	}
 	if flags.config != "" {
 		cfg, err = readPlanningConfig(flags.config)
@@ -243,12 +261,17 @@ func resolveAgentPlacement(opts Options, flags *sharedFlags, topologyFlag, planF
 	home := resolveAccountHome(opts)
 	account := resolveAccountName(opts, cfg, planData)
 
+	apCfg := cfg.AgentPlacement
+	if planData != nil {
+		apCfg = planData.AgentPlacementConfig()
+	}
+
 	apOpts := agentplacement.Options{
 		Home:      home,
 		OS:        osName,
 		Topology:  topology,
-		ShellHook: cfg.AgentPlacement.ShellHook,
-		Launchers: cfg.AgentPlacement.Launchers,
+		ShellHook: apCfg.ShellHook,
+		Launchers: apCfg.Launchers,
 	}
 	if opts.AgentPlacement != nil {
 		if opts.AgentPlacement.Home != "" {
@@ -322,7 +345,7 @@ func previewAccountHome(p planner.Plan, opts Options) string {
 	return filepath.Join("/srv/accounts", account)
 }
 
-func renderWorkflowAgentPlacement(p planner.Plan, cfg planner.AgentPlacementConfig, opts Options) (string, error) {
+func renderWorkflowAgentPlacement(p planner.Plan, opts Options) (string, error) {
 	selected := false
 	for _, u := range p.Units {
 		if u.ID == contract.UnitAgentPlacement && u.Outcome == nil {
@@ -333,6 +356,7 @@ func renderWorkflowAgentPlacement(p planner.Plan, cfg planner.AgentPlacementConf
 	if !selected {
 		return "", nil
 	}
+	cfg := p.AgentPlacementConfig()
 	u, err := agentplacement.New(agentplacement.Options{
 		Home:      previewAccountHome(p, opts),
 		OS:        p.Target.OS,
@@ -434,7 +458,7 @@ func formatPlanChanges(changes []contract.Change) string {
 }
 
 func runAgentPlacementPlan(cmd *cobra.Command, opts Options, flags *sharedFlags, topologyFlag string) error {
-	r, err := resolveAgentPlacement(opts, flags, topologyFlag, "")
+	r, err := resolveAgentPlacement(cmd.Context(), opts, flags, topologyFlag, "")
 	if err != nil {
 		return err
 	}
@@ -458,7 +482,15 @@ func runAgentPlacementPlan(cmd *cobra.Command, opts Options, flags *sharedFlags,
 	return nil
 }
 
-func agentPlacementStatePaths(opts Options, home string) (journalDir, hostLock, stateDir string, err error) {
+func resolveAgentPlacementStatePaths(opts Options, home string) (journalDir, hostLock, stateDir string, err error) {
+	return agentPlacementStatePaths(opts, home, false)
+}
+
+func ensureAgentPlacementStatePaths(opts Options, home string) (journalDir, hostLock, stateDir string, err error) {
+	return agentPlacementStatePaths(opts, home, true)
+}
+
+func agentPlacementStatePaths(opts Options, home string, create bool) (journalDir, hostLock, stateDir string, err error) {
 	if opts.AgentPlacement != nil && opts.AgentPlacement.StateDir != "" {
 		stateDir = opts.AgentPlacement.StateDir
 	} else {
@@ -470,12 +502,18 @@ func agentPlacementStatePaths(opts Options, home string) (journalDir, hostLock, 
 	if stateDir == "" {
 		return "", "", "", errors.New("cannot determine state folder for agent-placement journal")
 	}
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		return "", "", "", fmt.Errorf("create agent-placement state folder: %w", err)
+	if create {
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			return "", "", "", fmt.Errorf("create agent-placement state folder: %w", err)
+		}
 	}
 	resolvedState, err := filepath.EvalSymlinks(stateDir)
 	if err != nil {
-		return "", "", "", fmt.Errorf("resolve agent-placement state folder: %w", err)
+		if !create && errors.Is(err, fs.ErrNotExist) {
+			resolvedState = filepath.Clean(stateDir)
+		} else {
+			return "", "", "", fmt.Errorf("resolve agent-placement state folder: %w", err)
+		}
 	}
 	journalDir = filepath.Join(resolvedState, apJournalDirName)
 	hostLock = filepath.Join(resolvedState, apHostLockFileName)
@@ -491,7 +529,7 @@ func agentPlacementStatePaths(opts Options, home string) (journalDir, hostLock, 
 }
 
 func runAgentPlacementApply(cmd *cobra.Command, opts Options, flags *sharedFlags, topologyFlag, planFile string) error {
-	r, err := resolveAgentPlacement(opts, flags, topologyFlag, planFile)
+	r, err := resolveAgentPlacement(cmd.Context(), opts, flags, topologyFlag, planFile)
 	if err != nil {
 		return err
 	}
@@ -528,7 +566,7 @@ func runAgentPlacementApply(cmd *cobra.Command, opts Options, flags *sharedFlags
 		return nil
 	}
 
-	journalDir, hostLock, stateDir, err := agentPlacementStatePaths(opts, r.home)
+	journalDir, hostLock, stateDir, err := ensureAgentPlacementStatePaths(opts, r.home)
 	if err != nil {
 		return err
 	}
@@ -580,7 +618,7 @@ func runAgentPlacementApply(cmd *cobra.Command, opts Options, flags *sharedFlags
 }
 
 func runAgentPlacementVerify(cmd *cobra.Command, opts Options, flags *sharedFlags, topologyFlag string, moveFlag bool) error {
-	r, err := resolveAgentPlacement(opts, flags, topologyFlag, "")
+	r, err := resolveAgentPlacement(cmd.Context(), opts, flags, topologyFlag, "")
 	if err != nil {
 		return err
 	}
@@ -679,7 +717,7 @@ func runAgentPlacementVerify(cmd *cobra.Command, opts Options, flags *sharedFlag
 }
 
 func runAgentPlacementStatus(cmd *cobra.Command, opts Options, flags *sharedFlags, topologyFlag string) error {
-	r, err := resolveAgentPlacement(opts, flags, topologyFlag, "")
+	r, err := resolveAgentPlacement(cmd.Context(), opts, flags, topologyFlag, "")
 	if err != nil {
 		return err
 	}
@@ -696,8 +734,8 @@ func runAgentPlacementStatus(cmd *cobra.Command, opts Options, flags *sharedFlag
 		drift = []string{}
 	}
 	var lastReceipt *contract.Receipt
-	if journalDir, _, _, perr := agentPlacementStatePaths(opts, r.home); perr == nil {
-		if rec, found, _ := latestAgentPlacementReceipt(journalDir); found {
+	if journalDir, _, _, perr := resolveAgentPlacementStatePaths(opts, r.home); perr == nil {
+		if rec, found, _ := latestAgentPlacementApplyReceipt(journalDir, r.unit.WrapperPath()); found {
 			lastReceipt = &rec
 		}
 	}
@@ -729,7 +767,7 @@ func runAgentPlacementStatus(cmd *cobra.Command, opts Options, flags *sharedFlag
 }
 
 func runAgentPlacementExplain(cmd *cobra.Command, opts Options, flags *sharedFlags, topologyFlag string) error {
-	r, err := resolveAgentPlacement(opts, flags, topologyFlag, "")
+	r, err := resolveAgentPlacement(cmd.Context(), opts, flags, topologyFlag, "")
 	if err != nil {
 		return err
 	}
@@ -781,18 +819,18 @@ func runAgentPlacementExplain(cmd *cobra.Command, opts Options, flags *sharedFla
 
 type agentPlacementRevertStep struct {
 	*agentplacement.Unit
-	receipt contract.Receipt
+	receipts []contract.Receipt
 }
 
 func (s agentPlacementRevertStep) Apply(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
-	if err := s.Revert(ctx, tx, s.receipt); err != nil {
+	if err := s.RevertReceipts(ctx, tx, s.receipts); err != nil {
 		return fmt.Errorf("revert agent-placement: %w", err)
 	}
 	return nil
 }
 
 func (s agentPlacementRevertStep) Describe(ctx context.Context) (contract.Description, error) {
-	desc, err := s.DescribeRevert(ctx, s.receipt)
+	desc, err := s.DescribeRevertReceipts(ctx, s.receipts)
 	if err != nil {
 		return desc, fmt.Errorf("describe agent-placement revert: %w", err)
 	}
@@ -807,25 +845,26 @@ func (s agentPlacementRevertStep) Verify(ctx context.Context, _ contract.Plan) (
 }
 
 func runAgentPlacementRevert(cmd *cobra.Command, opts Options, flags *sharedFlags, topologyFlag string) error {
-	r, err := resolveAgentPlacement(opts, flags, topologyFlag, "")
+	r, err := resolveAgentPlacement(cmd.Context(), opts, flags, topologyFlag, "")
 	if err != nil {
 		return err
 	}
-	journalDir, hostLock, stateDir, err := agentPlacementStatePaths(opts, r.home)
+	journalDir, _, _, err := resolveAgentPlacementStatePaths(opts, r.home)
 	if err != nil {
 		return err
 	}
-	receipt, found, err := latestAgentPlacementReceipt(journalDir)
+	active, err := activeAgentPlacementReceipts(journalDir, r.unit.WrapperPath())
 	if err != nil {
 		return err
 	}
-	if !found {
-		return NewRefusal(apNoReceiptRule, errors.New("no verified agent-placement receipt found in journal"))
+	targets := uniqueActiveRevertTargets(active)
+	if len(active) == 0 || len(targets) == 0 {
+		return NewRefusal(apNoReceiptRule, errors.New("no verified agent-placement installation receipt found in journal"))
 	}
-	targets := uniqueReceiptTargets(receipt)
+	receiptRunID := active[len(active)-1].RunID
 	if !flags.apply {
 		var text strings.Builder
-		text.WriteString("Revert agent-placement (receipt " + string(receipt.RunID) + "):\n")
+		text.WriteString("Revert agent-placement (receipt " + string(receiptRunID) + "):\n")
 		for _, target := range targets {
 			text.WriteString("  restore " + target + "\n")
 		}
@@ -834,7 +873,7 @@ func runAgentPlacementRevert(cmd *cobra.Command, opts Options, flags *sharedFlag
 			SchemaVersion: apSchemaVersion,
 			Unit:          contract.UnitAgentPlacement,
 			Applied:       false,
-			ReceiptRunID:  receipt.RunID,
+			ReceiptRunID:  receiptRunID,
 			Targets:       targets,
 		}
 		out := configRenderer(cmd, flags.json)
@@ -844,16 +883,20 @@ func runAgentPlacementRevert(cmd *cobra.Command, opts Options, flags *sharedFlag
 		return nil
 	}
 
+	journalDir, hostLock, stateDir, err := ensureAgentPlacementStatePaths(opts, r.home)
+	if err != nil {
+		return err
+	}
 	eng, err := newUserEngine(journalDir, hostLock, stateDir)
 	if err != nil {
 		return err
 	}
-	step := agentPlacementRevertStep{Unit: r.unit, receipt: receipt}
+	step := agentPlacementRevertStep{Unit: r.unit, receipts: active}
 	if err := eng.Apply(cmd.Context(), step, contract.Plan{Unit: r.unit.ID()}); err != nil {
 		return rootStepError(err)
 	}
 	var text strings.Builder
-	text.WriteString("Reverted agent-placement (receipt " + string(receipt.RunID) + ").\n")
+	text.WriteString("Reverted agent-placement (receipt " + string(receiptRunID) + ").\n")
 	for _, target := range targets {
 		text.WriteString("  restored " + target + "\n")
 	}
@@ -861,7 +904,7 @@ func runAgentPlacementRevert(cmd *cobra.Command, opts Options, flags *sharedFlag
 		SchemaVersion: apSchemaVersion,
 		Unit:          contract.UnitAgentPlacement,
 		Applied:       true,
-		ReceiptRunID:  receipt.RunID,
+		ReceiptRunID:  receiptRunID,
 		Targets:       targets,
 	}
 	out := configRenderer(cmd, flags.json)
@@ -871,21 +914,21 @@ func runAgentPlacementRevert(cmd *cobra.Command, opts Options, flags *sharedFlag
 	return nil
 }
 
-func latestAgentPlacementReceipt(journalDir string) (contract.Receipt, bool, error) {
+func readVerifiedAgentPlacementReceipts(journalDir string) ([]contract.Receipt, error) {
 	dir := filepath.Join(journalDir, apReceiptDirName)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return contract.Receipt{}, false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return contract.Receipt{}, false, fmt.Errorf("read journal receipts: %w", err)
+		return nil, fmt.Errorf("read journal receipts: %w", err)
 	}
-	type candidate struct {
+	type entry struct {
 		receipt contract.Receipt
 		name    string
 		modTime time.Time
 	}
-	var best *candidate
+	var items []entry
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
@@ -893,7 +936,7 @@ func latestAgentPlacementReceipt(journalDir string) (contract.Receipt, bool, err
 		path := filepath.Join(dir, e.Name())
 		data, err := os.ReadFile(path) //nolint:gosec // private journal receipt
 		if err != nil {
-			return contract.Receipt{}, false, fmt.Errorf("read receipt %s: %w", e.Name(), err)
+			return nil, fmt.Errorf("read receipt %s: %w", e.Name(), err)
 		}
 		var rec contract.Receipt
 		if err := json.Unmarshal(data, &rec); err != nil {
@@ -907,26 +950,131 @@ func latestAgentPlacementReceipt(journalDir string) (contract.Receipt, bool, err
 		if info != nil {
 			mt = info.ModTime()
 		}
-		if best == nil || rec.Time.After(best.receipt.Time) ||
-			(rec.Time.Equal(best.receipt.Time) && (mt.After(best.modTime) || (mt.Equal(best.modTime) && e.Name() > best.name))) {
-			c := candidate{receipt: rec, name: e.Name(), modTime: mt}
-			best = &c
+		items = append(items, entry{receipt: rec, name: e.Name(), modTime: mt})
+	}
+	slices.SortFunc(items, func(a, b entry) int {
+		if !a.receipt.Time.Equal(b.receipt.Time) {
+			if a.receipt.Time.Before(b.receipt.Time) {
+				return -1
+			}
+			return 1
 		}
+		if !a.modTime.Equal(b.modTime) {
+			if a.modTime.Before(b.modTime) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.name, b.name)
+	})
+	out := make([]contract.Receipt, len(items))
+	for i, item := range items {
+		out[i] = item.receipt
 	}
-	if best == nil {
-		return contract.Receipt{}, false, nil
-	}
-	return best.receipt, true, nil
+	return out, nil
 }
 
-func uniqueReceiptTargets(r contract.Receipt) []string {
-	var targets []string
-	for _, ch := range r.Changes {
-		target := ch.Target
-		if base, _, ok := strings.Cut(target, "#xattr:"); ok {
-			target = base
+type foldedDigest struct {
+	before, after contract.Digest
+}
+
+func foldReceiptChanges(receipts []contract.Receipt) ([]string, map[string]*foldedDigest) {
+	var order []string
+	folded := map[string]*foldedDigest{}
+	for _, r := range receipts {
+		for _, ch := range r.Changes {
+			if _, attr, ok := strings.Cut(ch.Target, "#xattr:"); ok && attr != "" {
+				continue
+			}
+			if f, ok := folded[ch.Target]; ok {
+				f.after = ch.After
+				continue
+			}
+			folded[ch.Target] = &foldedDigest{before: ch.Before, after: ch.After}
+			order = append(order, ch.Target)
 		}
-		if !slices.Contains(targets, target) {
+	}
+	return order, folded
+}
+
+func isRevertReceipt(rec contract.Receipt, wrapperPath string) bool {
+	if rec.PlanDigest == "" {
+		return true
+	}
+	_, folded := foldReceiptChanges([]contract.Receipt{rec})
+	if f, ok := folded[wrapperPath]; ok && f.before != "" && f.after == "" {
+		return true
+	}
+	return false
+}
+
+func receiptHasContentChange(rec contract.Receipt) bool {
+	_, folded := foldReceiptChanges([]contract.Receipt{rec})
+	for _, f := range folded {
+		if f.before != f.after {
+			return true
+		}
+	}
+	return false
+}
+
+func isHexDigest(d contract.Digest) bool {
+	if len(d) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(string(d))
+	return err == nil && strings.ToLower(string(d)) == string(d)
+}
+
+func activeAgentPlacementReceipts(journalDir, wrapperPath string) ([]contract.Receipt, error) {
+	receipts, err := readVerifiedAgentPlacementReceipts(journalDir)
+	if err != nil {
+		return nil, err
+	}
+	var active []contract.Receipt
+	for _, rec := range receipts {
+		if isRevertReceipt(rec, wrapperPath) {
+			active = nil
+			continue
+		}
+		if receiptHasContentChange(rec) {
+			active = append(active, rec)
+		}
+	}
+	return active, nil
+}
+
+func latestAgentPlacementApplyReceipt(journalDir, wrapperPath string) (contract.Receipt, bool, error) {
+	receipts, err := readVerifiedAgentPlacementReceipts(journalDir)
+	if err != nil {
+		return contract.Receipt{}, false, err
+	}
+	var latest *contract.Receipt
+	for i := range receipts {
+		rec := receipts[i]
+		if isRevertReceipt(rec, wrapperPath) {
+			latest = nil
+			continue
+		}
+		if isHexDigest(rec.PlanDigest) {
+			rCopy := rec
+			if rCopy.Changes == nil {
+				rCopy.Changes = []contract.AppliedChange{}
+			}
+			latest = &rCopy
+		}
+	}
+	if latest == nil {
+		return contract.Receipt{}, false, nil
+	}
+	return *latest, true, nil
+}
+
+func uniqueActiveRevertTargets(receipts []contract.Receipt) []string {
+	order, folded := foldReceiptChanges(receipts)
+	var targets []string
+	for _, target := range order {
+		if f := folded[target]; f.before != f.after {
 			targets = append(targets, target)
 		}
 	}

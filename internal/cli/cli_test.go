@@ -222,25 +222,34 @@ func TestExecuteExitCodes(t *testing.T) {
 	}
 }
 
-func compileSchema(t *testing.T, name string) *jsonschema.Schema { //nolint:unparam // reusable for future CLI JSON schemas
+func compileSchema(t *testing.T, name string) *jsonschema.Schema {
 	t.Helper()
-	raw, err := fs.ReadFile(wskit.SchemaFS(), "schema/json/"+name+".schema.json")
+	entries, err := fs.ReadDir(wskit.SchemaFS(), "schema/json")
 	if err != nil {
-		t.Fatalf("read schema: %v", err)
-	}
-	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
-	if err != nil {
-		t.Fatalf("parse schema: %v", err)
+		t.Fatalf("read schema dir: %v", err)
 	}
 	c := jsonschema.NewCompiler()
 	c.DefaultDraft(jsonschema.Draft2020)
-	url := "https://example.invalid/" + name + ".schema.json"
-	if err := c.AddResource(url, doc); err != nil {
-		t.Fatalf("add schema: %v", err)
+	const baseURL = "https://github.com/sathyassn/agent-workstation-kit/schema/json/"
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".schema.json") {
+			continue
+		}
+		raw, err := fs.ReadFile(wskit.SchemaFS(), "schema/json/"+entry.Name())
+		if err != nil {
+			t.Fatalf("read schema %s: %v", entry.Name(), err)
+		}
+		doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("parse schema %s: %v", entry.Name(), err)
+		}
+		if err := c.AddResource(baseURL+entry.Name(), doc); err != nil {
+			t.Fatalf("add schema %s: %v", entry.Name(), err)
+		}
 	}
-	s, err := c.Compile(url)
+	s, err := c.Compile(baseURL + name + ".schema.json")
 	if err != nil {
-		t.Fatalf("compile schema: %v", err)
+		t.Fatalf("compile schema %s: %v", name, err)
 	}
 	return s
 }

@@ -241,7 +241,11 @@ func RenderShellWrapper(p WrapperPaths) []byte {
 	b.WriteString(": \"${XDG_RUNTIME_DIR:=/run/user/$(id -u)}\"; export XDG_RUNTIME_DIR\n")
 	b.WriteString("if [ -x " + shellQuote(p.SystemdRun) + " ] && [ -S \"$XDG_RUNTIME_DIR/bus\" ]; then\n")
 	b.WriteString("  _wskit_mark=\"$XDG_RUNTIME_DIR/.wskit-place.$$\"\n")
-	b.WriteString("  if mkdir \"$_wskit_mark\" 2>/dev/null; then\n")
+	b.WriteString("  if ! mkdir \"$_wskit_mark\" 2>/dev/null; then\n")
+	b.WriteString("    _wskit_tmp=\"${TMPDIR:-/tmp}\"\n")
+	b.WriteString("    _wskit_mark=$(mktemp -d \"${_wskit_tmp%/}/.wskit-place.XXXXXX\" 2>/dev/null || :)\n")
+	b.WriteString("  fi\n")
+	b.WriteString("  if [ -n \"$_wskit_mark\" ] && [ -d \"$_wskit_mark\" ]; then\n")
 	b.WriteString("    " + shellQuote(p.SystemdRun) + " --user --scope --quiet --slice=" + AgentWorkSlice +
 		" -- /bin/sh -c 'rmdir -- \"$1\" 2>/dev/null; shift; exec \"$@\"' _ \"$_wskit_mark\" \"$@\"\n")
 	b.WriteString("    _wskit_rc=$?\n")
@@ -249,9 +253,6 @@ func RenderShellWrapper(p WrapperPaths) []byte {
 	b.WriteString("      exit \"$_wskit_rc\"\n")
 	b.WriteString("    fi\n")
 	b.WriteString("    rmdir -- \"$_wskit_mark\" 2>/dev/null || :\n")
-	b.WriteString("  elif " + shellQuote(p.SystemdRun) + " --user --scope --quiet --slice=" + AgentWorkSlice +
-		" -- /bin/sh -c 'exit 0' 2>/dev/null; then\n")
-	b.WriteString("    exec " + shellQuote(p.SystemdRun) + " --user --scope --quiet --slice=" + AgentWorkSlice + " -- \"$@\"\n")
 	b.WriteString("  fi\n")
 	b.WriteString("fi\n")
 	b.WriteString("echo 'agent-work-shell: the user service manager is not reachable or refused scope placement, so this shell runs outside the agent-work ceiling.' >&2\n")

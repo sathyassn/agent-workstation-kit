@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/planner"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/agentplacement"
 )
 
@@ -277,30 +279,71 @@ func TestAgentPlacementCLILifecycleAndExplicitMove(t *testing.T) {
 		t.Fatalf("wrapper after repair: err=%v mode=%v", err, info)
 	}
 
-	// 9. Revert preview leaves files intact; revert --apply removes wrapper
-	// and restores original .zshrc lines.
-	// Re-apply cleanly from original state in a fresh subdirectory to verify
-	// revert restores the original .zshrc after apply.
+	// 9. No-op reapply followed by revert preview and revert --apply on the
+	// SAME home/stateDir (no fresh-home reset): receipt selection must skip
+	// both the mode-repair receipt and the no-op receipt, remove the wrapper
+	// and hooks, restore original .zshrc, and refuse a second revert.
+	r = runCLI("agent-placement", "apply", "--topology", "separate", "--apply")
+	if r.err != nil {
+		t.Fatalf("no-op reapply: %v (stderr=%q)", r.err, r.stderr)
+	}
 	r = runCLI("agent-placement", "revert", "--topology", "separate")
-	if r.err != nil || !strings.Contains(r.stdout, apRevertPreview) {
+	if r.err != nil || !strings.Contains(r.stdout, apRevertPreview) || !strings.Contains(r.stdout, wrapper) {
 		t.Fatalf("revert preview: err=%v out=%q", r.err, r.stdout)
 	}
 	if _, err := os.Stat(wrapper); err != nil {
 		t.Fatalf("revert preview removed wrapper: %v", err)
 	}
 
-	// JSON apply + revert check on a fresh account folder so receipt is the initial apply.
-	freshHome := filepath.Join(root, "fresh-home")
-	freshState := filepath.Join(root, "fresh-state")
-	if err := os.MkdirAll(freshHome, 0o700); err != nil {
-		t.Fatal(err)
+	r = runCLI("agent-placement", "revert", "--topology", "separate", "--apply")
+	if r.err != nil || !strings.Contains(r.stdout, "Reverted agent-placement") {
+		t.Fatalf("revert --apply: err=%v out=%q stderr=%q", r.err, r.stdout, r.stderr)
 	}
-	if err := os.WriteFile(filepath.Join(freshHome, ".zshrc"), []byte(userZshrc), 0o600); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(wrapper); !os.IsNotExist(err) {
+		t.Fatalf("wrapper still exists after revert: %v", err)
 	}
-	hooks.Home = freshHome
-	hooks.StateDir = freshState
+	gotZshrc, err := os.ReadFile(filepath.Join(home, ".zshrc")) //nolint:gosec // test file
+	if err != nil || string(gotZshrc) != userZshrc {
+		t.Fatalf(".zshrc after revert = %q (err=%v), want %q", string(gotZshrc), err, userZshrc)
+	}
+	for _, created := range []string{".zprofile", ".profile", ".bashrc"} {
+		if _, err := os.Stat(filepath.Join(home, created)); !os.IsNotExist(err) {
+			t.Fatalf("%s still exists after revert: %v", created, err)
+		}
+	}
 
+	// Post-revert status conforms to status.schema.json with applied=false.
+	rStatusJSON = runCLI("agent-placement", "status", "--topology", "separate", "--json")
+	if rStatusJSON.err != nil {
+		t.Fatalf("post-revert status --json: %v", rStatusJSON.err)
+	}
+	validateJSON(t, compileSchema(t, "status"), []byte(rStatusJSON.stdout))
+	var postRevertStatus unitStatusDocument
+	if err := json.Unmarshal([]byte(rStatusJSON.stdout), &postRevertStatus); err != nil {
+		t.Fatalf("decode post-revert status: %v", err)
+	}
+	if postRevertStatus.Applied || postRevertStatus.LastReceipt != nil {
+		t.Fatalf("post-revert status = %+v, want applied=false and nil last_receipt", postRevertStatus)
+	}
+
+	// Repeated revert must be refused (must not consume the revert receipt).
+	r = runCLI("agent-placement", "revert", "--topology", "separate", "--apply", "--json")
+	if ExitCodeFor(r.err) != contract.ExitRefused {
+		t.Fatalf("second revert exit = %d, want %d (out=%q err=%v)", ExitCodeFor(r.err), contract.ExitRefused, r.stdout, r.err)
+	}
+	var repeatRefusal contract.CLIError
+	if err := json.Unmarshal([]byte(r.stdout), &repeatRefusal); err != nil {
+		t.Fatalf("decode second revert refusal: %v (%s)", err, r.stdout)
+	}
+	if repeatRefusal.Rule == nil || *repeatRefusal.Rule != apNoReceiptRule {
+		t.Fatalf("second revert refusal = %+v, want rule %q", repeatRefusal, apNoReceiptRule)
+	}
+	if _, err := os.Stat(wrapper); !os.IsNotExist(err) {
+		t.Fatalf("second revert recreated wrapper: %v", err)
+	}
+
+	// 10. Re-install via setup --unit agent-placement --apply --json after
+	// revert, then revert again cleanly.
 	r = runCLI("setup", "--unit", "agent-placement", "--apply", "--json")
 	if r.err != nil {
 		t.Fatalf("setup --unit agent-placement --apply --json: %v (stderr=%q)", r.err, r.stderr)
@@ -312,16 +355,468 @@ func TestAgentPlacementCLILifecycleAndExplicitMove(t *testing.T) {
 	if !applyDoc.Applied || applyDoc.Handover.Status != contract.HandoverOpen || !strings.Contains(applyDoc.Handover.Step, agentplacement.WrapperName) {
 		t.Fatalf("unexpected apply JSON: %+v", applyDoc)
 	}
-
 	r = runCLI("agent-placement", "revert", "--apply")
 	if r.err != nil || !strings.Contains(r.stdout, "Reverted agent-placement") {
-		t.Fatalf("revert --apply: err=%v out=%q stderr=%q", r.err, r.stdout, r.stderr)
+		t.Fatalf("revert after reinstall: err=%v out=%q stderr=%q", r.err, r.stdout, r.stderr)
 	}
-	if _, err := os.Stat(filepath.Join(freshHome, ".local", "bin", agentplacement.WrapperName)); !os.IsNotExist(err) {
-		t.Fatalf("wrapper still exists after revert: %v", err)
+	if _, err := os.Stat(wrapper); !os.IsNotExist(err) {
+		t.Fatalf("wrapper still exists after second lifecycle revert: %v", err)
 	}
-	gotZshrc, err := os.ReadFile(filepath.Join(freshHome, ".zshrc")) //nolint:gosec // test file
-	if err != nil || string(gotZshrc) != userZshrc {
-		t.Fatalf(".zshrc after revert = %q (err=%v), want %q", string(gotZshrc), err, userZshrc)
+}
+
+func TestSetupApplyRefusesMismatchedExportedPlan(t *testing.T) {
+	if runtime.GOOS != platform.Darwin && runtime.GOOS != platform.Linux {
+		t.Skip("agent-placement engine runs on Linux and macOS")
+	}
+
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(root, "home")
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	foreignPlatform := "ubuntu-24.04"
+	if runtime.GOOS == platform.Linux {
+		foreignPlatform = "macos-26"
+	}
+	planPath := filepath.Join(root, "foreign-plan.json")
+	exp := execute(t, "plan", "--platform", foreignPlatform, "--export-plan", planPath, "--json")
+	if exp.err != nil {
+		t.Fatalf("export foreign plan: %v (stderr=%q)", exp.err, exp.stderr)
+	}
+
+	var out, errOut bytes.Buffer
+	applyErr := Execute(t.Context(), []string{
+		"setup", "--unit", "agent-placement", "--plan-file", planPath, "--apply", "--json",
+	}, Options{
+		Stdin:  strings.NewReader(""),
+		Stdout: &out,
+		Stderr: &errOut,
+		Getenv: func(k string) string {
+			if k == "HOME" {
+				return home
+			}
+			return ""
+		},
+		Version: testVersion,
+		AgentPlacement: &AgentPlacementHooks{
+			Home:     home,
+			StateDir: stateDir,
+		},
+	})
+	if ExitCodeFor(applyErr) != contract.ExitRefused {
+		t.Fatalf("mismatched plan apply exit = %d, want %d (stdout=%q stderr=%q err=%v)",
+			ExitCodeFor(applyErr), contract.ExitRefused, out.String(), errOut.String(), applyErr)
+	}
+	var refusal contract.CLIError
+	if err := json.Unmarshal(out.Bytes(), &refusal); err != nil {
+		t.Fatalf("decode refusal JSON: %v (%s)", err, out.String())
+	}
+	if refusal.Rule == nil || *refusal.Rule != "supported-platform" {
+		t.Fatalf("refusal = %+v, want rule supported-platform", refusal)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".local", "bin", agentplacement.WrapperName)); !os.IsNotExist(err) {
+		t.Fatalf("refused apply created wrapper on disk: %v", err)
+	}
+	if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
+		t.Fatalf("refused apply created state dir on disk: %v", err)
+	}
+
+	// A preview-only plan (exported with --platform/--form-factor) is also
+	// refused on --apply even if CheckHost matches the current host.
+	out.Reset()
+	errOut.Reset()
+	previewErr := Execute(t.Context(), []string{
+		"setup", "--unit", "agent-placement", "--plan-file", planPath, "--apply", "--json",
+	}, Options{
+		Stdin:  strings.NewReader(""),
+		Stdout: &out,
+		Stderr: &errOut,
+		Getenv: func(k string) string {
+			if k == "HOME" {
+				return home
+			}
+			return ""
+		},
+		Version: testVersion,
+		AgentPlacement: &AgentPlacementHooks{
+			Home:      home,
+			StateDir:  stateDir,
+			CheckHost: func(context.Context, planner.Plan) error { return nil },
+		},
+	})
+	if ExitCodeFor(previewErr) != contract.ExitRefused {
+		t.Fatalf("preview-only plan apply exit = %d, want %d (stdout=%q err=%v)",
+			ExitCodeFor(previewErr), contract.ExitRefused, out.String(), previewErr)
+	}
+	var previewRefusal contract.CLIError
+	if err := json.Unmarshal(out.Bytes(), &previewRefusal); err != nil {
+		t.Fatalf("decode preview refusal JSON: %v (%s)", err, out.String())
+	}
+	if previewRefusal.Rule == nil || *previewRefusal.Rule != "preview-only-plan" {
+		t.Fatalf("preview refusal = %+v, want rule preview-only-plan", previewRefusal)
+	}
+	if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
+		t.Fatalf("preview-only refused apply created state dir on disk: %v", err)
+	}
+}
+
+func TestPlanExportReadAndSetupApplyEquivalence(t *testing.T) {
+	if runtime.GOOS != platform.Darwin && runtime.GOOS != platform.Linux {
+		t.Skip("agent-placement engine runs on Linux and macOS")
+	}
+
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := "sync.service"
+	wantLauncherRel := filepath.Join(".config", "systemd", "user", "sync.service.d", "50-wskit-agent-placement.conf")
+	if runtime.GOOS == platform.Darwin {
+		launcher = "/Applications/Example.app/Contents/MacOS/Example"
+		wantLauncherRel = filepath.Join("Library", "LaunchAgents", "wskit.agent-placement.example.plist")
+	}
+
+	cfgPath := filepath.Join(root, "explicit.toml")
+	cfgData := "topology = 'single'\n[agent_placement]\nshell_hook = true\nlaunchers = ['" + launcher + "']\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Try exporting natively for the current host first; if the runner's OS
+	// release is outside the platform registry, fall back to a same-OS target
+	// for display/schema checks and skip the host-bound native apply check.
+	planPath := filepath.Join(root, "explicit-plan.json")
+	exported := execute(t, "plan", "--config", cfgPath, "--export-plan", planPath)
+	nativeHost := exported.err == nil
+	if !nativeHost {
+		target := "ubuntu-24.04"
+		if runtime.GOOS == platform.Darwin {
+			target = "macos-26"
+		}
+		exported = execute(t, "plan", "--platform", target, "--config", cfgPath, "--export-plan", planPath)
+		if exported.err != nil {
+			t.Fatalf("export plan: %v (stderr=%q)", exported.err, exported.stderr)
+		}
+	}
+
+	rawPlan, err := os.ReadFile(planPath) //nolint:gosec // test file
+	if err != nil {
+		t.Fatal(err)
+	}
+	validateJSON(t, compileSchema(t, "workflow-plan"), rawPlan)
+
+	replayed := execute(t, "plan", "--plan-file", planPath)
+	if replayed.err != nil {
+		t.Fatalf("plan --plan-file: %v (stderr=%q)", replayed.err, replayed.stderr)
+	}
+	if replayed.stdout != exported.stdout {
+		t.Fatalf("plan --plan-file output differs from original export:\ngot:\n%s\nwant:\n%s", replayed.stdout, exported.stdout)
+	}
+	for _, want := range []string{
+		"Setting agent_placement.shell_hook = on (explicit).",
+		"Setting agent_placement.launchers = " + launcher + " (explicit).",
+	} {
+		if !strings.Contains(replayed.stdout, want) {
+			t.Errorf("replayed plan missing %q:\n%s", want, replayed.stdout)
+		}
+	}
+
+	// Verify explicit shell_hook=false on separate topology also survives export/read.
+	sepOffCfg := filepath.Join(root, "sep-off.toml")
+	if err := os.WriteFile(sepOffCfg, []byte("topology = 'separate'\n[agent_placement]\nshell_hook = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sepOffPlan := filepath.Join(root, "sep-off.json")
+	sepTarget := "ubuntu-24.04"
+	if runtime.GOOS == platform.Darwin {
+		sepTarget = "macos-26"
+	}
+	sepExp := execute(t, "plan", "--platform", sepTarget, "--config", sepOffCfg, "--export-plan", sepOffPlan)
+	if sepExp.err != nil {
+		t.Fatalf("export separate off plan: %v", sepExp.err)
+	}
+	sepReplay := execute(t, "plan", "--plan-file", sepOffPlan)
+	if sepReplay.err != nil || sepReplay.stdout != sepExp.stdout || !strings.Contains(sepReplay.stdout, "Setting agent_placement.shell_hook = off (explicit).") {
+		t.Fatalf("separate explicit-off replay mismatch: err=%v out=%q", sepReplay.err, sepReplay.stdout)
+	}
+
+	if !nativeHost {
+		return
+	}
+
+	// Compare applying from --plan-file (without --config) vs applying directly
+	// from --config: both must install the wrapper, shell hooks, and launcher.
+	runInHome := func(homeName string, args ...string) string {
+		t.Helper()
+		home := filepath.Join(root, homeName)
+		stateDir := filepath.Join(root, homeName+"-state")
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte("# user rc\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var out, errOut bytes.Buffer
+		err := Execute(t.Context(), args, Options{
+			Stdin:  strings.NewReader(""),
+			Stdout: &out,
+			Stderr: &errOut,
+			Getenv: func(k string) string {
+				if k == "HOME" {
+					return home
+				}
+				return ""
+			},
+			Version: testVersion,
+			AgentPlacement: &AgentPlacementHooks{
+				Home:      home,
+				StateDir:  stateDir,
+				Processes: func(context.Context) ([]agentplacement.Process, error) { return nil, nil },
+			},
+		})
+		if err != nil {
+			t.Fatalf("%v failed: %v (stderr=%q)", args, err, errOut.String())
+		}
+		return home
+	}
+
+	homePlan := runInHome("home-plan", "setup", "--unit", "agent-placement", "--plan-file", planPath, "--apply")
+	homeDirect := runInHome("home-direct", "agent-placement", "apply", "--config", cfgPath, "--apply")
+
+	for _, rel := range []string{
+		filepath.Join(".local", "bin", agentplacement.WrapperName),
+		".zshrc",
+		wantLauncherRel,
+	} {
+		a, err := os.ReadFile(filepath.Join(homePlan, rel)) //nolint:gosec // test file
+		if err != nil {
+			t.Fatalf("plan-file apply missing %s: %v", rel, err)
+		}
+		b, err := os.ReadFile(filepath.Join(homeDirect, rel)) //nolint:gosec // test file
+		if err != nil {
+			t.Fatalf("direct config apply missing %s: %v", rel, err)
+		}
+		// Normalise each home's own wrapper path before comparing .zshrc content.
+		normA := strings.ReplaceAll(string(a), homePlan, "$HOME")
+		normB := strings.ReplaceAll(string(b), homeDirect, "$HOME")
+		if normA != normB {
+			t.Fatalf("%s differs between plan-file apply and direct apply:\nplan-file:\n%s\ndirect:\n%s", rel, normA, normB)
+		}
+	}
+	zshrcPlan, _ := os.ReadFile(filepath.Join(homePlan, ".zshrc")) //nolint:gosec // test file
+	if !strings.Contains(string(zshrcPlan), agentplacement.WrapperName) {
+		t.Fatalf("plan-file apply did not install explicit shell_hook in .zshrc:\n%s", string(zshrcPlan))
+	}
+}
+
+func TestAgentPlacementIncrementalApplyAndRevertLifecycle(t *testing.T) {
+	if runtime.GOOS != platform.Darwin && runtime.GOOS != platform.Linux {
+		t.Skip("agent-placement engine runs on Linux and macOS")
+	}
+
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(root, "home")
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origZshrc := "# keep me\nexport EDITOR=vim\n"
+	if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte(origZshrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	launcher := "sync.service"
+	launcherPath := filepath.Join(home, ".config", "systemd", "user", "sync.service.d", "50-wskit-agent-placement.conf")
+	if runtime.GOOS == platform.Darwin {
+		launcher = "/Applications/Example.app/Contents/MacOS/Example"
+		launcherPath = filepath.Join(home, "Library", "LaunchAgents", "wskit.agent-placement.example.plist")
+	}
+	cfgPath := filepath.Join(root, "hook-and-launcher.toml")
+	if err := os.WriteFile(cfgPath, []byte("topology = 'single'\n[agent_placement]\nshell_hook = true\nlaunchers = ['"+launcher+"']\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runCLI := func(args ...string) result {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		err := Execute(t.Context(), args, Options{
+			Stdin:  strings.NewReader(""),
+			Stdout: &out,
+			Stderr: &errOut,
+			Getenv: func(k string) string {
+				if k == "HOME" {
+					return home
+				}
+				return ""
+			},
+			Version: testVersion,
+			AgentPlacement: &AgentPlacementHooks{
+				Home:      home,
+				OS:        runtime.GOOS,
+				StateDir:  stateDir,
+				Processes: func(context.Context) ([]agentplacement.Process, error) { return nil, nil },
+			},
+		})
+		return result{err: err, stdout: out.String(), stderr: errOut.String()}
+	}
+
+	wrapper := filepath.Join(home, ".local", "bin", agentplacement.WrapperName)
+
+	// 1. Apply #1 (single topology: wrapper only), then Apply #2 (no-op).
+	if r := runCLI("agent-placement", "apply", "--topology", "single", "--apply"); r.err != nil {
+		t.Fatalf("apply #1: %v (stderr=%q)", r.err, r.stderr)
+	}
+	if r := runCLI("agent-placement", "apply", "--topology", "single", "--apply"); r.err != nil {
+		t.Fatalf("apply #2 (no-op): %v (stderr=%q)", r.err, r.stderr)
+	}
+	// 2. Apply #3 (incremental update adding shell_hook and launcher), then Apply #4 (no-op).
+	if r := runCLI("agent-placement", "apply", "--config", cfgPath, "--apply"); r.err != nil {
+		t.Fatalf("apply #3 (incremental): %v (stderr=%q)", r.err, r.stderr)
+	}
+	if r := runCLI("agent-placement", "apply", "--config", cfgPath, "--apply"); r.err != nil {
+		t.Fatalf("apply #4 (no-op): %v (stderr=%q)", r.err, r.stderr)
+	}
+	if _, err := os.Stat(launcherPath); err != nil {
+		t.Fatalf("launcher missing after incremental apply: %v", err)
+	}
+
+	// 3. Revert #1 must undo wrapper, hooks, AND launcher together.
+	if r := runCLI("agent-placement", "revert", "--apply"); r.err != nil {
+		t.Fatalf("revert #1: %v (stderr=%q)", r.err, r.stderr)
+	}
+	for _, p := range []string{wrapper, launcherPath, filepath.Join(home, ".zprofile"), filepath.Join(home, ".profile"), filepath.Join(home, ".bashrc")} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("%s still exists after revert #1: %v", p, err)
+		}
+	}
+	gotZshrc, err := os.ReadFile(filepath.Join(home, ".zshrc")) //nolint:gosec // test file
+	if err != nil || string(gotZshrc) != origZshrc {
+		t.Fatalf(".zshrc after revert #1 = %q (err=%v), want %q", string(gotZshrc), err, origZshrc)
+	}
+
+	// 4. Revert #2 must be refused and leave the filesystem untouched.
+	if r := runCLI("agent-placement", "revert", "--apply"); ExitCodeFor(r.err) != contract.ExitRefused {
+		t.Fatalf("revert #2 exit = %d, want %d (out=%q err=%v)", ExitCodeFor(r.err), contract.ExitRefused, r.stdout, r.err)
+	}
+	if _, err := os.Stat(wrapper); !os.IsNotExist(err) {
+		t.Fatalf("revert #2 recreated wrapper: %v", err)
+	}
+}
+
+func TestAgentPlacementReadOnlyCommandsLeaveFilesystemUnchanged(t *testing.T) {
+	if runtime.GOOS != platform.Darwin && runtime.GOOS != platform.Linux {
+		t.Skip("agent-placement engine runs on Linux and macOS")
+	}
+
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(root, "home")
+	stateDir := filepath.Join(root, "nonexistent-state")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origZshrc := "# untouched\n"
+	if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte(origZshrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runWithHooks := func(hooks *AgentPlacementHooks, args ...string) result {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		err := Execute(t.Context(), args, Options{
+			Stdin:  strings.NewReader(""),
+			Stdout: &out,
+			Stderr: &errOut,
+			Getenv: func(k string) string {
+				if k == "HOME" {
+					return home
+				}
+				return ""
+			},
+			Version:        testVersion,
+			AgentPlacement: hooks,
+		})
+		return result{err: err, stdout: out.String(), stderr: errOut.String()}
+	}
+
+	baseHooks := &AgentPlacementHooks{
+		Home:      home,
+		OS:        runtime.GOOS,
+		StateDir:  stateDir,
+		Processes: func(context.Context) ([]agentplacement.Process, error) { return nil, nil },
+	}
+
+	// Every read-only verb (and revert without a receipt) must not create stateDir.
+	for _, tc := range []struct {
+		args     []string
+		wantCode contract.ExitCode
+	}{
+		{[]string{"agent-placement", "plan"}, contract.ExitDone},
+		{[]string{"agent-placement", "status"}, contract.ExitDone},
+		{[]string{"agent-placement", "status", "--json"}, contract.ExitDone},
+		{[]string{"agent-placement", "verify"}, contract.ExitDriftFound},
+		{[]string{"agent-placement", "explain"}, contract.ExitDone},
+		{[]string{"agent-placement", "apply"}, contract.ExitDone},
+		{[]string{"agent-placement", "revert"}, contract.ExitRefused},
+		{[]string{"agent-placement", "revert", "--apply"}, contract.ExitRefused},
+	} {
+		r := runWithHooks(baseHooks, tc.args...)
+		if ExitCodeFor(r.err) != tc.wantCode {
+			t.Fatalf("%v exit = %d, want %d (out=%q stderr=%q err=%v)",
+				tc.args, ExitCodeFor(r.err), tc.wantCode, r.stdout, r.stderr, r.err)
+		}
+		if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
+			t.Fatalf("%v created stateDir %s", tc.args, stateDir)
+		}
+		if _, err := os.Stat(filepath.Join(home, ".local")); !os.IsNotExist(err) {
+			t.Fatalf("%v created .local inside home", tc.args)
+		}
+	}
+
+	// Even when a journal already holds a receipt, revert preview (exit 0) and
+	// status must not create a missing stateDir.
+	appliedHome := filepath.Join(root, "applied-home")
+	appliedState := filepath.Join(root, "applied-state")
+	if err := os.MkdirAll(appliedHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := runWithHooks(&AgentPlacementHooks{
+		Home:      appliedHome,
+		OS:        runtime.GOOS,
+		StateDir:  appliedState,
+		Processes: func(context.Context) ([]agentplacement.Process, error) { return nil, nil },
+	}, "agent-placement", "apply", "--apply")
+	if r.err != nil {
+		t.Fatalf("seed apply: %v (stderr=%q)", r.err, r.stderr)
+	}
+
+	missingState := filepath.Join(root, "still-missing-state")
+	previewHooks := &AgentPlacementHooks{
+		Home:       appliedHome,
+		OS:         runtime.GOOS,
+		StateDir:   missingState,
+		JournalDir: filepath.Join(appliedState, apJournalDirName),
+		Processes:  func(context.Context) ([]agentplacement.Process, error) { return nil, nil },
+	}
+	for _, args := range [][]string{
+		{"agent-placement", "status"},
+		{"agent-placement", "revert"},
+	} {
+		r = runWithHooks(previewHooks, args...)
+		if r.err != nil {
+			t.Fatalf("%v with existing journal: %v (stderr=%q)", args, r.err, r.stderr)
+		}
+		if _, err := os.Stat(missingState); !os.IsNotExist(err) {
+			t.Fatalf("%v created missing stateDir %s", args, missingState)
+		}
 	}
 }

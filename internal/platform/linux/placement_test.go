@@ -185,10 +185,16 @@ func TestShellWrapper(t *testing.T) {
 	}
 	dir := t.TempDir()
 	log := filepath.Join(dir, "log")
+	callsFile := filepath.Join(dir, "calls")
 	fakeRun := filepath.Join(dir, "systemd-run")
 	writeExec(t, fakeRun, "#!/bin/sh\n"+
+		"count=0\n"+
+		"if [ -f "+callsFile+" ]; then count=$(cat "+callsFile+"); fi\n"+
+		"count=$((count + 1))\n"+
+		"printf '%s\\n' \"$count\" >"+callsFile+"\n"+
 		"printf 'systemd-run %s\\n' \"$*\" >>"+log+"\n"+
 		"if [ \"${FAKE_SYSTEMD_FAIL:-}\" = 1 ]; then echo 'Failed to connect to bus' >&2; exit 1; fi\n"+
+		"if [ -n \"${FAKE_SYSTEMD_FAIL_AFTER:-}\" ] && [ \"$count\" -gt \"$FAKE_SYSTEMD_FAIL_AFTER\" ]; then echo 'Transient scope failure' >&2; exit 1; fi\n"+
 		"while [ \"$1\" != -- ]; do shift; done\n"+
 		"shift\n"+
 		"exec \"$@\"\n")
@@ -207,6 +213,7 @@ func TestShellWrapper(t *testing.T) {
 	run := func(extraEnv []string, args ...string) (string, string, int) {
 		t.Helper()
 		_ = os.Remove(log)
+		_ = os.Remove(callsFile)
 		cmd := exec.CommandContext(t.Context(), wrapper, args...) // #nosec G204 -- test-owned script
 		cmd.Env = append([]string{"PATH=/usr/bin:/bin", "XDG_RUNTIME_DIR=" + runtimeDir, "SHELL=" + shell}, extraEnv...)
 		var stderr strings.Builder
@@ -283,16 +290,55 @@ func TestShellWrapper(t *testing.T) {
 		}
 	}
 
-	// H3: even when runtimeDir is read-only (marker cannot be created) and
-	// systemd-run fails, the probe branch still falls back to a usable shell.
+	// H3/M3: when runtimeDir is read-only (primary marker cannot be created),
+	// the wrapper falls back to a marker in TMPDIR without probing and still
+	// recovers safely on scope failure or preserves single-call placement.
 	if err := os.Chmod(runtimeDir, 0o500); err != nil { // #nosec G302 -- test directory permissions
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(runtimeDir, 0o700) }) // #nosec G302 -- restore test directory permissions
-	out, stderr, code = run([]string{"FAKE_SYSTEMD_FAIL=1"}, shell, "-il")
+
+	tmpFallback := filepath.Join(dir, "tmp-writable")
+	if err := os.Mkdir(tmpFallback, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out, stderr, code = run([]string{"TMPDIR=" + tmpFallback, "FAKE_SYSTEMD_FAIL=1"}, shell, "-il")
 	if code != 0 || !strings.Contains(stderr, "outside the agent-work ceiling") ||
 		strings.Count(out, "shell -il placed=1\n") != 1 {
 		t.Fatalf("read-only runtimeDir fallback: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	// Ensure no marker leaked in TMPDIR either.
+	tmpEntries, err := os.ReadDir(tmpFallback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range tmpEntries {
+		if strings.HasPrefix(e.Name(), ".wskit-place.") {
+			t.Fatalf("leaked TMPDIR marker %s", e.Name())
+		}
+	}
+
+	// M3 two-call regression: fake systemd-run succeeds on call 1 and fails on
+	// call 2. With read-only runtimeDir + writable TMPDIR, only ONE systemd-run
+	// call is made (no probe), placing the shell and preserving its exit code.
+	out, stderr, code = run([]string{"TMPDIR=" + tmpFallback, "FAKE_SYSTEMD_FAIL_AFTER=1", "FAKE_SHELL_EXIT=9"}, shell, "-il")
+	if code != 9 || stderr != "" || strings.Count(out, "systemd-run ") != 1 ||
+		strings.Count(out, "shell -il placed=1\n") != 1 {
+		t.Fatalf("two-call read-only runtimeDir with writable TMPDIR: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+
+	// M3 two-call regression: when BOTH runtimeDir and TMPDIR are read-only
+	// (marker creation fails completely), there must be no probe followed by an
+	// unprotected exec systemd-run; the wrapper falls back safely to the shell.
+	tmpReadOnly := filepath.Join(dir, "tmp-ro")
+	if err := os.Mkdir(tmpReadOnly, 0o500); err != nil { // #nosec G302 -- test read-only directory
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(tmpReadOnly, 0o700) }) // #nosec G302 -- restore test directory permissions
+	out, stderr, code = run([]string{"TMPDIR=" + tmpReadOnly, "FAKE_SYSTEMD_FAIL_AFTER=1"}, shell, "-il")
+	if code != 0 || !strings.Contains(stderr, "outside the agent-work ceiling") ||
+		strings.Count(out, "systemd-run ") != 0 || strings.Count(out, "shell -il placed=1\n") != 1 {
+		t.Fatalf("two-call all-markers-unwritable fallback: code=%d out=%q stderr=%q", code, out, stderr)
 	}
 }
 
