@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine"
 	"github.com/sathyassn/agent-workstation-kit/internal/ui"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/catalog"
 	"github.com/sathyassn/agent-workstation-kit/internal/version"
@@ -77,6 +78,13 @@ type Options struct {
 	// ResolveRootStep loads the staged preview and unit for a root apply.
 	// A nil result leaves the request to the command's normal implementation.
 	ResolveRootStep func(context.Context, RootSelection) (*RootStep, error)
+	// ResolveRestorePoints loads restore points for `wskit restore-points`.
+	// When nil, the command reads directly from --journal or the default state folder.
+	ResolveRestorePoints func(ctx context.Context, journalDir string) (engine.RestorePointsExport, error)
+	// ResolveRevert loads the engine, resolver and options for `wskit revert --to`.
+	ResolveRevert func(context.Context, RevertSelection) (*RevertTarget, error)
+	// ResolveResume loads the engine, resolver and options for `wskit resume`.
+	ResolveResume   func(context.Context, ResumeSelection) (*ResumeTarget, error)
 	checkExecutable func() error
 }
 
@@ -338,11 +346,9 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 		return RootSelection{Stage: flags.stage.stage, Units: units.units, All: *all, Config: flags.config}
 	})
 
-	resume := newStubCommand(contract.VerbResume.String(), "Resume an interrupted run")
-	resume.Flags().Bool(flagRestore, false, "finish restoring the interrupted step without reapplying it")
-
-	revert := newStubCommand(contract.VerbRevert.String(), "Revert to a restore point or to the baseline")
-	revert.Flags().String(flagTo, "", "the restore point or baseline to revert to")
+	resume := newResumeCommand(opts, flags)
+	restorePoints := newRestorePointsCommand(opts, flags)
+	revert := newRevertCommand(opts, flags)
 
 	disarm := newStubCommand(contract.VerbDisarm.String(), "Disarm an armed dead-man timer")
 	disarm.Flags().String(flagRun, "", "the run ID whose timer to disarm")
@@ -360,6 +366,7 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 		newNextCommand(opts, flags),
 		newStubCommand(contract.VerbDoctor.String(), "Check the machine's health"),
 		setup,
+		restorePoints,
 		resume,
 		revert,
 		disarm,

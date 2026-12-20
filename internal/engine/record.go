@@ -23,38 +23,49 @@ const (
 	journalLock     = "journal.lock"
 	receiptsDir     = "receipts"
 	backupsDir      = "backups"
+	pointsDir       = "points"
+	undoDir         = "undo"
+	revertsDir      = "reverts"
+	debsDir         = "debs"
 	manifestFile    = "manifest.json"
 	privateMode     = 0o700
 	jsonExt         = ".json"
 )
 
 // Operation names what a record is for (SPC-001 "Intent, recovery and
-// revert"). This engine writes apply records; revert is TSK-020.
+// revert").
 type Operation string
 
 // Operations.
 const (
-	OpApply Operation = "apply"
+	OpApply  Operation = "apply"
+	OpRevert Operation = "revert"
 )
+
+func (o Operation) valid() bool {
+	return o == OpApply || o == OpRevert
+}
 
 // Status is where an operation stands.
 type Status string
 
-// Statuses of an apply record.
+// Statuses of an apply or revert record.
 const (
-	// StatusApplying: the record was written before any change.
+	// StatusApplying: the apply record was written before any change.
 	StatusApplying Status = "applying"
 	// StatusRestoring: a restore from the manifest has started.
 	StatusRestoring Status = "restoring"
 	// StatusRestored: an interrupted run is restored and a reapply is due.
 	StatusRestored Status = "restored"
+	// StatusReverting: a revert to a restore point is in progress.
+	StatusReverting Status = "reverting"
 	// StatusIdle: nothing is in progress.
 	StatusIdle Status = "idle"
 )
 
 func (s Status) valid() bool {
 	switch s {
-	case StatusApplying, StatusRestoring, StatusRestored, StatusIdle:
+	case StatusApplying, StatusRestoring, StatusRestored, StatusReverting, StatusIdle:
 		return true
 	default:
 		return false
@@ -112,9 +123,9 @@ type Record struct {
 	Op               Operation                `json:"op"`
 	Status           Status                   `json:"status"`
 	RunID            contract.RunID           `json:"run_id"`
-	Unit             contract.UnitID          `json:"unit"`
-	PlanID           contract.PlanID          `json:"plan_id"`
-	PlanDigest       contract.Digest          `json:"plan_digest"`
+	Unit             contract.UnitID          `json:"unit,omitempty"`
+	PlanID           contract.PlanID          `json:"plan_id,omitempty"`
+	PlanDigest       contract.Digest          `json:"plan_digest,omitempty"`
 	PlanDigestKind   PlanDigestKind           `json:"plan_digest_kind,omitempty"`
 	PlanDroppedNotes []string                 `json:"plan_dropped_notes,omitempty"`
 	Scope            contract.Scope           `json:"scope"`
@@ -124,6 +135,7 @@ type Record struct {
 	Claim            *Claim                   `json:"claim,omitempty"`
 	RestoreOnly      bool                     `json:"restore_only,omitempty"`
 	RootApproval     *rootApproval            `json:"root_approval,omitempty"`
+	Revert           *RevertState             `json:"revert,omitempty"`
 }
 
 func (r *Record) unfinished() bool { return r != nil && r.Status != StatusIdle }
@@ -145,8 +157,24 @@ func (e *Engine) readRecord() (*Record, error) {
 	if err != nil || !found {
 		return nil, err
 	}
-	if (r.Version != recordVersionV1 && r.Version != recordVersion) || r.Op != OpApply || !r.Status.valid() || !r.PlanDigestKind.valid() || platform.ValidateRunID(r.RunID) != nil {
+	if (r.Version != recordVersionV1 && r.Version != recordVersion) || !r.Op.valid() || !r.Status.valid() || !r.PlanDigestKind.valid() || platform.ValidateRunID(r.RunID) != nil {
 		return nil, fmt.Errorf("%w: %q", ErrCorruptRecord, e.recordPath())
+	}
+	switch r.Op {
+	case OpApply:
+		if r.Status == StatusReverting || r.Revert != nil || r.Unit == "" {
+			return nil, fmt.Errorf("%w: %q: invalid apply record", ErrCorruptRecord, e.recordPath())
+		}
+	case OpRevert:
+		if r.Status != StatusReverting && r.Status != StatusIdle {
+			return nil, fmt.Errorf("%w: %q: revert record has invalid status %q", ErrCorruptRecord, e.recordPath(), r.Status)
+		}
+		if r.Revert == nil {
+			return nil, fmt.Errorf("%w: %q: revert record missing revert state", ErrCorruptRecord, e.recordPath())
+		}
+		if err := r.Revert.validate(); err != nil {
+			return nil, fmt.Errorf("%w: %q: %w", ErrCorruptRecord, e.recordPath(), err)
+		}
 	}
 	if a := r.RootApproval; a != nil && (r.Scope != contract.ScopeRoot ||
 		r.PlanDigestKind != PlanDigestCanonical || a.PlanDigest != r.PlanDigest ||
@@ -164,7 +192,9 @@ func (e *Engine) writeRecord(r *Record) error {
 		r.Claim.Expires = e.opts.Now().Add(e.opts.ClaimTTL).UTC()
 	}
 	r.Version = recordVersion
-	r.Op = OpApply
+	if r.Op == "" {
+		r.Op = OpApply
+	}
 	return e.writeJSON(e.recordPath(), r)
 }
 
@@ -210,12 +240,29 @@ func readJSON(path string, v any) (bool, error) {
 // files a kill left while writing a journal file (SPC-001 "Torn states",
 // first row). Call it under the journal lock.
 func (e *Engine) prepareJournal() error {
-	for _, d := range []string{e.opts.JournalDir, filepath.Join(e.opts.JournalDir, receiptsDir), filepath.Join(e.opts.JournalDir, backupsDir)} {
+	dirs := []string{
+		e.opts.JournalDir,
+		filepath.Join(e.opts.JournalDir, receiptsDir),
+		filepath.Join(e.opts.JournalDir, backupsDir),
+		filepath.Join(e.opts.JournalDir, pointsDir),
+		filepath.Join(e.opts.JournalDir, undoDir),
+		filepath.Join(e.opts.JournalDir, revertsDir),
+		filepath.Join(e.opts.JournalDir, debsDir),
+	}
+	for _, d := range dirs {
 		if err := e.mkdirDurable(d); err != nil {
 			return err
 		}
 	}
-	for _, d := range []string{e.opts.JournalDir, filepath.Join(e.opts.JournalDir, receiptsDir)} {
+	tempDirs := []string{
+		e.opts.JournalDir,
+		filepath.Join(e.opts.JournalDir, receiptsDir),
+		filepath.Join(e.opts.JournalDir, pointsDir),
+		filepath.Join(e.opts.JournalDir, undoDir),
+		filepath.Join(e.opts.JournalDir, revertsDir),
+		filepath.Join(e.opts.JournalDir, debsDir),
+	}
+	for _, d := range tempDirs {
 		dir, err := openDir(d)
 		if err != nil {
 			return err

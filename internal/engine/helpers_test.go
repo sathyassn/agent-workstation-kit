@@ -136,11 +136,11 @@ func (w *world) engine(t testing.TB, mod ...func(*engine.Options)) (*engine.Engi
 
 func seedPublicBaselineReceipt(t testing.TB, pubDir string) {
 	t.Helper()
-	if err := os.MkdirAll(pubDir, 0o750); err != nil {
+	if err := os.MkdirAll(pubDir, 0o750); err != nil { //nolint:gosec // test temp dir
 		t.Fatalf("mkdir %s: %v", pubDir, err)
 	}
 	path := filepath.Join(pubDir, engine.BaselineReceiptFile)
-	if _, err := os.Stat(path); err == nil {
+	if _, err := os.Stat(path); err == nil { //nolint:gosec // test temp dir
 		return
 	}
 	dig, err := engine.StateDigest(contract.StateView{})
@@ -159,7 +159,7 @@ func seedPublicBaselineReceipt(t testing.TB, pubDir string) {
 	if err != nil {
 		t.Fatalf("marshal public receipt: %v", err)
 	}
-	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
+	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil { //nolint:gosec // test temp dir
 		t.Fatalf("write public receipt %s: %v", path, err)
 	}
 }

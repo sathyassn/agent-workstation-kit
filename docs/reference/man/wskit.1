@@ -966,11 +966,29 @@ status the resource-limits unit
 .PP
 verify the resource-limits unit
 
+.SS wskit restore-points
+\fBwskit restore-points [flags]\fR
+
+.PP
+List recorded restore points
+
+.PP
+\fB--journal string\fR
+
+.PP
+read restore points from this journal directory
+
 .SS wskit resume
 \fBwskit resume [flags]\fR
 
 .PP
 Resume an interrupted run
+
+.PP
+\fB--journal string\fR
+
+.PP
+use this journal directory
 
 .PP
 \fB--restore-only\fR
@@ -983,6 +1001,18 @@ finish restoring the interrupted step without reapplying it
 
 .PP
 Revert to a restore point or to the baseline
+
+.PP
+\fB--drift string\fR
+
+.PP
+how to handle drifted targets: stop, keep or overwrite
+
+.PP
+\fB--journal string\fR
+
+.PP
+use this journal directory
 
 .PP
 \fB--to string\fR

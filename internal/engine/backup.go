@@ -850,9 +850,15 @@ func cleanPath(p string) (string, error) {
 
 // removeOrphanBackups removes backup folders that no run refers to: a kill
 // during the backup, before the intent record, leaves one behind. A folder
-// is kept when it belongs to the record's run or has a receipt. Call it
-// under the host lock and the journal lock, with an idle record.
+// is kept when it belongs to the record's run (or any step of a revert
+// record), is referenced by any advertised restore point or applied unit, or
+// has a receipt or undo receipt. Call it under the host lock and the journal
+// lock, with an idle record.
 func (e *Engine) removeOrphanBackups(rec *Record) error {
+	retainedRuns, _, _, err := e.retentionSetsLocked(rec, "")
+	if err != nil {
+		return err
+	}
 	dir, err := openDir(filepath.Join(e.opts.JournalDir, backupsDir))
 	if err != nil {
 		return err
@@ -865,7 +871,7 @@ func (e *Engine) removeOrphanBackups(rec *Record) error {
 	removed := false
 	for _, n := range names {
 		id := contract.RunID(n)
-		if platform.ValidateRunID(id) != nil || (rec != nil && id == rec.RunID) {
+		if platform.ValidateRunID(id) != nil || (rec != nil && (id == rec.RunID || rec.revertRun(id))) || retainedRuns[id] {
 			continue
 		}
 		receipt, err := e.readReceipt(id)
@@ -873,6 +879,13 @@ func (e *Engine) removeOrphanBackups(rec *Record) error {
 			return err
 		}
 		if receipt != nil {
+			continue
+		}
+		undoRcpt, err := e.readUndoReceipt(id)
+		if err != nil {
+			return err
+		}
+		if undoRcpt != nil {
 			continue
 		}
 		if err := removeFlatDir(dir, n); err != nil {

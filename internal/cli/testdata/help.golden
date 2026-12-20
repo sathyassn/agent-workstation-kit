@@ -21,6 +21,7 @@ Commands:
   explain          Explain a unit or a configuration field
   next             Show the next action for the conductor
   plan             Show the resolved setup plan
+  restore-points   List recorded restore points
   resume           Resume an interrupted run
   revert           Revert to a restore point or to the baseline
   setup            Run setup by stage (previews unless --apply is given)

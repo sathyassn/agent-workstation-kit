@@ -44,13 +44,14 @@ type errReporter interface{ Err() error }
 
 // tx is the contract.Tx a unit gets for one apply.
 type tx struct {
-	e     *Engine
-	l     *locks
-	desc  contract.Description
-	m     *Manifest
-	paths map[string]bool
-	keys  map[contract.StateKey]bool
-	env   map[string]bool
+	e              *Engine
+	l              *locks
+	desc           contract.Description
+	m              *Manifest
+	paths          map[string]bool
+	keys           map[contract.StateKey]bool
+	env            map[string]bool
+	protectedPaths map[string]bool
 
 	// opMu serialises mutating calls; mu guards the fields below it.
 	opMu         sync.Mutex
@@ -119,12 +120,16 @@ func (t *tx) sinkErr() error {
 	return errors.Join(sinkErr, failed)
 }
 
-// begin checks that a mutation may start: the target is declared, the step
-// is not cancelled, and no earlier event or journal write has failed.
+// begin checks that a mutation may start: the target is declared, is not
+// protected by an active revert's protected-access closure, the step is not
+// cancelled, and no earlier event or journal write has failed.
 func (t *tx) begin(ctx context.Context, path string) (ManifestEntry, error) {
 	en, ok := t.m.entry(path)
 	if !ok || !t.paths[path] {
 		return ManifestEntry{}, &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
+	}
+	if t.protectedPaths[path] {
+		return ManifestEntry{}, fmt.Errorf("%w: path %q is in the protected-access closure", ErrProtectedAccessBroken, path)
 	}
 	if err := ctx.Err(); err != nil {
 		return ManifestEntry{}, fmt.Errorf("tx: %w", err)
