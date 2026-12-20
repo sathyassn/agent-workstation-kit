@@ -23,8 +23,13 @@ After approving the preview, verify, install and run the pinned release:
 ```
 
 The script pins `v1.0.0-alpha.1`. It needs that release's published binaries,
-`SHA256SUMS` and `SHA256SUMS.sig`. It verifies the signature for that tag and
-the selected binary's SHA-256 before installing to `$HOME/.local/bin/wskit`.
+`SHA256SUMS` and `SHA256SUMS.sig`. `SHA256SUMS` must use text-mode SHA-256
+format with a single 64-character lowercase hex digest per bare asset filename
+(no leading `*` or directory prefix), and `SHA256SUMS.sig` must be an OpenSSH
+signature created under the `wskit-release-<tag>` namespace
+(`wskit-release-v1.0.0-alpha.1` for the pinned release). The script verifies
+that signature and the selected binary's SHA-256 before installing to
+`$HOME/.local/bin/wskit`.
 If that path already exists, the script proceeds only when it is a regular
 executable with the same contents as the verified download.
 The default invocation runs `wskit --help`. To run another command, add its

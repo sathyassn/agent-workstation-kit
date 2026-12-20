@@ -97,8 +97,12 @@ gh release create v0.3.0-rc.1 --verify-tag --prerelease \
   changes come only in a major version, after one minor release of
   deprecation warnings, and `wskit migrate` moves configs between schema
   versions.
-- Every release is signed: the owner signs the checksum file with the
-  release key when publishing.
+- Every release is signed: the owner generates `SHA256SUMS` in text-mode
+  format with one 64-character lowercase hex SHA-256 entry per bare asset
+  filename (no leading `*` or directory prefix) and signs it as
+  `SHA256SUMS.sig` with the release key (`ssh-keygen -Y sign`) under the
+  `wskit-release-<tag>` signing namespace (for example,
+  `wskit-release-v1.0.0-alpha.1`).
 
 ## Criteria for 1.0.0
 
