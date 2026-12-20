@@ -50,7 +50,6 @@ const (
 // Sentinel errors returned by the browser-tunnel package.
 var (
 	ErrInvalidConfig     = errors.New("browsertunnel: invalid configuration")
-	ErrInvalidAlias      = errors.New("browsertunnel: invalid host alias")
 	ErrInvalidHandle     = errors.New("browsertunnel: invalid handle")
 	ErrInvalidPort       = errors.New("browsertunnel: port must be in 1024..65535")
 	ErrHandleNotFound    = errors.New("browsertunnel: handle not found")
@@ -66,7 +65,6 @@ var (
 )
 
 var (
-	aliasPattern      = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 	handlePattern     = regexp.MustCompile(`^[A-Z2-7]{26}$`)
 	hookBinaryPattern = regexp.MustCompile(`^/[A-Za-z0-9._/@+-]+$`)
 )
@@ -136,14 +134,6 @@ func ParseConfig(osName string, raw map[contract.ConfigKey]string, defaultHookBi
 		TimeoutSeconds: timeoutSec,
 		HookBinary:     hookBin,
 	}, nonDefaults, nil
-}
-
-// ValidateAlias checks SPC-002 host alias syntax: ^[a-z0-9][a-z0-9-]{0,62}$.
-func ValidateAlias(alias string) error {
-	if !aliasPattern.MatchString(alias) {
-		return fmt.Errorf("%w: %q must match ^[a-z0-9][a-z0-9-]{0,62}$", ErrInvalidAlias, alias)
-	}
-	return nil
 }
 
 // ValidateHandle checks SPC-002 handle syntax: exactly 26 base32 characters.

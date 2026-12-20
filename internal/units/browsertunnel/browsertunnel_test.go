@@ -691,7 +691,7 @@ func TestUnitTopologyApplyVerifyStatusAndInterruptedRevertThroughRealEngine(t *t
 		browsertunnel.WithRunDir(runDir),
 		browsertunnel.WithOwner(owner),
 	)
-	u := browsertunnel.New(host)
+	u := browsertunnel.NewTunnelUnit(host)
 
 	// 0. Finding 7: Missing hook binary blocks Plan and refuses Apply!
 	inLinux := contract.Inputs{
@@ -760,7 +760,7 @@ func TestUnitTopologyApplyVerifyStatusAndInterruptedRevertThroughRealEngine(t *t
 		t.Fatalf("Status: %+v err=%v", st, err)
 	}
 	// Disk-backed Status works on a brand-new Unit instance!
-	stDisk, err := browsertunnel.New(host).Status(ctx)
+	stDisk, err := browsertunnel.NewTunnelUnit(host).Status(ctx)
 	if err != nil || !stDisk.Applied || len(stDisk.Drift) != 0 {
 		t.Fatalf("fresh Unit Status from disk: %+v err=%v", stDisk, err)
 	}
@@ -772,7 +772,7 @@ func TestUnitTopologyApplyVerifyStatusAndInterruptedRevertThroughRealEngine(t *t
 		browsertunnel.WithRunDir(freshRunDir),
 		browsertunnel.WithOwner(owner),
 	)
-	freshUnit := browsertunnel.New(freshHost)
+	freshUnit := browsertunnel.NewTunnelUnit(freshHost)
 	freshPlan, err := freshUnit.Plan(ctx, inLinux)
 	if err != nil || len(freshPlan.BlockedBy) != 0 {
 		t.Fatalf("fresh host Plan = blockers=%v err=%v, want zero blockers", freshPlan.BlockedBy, err)
@@ -789,13 +789,13 @@ func TestUnitTopologyApplyVerifyStatusAndInterruptedRevertThroughRealEngine(t *t
 	desc, _ := u.Describe(ctx)
 	receipt, rtx := loadVerifiedReceiptAndBackups(t, journalDir, desc)
 	rtx.failRemoveOnce = true
-	if err := browsertunnel.New(host).Revert(ctx, rtx, receipt); err == nil {
+	if err := browsertunnel.NewTunnelUnit(host).Revert(ctx, rtx, receipt); err == nil {
 		t.Fatal("expected injected Remove interruption during Revert")
 	}
 	if got, _ := os.ReadFile(zshenvPath); !bytes.Equal(got, origZshenv) { //nolint:gosec // temp file
 		t.Fatalf(".zshenv not restored before interruption: %q", got)
 	}
-	if err := browsertunnel.New(host).Revert(ctx, rtx, receipt); err != nil {
+	if err := browsertunnel.NewTunnelUnit(host).Revert(ctx, rtx, receipt); err != nil {
 		t.Fatalf("retry Revert: %v", err)
 	}
 	if _, err := os.Stat(host.AliasFilePath()); !errors.Is(err, os.ErrNotExist) {
@@ -820,7 +820,7 @@ func TestUnitTopologyApplyVerifyStatusAndInterruptedRevertThroughRealEngine(t *t
 		browsertunnel.WithHomeDir(macHome),
 		browsertunnel.WithOwner(owner),
 	)
-	macUnit := browsertunnel.New(macHost)
+	macUnit := browsertunnel.NewTunnelUnit(macHost)
 	macEng, err := engine.New(engine.Options{
 		JournalDir:  macJournal,
 		HostLock:    macLock,
