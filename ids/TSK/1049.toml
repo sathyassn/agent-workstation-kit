@@ -1,0 +1,11 @@
+id = "TSK-1049"
+uid = "64f0f054-b9d8-437e-a496-dfd0d1fa3783"
+kind = "TSK"
+title = "Add Linux user service slice drop-in installer and audit check"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-20T05:39:15Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
