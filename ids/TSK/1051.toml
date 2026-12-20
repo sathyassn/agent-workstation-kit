@@ -1,0 +1,11 @@
+id = "TSK-1051"
+uid = "36cd7414-1a93-4b8f-8dd1-9a29f8eff21f"
+kind = "TSK"
+title = "Report macOS memory, swap, and account totals in resource-assessment.sh"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-20T11:43:31Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
