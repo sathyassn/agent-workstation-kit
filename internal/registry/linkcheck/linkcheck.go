@@ -678,7 +678,11 @@ func (c *Checker) send(ctx context.Context, method string, u *url.URL) (response
 func (c *Checker) doSingle(req *http.Request) (*http.Response, error) {
 	hc, ok := c.doer.(*http.Client)
 	if !ok {
-		return c.doer.Do(req)
+		resp, err := c.doer.Do(req)
+		if err != nil {
+			return resp, fmt.Errorf("linkcheck doer: %w", err)
+		}
+		return resp, nil
 	}
 	rt := hc.Transport
 	if rt == nil {
