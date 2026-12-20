@@ -416,13 +416,14 @@ func TestConfigValidationIPv6ZoneAndMacOSCanonicalPath(t *testing.T) {
 		ssh.ConfigKeyRemoteAccess: "off",
 	}}
 	eng, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-mac")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-mac"}},
-		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderLaunchd: svcProv},
+		JournalDir:      journalDir,
+		PublicExportDir: enginetest.RootBaselineReceiptDir(t),
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		Scope:           contract.ScopeRoot,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-mac")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-mac"}},
+		Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderLaunchd: svcProv},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine: %v", err)
@@ -722,14 +723,15 @@ func TestDeadManRunBootBindingAndRecoveryClaim(t *testing.T) {
 	}
 	uEng := ssh.New(hostEng)
 	engDM, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRootDM,
-		Scope:       contract.ScopeRoot,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-same")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-same"}},
-		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcEngProv},
-		Validators:  []engine.RestoreValidator{ssh.NewRollbackReloadValidator(hostEng)},
+		JournalDir:      journalDir,
+		PublicExportDir: enginetest.RootBaselineReceiptDir(t),
+		HostLock:        lockPath,
+		Root:            fsRootDM,
+		Scope:           contract.ScopeRoot,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-same")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-same"}},
+		Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcEngProv},
+		Validators:      []engine.RestoreValidator{ssh.NewRollbackReloadValidator(hostEng)},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine(dm): %v", err)
@@ -880,14 +882,15 @@ func TestApplyRollbackAfterReleaseAndReloadAndInterruptedRevertThroughRealEngine
 
 	table := platformtest.NewProcessTable("boot-epc015-ssh")
 	eng, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: platformtest.NewContainment(table),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc015-ssh"}},
-		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
-		Validators:  []engine.RestoreValidator{ssh.NewRollbackReloadValidator(host)},
+		JournalDir:      journalDir,
+		PublicExportDir: enginetest.RootBaselineReceiptDir(t),
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		Scope:           contract.ScopeRoot,
+		Containment:     platformtest.NewContainment(table),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc015-ssh"}},
+		Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
+		Validators:      []engine.RestoreValidator{ssh.NewRollbackReloadValidator(host)},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine: %v", err)
@@ -1102,13 +1105,14 @@ func TestRevertRefusesSeveringProvenMeshVPNListener(t *testing.T) {
 	}
 	u := ssh.New(host)
 	eng, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-mesh")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-mesh"}},
-		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
+		JournalDir:      journalDir,
+		PublicExportDir: enginetest.RootBaselineReceiptDir(t),
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		Scope:           contract.ScopeRoot,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-mesh")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-mesh"}},
+		Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine: %v", err)
@@ -1954,15 +1958,16 @@ func TestRev6ServiceStateThreeStatesAndResume(t *testing.T) {
 	u := ssh.New(host)
 	deadPID := 999991
 	eng1, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Grace:       15 * time.Millisecond,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-resume")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: deadPID, BootID: "boot-resume"}},
-		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
-		Validators:  []engine.RestoreValidator{ssh.NewRollbackReloadValidator(host)},
+		JournalDir:      journalDir,
+		PublicExportDir: enginetest.RootBaselineReceiptDir(t),
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		Scope:           contract.ScopeRoot,
+		Grace:           15 * time.Millisecond,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-resume")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: deadPID, BootID: "boot-resume"}},
+		Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
+		Validators:      []engine.RestoreValidator{ssh.NewRollbackReloadValidator(host)},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine(1): %v", err)
@@ -1983,14 +1988,15 @@ func TestRev6ServiceStateThreeStatesAndResume(t *testing.T) {
 
 	// Second engine instance recovers the unfinished intent via real eng.Resume!
 	eng2, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-resume")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-resume"}, deadPIDs: map[int]bool{deadPID: true}},
-		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
-		Validators:  []engine.RestoreValidator{ssh.NewRollbackReloadValidator(host)},
+		JournalDir:      journalDir,
+		PublicExportDir: enginetest.RootBaselineReceiptDir(t),
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		Scope:           contract.ScopeRoot,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-resume")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-resume"}, deadPIDs: map[int]bool{deadPID: true}},
+		Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
+		Validators:      []engine.RestoreValidator{ssh.NewRollbackReloadValidator(host)},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine(2): %v", err)
@@ -2100,13 +2106,14 @@ func TestRootSSHRequiresApprovalAndRejectsUnapprovedApply(t *testing.T) {
 	}}
 
 	eng, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-approval-gate")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-approval-gate"}},
-		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
+		JournalDir:      journalDir,
+		PublicExportDir: enginetest.RootBaselineReceiptDir(t),
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		Scope:           contract.ScopeRoot,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-approval-gate")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-approval-gate"}},
+		Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine: %v", err)
