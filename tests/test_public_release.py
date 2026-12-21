@@ -718,6 +718,7 @@ class CodeownersCoverageTests(unittest.TestCase):
             self.assertTrue(any("tests/public_scan_identity.py" in i for i in issues), issues)
             self.assertTrue(any("tests/public_scan_keyed.py" in i for i in issues), issues)
             self.assertTrue(any("tests/public_scan_keyed_list.json" in i for i in issues), issues)
+            self.assertTrue(any("tests/public_scan_person_name.py" in i for i in issues), issues)
             self.assertTrue(any("tests/public_scan_modes.json" in i for i in issues), issues)
             self.assertTrue(any("tests/public_scan_exemptions.json" in i for i in issues), issues)
             self.assertTrue(any("tests/public_scan_binary_exceptions.json" in i for i in issues), issues)
@@ -729,6 +730,7 @@ class CodeownersCoverageTests(unittest.TestCase):
                 "/tests/public_scan_identity.py @owner\n"
                 "/tests/public_scan_keyed.py @owner\n"
                 "/tests/public_scan_keyed_list.json @owner\n"
+                "/tests/public_scan_person_name.py @owner\n"
                 "/tests/public_scan_modes.json @owner\n"
                 "/tests/public_scan_exemptions.json @owner\n"
                 "/tests/public_scan_binary_exceptions.json @owner\n"
@@ -745,6 +747,7 @@ class CodeownersCoverageTests(unittest.TestCase):
                 "/tests/public_scan_identity.py @owner\n"
                 "/tests/public_scan_keyed.py @owner\n"
                 "/tests/public_scan_keyed_list.json @owner\n"
+                "/tests/public_scan_person_name.py @owner\n"
                 "/tests/public_scan_modes.json @owner\n"
                 "/tests/public_scan_exemptions.json @owner\n"
                 "/tests/public_scan_binary_exceptions.json @owner\n"
