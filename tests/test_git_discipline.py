@@ -60,6 +60,45 @@ class GitDisciplineTests(unittest.TestCase):
         with self.assertRaisesRegex(discipline.DisciplineError, "kebab-case"):
             discipline.validate_branch("docs/Clarify_Day_Zero", self.policy)
 
+    def test_branch_policy_allows_uppercase_tsk_id_token_only(self) -> None:
+        # Accepted uppercase TSK-<digits> token.
+        for branch in (
+            "feat/TSK-1050-pinned-toolchain",
+            "fix/TSK-1057-branch-guard",
+            "chore/TSK-1055-pin",
+            "feat/TSK-1050",
+            "docs/plan-TSK-1052-pinned-toolchain",
+        ):
+            with self.subTest(accepted_uppercase=branch):
+                discipline.validate_branch(branch, self.policy)
+
+        # Existing lowercase tsk-<digits> branches remain accepted.
+        for branch in (
+            "feat/tsk-1050-pinned-toolchain",
+            "fix/tsk-1057-branch-guard",
+        ):
+            with self.subTest(accepted_lowercase=branch):
+                discipline.validate_branch(branch, self.policy)
+
+        # Capitals anywhere outside an exact TSK-<digits> token are rejected.
+        for branch in (
+            "feat/TSK-1050-BadSlug",
+            "feat/BadCap-slug",
+            "feat/Foo-bar",
+            "feat/TSK-abc",
+            "feat/TSK-abc-slug",
+            "feat/Tsk-1050-slug",
+            "feat/TSK-1050a-slug",
+            "feat/xTSK-1050-slug",
+            "feat/EPC-013-slug",
+        ):
+            with self.subTest(rejected_description=branch):
+                with self.assertRaisesRegex(discipline.DisciplineError, "kebab-case"):
+                    discipline.validate_branch(branch, self.policy)
+
+        with self.assertRaisesRegex(discipline.DisciplineError, "must start"):
+            discipline.validate_branch("FEAT/TSK-1050-slug", self.policy)
+
     def test_commit_policy_accepts_conventional_subject_and_bullets(self) -> None:
         discipline.validate_message(
             "docs: clarify setup order\n\n- align the pilot and day-zero entry paths\n",
