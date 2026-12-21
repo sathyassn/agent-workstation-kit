@@ -15,6 +15,12 @@ func SetIsRootForTest(o *Options, root bool) {
 	o.isRoot = func() bool { return root }
 }
 
+// SetHostPackageDBPrefixesForTest replaces the host package-DB roots that New
+// walks when Root is empty, so an external test never scans the real host.
+func SetHostPackageDBPrefixesForTest(o *Options, prefixes []string) {
+	o.hostPackageDBPrefixes = prefixes
+}
+
 // SetEngineIsRootForTest changes the effective-root answer of an engine that
 // New has already built. The startup package-database scan has then run with
 // the test process's real privileges, so a test that is not UID 0 does not

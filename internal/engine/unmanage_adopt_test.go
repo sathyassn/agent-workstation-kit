@@ -1156,6 +1156,7 @@ func TestUnmanageRootAdmissionAndRefusals(t *testing.T) {
 			Inspector:       w.table.Inspector(w.table.Spawn()),
 		}
 		engine.SetIsRootForTest(&uOpts, false)
+		engine.SetHostPackageDBPrefixesForTest(&uOpts, []string{})
 		uEng, err := engine.New(uOpts)
 		if err != nil {
 			t.Fatal(err)
@@ -1193,6 +1194,7 @@ func TestUnmanageRootAdmissionAndRefusals(t *testing.T) {
 			Inspector:       w.table.Inspector(w.table.Spawn()),
 		}
 		engine.SetIsRootForTest(&rOpts, false)
+		engine.SetHostPackageDBPrefixesForTest(&rOpts, []string{})
 		rEng, err := engine.New(rOpts)
 		if err != nil {
 			t.Fatal(err)
