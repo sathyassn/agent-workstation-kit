@@ -17,10 +17,30 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/remotedesktop"
 )
+
+var _ engine.RootUnit = (*remotedesktop.Unit)(nil)
+
+const testRootFleetCommit = "test-fleet-commit"
+
+// rootedHost adapts *remotedesktop.OSHost to an engine.Options.Root test root
+// so ServerCfgPath and NodeCfgPath return virtual target paths while ReadFile
+// resolves them under root on disk.
+type rootedHost struct {
+	*remotedesktop.OSHost
+	root string
+}
+
+func (h *rootedHost) ReadFile(ctx context.Context, path string) (remotedesktop.FileState, error) {
+	if h.root != "" {
+		return h.OSHost.ReadFile(ctx, filepath.Join(h.root, path))
+	}
+	return h.OSHost.ReadFile(ctx, path)
+}
 
 type fakeInspector struct {
 	id       platform.ProcessIdentity
@@ -100,6 +120,7 @@ func (s *fakeService) Reload(context.Context) error {
 }
 
 type revertTx struct {
+	root          string
 	declared      map[string]bool
 	backups       map[contract.BackupRef][]byte
 	modes         map[contract.BackupRef]fs.FileMode
@@ -132,14 +153,22 @@ func (r *revertTx) BackupOwner(ref contract.BackupRef) (contract.Owner, bool) {
 	return o, ok
 }
 
+func (r *revertTx) resolve(path string) string {
+	if r.root == "" {
+		return path
+	}
+	return filepath.Join(r.root, path)
+}
+
 func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm fs.FileMode, owner contract.Owner) error {
 	if !r.declared[path] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
 	}
-	if err := os.WriteFile(path, data, perm); err != nil {
+	target := r.resolve(path)
+	if err := os.WriteFile(target, data, perm); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
-	if err := os.Chmod(path, perm); err != nil {
+	if err := os.Chmod(target, perm); err != nil {
 		return fmt.Errorf("chmod %s: %w", path, err)
 	}
 	if r.writtenOwners == nil {
@@ -153,7 +182,7 @@ func (r *revertTx) Remove(_ context.Context, path string) error {
 	if !r.declared[path] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(r.resolve(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
 	return nil
@@ -526,7 +555,12 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	nxDir := filepath.Join(realTmp, "nx", "etc")
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	virtualSrv := remotedesktop.DefaultLinuxServerCfgPath
+	virtualNode := remotedesktop.DefaultLinuxNodeCfgPath
+	srvPath := filepath.Join(fsRoot, virtualSrv)
+	nodePath := filepath.Join(fsRoot, virtualNode)
+	nxDir := filepath.Dir(srvPath)
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
 	for _, d := range []string{nxDir, journalDir} {
@@ -534,8 +568,6 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
-	srvPath := filepath.Join(nxDir, "server.cfg")
-	nodePath := filepath.Join(nxDir, "node.cfg")
 	origSrv := []byte("# prior server.cfg\nNXPort 4000\nCreateDisplay 1\n")
 	origNode := []byte("# prior node.cfg\nPhysicalDesktopSharing 0\n")
 	if err := os.WriteFile(srvPath, origSrv, 0o640); err != nil { //nolint:gosec // temp fixture
@@ -553,40 +585,45 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 			owner = contract.Owner{UID: int(st.Uid), GID: int(st.Gid)}
 		}
 	}
-	host := remotedesktop.NewOSHost(remotedesktop.OSLinux,
-		remotedesktop.WithServerCfgPath(srvPath),
-		remotedesktop.WithNodeCfgPath(nodePath),
-		remotedesktop.WithOwner(owner),
-		remotedesktop.WithFirewallChecker(&fakeFirewall{active: true}),
-		remotedesktop.WithS5BarrierChecker(&fakeS5{disarmed: true}),
-		remotedesktop.WithServiceController(svc),
-		remotedesktop.WithServiceStateProvider(svcProv),
-	)
+	host := &rootedHost{
+		OSHost: remotedesktop.NewOSHost(remotedesktop.OSLinux,
+			remotedesktop.WithServerCfgPath(virtualSrv),
+			remotedesktop.WithNodeCfgPath(virtualNode),
+			remotedesktop.WithOwner(owner),
+			remotedesktop.WithFirewallChecker(&fakeFirewall{active: true}),
+			remotedesktop.WithS5BarrierChecker(&fakeS5{disarmed: true}),
+			remotedesktop.WithServiceController(svc),
+			remotedesktop.WithServiceStateProvider(svcProv),
+		),
+		root: fsRoot,
+	}
 	u := remotedesktop.New(host)
-	eng, err := engine.New(engine.Options{
+	eng, err := enginetest.NewRootEngine(t, engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
+		Root:        fsRoot,
 		Scope:       contract.ScopeRoot,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-rd")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-rd"}},
 		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
 	})
 	if err != nil {
-		t.Fatalf("engine.New: %v", err)
+		t.Fatalf("enginetest.NewRootEngine: %v", err)
 	}
 
-	plan, err := eng.Plan(ctx, u, contract.Inputs{})
+	plan, err := eng.StageRootPlan(ctx, u, contract.Inputs{}, testRootFleetCommit)
 	if err != nil {
-		t.Fatalf("eng.Plan: %v", err)
+		t.Fatalf("eng.StageRootPlan: %v", err)
 	}
 	if len(plan.BlockedBy) != 0 {
 		t.Fatalf("unexpected blockers: %v", plan.BlockedBy)
 	}
+	phrase := engine.ApprovalPhrase(plan.Digest)
 
 	// 1. Injected Release failure rolls back BOTH config files AND keeps nxserver masked!
 	svc.failReleaseOnce = true
-	if err := eng.Apply(ctx, u, plan); err == nil {
-		t.Fatal("expected eng.Apply to fail on Release error")
+	if err := eng.ApplyRoot(ctx, u, plan, phrase); err == nil {
+		t.Fatal("expected eng.ApplyRoot to fail on Release error")
 	}
 	if !svc.masked || svc.active {
 		t.Fatalf("service not rolled back on Release failure: %+v", svc)
@@ -598,12 +635,12 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 		t.Fatalf("node.cfg not rolled back: %q", got)
 	}
 
-	// 2. Clean Apply updates server.cfg & node.cfg, releases nxserver, and Verify passes all 4 checks!
-	if err := eng.Apply(ctx, u, plan); err != nil {
-		t.Fatalf("eng.Apply(valid): %v", err)
+	// 2. Clean ApplyRoot updates server.cfg & node.cfg, releases nxserver, and Verify passes all 4 checks!
+	if err := eng.ApplyRoot(ctx, u, plan, phrase); err != nil {
+		t.Fatalf("eng.ApplyRoot(valid): %v", err)
 	}
 	if svc.masked || !svc.active {
-		t.Fatalf("expected nxserver unmasked and active after Apply: %+v", svc)
+		t.Fatalf("expected nxserver unmasked and active after ApplyRoot: %+v", svc)
 	}
 	res, err := u.Verify(ctx, plan)
 	if err != nil || res.Outcome != contract.OutcomeVerified {
@@ -634,6 +671,7 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 	// 3. Revert preflight guards: wrong r.Unit and corrupted backup refuse before mutating anything.
 	desc, _ := u.Describe(ctx)
 	receipt, rtx := loadVerifiedReceiptAndBackups(t, journalDir, desc)
+	rtx.root = fsRoot
 	wrongUnit := receipt
 	wrongUnit.Unit = contract.UnitSSH
 	if err := u.Revert(ctx, rtx, wrongUnit); !errors.Is(err, remotedesktop.ErrInvalidConfig) {
@@ -684,11 +722,11 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 	if st, err := os.Stat(srvPath); err != nil || st.Mode().Perm() != 0o640 {
 		t.Fatalf("expected restored server.cfg mode 0640, got err=%v mode=%v", err, st.Mode().Perm())
 	}
-	if gotOwner, ok := rtx.writtenOwners[srvPath]; !ok || gotOwner != owner {
+	if gotOwner, ok := rtx.writtenOwners[virtualSrv]; !ok || gotOwner != owner {
 		t.Fatalf("expected restored server.cfg owner %+v, got %+v (ok=%v)", owner, gotOwner, ok)
 	}
 
-	// 6. Real-engine interrupted Apply + eng.Resume(RestoreOnly: true) recovers
+	// 6. Real-engine interrupted ApplyRoot + eng.Resume(RestoreOnly: true) recovers
 	// BOTH server.cfg and node.cfg byte-for-byte with original mode and re-masks nxserver!
 	resumeJournal := filepath.Join(realTmp, "journal-resume")
 	resumeLock := filepath.Join(realTmp, "host-resume.lock")
@@ -703,20 +741,24 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 		return rctx.Err()
 	}
 	svcResProv := remotedesktop.NewServiceStateProvider(svcRes)
-	hostRes := remotedesktop.NewOSHost(remotedesktop.OSLinux,
-		remotedesktop.WithServerCfgPath(srvPath),
-		remotedesktop.WithNodeCfgPath(nodePath),
-		remotedesktop.WithOwner(owner),
-		remotedesktop.WithFirewallChecker(&fakeFirewall{active: true}),
-		remotedesktop.WithS5BarrierChecker(&fakeS5{disarmed: true}),
-		remotedesktop.WithServiceController(svcRes),
-		remotedesktop.WithServiceStateProvider(svcResProv),
-	)
+	hostRes := &rootedHost{
+		OSHost: remotedesktop.NewOSHost(remotedesktop.OSLinux,
+			remotedesktop.WithServerCfgPath(virtualSrv),
+			remotedesktop.WithNodeCfgPath(virtualNode),
+			remotedesktop.WithOwner(owner),
+			remotedesktop.WithFirewallChecker(&fakeFirewall{active: true}),
+			remotedesktop.WithS5BarrierChecker(&fakeS5{disarmed: true}),
+			remotedesktop.WithServiceController(svcRes),
+			remotedesktop.WithServiceStateProvider(svcResProv),
+		),
+		root: fsRoot,
+	}
 	uRes := remotedesktop.New(hostRes)
 	deadPID := 999992
-	eng1, err := engine.New(engine.Options{
+	eng1, err := enginetest.NewRootEngine(t, engine.Options{
 		JournalDir:  resumeJournal,
 		HostLock:    resumeLock,
+		Root:        fsRoot,
 		Scope:       contract.ScopeRoot,
 		Grace:       15 * time.Millisecond,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-rd-res")),
@@ -724,25 +766,26 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcResProv},
 	})
 	if err != nil {
-		t.Fatalf("engine.New(resume 1): %v", err)
+		t.Fatalf("enginetest.NewRootEngine(resume 1): %v", err)
 	}
-	planRes, err := eng1.Plan(ctx, uRes, contract.Inputs{})
+	planRes, err := eng1.StageRootPlan(ctx, uRes, contract.Inputs{}, testRootFleetCommit)
 	if err != nil {
-		t.Fatalf("eng1.Plan: %v", err)
+		t.Fatalf("eng1.StageRootPlan: %v", err)
 	}
-	if err := eng1.Apply(applyCtx, uRes, planRes); !errors.Is(err, engine.ErrCancelled) {
-		t.Fatalf("eng1.Apply(cancelled) = %v, want engine.ErrCancelled", err)
+	if err := eng1.ApplyRoot(applyCtx, uRes, planRes, engine.ApprovalPhrase(planRes.Digest)); !errors.Is(err, engine.ErrCancelled) {
+		t.Fatalf("eng1.ApplyRoot(cancelled) = %v, want engine.ErrCancelled", err)
 	}
-	eng2, err := engine.New(engine.Options{
+	eng2, err := enginetest.NewRootEngine(t, engine.Options{
 		JournalDir:  resumeJournal,
 		HostLock:    resumeLock,
+		Root:        fsRoot,
 		Scope:       contract.ScopeRoot,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-rd-res")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-rd-res"}, deadPIDs: map[int]bool{deadPID: true}},
 		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcResProv},
 	})
 	if err != nil {
-		t.Fatalf("engine.New(resume 2): %v", err)
+		t.Fatalf("enginetest.NewRootEngine(resume 2): %v", err)
 	}
 	resAct, err := eng2.Resume(ctx, nil, engine.ResumeOptions{RestoreOnly: true})
 	if err != nil || resAct.Action != engine.ResumeRestored {
@@ -756,6 +799,155 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 	}
 	if !svcRes.masked || svcRes.active {
 		t.Fatalf("eng.Resume did not restore masked nxserver: %+v", svcRes)
+	}
+}
+
+func TestRootApprovalGateRefusesUnapprovedApply(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	realTmp, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	virtualSrv := remotedesktop.DefaultLinuxServerCfgPath
+	virtualNode := remotedesktop.DefaultLinuxNodeCfgPath
+	realSrv := filepath.Join(fsRoot, virtualSrv)
+	realNode := filepath.Join(fsRoot, virtualNode)
+	journalDir := filepath.Join(realTmp, "journal")
+	lockPath := filepath.Join(realTmp, "host.lock")
+	for _, d := range []string{filepath.Dir(realSrv), journalDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	origSrv := []byte("# prior server.cfg\nNXPort 4000\nCreateDisplay 1\n")
+	origNode := []byte("# prior node.cfg\nPhysicalDesktopSharing 0\n")
+	if err := os.WriteFile(realSrv, origSrv, 0o640); err != nil { //nolint:gosec // temp fixture
+		t.Fatalf("write server.cfg: %v", err)
+	}
+	if err := os.WriteFile(realNode, origNode, 0o640); err != nil { //nolint:gosec // temp fixture
+		t.Fatalf("write node.cfg: %v", err)
+	}
+
+	svc := &fakeService{masked: true, enabled: false, active: false}
+	svcProv := remotedesktop.NewServiceStateProvider(svc)
+	owner := contract.Owner{UID: os.Getuid(), GID: os.Getgid()}
+	if fi, err := os.Stat(realSrv); err == nil {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
+			owner = contract.Owner{UID: int(st.Uid), GID: int(st.Gid)}
+		}
+	}
+	host := &rootedHost{
+		OSHost: remotedesktop.NewOSHost(remotedesktop.OSLinux,
+			remotedesktop.WithServerCfgPath(virtualSrv),
+			remotedesktop.WithNodeCfgPath(virtualNode),
+			remotedesktop.WithOwner(owner),
+			remotedesktop.WithFirewallChecker(&fakeFirewall{active: true}),
+			remotedesktop.WithS5BarrierChecker(&fakeS5{disarmed: true}),
+			remotedesktop.WithServiceController(svc),
+			remotedesktop.WithServiceStateProvider(svcProv),
+		),
+		root: fsRoot,
+	}
+	u := remotedesktop.New(host)
+	eng, err := enginetest.NewRootEngine(t, engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Root:        fsRoot,
+		Scope:       contract.ScopeRoot,
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-rd-gate")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-rd-gate"}},
+		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
+	})
+	if err != nil {
+		t.Fatalf("enginetest.NewRootEngine: %v", err)
+	}
+	plan, err := eng.StageRootPlan(ctx, u, contract.Inputs{}, testRootFleetCommit)
+	if err != nil {
+		t.Fatalf("StageRootPlan: %v", err)
+	}
+
+	// 1. Direct Apply without root approval must fail with ErrRootApprovalRequired
+	// and mutate neither config file nor nxserver.
+	if err := eng.Apply(ctx, u, plan); !errors.Is(err, engine.ErrRootApprovalRequired) {
+		t.Fatalf("eng.Apply(root remote-desktop without approval) = %v, want ErrRootApprovalRequired", err)
+	}
+	if got, _ := os.ReadFile(realSrv); !bytes.Equal(got, origSrv) { //nolint:gosec // temp file
+		t.Fatalf("server.cfg modified on unapproved Apply: %q", got)
+	}
+	if got, _ := os.ReadFile(realNode); !bytes.Equal(got, origNode) { //nolint:gosec // temp file
+		t.Fatalf("node.cfg modified on unapproved Apply: %q", got)
+	}
+	if svc.released != 0 || !svc.masked || svc.active {
+		t.Fatalf("service mutated on unapproved Apply: %+v", svc)
+	}
+
+	// 2. ApplyRoot with a wrong approval phrase must fail closed with ExitPersonMustAct.
+	if err := eng.ApplyRoot(ctx, u, plan, "wrong-phrase"); !errors.Is(err, engine.ErrRootApprovalRequired) || engine.ExitCode(err) != contract.ExitPersonMustAct {
+		t.Fatalf("eng.ApplyRoot(wrong phrase) = %v (exit %d), want ErrRootApprovalRequired (exit %d)", err, engine.ExitCode(err), contract.ExitPersonMustAct)
+	}
+	if got, _ := os.ReadFile(realSrv); !bytes.Equal(got, origSrv) { //nolint:gosec // temp file
+		t.Fatalf("server.cfg modified on declined ApplyRoot: %q", got)
+	}
+	if svc.released != 0 || !svc.masked || svc.active {
+		t.Fatalf("service mutated on declined ApplyRoot: %+v", svc)
+	}
+
+	// 3. Real non-root engine (os.Geteuid() != 0) refuses StageRootPlan, Apply, and ApplyRoot.
+	if os.Geteuid() != 0 {
+		nonRootJournal := filepath.Join(realTmp, "journal-nonroot")
+		if err := os.MkdirAll(nonRootJournal, 0o700); err != nil {
+			t.Fatalf("mkdir nonRootJournal: %v", err)
+		}
+		nonRootEng, err := engine.New(engine.Options{
+			JournalDir:  nonRootJournal,
+			HostLock:    filepath.Join(realTmp, "host-nonroot.lock"),
+			Root:        fsRoot,
+			Scope:       contract.ScopeRoot,
+			Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-rd-gate")),
+			Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-rd-gate"}},
+			Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
+		})
+		if err != nil {
+			t.Fatalf("engine.New(non-root): %v", err)
+		}
+		if _, err := nonRootEng.StageRootPlan(ctx, u, contract.Inputs{}, testRootFleetCommit); !errors.Is(err, engine.ErrRootApprovalRequired) {
+			t.Fatalf("nonRootEng.StageRootPlan = %v, want ErrRootApprovalRequired", err)
+		}
+		if err := nonRootEng.Apply(ctx, u, plan); !errors.Is(err, engine.ErrRootApprovalRequired) {
+			t.Fatalf("nonRootEng.Apply = %v, want ErrRootApprovalRequired", err)
+		}
+		if err := nonRootEng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); !errors.Is(err, engine.ErrRootApprovalRequired) {
+			t.Fatalf("nonRootEng.ApplyRoot = %v, want ErrRootApprovalRequired", err)
+		}
+	}
+
+	// 4. Live drift between StageRootPlan and ApplyRoot is caught by
+	// CheckPreconditions under both locks and refused with ErrRootInputsChanged.
+	driftedSrv := []byte("# drifted after staging\nNXPort 4001\nCreateDisplay 1\n")
+	if err := os.WriteFile(realSrv, driftedSrv, 0o640); err != nil { //nolint:gosec // temp drift test
+		t.Fatalf("write drifted server.cfg: %v", err)
+	}
+	if err := eng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); !errors.Is(err, engine.ErrRootInputsChanged) || !errors.Is(err, remotedesktop.ErrPlanDrifted) {
+		t.Fatalf("eng.ApplyRoot(drifted target) = %v, want ErrRootInputsChanged wrapping ErrPlanDrifted", err)
+	}
+	if svc.released != 0 || !svc.masked || svc.active {
+		t.Fatalf("service mutated on drifted precondition refusal: %+v", svc)
+	}
+	if err := os.WriteFile(realSrv, origSrv, 0o640); err != nil { //nolint:gosec // temp restore
+		t.Fatalf("restore orig server.cfg: %v", err)
+	}
+
+	// 5. Control: the exact same staged plan succeeds when supplied with the valid
+	// approval phrase through ApplyRoot, proving step 1 failed solely because of
+	// the root-approval gate.
+	if err := eng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); err != nil {
+		t.Fatalf("eng.ApplyRoot(valid phrase) = %v, want nil", err)
+	}
+	if svc.masked || !svc.active {
+		t.Fatalf("unexpected service state after approved ApplyRoot: %+v", svc)
 	}
 }
 

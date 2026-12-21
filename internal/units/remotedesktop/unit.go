@@ -702,6 +702,61 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	}, nil
 }
 
+// CheckPreconditions verifies live host facts for an approved root plan under
+// the engine's host and journal locks before Apply mutates the target.
+func (u *Unit) CheckPreconditions(ctx context.Context, p contract.Plan) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	b, err := u.lookup(p.ID)
+	if err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if p.Unit != u.ID() || !slices.Equal(p.Changes, b.changes) {
+		return fmt.Errorf("preconditions %s: %w: plan does not match approved change set", u.ID(), ErrPlanDrifted)
+	}
+	if b.cfg.OS == OSMacOS {
+		fwActive, err := u.host.FirewallActive(ctx)
+		if err != nil {
+			return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+		}
+		if !fwActive {
+			return fmt.Errorf("preconditions %s: %w", u.ID(), ErrFirewallRequired)
+		}
+		return nil
+	}
+	fwActive, err := u.host.FirewallActive(ctx)
+	if err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if !fwActive {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), ErrFirewallRequired)
+	}
+	s5Done, err := u.host.S5Disarmed(ctx)
+	if err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if !s5Done {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), ErrS5DisarmRequired)
+	}
+	if !b.serverBefore.Exists {
+		return fmt.Errorf("preconditions %s: %w: %s does not exist (install NoMachine first)", u.ID(), ErrInvalidConfig, b.serverPath)
+	}
+	if !b.nodeBefore.Exists {
+		return fmt.Errorf("preconditions %s: %w: %s does not exist (install NoMachine first)", u.ID(), ErrInvalidConfig, b.nodePath)
+	}
+	if err := verifyPreApplyState(ctx, u.host, b.serverPath, b.serverBefore); err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if err := verifyPreApplyState(ctx, u.host, b.nodePath, b.nodeBefore); err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if u.host.ServiceStateProvider() == nil {
+		return fmt.Errorf("preconditions %s: %w: no remote-desktop service state provider configured", u.ID(), ErrInvalidConfig)
+	}
+	return nil
+}
+
 // Apply enforces the firewall and S5 disarm gates before mutating disk or
 // service state, updates NoMachine server.cfg and node.cfg via tx.WriteFile,
 // releases nxserver via tx.SetState, and emits operator notices/hand-overs.
