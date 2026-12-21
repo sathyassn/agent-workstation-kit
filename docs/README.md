@@ -79,6 +79,7 @@ restating changing product choices, field definitions, or operating rules.
 | Pinned language runtimes (`mise`) | [Runtimes unit](runtimes.md) |
 | Exact-pinned OS packages and S5 masks | [Packages unit](packages.md) |
 | Shell baseline, managed `.zshrc` block, and `CLAUDECODE` guard | [Shell unit](shell.md) |
+| Workspace layout and repositories | [Workspace unit](workspace.md) |
 | GitHub, GitLab, Atlassian, and model identities | [Agent and provider identities](06-agent-and-source-control-identities.md) |
 | Host security and resource controls | [Security and resource controls](07-security-and-resources.md) |
 | Hardened SSH drop-in and S5 release | [SSH unit](ssh.md) |
