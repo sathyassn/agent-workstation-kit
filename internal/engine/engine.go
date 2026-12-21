@@ -96,8 +96,8 @@ type Options struct {
 	// Sink receives events. If it also has an Err method that reports a
 	// failed write, the step fails closed on that error.
 	Sink contract.Sink
-	// ToolLog receives tool output. Output never goes to events, which are
-	// shown on the terminal. Nil discards it.
+	// ToolLog optionally mirrors redacted tool output from the private step log.
+	// Tool output never goes through the event sink.
 	ToolLog io.Writer
 	// LookupEnv reads a declared environment variable; nil is os.LookupEnv.
 	LookupEnv func(string) (string, bool)
@@ -171,6 +171,7 @@ type sequencedSink interface {
 // assigns Seq and calls Deliver under emitMu so concurrent emitters always
 // arrive in strictly increasing Seq order.
 func (e *Engine) deliver(ev contract.Event) contract.Event {
+	ev = redactEvent(ev)
 	assign := func(target *contract.Event) {
 		e.seqMu.Lock()
 		e.seq++
@@ -354,13 +355,16 @@ type droppedWarning struct {
 	attrs []string
 }
 
-// Plan runs u.Plan and inspects existing declared target files (read-only) for
+// Plan runs u.Plan, inspects existing declared target files (read-only) for
 // OS-protected extended attributes that inode replacement cannot preserve (such
-// as macOS com.apple.macl). Any such loss is appended to Plan.CannotUndo, the
-// canonical RFC 8785 SHA-256 plan digest is recomputed over the finalised plan
-// (SPC-001 "Plans and approvals"), and StepPlan warning events are emitted with
-// a valid non-empty RunID before approval.
-func (e *Engine) Plan(ctx context.Context, u contract.Unit, in contract.Inputs) (contract.Plan, error) {
+// as macOS com.apple.macl), and checks live unit drift through Status. Any
+// dropped-attribute loss is appended to Plan.CannotUndo, the canonical RFC 8785
+// SHA-256 plan digest is recomputed over the finalised plan (SPC-001 "Plans and
+// approvals"), and StepPlan warning events are emitted with a valid non-empty
+// RunID before approval. Plan fails closed if u.Status returns an error so a
+// caller never approves a plan whose drift could not be inspected.
+func (e *Engine) Plan(ctx context.Context, u contract.Unit, in contract.Inputs) (_ contract.Plan, err error) {
+	defer redactReturnedError(&err)
 	desc, err := u.Describe(ctx)
 	if err != nil {
 		return contract.Plan{}, fmt.Errorf("describe %s: %w", u.ID(), err)
@@ -386,7 +390,21 @@ func (e *Engine) Plan(ctx context.Context, u contract.Unit, in contract.Inputs) 
 	if err != nil {
 		return contract.Plan{}, err
 	}
+	if p.Outcome != nil && *p.Outcome == contract.OutcomeSkipped && len(p.Changes) == 0 {
+		return p, nil
+	}
+	status, err := e.Status(ctx, u)
+	if err != nil {
+		return contract.Plan{}, err
+	}
 	if e.opts.Sink != nil {
+		if len(status.Drift) > 0 {
+			_ = e.deliver(contract.Event{
+				Time: e.opts.Now().UTC(), RunID: runID, Unit: u.ID(),
+				Step: contract.StepPlan, Kind: contract.EventWarning,
+				Text: (&DriftError{Unit: u.ID(), Details: status.Drift}).Error(),
+			})
+		}
 		for _, w := range warnings {
 			_ = e.deliver(contract.Event{
 				Time:  e.opts.Now().UTC(),
@@ -598,6 +616,22 @@ func (e *Engine) inspectTargetDroppedXattrs(path string) []string {
 // and Apply returns ErrCancelled. A package-manager transaction is never
 // cancelled.
 func (e *Engine) Apply(ctx context.Context, u contract.Unit, p contract.Plan) error {
+	return e.ApplyWithDrift(ctx, u, p, "")
+}
+
+// ApplyWithDrift applies a unit after checking its live drift. When drift is
+// reported, re-apply authorises reconciliation, ignore records the finding and
+// skips the unit, and adopt returns ErrAdoptPending so the caller can update
+// the configuration. When no drift is reported, the unit is applied normally.
+// ApplyWithDrift fails closed without mutating host targets or recording an
+// intent, receipt, or accepted-drift entry if u.Status returns an error
+// (journal folders and orphan backups may already be prepared before the
+// drift check).
+func (e *Engine) ApplyWithDrift(ctx context.Context, u contract.Unit, p contract.Plan, choice DriftChoice) (err error) {
+	defer redactReturnedError(&err)
+	if err := validateDriftChoice(choice); err != nil {
+		return err
+	}
 	desc, err := u.Describe(ctx)
 	if err != nil {
 		return fmt.Errorf("describe %s: %w", u.ID(), err)
@@ -611,10 +645,10 @@ func (e *Engine) Apply(ctx context.Context, u contract.Unit, p contract.Plan) er
 	if p.Outcome != nil && *p.Outcome == contract.OutcomeSkipped && len(p.Changes) == 0 {
 		return nil
 	}
-	return e.apply(ctx, u, desc, p, nil)
+	return e.apply(ctx, u, desc, p, nil, choice)
 }
 
-func (e *Engine) apply(ctx context.Context, u contract.Unit, desc contract.Description, p contract.Plan, approval *rootApproval) error {
+func (e *Engine) apply(ctx context.Context, u contract.Unit, desc contract.Description, p contract.Plan, approval *rootApproval, choice DriftChoice) error {
 	self, err := e.opts.Inspector.Self(ctx)
 	if err != nil {
 		return fmt.Errorf("own identity: %w", err)
@@ -649,6 +683,10 @@ func (e *Engine) apply(ctx context.Context, u contract.Unit, desc contract.Descr
 	if rec.unfinished() {
 		return e.blockedBy(ctx, rec)
 	}
+	apply, err := e.driftDecision(ctx, u, choice)
+	if err != nil || !apply {
+		return err
+	}
 	return e.runApply(ctx, l, self, u, desc, p, approval)
 }
 
@@ -673,9 +711,13 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 	if err != nil {
 		return err
 	}
+	rec := &Record{
+		Status: StatusApplying, RunID: runID, Unit: desc.Unit, PlanID: p.ID,
+		PlanDigest: p.Digest, Scope: e.opts.Scope, Executor: self, Step: contract.StepApply,
+	}
 	m, err := e.backup(bk, runID, desc)
 	if err != nil {
-		return err
+		return e.failStep(rec, contract.StepBackup, err, false)
 	}
 	e.emitBackupWarnings(runID, desc.Unit, m)
 	digestKind := PlanDigestVerbatim
@@ -685,12 +727,7 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 	} else if canon, derr := planDigest(p); derr == nil && p.Digest == canon {
 		digestKind = PlanDigestCanonical
 	}
-	rec := &Record{
-		Status: StatusApplying, RunID: runID, Unit: desc.Unit, PlanID: p.ID,
-		PlanDigest: p.Digest, PlanDigestKind: digestKind, PlanDroppedNotes: droppedNotes,
-		Scope: e.opts.Scope, Executor: self,
-		RootApproval: approval,
-	}
+	rec.PlanDigestKind, rec.PlanDroppedNotes, rec.RootApproval = digestKind, droppedNotes, approval
 	if err := l.withJournal(bk, func() error {
 		if approval != nil {
 			if err := e.writeRootApproval(runID, approval); err != nil {
@@ -699,7 +736,7 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 		}
 		return e.writeRecord(rec)
 	}); err != nil {
-		return err
+		return e.failStep(rec, contract.StepIntent, err, true)
 	}
 	e.fault(PointIntent)
 
@@ -707,74 +744,94 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 	step, stop := e.withGrace(ctx)
 	defer stop()
 	preflight, stepErr := e.step(step, t, u, p)
-	if errors.Is(stepErr, ErrEmptinessUnknown) {
-		// Restoring over processes that may still run could be undone by
-		// them; leave the record for a start that can empty the containment.
-		return stepErr
-	}
-	if stepErr != nil && errors.Is(context.Cause(step), ErrCancelled) {
-		// Leave the record: the next start empties, restores and reapplies.
-		return fmt.Errorf("%w: run %s stopped after the grace period: %w", ErrCancelled, runID, stepErr)
-	}
-	if preflight && rec.CmdSeq == 0 && len(t.Changes()) == 0 {
-		rec.Status = StatusIdle
-		if err := l.withJournal(bk, func() error { return e.writeRecord(rec) }); err != nil {
-			return errors.Join(stepErr, err)
-		}
-		err := e.writeReceipt(contract.Receipt{
-			RunID: rec.RunID, Unit: rec.Unit, PlanDigest: rec.PlanDigest,
-			Time: e.opts.Now().UTC(), Outcome: contract.OutcomeFailed,
-		})
-		return errors.Join(stepErr, err)
-	}
 	if stepErr != nil {
+		if errors.Is(context.Cause(step), ErrCancelled) && !errors.Is(stepErr, ErrEmptinessUnknown) {
+			stepErr = fmt.Errorf("%w: run %s stopped after the grace period: %w", ErrCancelled, runID, stepErr)
+		}
+		if preflight && rec.CmdSeq == 0 && len(t.Changes()) == 0 &&
+			!errors.Is(stepErr, ErrEmptinessUnknown) && !errors.Is(stepErr, ErrCancelled) {
+			logErr, recordErr := e.recordFailure(rec, rec.Step, stepErr, true)
+			rec.Status = StatusIdle
+			recErr := l.withJournal(bk, func() error { return e.writeRecord(rec) })
+			rcptErr := e.writeReceipt(contract.Receipt{
+				RunID: rec.RunID, Unit: rec.Unit, PlanDigest: rec.PlanDigest,
+				Time: e.opts.Now().UTC(), Outcome: contract.OutcomeFailed,
+			})
+			return errors.Join(stepErr, logErr, recordErr, recErr, rcptErr)
+		}
 		return e.failRun(bk, l, rec, m, stepErr)
+	}
+	if err := e.advanceStep(bk, l, rec, contract.StepReceipt); err != nil {
+		return e.failRun(bk, l, rec, m, err)
 	}
 	if err := e.writeReceipt(contract.Receipt{
 		RunID: runID, Unit: desc.Unit, PlanDigest: p.Digest, Changes: t.Changes(),
 		Time: e.opts.Now().UTC(), Outcome: contract.OutcomeVerified,
 	}); err != nil {
-		return err
+		// The receipt rename may already have happened. Resume checks it
+		// before deciding whether to restore.
+		return e.failStep(rec, contract.StepReceipt, err, true)
 	}
 	e.fault(PointReceipt)
 	rec.Status = StatusIdle
 	if err := l.withJournal(bk, func() error { return e.writeRecord(rec) }); err != nil {
-		return err
+		return e.failStep(rec, contract.StepReceipt, err, true)
 	}
 	e.fault(PointIdle)
 	return nil
 }
 
-// step runs the unit's Apply and Verify.
+// step runs the unit's Apply and Verify under their own private logs.
 func (e *Engine) step(ctx context.Context, t *tx, u contract.Unit, p contract.Plan) (preflight bool, err error) {
-	// A latched failure (a failed event write, or a containment not proven
-	// empty) is always joined to the unit's own result, so a unit error can
-	// never hide it and let a restore run over surviving processes.
-	err = u.Apply(ctx, t, p)
-	preflight = errors.Is(err, contract.ErrApplyPreflight)
-	e.fault(PointApplied)
-	if err = errors.Join(err, t.sinkErr()); err != nil {
+	if err := e.withStepLog(t.rec.RunID, contract.StepApply, func(log io.Writer) error {
+		t.log = log
+		err := u.Apply(ctx, t, p)
+		preflight = errors.Is(err, contract.ErrApplyPreflight)
+		e.fault(PointApplied)
+		// A unit error must never hide a containment or a log failure.
+		return errors.Join(err, t.sinkErr())
+	}); err != nil {
 		return preflight, fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
-	res, err := u.Verify(ctx, p)
-	e.fault(PointVerified)
-	if err == nil && res.Outcome != contract.OutcomeVerified {
-		err = fmt.Errorf("%w: %s reported %q", ErrVerifyFailed, u.ID(), res.Outcome)
+	if err := e.advanceStep(context.WithoutCancel(ctx), t.l, t.rec, contract.StepVerify); err != nil {
+		return false, err
 	}
-	if err = errors.Join(err, t.sinkErr()); err != nil {
-		return false, fmt.Errorf("verify %s: %w", u.ID(), err)
-	}
-	return false, nil
+	err = e.withStepLog(t.rec.RunID, contract.StepVerify, func(log io.Writer) error {
+		t.log = log
+		runner := t.containedRunner(false)
+		runner.lock = &t.opMu
+		res, err := u.Verify(platform.WithCommandRunner(ctx, runner), p)
+		e.fault(PointVerified)
+		if err == nil && res.Outcome != contract.OutcomeVerified {
+			err = fmt.Errorf("%w: %s reported %q", ErrVerifyFailed, u.ID(), res.Outcome)
+		}
+		if err = errors.Join(err, t.sinkErr()); err != nil {
+			return fmt.Errorf("verify %s: %w", u.ID(), err)
+		}
+		return nil
+	})
+	return false, err
 }
 
-// failRun restores a failed run and closes it with a failed receipt. If the
-// restore or its validators fail, the intent stays StatusRestoring and the
-// error maps to exit 4.
+func (e *Engine) advanceStep(ctx context.Context, l *locks, rec *Record, step contract.StepID) error {
+	rec.Step = step
+	return l.withJournal(ctx, func() error { return e.writeRecord(rec) })
+}
+
+// failRun records the problem before restoring. Diagnostic failures are
+// joined to the returned error and never prevent restoring the host.
 func (e *Engine) failRun(ctx context.Context, l *locks, rec *Record, m *Manifest, cause error) error {
-	if err := e.restoreRun(ctx, l, rec, m, StatusIdle); err != nil {
-		return errors.Join(cause, err)
+	logErr, recordErr := e.recordFailure(rec, rec.Step, cause, true)
+	err := errors.Join(cause, logErr, recordErr)
+	if errors.Is(cause, ErrEmptinessUnknown) || errors.Is(cause, ErrCancelled) {
+		return err
 	}
-	return fmt.Errorf("%w: %w", ErrApplyFailed, cause)
+	restoreLogErr, restoreErr := e.restoreRun(ctx, l, rec, m, StatusIdle)
+	err = errors.Join(err, restoreLogErr)
+	if restoreErr != nil {
+		return errors.Join(err, e.failStep(rec, contract.StepRevert, restoreErr, true))
+	}
+	return fmt.Errorf("%w: %w", ErrApplyFailed, err)
 }
 
 // emitBackupWarnings surfaces non-preservable OS-protected attributes (such as
@@ -804,25 +861,43 @@ func (e *Engine) emitBackupWarnings(runID contract.RunID, unit contract.UnitID, 
 }
 
 // restoreRun marks the record restoring, restores and validates the manifest,
-// writes a failed receipt for the run and moves the record to next.
-func (e *Engine) restoreRun(ctx context.Context, l *locks, rec *Record, m *Manifest, next Status) error {
-	rec.Status = StatusRestoring
+// writes a failed receipt for the run and moves the record to next. Any
+// revert-log failure is returned in logErr without obscuring whether the
+// restore itself succeeded.
+func (e *Engine) restoreRun(ctx context.Context, l *locks, rec *Record, m *Manifest, next Status) (logErr, err error) {
+	rec.Status, rec.Step = StatusRestoring, contract.StepRevert
 	if err := l.withJournal(ctx, func() error { return e.writeRecord(rec) }); err != nil {
-		return err
+		return nil, err
 	}
 	e.fault(PointRestoreStart)
-	if err := e.restore(ctx, l, rec, m); err != nil {
-		return err
+	var output io.Writer
+	f, openErr := e.openStepLog(rec.RunID, rec.Step, true)
+	if openErr == nil {
+		diagnostics := &recoveryLog{dst: f}
+		output = diagnostics
+		defer func() {
+			if closeErr := errors.Join(diagnostics.err, f.Sync(), f.Close()); closeErr != nil {
+				logErr = fmt.Errorf("%w: %w", ErrToolLog, closeErr)
+			}
+		}()
+	} else {
+		logErr = fmt.Errorf("%w: %w", ErrToolLog, openErr)
+	}
+	if err := e.restore(ctx, l, rec, m, output); err != nil {
+		return logErr, err
 	}
 	if err := e.writeReceipt(contract.Receipt{
 		RunID: rec.RunID, Unit: rec.Unit, PlanDigest: rec.PlanDigest,
 		Time: e.opts.Now().UTC(), Outcome: contract.OutcomeFailed,
 	}); err != nil {
-		return err
+		return logErr, err
 	}
 	e.fault(PointRestored)
 	rec.Status = next
-	return l.withJournal(ctx, func() error { return e.writeRecord(rec) })
+	if err := l.withJournal(ctx, func() error { return e.writeRecord(rec) }); err != nil {
+		return logErr, err
+	}
+	return logErr, nil
 }
 
 // withGrace returns the step's context. It ignores ctx's end until the

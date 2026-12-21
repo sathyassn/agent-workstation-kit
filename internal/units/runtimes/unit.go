@@ -28,12 +28,16 @@ const (
 )
 
 const (
-	filePerm       fs.FileMode = 0o600
-	dirPerm        fs.FileMode = 0o700
-	installTimeout             = 5 * time.Minute
-	maxCachedPlans             = 32
-	envKeyHome                 = "HOME"
-	envKeyPath                 = "PATH"
+	filePerm              fs.FileMode = 0o600
+	dirPerm               fs.FileMode = 0o700
+	installTimeout                    = 5 * time.Minute
+	maxCachedPlans                    = 32
+	envKeyHome                        = "HOME"
+	envKeyPath                        = "PATH"
+	driftMissingSuffix                = " missing"
+	driftNonRegularSuffix             = " is not a regular file"
+	driftVerifiedSuffix               = " differs from verified state"
+	driftManagedSuffix                = " differs from managed content"
 )
 
 // FileState summarises a target file inspected without following symlinks.
@@ -253,10 +257,13 @@ type planBundle struct {
 
 // Unit implements contract.Unit for contract.UnitRuntimes (EPC-013).
 type Unit struct {
-	host  Host
-	mu    sync.Mutex
-	plans map[contract.PlanID]planBundle
-	order []contract.PlanID
+	host           Host
+	mu             sync.Mutex
+	plans          map[contract.PlanID]planBundle
+	order          []contract.PlanID
+	hasVerified    bool
+	verifiedConfig []byte
+	verifiedLock   []byte
 }
 
 var _ contract.Unit = (*Unit)(nil)
@@ -289,34 +296,138 @@ func (u *Unit) Describe(ctx context.Context) (contract.Description, error) {
 	}, nil
 }
 
-// Status reports whether the pinned mise config and lockfile are currently in
-// place on the host.
+// Status reports whether the pinned mise config and lockfile match managed
+// state on the host.
 func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
+	return u.StatusWithReceipt(ctx, nil)
+}
+
+// StatusWithReceipt compares live mise config and lockfile bytes against the
+// last verified receipt (or in-process verified state) when present, and
+// against managed content when both files already exist without a verified
+// receipt.
+func (u *Unit) StatusWithReceipt(ctx context.Context, last *contract.Receipt) (contract.Status, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
 	}
-	cfgState, err := u.host.ReadFile(ctx, u.configPath())
+	cfgPath := u.configPath()
+	lockPath := u.lockfilePath()
+	cfgState, err := u.host.ReadFile(ctx, cfgPath)
 	if err != nil {
 		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
 	}
-	lockState, err := u.host.ReadFile(ctx, u.lockfilePath())
+	lockState, err := u.host.ReadFile(ctx, lockPath)
 	if err != nil {
 		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
 	}
+
+	verifiedCfg, hasVerifiedCfg, verifiedCfgRemoved := receiptTargetDigest(last, u.ID(), cfgPath)
+	verifiedLock, hasVerifiedLock, verifiedLockRemoved := receiptTargetDigest(last, u.ID(), lockPath)
+	if !hasVerifiedCfg && !hasVerifiedLock {
+		if cfgSum, lockSum, ok := u.verifiedDigests(); ok {
+			verifiedCfg, hasVerifiedCfg = cfgSum, true
+			verifiedLock, hasVerifiedLock = lockSum, true
+		}
+	}
+
 	drift := []string{}
+	if hasVerifiedCfg || hasVerifiedLock {
+		if hasVerifiedCfg {
+			drift = appendVerifiedFileDrift(drift, cfgPath, cfgState, verifiedCfg, verifiedCfgRemoved)
+		}
+		if hasVerifiedLock {
+			drift = appendVerifiedFileDrift(drift, lockPath, lockState, verifiedLock, verifiedLockRemoved)
+		}
+		applied := cfgState.Exists && lockState.Exists && len(drift) == 0 && !verifiedCfgRemoved && !verifiedLockRemoved
+		return contract.Status{
+			Unit:        u.ID(),
+			Applied:     applied,
+			Drift:       drift,
+			LastReceipt: last,
+		}, nil
+	}
+
+	if !cfgState.Exists && !lockState.Exists {
+		return contract.Status{
+			Unit:    u.ID(),
+			Applied: false,
+			Drift:   drift,
+		}, nil
+	}
 	if cfgState.Exists != lockState.Exists {
 		if !cfgState.Exists {
-			drift = append(drift, u.configPath()+" missing")
+			drift = append(drift, cfgPath+driftMissingSuffix)
+		} else if cfgState.Symlink || !cfgState.Regular {
+			drift = append(drift, cfgPath+driftNonRegularSuffix)
 		}
 		if !lockState.Exists {
-			drift = append(drift, u.lockfilePath()+" missing")
+			drift = append(drift, lockPath+driftMissingSuffix)
+		} else if lockState.Symlink || !lockState.Regular {
+			drift = append(drift, lockPath+driftNonRegularSuffix)
 		}
+		return contract.Status{
+			Unit:    u.ID(),
+			Applied: false,
+			Drift:   drift,
+		}, nil
+	}
+
+	wantCfg, wantLock, err := u.managedContent()
+	if err != nil {
+		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
+	}
+	if cfgState.Symlink || !cfgState.Regular {
+		drift = append(drift, cfgPath+driftNonRegularSuffix)
+	} else if !bytes.Equal(cfgState.Data, wantCfg) {
+		drift = append(drift, cfgPath+driftManagedSuffix)
+	}
+	if lockState.Symlink || !lockState.Regular {
+		drift = append(drift, lockPath+driftNonRegularSuffix)
+	} else if !bytes.Equal(lockState.Data, wantLock) {
+		drift = append(drift, lockPath+driftManagedSuffix)
 	}
 	return contract.Status{
 		Unit:    u.ID(),
-		Applied: cfgState.Exists && lockState.Exists,
+		Applied: len(drift) == 0,
 		Drift:   drift,
 	}, nil
+}
+
+func receiptTargetDigest(r *contract.Receipt, unit contract.UnitID, target string) (sum contract.Digest, found, removed bool) {
+	if r == nil || r.Outcome != contract.OutcomeVerified || r.Unit != unit {
+		return "", false, false
+	}
+	for _, ch := range r.Changes {
+		if ch.Target != target {
+			continue
+		}
+		if ch.Action == contract.ActionRemove {
+			return "", true, true
+		}
+		if ch.After != "" {
+			return ch.After, true, false
+		}
+	}
+	return "", false, false
+}
+
+func appendVerifiedFileDrift(drift []string, path string, st FileState, want contract.Digest, removed bool) []string {
+	if removed {
+		if st.Exists {
+			return append(drift, path+driftVerifiedSuffix)
+		}
+		return drift
+	}
+	switch {
+	case !st.Exists:
+		return append(drift, path+driftMissingSuffix)
+	case st.Symlink || !st.Regular:
+		return append(drift, path+driftNonRegularSuffix)
+	case digestBytes(st.Data) != want:
+		return append(drift, path+driftVerifiedSuffix)
+	default:
+		return drift
+	}
 }
 
 // Plan validates every runtime pin, checks mise availability and upstream pin
@@ -558,6 +669,8 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 	outcome := contract.OutcomeVerified
 	if len(cfgIssues) > 0 || len(lockIssues) > 0 || len(verIssues) > 0 {
 		outcome = contract.OutcomeFailed
+	} else {
+		u.setVerified(b.configData, b.lockfileData)
 	}
 	return contract.Result{Unit: u.ID(), Outcome: outcome, Checks: checks}, nil
 }
@@ -643,11 +756,59 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
 		}
 	}
+	u.clearVerified()
 	return nil
 }
 
 func (u *Unit) configPath() string   { return filepath.Join(u.host.HomeDir(), MiseConfigRelPath) }
 func (u *Unit) lockfilePath() string { return filepath.Join(u.host.HomeDir(), MiseLockfileRelPath) }
+
+func (u *Unit) setVerified(cfg, lock []byte) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.hasVerified = true
+	u.verifiedConfig = bytes.Clone(cfg)
+	u.verifiedLock = bytes.Clone(lock)
+}
+
+func (u *Unit) clearVerified() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.hasVerified = false
+	u.verifiedConfig = nil
+	u.verifiedLock = nil
+}
+
+func (u *Unit) verifiedDigests() (cfg, lock contract.Digest, ok bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if !u.hasVerified {
+		return "", "", false
+	}
+	return digestBytes(u.verifiedConfig), digestBytes(u.verifiedLock), true
+}
+
+func (u *Unit) managedContent() (cfg, lock []byte, err error) {
+	u.mu.Lock()
+	if len(u.order) > 0 {
+		b := u.plans[u.order[len(u.order)-1]]
+		cfg = bytes.Clone(b.configData)
+		lock = bytes.Clone(b.lockfileData)
+		u.mu.Unlock()
+		return cfg, lock, nil
+	}
+	u.mu.Unlock()
+	ps := DefaultPinSet()
+	cfg, err = RenderMiseConfig(ps)
+	if err != nil {
+		return nil, nil, err
+	}
+	lock, err = RenderMiseLockfile(ps)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cfg, lock, nil
+}
 
 func (u *Unit) cachePlan(id contract.PlanID, b planBundle) {
 	u.mu.Lock()

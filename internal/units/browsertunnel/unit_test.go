@@ -497,6 +497,295 @@ func run(t *testing.T, e *engine.Engine, u *Unit, p contract.Plan) {
 	}
 }
 
+type sinkFunc func(contract.Event)
+
+func (f sinkFunc) Deliver(ev contract.Event) { f(ev) }
+
+func TestFreshInstallNotReportedAsDriftAndDetectsManagedDrift(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	must(t, err)
+	home := filepath.Join(root, "account")
+	must(t, os.Mkdir(home, 0o700))
+	sshDir := filepath.Join(home, ".ssh")
+	must(t, os.Mkdir(sshDir, 0o700))
+	write(t, filepath.Join(sshDir, "config"), []byte("# Existing SSH config without managed block\n"))
+	write(t, filepath.Join(home, ".zshenv"), []byte("# Existing zshenv without managed block\n"))
+
+	var planWarnings []string
+	table := platformtest.NewProcessTable("boot-m1")
+	e, err := engine.New(engine.Options{
+		JournalDir:  filepath.Join(root, "journal"),
+		HostLock:    filepath.Join(root, "host.lock"),
+		Scope:       contract.ScopeUser,
+		Containment: platformtest.NewContainment(table),
+		Inspector:   table.Inspector(table.Spawn()),
+		Sink: sinkFunc(func(ev contract.Event) {
+			if ev.Step == contract.StepPlan && ev.Kind == contract.EventWarning {
+				planWarnings = append(planWarnings, ev.Text)
+			}
+		}),
+	})
+	must(t, err)
+
+	u := newUnit(t, Options{
+		Home:        home,
+		OS:          linuxOS,
+		Hook:        HookEnable,
+		HostChanges: []HostChange{{Action: HostSet, Alias: lab, HostName: labName}},
+	})
+	ctx := t.Context()
+
+	// Fresh install must not be reported as drift.
+	st, err := e.Status(ctx, u)
+	must(t, err)
+	if st.Applied || len(st.Drift) != 0 {
+		t.Fatalf("fresh status = %+v, want Applied=false and empty Drift", st)
+	}
+	p := plan(t, e, u)
+	if len(planWarnings) != 0 {
+		t.Fatalf("fresh install emitted plan drift warnings: %v", planWarnings)
+	}
+	run(t, e, u, p)
+
+	// Foreign edits outside managed blocks must not be reported as drift.
+	sshData, err := os.ReadFile(u.sshConfig)
+	must(t, err)
+	write(t, u.sshConfig, append(sshData, []byte("# Foreign ssh edit\n")...))
+	zshData, err := os.ReadFile(u.zshenv)
+	must(t, err)
+	write(t, u.zshenv, append([]byte("# Foreign zsh edit\n"), zshData...))
+	st, err = e.Status(ctx, u)
+	must(t, err)
+	if !st.Applied || len(st.Drift) != 0 {
+		t.Fatalf("status after foreign edits = %+v, want Applied=true and no Drift", st)
+	}
+
+	// Manual edit to the managed host file before planning must be reported as drift.
+	tamperedHost := renderHosts(map[string]string{lab: "tampered.example"})
+	write(t, u.hostFile, tamperedHost)
+	planWarnings = nil
+	pDrifted := plan(t, e, u)
+	if len(planWarnings) == 0 || !strings.Contains(planWarnings[0], u.hostFile) {
+		t.Fatalf("expected drift warning for %s, got %v", u.hostFile, planWarnings)
+	}
+	if err := e.Apply(ctx, u, pDrifted); !errors.Is(err, engine.ErrDriftFound) {
+		t.Fatalf("Apply with tampered host file = %v, want ErrDriftFound", err)
+	}
+	assertFile(t, u.hostFile, tamperedHost)
+	must(t, e.ApplyWithDrift(ctx, u, pDrifted, engine.DriftReapply))
+	assertFile(t, u.hostFile, renderHosts(map[string]string{lab: labName}))
+
+	// Manual edit inside the managed include block must be reported as drift.
+	sshData, err = os.ReadFile(u.sshConfig)
+	must(t, err)
+	tamperedSSH := bytes.Replace(sshData, []byte("Include ~/.ssh/config.d/agent-workstations"), []byte("Include ~/.ssh/other"), 1)
+	write(t, u.sshConfig, tamperedSSH)
+	pDrifted = plan(t, e, u)
+	if err := e.Apply(ctx, u, pDrifted); !errors.Is(err, engine.ErrDriftFound) {
+		t.Fatalf("Apply with tampered include block = %v, want ErrDriftFound", err)
+	}
+	must(t, e.ApplyWithDrift(ctx, u, pDrifted, engine.DriftReapply))
+
+	// Manual edit inside the managed hook block must be reported as drift.
+	zshData, err = os.ReadFile(u.zshenv)
+	must(t, err)
+	tamperedZsh := bytes.Replace(zshData, []byte(hookProgram), []byte("custom-browser"), 1)
+	write(t, u.zshenv, tamperedZsh)
+	pDrifted = plan(t, e, u)
+	if err := e.Apply(ctx, u, pDrifted); !errors.Is(err, engine.ErrDriftFound) {
+		t.Fatalf("Apply with tampered hook block = %v, want ErrDriftFound", err)
+	}
+	must(t, e.ApplyWithDrift(ctx, u, pDrifted, engine.DriftReapply))
+
+	// Deleting the host file while the include block remains is drift.
+	must(t, os.Remove(u.hostFile))
+	st, err = e.Status(ctx, u)
+	must(t, err)
+	if st.Applied || !slices.Contains(st.Drift, u.hostFile) {
+		t.Fatalf("status after deleting hostFile = %+v, want drift on %s", st, u.hostFile)
+	}
+}
+
+func TestCompleteHookBlockRemovalRequiresDriftChoice(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	must(t, err)
+	home := filepath.Join(root, "account")
+	must(t, os.Mkdir(home, 0o700))
+	initialZsh := []byte("# Existing zshenv without managed block\n")
+	zshenvPath := filepath.Join(home, ".zshenv")
+	write(t, zshenvPath, initialZsh)
+
+	journal := filepath.Join(root, "journal")
+	hostLock := filepath.Join(root, "host.lock")
+	newEngine := func(boot string, warnings *[]string) *engine.Engine {
+		t.Helper()
+		table := platformtest.NewProcessTable(boot)
+		opts := engine.Options{
+			JournalDir:  journal,
+			HostLock:    hostLock,
+			Scope:       contract.ScopeUser,
+			Containment: platformtest.NewContainment(table),
+			Inspector:   table.Inspector(table.Spawn()),
+		}
+		if warnings != nil {
+			opts.Sink = sinkFunc(func(ev contract.Event) {
+				if ev.Step == contract.StepPlan && ev.Kind == contract.EventWarning {
+					*warnings = append(*warnings, ev.Text)
+				}
+			})
+		}
+		e, err := engine.New(opts)
+		must(t, err)
+		return e
+	}
+
+	var planWarnings []string
+	e := newEngine("boot-hook-1", &planWarnings)
+	enable := newUnit(t, Options{Home: home, OS: linuxOS, Hook: HookEnable})
+	disable := newUnit(t, Options{Home: home, OS: linuxOS, Hook: HookDisable})
+	ctx := t.Context()
+
+	// Fresh install on existing .zshenv must not report drift.
+	st, err := e.Status(ctx, enable)
+	must(t, err)
+	if st.Applied || len(st.Drift) != 0 {
+		t.Fatalf("fresh status = %+v, want Applied=false and empty Drift", st)
+	}
+	run(t, e, enable, plan(t, e, enable))
+	if len(planWarnings) != 0 {
+		t.Fatalf("fresh install emitted drift warnings: %v", planWarnings)
+	}
+	// A no-op repeat apply leaves a newer verified receipt with empty Changes;
+	// drift detection must still resolve the earlier verified backup run.
+	run(t, e, enable, plan(t, e, enable))
+
+	// Foreign edits outside the managed hook block remain non-drift.
+	withHook, err := os.ReadFile(zshenvPath) //nolint:gosec // test fixture path under t.TempDir
+	must(t, err)
+	withForeign := append([]byte("# Foreign zsh edit\n"), withHook...)
+	write(t, zshenvPath, withForeign)
+	st, err = e.Status(ctx, enable)
+	must(t, err)
+	if !st.Applied || len(st.Drift) != 0 {
+		t.Fatalf("status after foreign edit = %+v, want Applied=true and no Drift", st)
+	}
+
+	// Completely removing the previously verified hook block before planning
+	// must report drift across restarts and refuse ordinary Apply.
+	stripped := append([]byte("# Foreign zsh edit\n"), initialZsh...)
+	write(t, zshenvPath, stripped)
+	planWarnings = nil
+	restarted := newEngine("boot-hook-2", &planWarnings)
+	st, err = restarted.Status(ctx, enable)
+	must(t, err)
+	if st.Applied || !slices.Contains(st.Drift, zshenvPath) {
+		t.Fatalf("status after complete hook block removal = %+v, want Applied=false and drift on %s", st, zshenvPath)
+	}
+	pDrifted := plan(t, restarted, enable)
+	if len(planWarnings) == 0 || !strings.Contains(planWarnings[0], zshenvPath) {
+		t.Fatalf("expected plan drift warning for %s, got %v", zshenvPath, planWarnings)
+	}
+	if err := restarted.Apply(ctx, enable, pDrifted); !errors.Is(err, engine.ErrDriftFound) {
+		t.Fatalf("ordinary Apply after hook block removal = %v, want ErrDriftFound", err)
+	}
+	assertFile(t, zshenvPath, stripped)
+	if err := restarted.ApplyWithDrift(ctx, enable, pDrifted, engine.DriftAdopt); !errors.Is(err, engine.ErrDriftFound) || !errors.Is(err, engine.ErrAdoptPending) {
+		t.Fatalf("ApplyWithDrift(adopt) = %v, want ErrDriftFound + ErrAdoptPending", err)
+	}
+	assertFile(t, zshenvPath, stripped)
+
+	// Explicit re-apply reconciles the deleted block and clears drift.
+	must(t, restarted.ApplyWithDrift(ctx, enable, pDrifted, engine.DriftReapply))
+	st, err = restarted.Status(ctx, enable)
+	must(t, err)
+	if !st.Applied || len(st.Drift) != 0 {
+		t.Fatalf("status after DriftReapply = %+v, want Applied=true and no Drift", st)
+	}
+
+	// Deleting the entire .zshenv file after verified apply is also drift.
+	must(t, os.Remove(zshenvPath))
+	pMissing := plan(t, restarted, enable)
+	if err := restarted.Apply(ctx, enable, pMissing); !errors.Is(err, engine.ErrDriftFound) {
+		t.Fatalf("ordinary Apply after removing .zshenv = %v, want ErrDriftFound", err)
+	}
+	assertMissing(t, zshenvPath)
+	must(t, restarted.ApplyWithDrift(ctx, enable, pMissing, engine.DriftReapply))
+
+	// Intentional disable on a clean verified hook must not report drift.
+	st, err = restarted.Status(ctx, disable)
+	must(t, err)
+	if st.Applied || len(st.Drift) != 0 {
+		t.Fatalf("status before intentional disable = %+v, want Applied=false and no Drift", st)
+	}
+	run(t, restarted, disable, plan(t, restarted, disable))
+	assertMissing(t, zshenvPath)
+
+	// After verified disable, creating a foreign .zshenv without a hook block
+	// is not drift, and re-enabling works without a drift choice.
+	write(t, zshenvPath, initialZsh)
+	st, err = restarted.Status(ctx, disable)
+	must(t, err)
+	if !st.Applied || len(st.Drift) != 0 {
+		t.Fatalf("status after disable + foreign file = %+v, want Applied=true and no Drift", st)
+	}
+	run(t, restarted, enable, plan(t, restarted, enable))
+	run(t, restarted, disable, plan(t, restarted, disable))
+	assertFile(t, zshenvPath, initialZsh)
+
+	// Foreign edits after an in-place disable (ActionReplace) are not drift,
+	// and intentional re-enable still succeeds without a drift choice.
+	afterDisableForeign := append(slices.Clone(initialZsh), []byte("# Edited while disabled\n")...)
+	write(t, zshenvPath, afterDisableForeign)
+	st, err = restarted.Status(ctx, disable)
+	must(t, err)
+	if !st.Applied || len(st.Drift) != 0 {
+		t.Fatalf("status after in-place disable + foreign edit = %+v, want Applied=true and no Drift", st)
+	}
+	st, err = restarted.Status(ctx, enable)
+	must(t, err)
+	if st.Applied || len(st.Drift) != 0 {
+		t.Fatalf("enable status after in-place disable = %+v, want Applied=false and no Drift", st)
+	}
+
+	// Manually re-adding a hook block after a verified disable is drift.
+	readded, err := hookBlock().edit(afterDisableForeign, true)
+	must(t, err)
+	write(t, zshenvPath, readded)
+	st, err = restarted.Status(ctx, disable)
+	must(t, err)
+	if st.Applied || !slices.Contains(st.Drift, zshenvPath) {
+		t.Fatalf("status after manual hook re-addition = %+v, want drift on %s", st, zshenvPath)
+	}
+}
+
+func TestCompleteKitCreatedHookRemovalRequiresDriftChoice(t *testing.T) {
+	home, e, _ := setupEngine(t)
+	enable := newUnit(t, Options{Home: home, OS: linuxOS, Hook: HookEnable})
+	ctx := t.Context()
+
+	// Fresh install creating .zshenv (ActionCreate) must not report drift.
+	run(t, e, enable, plan(t, e, enable))
+
+	// Replacing the kit-created file with foreign-only bytes (removing the hook
+	// block completely) must report drift and block ordinary Apply.
+	foreignOnly := []byte("# Replaced with foreign config\n")
+	write(t, enable.zshenv, foreignOnly)
+	pDrifted := plan(t, e, enable)
+	if err := e.Apply(ctx, enable, pDrifted); !errors.Is(err, engine.ErrDriftFound) {
+		t.Fatalf("ordinary Apply after removing kit-created hook block = %v, want ErrDriftFound", err)
+	}
+	assertFile(t, enable.zshenv, foreignOnly)
+	must(t, e.ApplyWithDrift(ctx, enable, pDrifted, engine.DriftReapply))
+
+	// Deleting the kit-created file altogether must also report drift.
+	must(t, os.Remove(enable.zshenv))
+	st, err := e.Status(ctx, enable)
+	must(t, err)
+	if st.Applied || !slices.Contains(st.Drift, enable.zshenv) {
+		t.Fatalf("status after deleting kit-created .zshenv = %+v, want drift on %s", st, enable.zshenv)
+	}
+}
+
 func lastReceipt(t *testing.T, journal string) contract.Receipt {
 	t.Helper()
 	// #nosec G304 -- the journal belongs to the test.

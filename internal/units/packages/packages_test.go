@@ -537,8 +537,14 @@ func TestApplyVerifyIdempotentReplanAndInterruptedRevertThroughRealEngine(t *tes
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
 	}
-	if err := eng.Apply(ctx, unit, plan); err != nil {
-		t.Fatalf("engine.Apply: %v", err)
+	// Pre-existing guard manifest without APT pins is reported as drift by
+	// Status; Apply refuses until the caller explicitly authorises re-apply
+	// (TSK-021).
+	if err := eng.Apply(ctx, unit, plan); !errors.Is(err, engine.ErrDriftFound) {
+		t.Fatalf("engine.Apply with pre-existing manifest = %v, want ErrDriftFound", err)
+	}
+	if err := eng.ApplyWithDrift(ctx, unit, plan, engine.DriftReapply); err != nil {
+		t.Fatalf("engine.ApplyWithDrift: %v", err)
 	}
 	if !maskedAtInstallTime {
 		t.Fatal("SSH and NoMachine services were NOT masked before apt-get install ran")

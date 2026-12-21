@@ -206,6 +206,19 @@ func (e *Engine) recordBlockedRootStep(unit contract.UnitID, digest contract.Dig
 // The transaction checks the staged files and live preconditions under both
 // locks before it prepares the journal or backs up a target.
 func (e *Engine) ApplyRoot(ctx context.Context, u RootUnit, p contract.Plan, phrase string) error {
+	return e.ApplyRootWithDrift(ctx, u, p, phrase, "")
+}
+
+// ApplyRootWithDrift applies an approved root plan after checking live drift.
+// When drift is reported, re-apply authorises reconciliation, ignore records
+// the finding and skips the unit, and adopt returns ErrAdoptPending so the
+// caller can update the configuration. A drift choice never bypasses root
+// privilege or approval phrase checks.
+func (e *Engine) ApplyRootWithDrift(ctx context.Context, u RootUnit, p contract.Plan, phrase string, choice DriftChoice) (err error) {
+	defer redactReturnedError(&err)
+	if err := validateDriftChoice(choice); err != nil {
+		return err
+	}
 	desc, err := u.Describe(ctx)
 	if err != nil {
 		return fmt.Errorf("describe %s: %w", u.ID(), err)
@@ -235,7 +248,7 @@ func (e *Engine) ApplyRoot(ctx context.Context, u RootUnit, p contract.Plan, phr
 		uid = uint64(os.Getuid()) //nolint:gosec // OS user IDs are non-negative uint32 values.
 	}
 	approval := &rootApproval{PlanDigest: p.Digest, AccountUID: uint32(uid), Time: e.opts.Now().UTC()}
-	return e.apply(ctx, u, desc, p, approval)
+	return e.apply(ctx, u, desc, p, approval, choice)
 }
 
 func cloneInputs(in contract.Inputs) contract.Inputs {

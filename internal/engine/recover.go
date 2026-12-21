@@ -59,7 +59,8 @@ type ResumeResult struct {
 //     record and receipts: another starter may have finished meanwhile.
 //  4. It restores from the manifest, closes the run with a failed receipt,
 //     and reapplies the unit unless RestoreOnly is set.
-func (e *Engine) Resume(ctx context.Context, resolve Resolver, o ResumeOptions) (ResumeResult, error) {
+func (e *Engine) Resume(ctx context.Context, resolve Resolver, o ResumeOptions) (_ ResumeResult, err error) {
+	defer redactReturnedError(&err)
 	if e.opts.Scope == contract.ScopeRoot && !e.opts.isRoot() {
 		return ResumeResult{}, ErrRootApprovalRequired
 	}
@@ -94,7 +95,8 @@ func (e *Engine) Resume(ctx context.Context, resolve Resolver, o ResumeOptions) 
 		// reports, is not empty; neither is one whose state is unknown.
 		if err := e.empty(bk, cmd.Name, cmd.Supervisor, cmd.PackageTransaction, e.opts.Grace); err != nil {
 			_ = k.stopRenewing()
-			return res, errors.Join(fmt.Errorf("%w: run %s: %w", ErrEmptinessUnknown, rec.RunID, err), e.dropClaim(bk, l, rec.RunID, self))
+			cause := fmt.Errorf("%w: run %s: %w", ErrEmptinessUnknown, rec.RunID, err)
+			return res, errors.Join(e.failStep(rec, contract.StepRevert, cause, true), e.dropClaim(bk, l, rec.RunID, self))
 		}
 	}
 	e.fault(PointEmptied)
@@ -273,15 +275,25 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 		m, err := e.readManifest(rec.RunID)
 		if err != nil {
 			_ = k.stopRenewing()
-			return res, errors.Join(fmt.Errorf("%w: %w", ErrRestoreFailed, err), e.dropClaim(bk, l, rec.RunID, self))
+			cause := e.failStep(rec, contract.StepRevert, fmt.Errorf("%w: %w", ErrRestoreFailed, err), false)
+			return res, errors.Join(cause, e.dropClaim(bk, l, rec.RunID, self))
 		}
 		rec.RestoreOnly = rec.RestoreOnly || o.RestoreOnly
 		if err := k.err(); err != nil {
 			return res, err
 		}
-		if err := e.restoreRun(bk, l, rec, m, next); err != nil {
+		// The durable intent and backup are the recovery authority.
+		// Supplemental diagnostics must not prevent the next start restoring.
+		reportErr := e.recordInterrupted(rec)
+		restoreLogErr, restoreErr := e.restoreRun(bk, l, rec, m, next)
+		reportErr = errors.Join(reportErr, restoreLogErr)
+		if restoreErr != nil {
 			_ = k.stopRenewing()
-			return res, errors.Join(err, e.dropClaim(bk, l, rec.RunID, self))
+			return res, errors.Join(reportErr, e.failStep(rec, contract.StepRevert, restoreErr, true), e.dropClaim(bk, l, rec.RunID, self))
+		}
+		if reportErr != nil {
+			_ = k.stopRenewing()
+			return ResumeResult{Action: ResumeRestored, RunID: rec.RunID}, errors.Join(reportErr, e.dropClaim(bk, l, rec.RunID, self))
 		}
 	}
 	res.Action = ResumeRestored

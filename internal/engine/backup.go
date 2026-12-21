@@ -502,14 +502,14 @@ func (e *Engine) readManifest(runID contract.RunID) (*Manifest, error) {
 // restore a kill interrupted is finished by running it again. Every error is
 // wrapped in ErrRestoreFailed so it fails closed with exit 4 and leaves the
 // intent unfinished.
-func (e *Engine) restore(ctx context.Context, l *locks, rec *Record, m *Manifest) error {
-	if err := e.restoreInner(ctx, l, rec, m); err != nil {
+func (e *Engine) restore(ctx context.Context, l *locks, rec *Record, m *Manifest, log io.Writer) error {
+	if err := e.restoreInner(ctx, l, rec, m, log); err != nil {
 		return fmt.Errorf("%w: %w", ErrRestoreFailed, err)
 	}
 	return nil
 }
 
-func (e *Engine) restoreInner(ctx context.Context, l *locks, rec *Record, m *Manifest) error {
+func (e *Engine) restoreInner(ctx context.Context, l *locks, rec *Record, m *Manifest, log io.Writer) error {
 	dir := e.backupDir(m.RunID)
 	if err := e.validateManifestForRestore(dir, m); err != nil {
 		return err
@@ -518,7 +518,7 @@ func (e *Engine) restoreInner(ctx context.Context, l *locks, rec *Record, m *Man
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("restore state %s: %w", st.Provider, err)
 		}
-		if err := e.restoreState(ctx, l, rec, dir, st); err != nil {
+		if err := e.restoreState(ctx, l, rec, dir, st, log); err != nil {
 			return err
 		}
 		e.fault(PointRestoreEntry)
@@ -651,7 +651,7 @@ func (e *Engine) validateTargetRestorable(en ManifestEntry) error {
 	}
 }
 
-func (e *Engine) restoreState(ctx context.Context, l *locks, rec *Record, dir string, st ManifestState) error {
+func (e *Engine) restoreState(ctx context.Context, l *locks, rec *Record, dir string, st ManifestState, log io.Writer) error {
 	data, err := readFileAt(filepath.Join(dir, st.Data))
 	if err != nil {
 		return fmt.Errorf("%w: read state backup %q: %w", ErrRestoreMismatch, st.Provider, err)
@@ -665,7 +665,7 @@ func (e *Engine) restoreState(ctx context.Context, l *locks, rec *Record, dir st
 	}
 	pkgTxn := st.Provider == contract.ProviderPackages
 	var failed error
-	runner := e.containedStateRunner(l, rec, pkgTxn, func(err error) {
+	runner := e.containedStateRunner(l, rec, pkgTxn, log, func(err error) {
 		if failed == nil {
 			failed = err
 		}
@@ -887,6 +887,51 @@ func (e *Engine) removeOrphanBackups(rec *Record) error {
 		return fmt.Errorf("fsync folder %q: %w", dir.Name(), err)
 	}
 	return nil
+}
+
+// readVerifiedBackup reads the backed-up bytes for path from a verified run
+// of unit. Nil bytes represent absence before that run.
+func (e *Engine) readVerifiedBackup(unit contract.UnitID, id contract.RunID, path string) ([]byte, error) {
+	if e.opts.JournalDir == "" {
+		return nil, fmt.Errorf("%w: journal directory is unset", ErrCorruptRecord)
+	}
+	if err := platform.ValidateRunID(id); err != nil {
+		return nil, fmt.Errorf("backup run: %w", err)
+	}
+	r, err := e.readReceipt(id)
+	if err != nil {
+		return nil, err
+	}
+	if r == nil || r.RunID != id || r.Unit != unit || r.Outcome != contract.OutcomeVerified {
+		return nil, fmt.Errorf("%w: no verified receipt for run %q", ErrCorruptRecord, id)
+	}
+	m, err := e.readManifest(id)
+	if err != nil {
+		return nil, err
+	}
+	en, ok := m.entry(path)
+	if !ok || m.Unit != r.Unit {
+		return nil, fmt.Errorf("%w: no backup for %q in run %q", ErrCorruptRecord, path, id)
+	}
+	switch en.Kind {
+	case KindAbsent:
+		return nil, nil
+	case KindFile:
+		index, err := strconv.Atoi(en.Data)
+		if err != nil || index < 0 || strconv.Itoa(index) != en.Data || index >= len(m.Entries) || m.Entries[index].Path != path {
+			return nil, fmt.Errorf("%w: invalid file backup for %q", ErrCorruptRecord, path)
+		}
+		data, err := readFileAt(filepath.Join(e.backupDir(id), en.Data))
+		if err != nil {
+			return nil, err
+		}
+		if digest(data) != en.Digest {
+			return nil, fmt.Errorf("%w: %q", ErrBackupMismatch, path)
+		}
+		return data, nil
+	default:
+		return nil, fmt.Errorf("%w: %q is not a file backup", ErrUnsupportedTarget, path)
+	}
 }
 
 // removeFlatDir removes the folder name inside parent and the files in it,
