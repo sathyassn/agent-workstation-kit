@@ -1,0 +1,8 @@
+Setting up lab-ws-01
+
+  done    baseline
+
+Recent
+  baseline: create /etc/sysctl.d/60-agent-workstation.conf
+
+Run ended: done (exit 0).
