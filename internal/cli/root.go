@@ -2,18 +2,20 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 
 	"charm.land/fang/v2"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/ui"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/catalog"
 	"github.com/sathyassn/agent-workstation-kit/internal/version"
 )
@@ -23,18 +25,22 @@ import (
 const (
 	programName = "wskit"
 
-	flagJSON    = "json"
-	flagPlain   = "plain"
-	flagVerbose = "verbose"
-	flagQuiet   = "quiet"
-	flagApply   = "apply"
-	flagConfig  = "config"
-	flagStage   = "stage"
-	flagTo      = "to"
-	flagAll     = "all"
-	flagUnit    = "unit"
-	flagRestore = "restore-only"
-	flagRun     = "run"
+	flagJSON        = "json"
+	flagPlain       = "plain"
+	flagVerbose     = "verbose"
+	flagQuiet       = "quiet"
+	flagApply       = "apply"
+	flagApprovePlan = "approve-plan"
+	flagConfig      = "config"
+	flagStage       = "stage"
+	flagTo          = "to"
+	flagAll         = "all"
+	flagUnit        = "unit"
+	flagRestore     = "restore-only"
+	flagRun         = "run"
+	flagPlatform    = "platform"
+	flagFormFactor  = "form-factor"
+	flagPlanFile    = "plan-file"
 
 	cmdVersion    = "version"
 	cmdCompletion = "completion"
@@ -68,6 +74,10 @@ type Options struct {
 	Stderr  io.Writer
 	Getenv  func(string) string
 	Version string
+	// ResolveRootStep loads the staged preview and unit for a root apply.
+	// A nil result leaves the request to the command's normal implementation.
+	ResolveRootStep func(context.Context, RootSelection) (*RootStep, error)
+	checkExecutable func() error
 }
 
 func (o Options) withDefaults() Options {
@@ -86,19 +96,25 @@ func (o Options) withDefaults() Options {
 	if o.Version == "" {
 		o.Version = version.String()
 	}
+	if o.checkExecutable == nil {
+		o.checkExecutable = checkStagedExecutable
+	}
 	return o
 }
 
 // sharedFlags holds the flags every command shares, declared once on the
 // root (ADR 0005 section 2b, "CLI conventions").
 type sharedFlags struct {
-	json    bool
-	plain   bool
-	verbose bool
-	quiet   bool
-	apply   bool
-	config  string
-	stage   stageValue
+	json        bool
+	plain       bool
+	verbose     bool
+	quiet       bool
+	apply       bool
+	approvePlan string
+	config      string
+	stage       stageValue
+	platform    string
+	formFactor  string
 }
 
 // outputFlagsFor reads --json and --plain from args the way cobra parses
@@ -110,6 +126,11 @@ type sharedFlags struct {
 // skipped, so a typo does not hide --json; the real run reports every parse
 // error.
 func outputFlagsFor(opts Options, args []string) outputFlags {
+	// Shell completion passes a command line as data after its transport
+	// command. Flags in that data do not control the completion's output.
+	if len(args) > 0 && (args[0] == cobra.ShellCompRequestCmd || args[0] == cobra.ShellCompNoDescRequestCmd) {
+		return outputFlags{plain: true}
+	}
 	probe := NewRootCommand(opts)
 	c, rest, err := probe.Find(args)
 	if err != nil {
@@ -131,7 +152,17 @@ func outputFlagsFor(opts Options, args []string) outputFlags {
 	}
 	c.LocalFlags().VisitAll(mirror)
 	c.InheritedFlags().VisitAll(mirror)
-	_ = fs.Parse(rest) // the real run reports parse errors
+
+	// pflag stops on malformed long flags even with unknown flags allowed.
+	// Substitute an ignored flag with a value attached so the probe keeps
+	// reading and never consumes the next argument. Cobra gets the original.
+	probeArgs := slices.Clone(rest)
+	for i, arg := range probeArgs {
+		if strings.HasPrefix(arg, "---") || strings.HasPrefix(arg, "--=") {
+			probeArgs[i] = "--_invalid="
+		}
+	}
+	_ = fs.Parse(probeArgs) // the real run reports parse errors
 	return outputFlags{json: probeBool(fs, flagJSON), plain: probeBool(fs, flagPlain)}
 }
 
@@ -159,43 +190,79 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 	opts = opts.withDefaults()
 	root := NewRootCommand(opts)
 	root.SetArgs(args)
+	root.Long += exitStatusHelp()
 
-	mode := resolveOutputMode(outputFlagsFor(opts, args), opts.Getenv, isTerminal(opts.Stdout), isTerminal(opts.Stderr))
-	var err error
-	if mode == ModeTUI {
+	flags := outputFlagsFor(opts, args)
+	mode := ui.SelectMode(flags.json, flags.plain, opts.Getenv, isTerminal(opts.Stdout), isTerminal(opts.Stderr))
+	if err := opts.checkExecutable(); err != nil {
+		refusal := NewError(ClassNotStagedRoot, err)
+		if mode == ui.ModeTUI {
+			mode = ui.ModePlain
+		}
+		out := ui.NewRenderer(mode, opts.Stdout, opts.Stderr)
+		if werr := out.WriteError(ToCLIError(refusal), programName+": "+refusal.Error()); werr != nil {
+			return errors.Join(refusal, werr)
+		}
+		return refusal
+	}
+	if mode == ui.ModeTUI {
 		// fang styles help and errors and prints the error itself. Signals
 		// stay with the caller, so they reach the engine's one cancel path.
-		err = fang.Execute(ctx, root,
-			fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage())
-	} else {
-		err = root.ExecuteContext(ctx)
+		return classify(fang.Execute(ctx, root,
+			fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage(),
+			fang.WithErrorHandler(func(w io.Writer, styles fang.Styles, err error) {
+				if !errors.Is(err, errNextReported) {
+					fang.DefaultErrorHandler(w, styles, err)
+				}
+			})))
 	}
-	err = classify(err)
+
+	var helpErr error
+	if mode == ui.ModeJSON {
+		// Cobra's help callback cannot return an error. Capture the refusal
+		// here so help follows the same result path as command errors.
+		root.SetHelpFunc(func(cmd *cobra.Command, _ []string) {
+			helpErr = noJSONForm("help for " + cmd.CommandPath())
+		})
+		root.SetHelpCommand(&cobra.Command{
+			Use: "help",
+			RunE: func(cmd *cobra.Command, _ []string) error {
+				return noJSONForm(cmd.CommandPath())
+			},
+		})
+		prevPreRun := root.PersistentPreRunE
+		root.PersistentPreRunE = func(cmd *cobra.Command, cmdArgs []string) error {
+			if cmd.Name() == cobra.ShellCompRequestCmd {
+				return noJSONForm(cmd.CommandPath())
+			}
+			if prevPreRun != nil {
+				return prevPreRun(cmd, cmdArgs)
+			}
+			return nil
+		}
+	}
+	err := classify(root.ExecuteContext(ctx))
 	if err == nil {
-		return nil
+		err = helpErr
 	}
-	if werr := writeError(mode, opts, err); werr != nil {
+	if err == nil || errors.Is(err, errNextReported) {
+		return err
+	}
+
+	out := ui.NewRenderer(mode, opts.Stdout, opts.Stderr)
+	if werr := out.WriteError(ToCLIError(err), programName+": "+err.Error()); werr != nil {
 		return errors.Join(err, werr)
 	}
 	return err
 }
 
-// writeError reports err in the output mode: JSON on standard output, one
-// plain line on standard error, or nothing when fang has already shown it.
-func writeError(mode OutputMode, opts Options, err error) error {
-	switch mode {
-	case ModeJSON:
-		return writeJSON(opts.Stdout, ToCLIError(err))
-	case ModePlain:
-		if _, werr := io.WriteString(opts.Stderr, programName+": "+err.Error()+"\n"); werr != nil {
-			return fmt.Errorf("write error: %w", werr)
-		}
-		return nil
-	case ModeTUI:
-		return nil
-	default:
-		return nil
+func exitStatusHelp() string {
+	var help strings.Builder
+	help.WriteString("\n\nExit status:\n")
+	for _, code := range contract.AllExitCodes() {
+		_, _ = fmt.Fprintf(&help, "  %3d  %s\n", code, code.Description()) //nolint:forbidigo // format CLI help
 	}
+	return strings.TrimSuffix(help.String(), "\n")
 }
 
 // NewRootCommand builds the whole command tree: SPC-001's command matrix,
@@ -217,6 +284,9 @@ func NewRootCommand(opts Options) *cobra.Command {
 	})
 
 	addSharedFlags(root, flags)
+	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+		return checkPreviewSelectors(root, cmd, flags)
+	}
 	root.AddGroup(
 		&cobra.Group{ID: groupWorkflow, Title: "Commands:"},
 		&cobra.Group{ID: groupConfig, Title: "Configuration commands:"},
@@ -231,7 +301,7 @@ func NewRootCommand(opts Options) *cobra.Command {
 	// ADR 0005: setup [--all | --stage S | --unit U]. Marked once setup has
 	// a parent, because --stage is inherited from the root.
 	findChild(root, contract.CmdSetup.String()).MarkFlagsMutuallyExclusive(flagAll, flagStage, flagUnit)
-	addUnitCommands(root)
+	addUnitCommands(root, opts, flags)
 	root.AddCommand(newVersionCommand(opts.Version, flags), newCompletionCommand(flags))
 	return root
 }
@@ -243,8 +313,11 @@ func addSharedFlags(root *cobra.Command, f *sharedFlags) {
 	pf.BoolVar(&f.verbose, flagVerbose, false, "show more detail")
 	pf.BoolVar(&f.quiet, flagQuiet, false, "show only results and errors")
 	pf.BoolVar(&f.apply, flagApply, false, "make the changes; without it, commands only preview")
+	pf.StringVar(&f.approvePlan, flagApprovePlan, "", "approve a root plan with the first 12 characters of its digest")
 	pf.StringVar(&f.config, flagConfig, "", "read configuration from this file")
 	pf.Var(&f.stage, flagStage, "select one setup stage by its ID")
+	pf.StringVar(&f.platform, flagPlatform, "", "preview a platform as OS-VERSION or OS-VERSION/ARCH")
+	pf.StringVar(&f.formFactor, flagFormFactor, "", "preview a portable or fixed workstation")
 	root.MarkFlagsMutuallyExclusive(flagVerbose, flagQuiet)
 	// Registration fails only for a missing flag, which the line above rules out.
 	_ = root.RegisterFlagCompletionFunc(flagStage, completeStages)
@@ -255,12 +328,15 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 	// Per-command flags from SPC-001 and ADR 0005 section 2b. They are
 	// declared now so the tree is complete; each command reads them when it
 	// is built.
-	plan := newStubCommand(contract.VerbPlan.String(), "Show the resolved setup plan")
-	addUnitFlag(plan)
+	plan := newPlanCommand(opts, flags)
 
 	setup := newStubCommand(contract.CmdSetup.String(), "Run setup by stage (previews unless --apply is given)")
-	setup.Flags().Bool(flagAll, false, "run every stage in order")
-	addUnitFlag(setup)
+	all := setup.Flags().Bool(flagAll, false, "run every stage in order")
+	units := addUnitFlag(setup)
+	setup.Flags().String(flagPlanFile, "", "use an exported setup plan")
+	wireRootApply(setup, opts, flags, func() RootSelection {
+		return RootSelection{Stage: flags.stage.stage, Units: units.units, All: *all, Config: flags.config}
+	})
 
 	resume := newStubCommand(contract.VerbResume.String(), "Resume an interrupted run")
 	resume.Flags().Bool(flagRestore, false, "finish restoring the interrupted step without reapplying it")
@@ -281,7 +357,7 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 		plan,
 		newStubCommand(contract.VerbExplain.String(), "Explain a unit or a configuration field"),
 		newStubCommand(contract.VerbStatus.String(), "Show the recorded status of every unit"),
-		newStubCommand(contract.VerbNext.String(), "Show the next action for the conductor"),
+		newNextCommand(opts, flags),
 		newStubCommand(contract.VerbDoctor.String(), "Check the machine's health"),
 		setup,
 		resume,
@@ -305,7 +381,7 @@ func unitVerbs() []contract.Verb {
 
 // addUnitCommands adds `wskit UNIT VERB` for every catalog unit. A unit whose
 // ID is also a top-level command (doctor) gets its verbs on that command.
-func addUnitCommands(root *cobra.Command) {
+func addUnitCommands(root *cobra.Command, opts Options, flags *sharedFlags) {
 	for _, entry := range catalog.Entries() {
 		name := entry.ID.String()
 		unit := findChild(root, name)
@@ -315,7 +391,13 @@ func addUnitCommands(root *cobra.Command) {
 			root.AddCommand(unit)
 		}
 		for _, v := range unitVerbs() {
-			unit.AddCommand(newStubCommand(v.String(), fmt.Sprintf("%s the %s unit", v, name)))
+			cmd := newStubCommand(v.String(), fmt.Sprintf("%s the %s unit", v, name))
+			if v == contract.VerbApply {
+				wireRootApply(cmd, opts, flags, func() RootSelection {
+					return RootSelection{Units: []contract.UnitID{entry.ID}, Config: flags.config}
+				})
+			}
+			unit.AddCommand(cmd)
 		}
 	}
 }
@@ -352,7 +434,11 @@ func refuseJSON(flags *sharedFlags, cmd *cobra.Command) error {
 	if !flags.json {
 		return nil
 	}
-	return &Error{Class: ClassUsage, Err: fmt.Errorf("%w: %s has no JSON form yet", ErrUsage, cmd.CommandPath())}
+	return noJSONForm(cmd.CommandPath())
+}
+
+func noJSONForm(subject string) error {
+	return &Error{Class: ClassUsage, Err: fmt.Errorf("%w: %s has no JSON form yet", ErrUsage, subject)}
 }
 
 func newCompletionCommand(flags *sharedFlags) *cobra.Command {
@@ -373,9 +459,7 @@ func newCompletionCommand(flags *sharedFlags) *cobra.Command {
 	return completion
 }
 
-// writeCompletion prints sh's completion script. The man page ADR 0005
-// section 2b asks for alongside completions is deferred to TSK-039 under
-// EPC-003, the CLI epic, which adds its generator to the registry.
+// writeCompletion prints sh's completion script.
 func writeCompletion(root *cobra.Command, sh Shell, w io.Writer) error {
 	var err error
 	switch sh {
@@ -436,13 +520,4 @@ func runE(fn func(*cobra.Command, []string) error) func(*cobra.Command, []string
 		}
 		return &Error{Class: ClassFailed, Err: err}
 	}
-}
-
-func writeJSON(w io.Writer, v any) error {
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return fmt.Errorf("write json: %w", err)
-	}
-	return nil
 }
