@@ -16,10 +16,7 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/schema"
 )
 
-const (
-	waitTimeout = 5 * time.Second
-	testSecret  = "tskeyabcdef"
-)
+const testSecret = "tskeyabcdef"
 
 // interviewSet is a question set with every kind, quick and custom-only
 // questions, and one group that has nothing to ask in quick mode.
@@ -74,10 +71,10 @@ func (p probe) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (p probe) View() tea.View { return p.inner.View() }
 
-// harness runs an interview inside a real tea.Program with the signal handler
-// off, input from a pipe and output discarded; it stands in for teatest
-// without a new test-only dependency.
-type harness struct {
+// interviewHarness runs an interview inside a real tea.Program with the signal
+// handler off, input from a pipe and output discarded; it stands in for
+// teatest without a new test-only dependency.
+type interviewHarness struct {
 	t     *testing.T
 	m     *Interview
 	prog  *tea.Program
@@ -85,7 +82,7 @@ type harness struct {
 	done  chan error
 }
 
-func startInterview(t *testing.T, set schema.QuestionSet, mode schema.InterviewMode) *harness {
+func startInterview(t *testing.T, set schema.QuestionSet, mode schema.InterviewMode) *interviewHarness {
 	t.Helper()
 	m, err := NewInterview(set, InterviewOptions{Mode: mode, Width: 70, NoColour: true})
 	if err != nil {
@@ -93,7 +90,7 @@ func startInterview(t *testing.T, set schema.QuestionSet, mode schema.InterviewM
 	}
 	inR, inW := io.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
-	h := &harness{t: t, m: m, snaps: make(chan string, 1), done: make(chan error, 1)}
+	h := &interviewHarness{t: t, m: m, snaps: make(chan string, 1), done: make(chan error, 1)}
 	h.prog = tea.NewProgram(probe{inner: m, snaps: h.snaps},
 		tea.WithContext(ctx), tea.WithInput(inR), tea.WithOutput(io.Discard),
 		tea.WithWindowSize(100, 60), tea.WithoutSignalHandler())
@@ -108,7 +105,7 @@ func startInterview(t *testing.T, set schema.QuestionSet, mode schema.InterviewM
 	return h
 }
 
-func (h *harness) frame() string {
+func (h *interviewHarness) frame() string {
 	h.t.Helper()
 	h.prog.Send(snapMsg{})
 	select {
@@ -121,7 +118,7 @@ func (h *harness) frame() string {
 }
 
 // waitFrame polls frames until ok holds and returns the matching frame.
-func (h *harness) waitFrame(what string, ok func(string) bool) string {
+func (h *interviewHarness) waitFrame(what string, ok func(string) bool) string {
 	h.t.Helper()
 	deadline := time.Now().Add(waitTimeout)
 	last := ""
@@ -136,20 +133,20 @@ func (h *harness) waitFrame(what string, ok func(string) bool) string {
 	return ""
 }
 
-func (h *harness) waitText(s string) string {
+func (h *interviewHarness) waitText(s string) string {
 	h.t.Helper()
 	return h.waitFrame(fmt.Sprintf("%q", s), func(f string) bool { return strings.Contains(f, s) })
 }
 
-func (h *harness) typeText(s string) {
+func (h *interviewHarness) typeText(s string) {
 	for _, r := range s {
 		h.prog.Send(tea.KeyPressMsg{Code: r, Text: string(r)})
 	}
 }
 
-func (h *harness) key(code rune) { h.prog.Send(tea.KeyPressMsg{Code: code}) }
+func (h *interviewHarness) key(code rune) { h.prog.Send(tea.KeyPressMsg{Code: code}) }
 
-func (h *harness) wait() {
+func (h *interviewHarness) wait() {
 	h.t.Helper()
 	select {
 	case err := <-h.done:
