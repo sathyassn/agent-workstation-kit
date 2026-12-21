@@ -2,12 +2,9 @@ package engine
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -43,6 +40,15 @@ func (e *Engine) RecordAccountBaseline(ctx context.Context, u contract.Unit) (er
 	}
 	if desc.Unit != u.ID() {
 		return fmt.Errorf("%w: unit %q, description %q", ErrUnitMismatch, u.ID(), desc.Unit)
+	}
+	// The same admission checks as Apply, in the same order, so nothing is
+	// recorded for a run that Apply would refuse (a client outside its
+	// files, or a user unit under root or a root-scoped engine).
+	if err := e.checkClientDescription(desc); err != nil {
+		return err
+	}
+	if err := e.rootAdmissionError(desc.Scope); err != nil {
+		return err
 	}
 	if !RequiresAccountBaseline(desc.Unit, desc.Scope) {
 		return nil
@@ -133,58 +139,23 @@ func (e *Engine) journalHoldsReceipts() (bool, error) {
 }
 
 // captureAccountFiles records each declared path as a file, link or absence,
-// read under the engine's test root when one is set.
+// read under the engine's test root when one is set. It reads each file the
+// way baseline matching does (statFileEntryForMatch), so a regular file's
+// mode, owner UID and GID and digest are the values a later match compares.
 func (e *Engine) captureAccountFiles(paths []string) ([]contract.FileEntry, error) {
 	out := make([]contract.FileEntry, 0, len(paths))
 	for _, p := range paths {
 		if err := validateStatePath(p); err != nil {
 			return nil, fmt.Errorf("owned path: %w", err)
 		}
-		entry, err := captureAccountFile(p, e.real(p))
+		entry, found, err := e.statFileEntryForMatch(p)
 		if err != nil {
 			return nil, err
+		}
+		if !found {
+			entry = contract.FileEntry{Path: p, Kind: contract.StateFileAbsent}
 		}
 		out = append(out, entry)
 	}
 	return out, nil
-}
-
-// captureAccountFile records declared path p from the file at live, without
-// following a link at live itself. Only the parent folder is resolved, so
-// system links such as /var -> /private/var on macOS still work.
-func captureAccountFile(p, live string) (contract.FileEntry, error) {
-	dir, err := canonicalPathOrAncestor(filepath.Dir(live))
-	if err != nil {
-		return contract.FileEntry{}, err
-	}
-	resolved := filepath.Join(dir, filepath.Base(live))
-	st, err := os.Lstat(resolved)
-	if errors.Is(err, fs.ErrNotExist) {
-		return contract.FileEntry{Path: p, Kind: contract.StateFileAbsent}, nil
-	}
-	if err != nil {
-		return contract.FileEntry{}, fmt.Errorf("stat %q: %w", p, err)
-	}
-	switch {
-	case st.Mode()&fs.ModeSymlink != 0:
-		link, err := os.Readlink(resolved)
-		if err != nil {
-			return contract.FileEntry{}, fmt.Errorf("read link %q: %w", p, err)
-		}
-		return contract.FileEntry{Path: p, Kind: contract.StateFileSymlink, Link: link}, nil
-	case st.Mode().IsRegular():
-		data, err := readFileAt(resolved)
-		if err != nil {
-			return contract.FileEntry{}, err
-		}
-		sum := sha256.Sum256(data)
-		return contract.FileEntry{
-			Path:   p,
-			Kind:   contract.StateFileRegular,
-			Mode:   st.Mode().Perm(),
-			Digest: contract.Digest(hex.EncodeToString(sum[:])),
-		}, nil
-	default:
-		return contract.FileEntry{}, fmt.Errorf("%w: %q is neither a file nor a link", ErrUnsupportedTarget, p)
-	}
 }

@@ -215,9 +215,22 @@ func ReadBaselineRecord(path string) (*contract.BaselineRecord, error) {
 	if path == "" || !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("%w: baseline path %q must be absolute", ErrInvalidOptions, path)
 	}
-	resolved, err := canonicalPathOrAncestor(path)
+	// Resolve only the parent folder (system links such as /var on macOS), then
+	// look at the record itself with Lstat: a link there, dangling or not, is
+	// refused rather than read through or taken as a missing record.
+	dir, err := canonicalPathOrAncestor(filepath.Dir(path))
 	if err != nil {
 		return nil, err
+	}
+	resolved := filepath.Join(dir, filepath.Base(path))
+	st, err := os.Lstat(resolved)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, fmt.Errorf("read baseline %q: %w", path, fs.ErrNotExist)
+	case err != nil:
+		return nil, fmt.Errorf("stat baseline %q: %w", path, err)
+	case !st.Mode().IsRegular():
+		return nil, fmt.Errorf("%w: baseline %q is not a regular file (mode %s)", ErrCorruptRecord, path, st.Mode().Type())
 	}
 	var rec contract.BaselineRecord
 	found, err := readJSON(resolved, &rec)

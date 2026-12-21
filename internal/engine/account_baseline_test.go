@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -77,9 +78,20 @@ func TestRecordAccountBaselineAdmitsFreshUserApply(t *testing.T) {
 		t.Fatalf("record label/scope/time = %q/%q/%v, want pre-kit/user/%v", rec.Label, rec.Scope, rec.CapturedAt, captured)
 	}
 	sum := sha256.Sum256([]byte("person setting\n"))
+	fi, err := os.Lstat(filepath.Join(w.root, present))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("stat of %s has no owner information", present)
+	}
 	want := []contract.FileEntry{
 		{Path: link, Kind: contract.StateFileSymlink, Link: "present.conf"},
-		{Path: present, Kind: contract.StateFileRegular, Mode: 0o400, Digest: contract.Digest(hex.EncodeToString(sum[:]))},
+		{
+			Path: present, Kind: contract.StateFileRegular, Mode: 0o400,
+			UID: int(owner.Uid), GID: int(owner.Gid), Digest: contract.Digest(hex.EncodeToString(sum[:])),
+		},
 	}
 	if len(rec.State.Files) != len(want) {
 		t.Fatalf("captured files = %+v, want %+v", rec.State.Files, want)
@@ -87,7 +99,8 @@ func TestRecordAccountBaselineAdmitsFreshUserApply(t *testing.T) {
 	for i := range want {
 		got := rec.State.Files[i]
 		if got.Path != want[i].Path || got.Kind != want[i].Kind || got.Link != want[i].Link ||
-			got.Mode != want[i].Mode || got.Digest != want[i].Digest {
+			got.Mode != want[i].Mode || got.UID != want[i].UID || got.GID != want[i].GID ||
+			got.Digest != want[i].Digest {
 			t.Fatalf("captured file %d = %+v, want %+v", i, got, want[i])
 		}
 	}
@@ -189,5 +202,61 @@ func TestRecordAccountBaselineLeavesOtherScopesAlone(t *testing.T) {
 	}
 	if _, err := os.Stat(e.AccountBaselinePath()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a unit that needs no account baseline recorded one (stat err %v)", err)
+	}
+}
+
+func TestRecordAccountBaselineRunsAdmissionFirst(t *testing.T) {
+	ctx := t.Context()
+	w := newWorld(t)
+	// A root-scoped engine refuses a user-scope apply at admission, so it
+	// must not record an account baseline either.
+	e, _ := w.engine(t, func(o *engine.Options) {
+		o.Scope = contract.ScopeRoot
+		o.JournalDir = filepath.Join(w.dir, "account-journal")
+		o.PublicExportDir = ""
+	})
+	u := ownedPathsUnit{noopScopedUnit: noopScopedUnit{id: contract.UnitShell, scope: contract.ScopeUser}}
+	p, err := e.Plan(ctx, u, contract.Inputs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyErr := e.Apply(ctx, u, p)
+	if !errors.Is(applyErr, engine.ErrRootApprovalRequired) {
+		t.Fatalf("Apply on a root-scoped engine = %v, want ErrRootApprovalRequired", applyErr)
+	}
+	if err := e.RecordAccountBaseline(ctx, u); !errors.Is(err, engine.ErrRootApprovalRequired) {
+		t.Fatalf("RecordAccountBaseline on a root-scoped engine = %v, want ErrRootApprovalRequired", err)
+	}
+	if _, err := os.Lstat(e.AccountBaselinePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused run recorded an account baseline (stat err %v)", err)
+	}
+}
+
+func TestRecordAccountBaselineRefusesALinkAtTheRecordPath(t *testing.T) {
+	ctx := t.Context()
+	w := newWorld(t)
+	e := freshAccountEngine(t, w, time.Date(2026, 12, 21, 18, 0, 0, 0, time.UTC))
+	u := ownedPathsUnit{noopScopedUnit: noopScopedUnit{id: contract.UnitShell, scope: contract.ScopeUser}}
+	path := e.AccountBaselinePath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(w.dir, "elsewhere", "baseline.json")
+	if err := os.Symlink(missing, path); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.ReadAccountBaselineRecord(); !errors.Is(err, engine.ErrCorruptRecord) {
+		t.Fatalf("ReadAccountBaselineRecord with a dangling link = %v, want ErrCorruptRecord", err)
+	}
+	if err := e.RecordAccountBaseline(ctx, u); !errors.Is(err, engine.ErrBaselineRequired) {
+		t.Fatalf("RecordAccountBaseline with a dangling link = %v, want ErrBaselineRequired", err)
+	}
+	fi, err := os.Lstat(path)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the link at the record path was replaced (mode %v, err %v)", fi, err)
+	}
+	if _, err := os.Lstat(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a record was written through the link (stat err %v)", err)
 	}
 }
