@@ -96,6 +96,7 @@ restating changing product choices, field definitions, or operating rules.
 | Firewall unit (UFW, Avahi mDNS, macOS Application Firewall) | [Firewall unit](firewall.md) |
 | Network, remote desktop, KVM, and file movement | [Network, remote access, and files](08-network-remote-access-and-files.md) |
 | Browser tunnel unit (loopback remote sign-in) | [Browser tunnel unit](browser-tunnel.md) |
+| Remote desktop unit (NoMachine & Screen Sharing) | [Remote desktop unit](remote-desktop.md) |
 | Acceptance, burn-in, and maintenance | [Validation and operations](09-validation-and-operations.md) |
 | Human/script/setup-agent boundaries | [Responsibility matrix](10-human-script-agent-matrix.md) |
 | Vendor claims and research dates | [Primary-source register](11-primary-sources.md) |
