@@ -83,8 +83,8 @@ practice, relayed by the supervisor and approved as a process change.
   schema version, and `wskit migrate` previews and reverses config
   migrations.
 - JSON output and the `next` schema are versioned.
-- Every change to the unit catalog, the registries or presets is noted in
-  `CHANGELOG.md`.
+- Every change to the unit catalog, the registries or presets has an entry in a
+  [changelog fragment](../../changelog.d/README.md).
 
 ## Process
 

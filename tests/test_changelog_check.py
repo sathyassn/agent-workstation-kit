@@ -28,28 +28,61 @@ class ChangelogEntryTests(unittest.TestCase):
         (self.root / "docs").mkdir()
         (self.root / "docs/guide.md").write_text("guide\n")
         (self.root / "CHANGELOG.md").write_text(BASE_LOG)
-        self.git("add", "-A")
-        self.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base")
-        self.base = self.git("rev-parse", "HEAD").stdout.strip()
+        self.fragment("README.md", "# Fragments\n\n- Not an entry.\n")
+        self.fragment("TSK-100.md", "### Added\n\n- Pending entry (TSK-100).\n")
+        self.commit("base")
 
     def git(self, *arguments):
         return subprocess.run(["git", "-C", str(self.root), *arguments], capture_output=True, text=True, check=True)
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", message)
+        self.base = self.git("rev-parse", "HEAD").stdout.strip()
+
+    def fragment(self, name, text):
+        (self.root / "changelog.d").mkdir(exist_ok=True)
+        (self.root / "changelog.d" / name).write_text(text)
 
     def issue(self):
         return check.changelog_entry_issue(self.root, self.base)
 
     def test_script_change_without_entry_fails(self):
         (self.root / "scripts/tool.sh").write_text("echo two\n")
-        self.assertIn("adds no bullet under ## [Unreleased]", self.issue())
+        self.assertIn("adds no changelog entry", self.issue())
+
+    def test_script_change_with_a_new_fragment_passes(self):
+        (self.root / "scripts/tool.sh").write_text("echo two\n")
+        self.fragment("TSK-101.md", "### Changed\n\n- Tool prints two (TSK-101).\n")
+        self.assertIsNone(self.issue())
+
+    def test_a_new_entry_in_an_existing_fragment_passes(self):
+        (self.root / "scripts/tool.sh").write_text("echo two\n")
+        self.fragment("TSK-100.md", "### Added\n\n- Pending entry (TSK-100).\n- Second entry (TSK-100).\n")
+        self.assertIsNone(self.issue())
+
+    def test_renamed_or_copied_fragments_and_the_readme_do_not_count(self):
+        (self.root / "scripts/tool.sh").write_text("echo two\n")
+        self.git("mv", "changelog.d/TSK-100.md", "changelog.d/TSK-101.md")
+        self.fragment("TSK-102.md", "### Added\n\n-  Earlier entry.  ([#1])\n")
+        self.fragment("README.md", "# Fragments\n\n- A new line in the guide.\n")
+        self.assertIn("adds no changelog entry", self.issue())
 
     def test_new_untracked_template_without_entry_fails(self):
         (self.root / "templates").mkdir()
         (self.root / "templates/new.toml").write_text("x = 1\n")
         self.assertIsNotNone(self.issue())
 
-    def test_script_change_with_new_unreleased_bullet_passes(self):
+    def test_an_entry_added_to_the_changelog_fails_even_with_a_fragment(self):
+        edited = BASE_LOG.replace("- Earlier entry. ([#1])", "- Earlier entry. ([#1])\n- Tool prints two. ([#2])")
+        (self.root / "CHANGELOG.md").write_text(edited)
+        self.assertIn("move it to its own file", self.issue())
         (self.root / "scripts/tool.sh").write_text("echo two\n")
-        (self.root / "CHANGELOG.md").write_text(BASE_LOG.replace("- Earlier entry. ([#1])", "- Earlier entry. ([#1])\n- Tool prints two. ([#2])"))
+        self.fragment("TSK-101.md", "### Changed\n\n- Tool prints two (TSK-101).\n")
+        self.assertIn("move it to its own file", self.issue())
+
+    def test_a_changelog_edit_outside_the_entries_passes(self):
+        (self.root / "CHANGELOG.md").write_text(BASE_LOG.replace("# Changelog\n", "# Changelog\n\nNew introduction.\n"))
         self.assertIsNone(self.issue())
 
     def test_bullet_outside_unreleased_does_not_count(self):
@@ -61,20 +94,20 @@ class ChangelogEntryTests(unittest.TestCase):
         (self.root / "docs/guide.md").write_text("better guide\n")
         self.assertIsNone(self.issue())
 
-    def test_release_with_new_dated_heading_passes(self):
+    def test_release_with_new_dated_heading_must_consume_every_fragment(self):
         (self.root / "scripts/tool.sh").write_text("echo two\n")
         released = BASE_LOG.replace("## [Unreleased]\n\n### Added\n\n- Earlier entry. ([#1])\n",
                                     "## [Unreleased]\n\n## [0.2.0] - 2026-02-01\n\n### Added\n\n- Earlier entry. ([#1])\n")
         (self.root / "CHANGELOG.md").write_text(released)
+        self.assertIn("leaves fragments in changelog.d/: TSK-100.md", self.issue())
+        (self.root / "changelog.d/TSK-100.md").unlink()
         self.assertIsNone(self.issue())
 
     def test_moved_or_respaced_bullets_do_not_count(self):
         (self.root / "scripts/tool.sh").write_text("echo two\n")
         base = BASE_LOG + "\n### Fixed\n\n- Released fix. ([#0])\n"
         (self.root / "CHANGELOG.md").write_text(base)
-        self.git("add", "-A")
-        self.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "released section")
-        self.base = self.git("rev-parse", "HEAD").stdout.strip()
+        self.commit("released section")
         (self.root / "scripts/tool.sh").write_text("echo three\n")
         moved = base.replace("- Earlier entry. ([#1])", "- Earlier entry. ([#1])\n- Released fix. ([#0])")
         (self.root / "CHANGELOG.md").write_text(moved)

@@ -90,6 +90,7 @@ def fleetctl_run_apply_issues(root: Path) -> list[str]:
 
 
 CHANGELOG_GUARDED = ("scripts/", "config/", "templates/")
+CHANGELOG_FRAGMENTS = "changelog.d/"
 RELEASE_HEADING = re.compile(r"^## \[[^\]]+\] - \d{4}-\d{2}-\d{2}$", re.MULTILINE)
 
 
@@ -131,32 +132,60 @@ def changelog_base(root: Path) -> str | None:
     return merge_base.stdout.strip() if merge_base.returncode == 0 and merge_base.stdout.strip() else None
 
 
+def is_changelog_fragment(relative: str) -> bool:
+    return (relative.startswith(CHANGELOG_FRAGMENTS) and relative.endswith(".md")
+            and relative != CHANGELOG_FRAGMENTS + "README.md")
+
+
 def changelog_entry_issue(root: Path, base: str | None) -> str | None:
-    """Fail a change to scripts/, config/ or templates/ that adds no [Unreleased] bullet."""
+    """Check where a change records its changelog entry.
+
+    A change to scripts/, config/ or templates/ needs a new bullet in a
+    changelog.d/ fragment. Only a release adds to CHANGELOG.md, and it leaves no
+    fragment behind. `scripts/assemble_changelog.py --check` checks the format.
+    """
     if base is None:
         return None
+    unreadable = "cannot compare the branch with its base " + base + " to check the changelog"
     # --no-renames: a file moved out of scripts/ still counts as a change there.
     changed = _git(root, "diff", "--name-only", "--no-renames", base)
     untracked = _git(root, "ls-files", "--others", "--exclude-standard")
-    if changed.returncode or untracked.returncode:
-        return "cannot compare the branch with its base " + base + " to check CHANGELOG.md"
-    paths = set(changed.stdout.split()) | set(untracked.stdout.split())
-    if not any(path.startswith(CHANGELOG_GUARDED) for path in paths):
-        return None
+    base_files = _git(root, "ls-tree", "-r", "-z", "--name-only", base, "--", CHANGELOG_FRAGMENTS)
+    if changed.returncode or untracked.returncode or base_files.returncode:
+        return unreadable
     current = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     previous = _git(root, "show", base + ":CHANGELOG.md")
     before = previous.stdout if previous.returncode == 0 else ""
-    # A new entry is a bullet whose text appears nowhere in the base changelog,
-    # so moving an old bullet or re-spacing one does not count.
-    known = {_normal(line) for line in before.splitlines()}
-    if any(bullet not in known for bullet in unreleased_bullets(current)):
-        return None
-    # A release moves [Unreleased] under a new dated heading directly below it.
+    fragments = [path for path in sorted((root / CHANGELOG_FRAGMENTS).glob("*.md"))
+                 if is_changelog_fragment(CHANGELOG_FRAGMENTS + path.name)]
+    # A release moves every entry under a new dated heading directly below
+    # [Unreleased]. A fragment left behind would miss the release notes.
     release = first_release_heading(current)
     if release and release not in before.splitlines():
+        if fragments:
+            return ("this release leaves fragments in changelog.d/: " + ", ".join(path.name for path in fragments)
+                    + "; run make changelog-assemble again with the same VERSION and DATE")
         return None
-    return ("this change touches scripts/, config/ or templates/ but adds no bullet under "
-            "## [Unreleased] in CHANGELOG.md; add one short entry linked to the pull request")
+    # A new entry is a bullet whose text appears nowhere in the base changelog
+    # or fragments, so moving an old bullet or re-spacing one does not count.
+    known = {_normal(line) for line in before.splitlines()}
+    if any(bullet not in known for bullet in unreleased_bullets(current)):
+        return ("this change adds an entry under ## [Unreleased] in CHANGELOG.md; move it to its own file, "
+                "changelog.d/TSK-NNN.md (see changelog.d/README.md)")
+    paths = set(changed.stdout.split()) | set(untracked.stdout.split())
+    if not any(path.startswith(CHANGELOG_GUARDED) for path in paths):
+        return None
+    for name in filter(is_changelog_fragment, base_files.stdout.split("\0")):
+        shown = _git(root, "show", base + ":" + name)
+        if shown.returncode:
+            return unreadable
+        known.update(_normal(line) for line in shown.stdout.splitlines())
+    for path in fragments:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if any(line.startswith("- ") and _normal(line) not in known for line in lines):
+            return None
+    return ("this change touches scripts/, config/ or templates/ but adds no changelog entry; "
+            "add one in changelog.d/TSK-NNN.md (see changelog.d/README.md)")
 
 
 AGENTS_PATH = re.compile(r"(?<![\w/.-])((?:scripts|config|templates|docs|skills|tests)/[\w./-]*[\w/])")
