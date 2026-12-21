@@ -664,9 +664,9 @@ func runAgentPlacementVerify(cmd *cobra.Command, opts Options, flags *sharedFlag
 	var text strings.Builder
 	text.WriteString("Verify agent-placement: " + string(verifyRes.Outcome) + "\n")
 	for _, ch := range verifyRes.Checks {
-		mark := "PASS"
+		mark := statusLabelPass
 		if !ch.OK {
-			mark = "FAIL"
+			mark = statusLabelFail
 		}
 		text.WriteString("  " + mark + " " + string(ch.Name) + ": " + ch.Detail + "\n")
 	}
@@ -802,7 +802,7 @@ func runAgentPlacementExplain(cmd *cobra.Command, opts Options, flags *sharedFla
 			{
 				URL:          "https://keith.github.io/xcode-man-pages/taskpolicy.8.html",
 				Purpose:      "macOS taskpolicy QoS clamping for new processes and background policy for running PIDs",
-				LastVerified: "2026-12-20",
+				LastVerified: sourcesCheckedOn20261220,
 			},
 		},
 	}

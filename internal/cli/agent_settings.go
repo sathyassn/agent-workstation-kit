@@ -30,6 +30,9 @@ const (
 	agentSettingsJournalSub  = "agent-settings"
 	journalDirName           = "journal"
 	hostLockFileName         = "host.lock"
+	// sourcesCheckedOn20261220 is the LastVerified date of explain sources
+	// that were last checked on 20 December 2026.
+	sourcesCheckedOn20261220 = "2026-12-20"
 )
 
 type unitPlanWire struct {
@@ -560,7 +563,7 @@ func runAgentSettingsExplain(cmd *cobra.Command, f *sharedFlags) error {
 			{
 				URL:          "https://docs.gtk.org/gio/class.Settings.html",
 				Purpose:      "GSettings schema and key behaviour on GNOME desktops",
-				LastVerified: "2026-12-20",
+				LastVerified: sourcesCheckedOn20261220,
 			},
 		},
 	}

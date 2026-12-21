@@ -151,9 +151,9 @@ func wireIndexingUnitCommands(unitCmd *cobra.Command, opts Options, flags *share
 			text := make([]byte, 0, 512)
 			text = fmt.Appendf(text, "indexing verify: %s\n", res.Outcome)
 			for _, ch := range res.Checks {
-				status := "PASS"
+				status := statusLabelPass
 				if !ch.OK {
-					status = "FAIL"
+					status = statusLabelFail
 				}
 				text = fmt.Appendf(text, "  %s %s: %s\n", status, ch.Name, ch.Detail)
 			}

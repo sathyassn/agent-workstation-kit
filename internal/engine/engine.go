@@ -904,7 +904,10 @@ func (e *Engine) executeRevert(
 		revertCtx := platform.WithCommandRunner(step, t.containedRunner(false))
 		err := u.Revert(revertCtx, t, targetReceipt)
 		e.fault(PointApplied)
-		return err
+		if err != nil {
+			return fmt.Errorf("unit revert step: %w", err)
+		}
+		return nil
 	})
 	if errors.Is(stepErr, ErrEmptinessUnknown) {
 		return fmt.Errorf("revert %s: %w", u.ID(), stepErr)
