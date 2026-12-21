@@ -1,0 +1,11 @@
+id = "TSK-1052"
+uid = "3ee05baf-726d-4da2-8b12-9d91b9d276a4"
+kind = "TSK"
+title = "Install repo-pinned toolchains (go.mod, rust-toolchain, node/asdf) during kit apply"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-21T02:02:46Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
