@@ -1,0 +1,11 @@
+id = "TSK-1057"
+uid = "1da3940f-489d-408a-923c-d067ff27b337"
+kind = "TSK"
+title = "Allow uppercase TSK-NNN token in branch naming guard"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-21T11:51:33Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
