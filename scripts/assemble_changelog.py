@@ -31,19 +31,23 @@ UNRELEASED = "## [Unreleased]"
 TASK_FRAGMENT = re.compile(r"TSK-([0-9]{3,})(?:-[a-z0-9]+)*\.md")
 # A fragment for a change without a task, for example a dependency update.
 OTHER_FRAGMENT = re.compile(r"(?!tsk-)[a-z0-9]+(?:-[a-z0-9]+)*\.md")
+# Semantic Versioning 2.0.0: a numeric pre-release part has no leading zero.
 SEMVER = re.compile(
-    r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
+    r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+    r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
 )
 ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 DATED_HEADING = re.compile(r"## \[([^\]]+)\] - ([0-9]{4}-[0-9]{2}-[0-9]{2})")
 PLANNED_LINE = re.compile(r"Planned as release \S+\.")
 LINK_DEFINITION = re.compile(r"\[[^\]]+\]:\s+\S+")
 INLINE_CODE = re.compile(r"(?<![`\\])(`+)(?!`).*?(?<!`)\1(?!`)")
-INLINE_LINK_TARGET = re.compile(r"\]\(\s*([^)\s]*)")
-# A plain http:// address, a www. name (GitHub links it over http), or an
-# autolink with another scheme, such as <mailto:...>.
+# A link target, plain or in angle brackets: [text](address), [text](<address>).
+INLINE_LINK_TARGET = re.compile(r"\]\(\s*(?:<([^<>]*)>|([^)\s]*))")
+# A plain http:// address, a www. name (GitHub links it over http), an autolink
+# with another scheme, such as <mailto:...>, or an email autolink.
 INSECURE_ADDRESS = re.compile(
-    r"\bhttp://|(?<![\w/.-])www\.|<(?!https://)[a-z][a-z0-9+.-]*:[^\s<>]*>", re.IGNORECASE
+    r"\bhttp://|(?<![\w/.-])www\.|<(?!https://)[a-z][a-z0-9+.-]*:[^\s<>]*>|<[^\s<>@/:]+@[^\s<>]+>", re.IGNORECASE
 )
 # [#12], [text][label] or [label]: fragments cannot define labels.
 BARE_LABEL = re.compile(r"\[[^\[\]]*\](?!\()")
@@ -130,13 +134,14 @@ def entry_problems(entry: str) -> list[str]:
     """Check the links and the closing reference of one entry, outside inline code."""
     # An entry is one paragraph, so a code span or a link may wrap across lines.
     visible = INLINE_CODE.sub("", " ".join(entry.split()))
+    targets = [bracketed or plain for bracketed, plain in INLINE_LINK_TARGET.findall(visible)]
     problems = [
         f"link target {target!r} would break when the entry moves to CHANGELOG.md; "
         "use a full https:// address or name the path in backticks"
-        for target in INLINE_LINK_TARGET.findall(visible) if not target.startswith("https://")
+        for target in targets if not target.startswith("https://")
     ]
     if INSECURE_ADDRESS.search(visible):
-        problems.append("use a full https:// address, not http://, www. or another scheme")
+        problems.append("use a full https:// address, not http://, www., an email address or another scheme")
     if BARE_LABEL.search(visible):
         problems.append(
             "a label such as [#12] or [text][label] has no definition here; write the task ID or a full "
@@ -299,13 +304,23 @@ def write_atomic(path: Path, text: str) -> None:
         raise
 
 
-def valid_date(value: str) -> str:
+def is_date(value: str) -> bool:
+    """Report whether VALUE is a calendar date written as YYYY-MM-DD."""
     try:
-        if not ISO_DATE.fullmatch(value):
-            raise ValueError
-        datetime.date.fromisoformat(value)
+        return bool(ISO_DATE.fullmatch(value) and datetime.date.fromisoformat(value))
     except ValueError:
-        raise argparse.ArgumentTypeError(f"{value!r} is not a date in the form YYYY-MM-DD") from None
+        return False
+
+
+def is_release_heading(line: str) -> bool:
+    """Report whether LINE is a heading that a release writes. The repository check uses this too."""
+    match = DATED_HEADING.fullmatch(line.rstrip())
+    return bool(match and SEMVER.fullmatch(match.group(1)) and is_date(match.group(2)))
+
+
+def valid_date(value: str) -> str:
+    if not is_date(value):
+        raise argparse.ArgumentTypeError(f"{value!r} is not a date in the form YYYY-MM-DD")
     return value
 
 

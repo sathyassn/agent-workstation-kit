@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import importlib.util
 import json
 import os
 import re
@@ -91,8 +92,19 @@ def fleetctl_run_apply_issues(root: Path) -> list[str]:
 
 CHANGELOG_GUARDED = ("scripts/", "config/", "templates/")
 CHANGELOG_FRAGMENTS = "changelog.d/"
-RELEASE_HEADING = re.compile(r"^## \[[^\]]+\] - \d{4}-\d{2}-\d{2}$", re.MULTILINE)
 VERSION_HEADING = re.compile(r"## \[([^\]]+)\]")
+
+
+def _load_assembler():
+    """Load scripts/assemble_changelog.py, which defines what a release heading is."""
+    spec = importlib.util.spec_from_file_location("_assemble_changelog", ROOT / "scripts/assemble_changelog.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+ASSEMBLER = _load_assembler()
 
 
 def _git(root: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
@@ -109,28 +121,28 @@ def changelog_sections(text: str) -> dict[str, list[str]]:
 
     A version section is keyed by its version without the date, so a changed
     date is not a new section. Bullets above the first section have the key "".
+    A bullet without text does not count.
     """
     sections: dict[str, list[str]] = {"": []}
     key = ""
     for line in text.splitlines():
         if line.startswith("## "):
-            version = VERSION_HEADING.match(line)
-            key = version.group(1) if version else _normal(line)
+            key = section_key(line)
             sections.setdefault(key, [])
-        elif line.lstrip().startswith(("- ", "* ", "+ ")):
+        elif _normal(line).startswith(("- ", "* ", "+ ")):
             sections[key].append(_normal(line))
     return sections
 
 
-def first_release_version(text: str) -> str | None:
-    """The version directly below [Unreleased], if its heading is a dated release."""
+def section_key(heading: str) -> str:
+    version = VERSION_HEADING.match(heading)
+    return version.group(1) if version else _normal(heading)
+
+
+def heading_below_unreleased(text: str) -> str | None:
     section = text.split("\n## [Unreleased]", 1)
-    if len(section) < 2:
-        return None
-    following = re.search(r"^## .*$", section[1], re.MULTILINE)
-    if following and RELEASE_HEADING.fullmatch(following.group(0)):
-        return VERSION_HEADING.match(following.group(0)).group(1)
-    return None
+    following = re.search(r"^## .*$", section[1], re.MULTILINE) if len(section) == 2 else None
+    return following.group(0) if following else None
 
 
 def changelog_base(root: Path) -> str | None:
@@ -170,9 +182,13 @@ def changelog_entry_issue(root: Path, base: str | None) -> str | None:
                  if is_changelog_fragment(CHANGELOG_FRAGMENTS + path.name)]
     # A release adds one new version directly below [Unreleased] and keeps every
     # earlier one. Changing the date or version of an existing heading is no release.
-    release = first_release_version(current)
-    if release in before or not before.keys() <= after.keys():
-        release = None
+    release = None
+    heading = heading_below_unreleased(current)
+    if heading and section_key(heading) not in before and before.keys() <= after.keys():
+        release = section_key(heading)
+        if not ASSEMBLER.is_release_heading(heading) or not after[release]:
+            return (f"the new heading {heading!r} in CHANGELOG.md is not a release; a release has a "
+                    "'## [X.Y.Z] - YYYY-MM-DD' heading with a valid version and date, and at least one entry")
     # Only the new release section may gain entries. An existing entry may be
     # corrected in a past section, but [Unreleased] takes no new text at all.
     known = {_normal(line) for line in previous.stdout.splitlines()}

@@ -244,7 +244,9 @@ class AssembleTests(unittest.TestCase):
                       "- See [the guide](https://example.com/guide) and `[a](b.md)` (TSK-1000).\n"
                       "- Code may wrap: `http://localhost\n  [label]` and ``a ` [b]`` (TSK-998, TSK-1000)\n"
                       "- Linked. ([#12](https://example.com/pull/12))\n"
-                      "- Autolinked <https://example.com/pull/12>.\n")
+                      "- Autolinked <https://example.com/pull/12>.\n"
+                      "- See [the guide](<https://example.com/guide (new)>) and `<user@example.com>` (TSK-1000).\n"
+                      "- Linked in brackets ([#12](<https://example.com/pull/12>)).\n")
         before = self.snapshot()
         code, out, err = self.run_tool("--check")
         self.assertEqual((0, ""), (code, err))
@@ -263,6 +265,11 @@ class AssembleTests(unittest.TestCase):
             "See HTTP://example.com/a (TSK-100).": address,
             "See www.example.com (TSK-100).": address,
             "See <mailto:someone> (TSK-100).": address,
+            "Ask <user@example.com> (TSK-100).": address,
+            "See [the guide](<http://example.com/a>) (TSK-100).": address,
+            "See [the guide](<docs/README.md>) (TSK-100).": "link target 'docs/README.md' would break",
+            "See [the guide](<https://example.com/a (TSK-100).": "would break",
+            "See [the guide](<>) (TSK-100).": "link target '' would break",
             "See [the guide](http://example.com/a) (TSK-100).": address,
             "No reference.": reference,
             "TSK-100 is named at the start only.": reference,
@@ -346,6 +353,7 @@ class AssembleTests(unittest.TestCase):
     def test_usage_errors_exit_2(self):
         for arguments in ((), ("--apply",), ("--version", "0.2.0"), ("--check", "--apply"), ("--check", *RELEASE),
                           ("--version", "v0.2.0", "--date", "2026-02-03"),
+                          ("--version", "0.2.0-rc.01", "--date", "2026-02-03"),
                           ("--version", "0.2.0", "--date", "2026-02-30"),
                           ("--version", "0.2.0", "--date", "20260203")):
             with self.subTest(arguments=arguments):

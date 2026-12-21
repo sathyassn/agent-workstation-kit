@@ -139,6 +139,27 @@ class ChangelogEntryTests(unittest.TestCase):
         (self.root / "CHANGELOG.md").write_text(released + "\n- Entry added to an old release.\n")
         self.assertIn("adds an entry to the '0.1.0' section", self.issue())
 
+    def test_a_new_heading_needs_a_valid_version_a_valid_date_and_an_entry(self):
+        (self.root / "changelog.d/TSK-100.md").unlink()
+        (self.root / "scripts/tool.sh").write_text("echo two\n")
+        entry = "\n### Added\n\n- Earlier entry. ([#1])\n"
+        cases = [(f"## [{version}] - {date}", entry) for version, date in (
+            ("next", "2026-02-01"), ("0.2", "2026-02-01"), ("v0.2.0", "2026-02-01"), ("0.02.0", "2026-02-01"),
+            ("0.2.0-rc.01", "2026-02-01"), ("0.2.0-rc..1", "2026-02-01"),
+            ("0.2.0", "2026-02-30"), ("0.2.0", "2026-2-1"), ("0.2.0", "soon"))]
+        cases += [("## [0.2.0]", entry), ("## 0.2.0 - 2026-02-01", entry)]
+        cases += [("## [0.2.0] - 2026-02-01", body) for body in ("", "\n### Added\n", "\n### Added\n\n- \n", "\nProse.\n")]
+        for heading, body in cases:
+            with self.subTest(heading=heading, body=body):
+                (self.root / "CHANGELOG.md").write_text(BASE_LOG.replace(
+                    "## [Unreleased]\n\n### Added\n\n- Earlier entry. ([#1])\n", f"## [Unreleased]\n\n{heading}\n{body}"))
+                self.assertIn(f"the new heading {heading!r} in CHANGELOG.md is not a release", self.issue())
+        for version in ("0.2.0", "1.0.0-alpha.1", "1.0.0-rc.1+build.5"):
+            with self.subTest(version=version):
+                (self.root / "CHANGELOG.md").write_text(BASE_LOG.replace(
+                    "## [Unreleased]\n", f"## [Unreleased]\n\n## [{version}] - 2026-02-01\n"))
+                self.assertIsNone(self.issue())
+
     def test_a_release_is_assembled_again_after_main_moves(self):
         def assemble():
             with contextlib.redirect_stdout(io.StringIO()):
