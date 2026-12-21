@@ -163,7 +163,7 @@ func TestRevertToBaselinePassesMatchDigestAndKeepsProtectedAccess(t *testing.T) 
 		return now
 	}
 	self := w.table.Spawn()
-	seedPublicBaselineReceipt(t, w.pubDir)
+	seedPublicBaselineReceipt(t, w.dir)
 	eng, err := engine.New(engine.Options{
 		JournalDir:      w.journal,
 		HostLock:        w.hostLock,
@@ -1027,7 +1027,7 @@ func TestRevertRootAdmissionAndApprovalDigest(t *testing.T) {
 	ctx := context.Background()
 
 	w := newWorld(t)
-	seedPublicBaselineReceipt(t, w.pubDir)
+	seedPublicBaselineReceipt(t, w.dir)
 	const confPath = "/etc/wskit-test/root-revert.conf"
 	if err := os.MkdirAll(filepath.Join(w.root, "etc", "wskit-test"), 0o750); err != nil {
 		t.Fatal(err)
