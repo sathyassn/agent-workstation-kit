@@ -95,6 +95,7 @@ restating changing product choices, field definitions, or operating rules.
 | Mesh VPN daemon and hand-over sign-in | [Mesh VPN unit](mesh-vpn.md) |
 | Filesystem snapshots at baseline and stable points | [Snapshots unit](snapshots.md) |
 | Firewall unit (UFW, Avahi mDNS, macOS Application Firewall) | [Firewall unit](firewall.md) |
+| Agent-account audit and stable gate | [Audit-agent unit](audit-agent.md) |
 | Network, remote desktop, KVM, and file movement | [Network, remote access, and files](08-network-remote-access-and-files.md) |
 | Browser tunnel unit (loopback remote sign-in) | [Browser tunnel unit](browser-tunnel.md) |
 | Remote desktop unit (NoMachine & Screen Sharing) | [Remote desktop unit](remote-desktop.md) |
