@@ -1,0 +1,572 @@
+package browsertunnel
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
+)
+
+const (
+	lab         = "lab"
+	labName     = "lab.example"
+	updatedName = "updated.example"
+)
+
+func TestClientHostLifecycle(t *testing.T) {
+	home, e, journal := setupEngine(t)
+	initial := fixture(t, "ssh-config")
+	ssh := filepath.Join(home, ".ssh")
+	must(t, os.Mkdir(ssh, 0o700))
+	conf := filepath.Join(ssh, "config")
+	write(t, conf, initial)
+	u := newUnit(t, Options{Home: home, HostChanges: []HostChange{
+		{Action: HostSet, Alias: "lab-backup", HostName: "backup.example"},
+		{Action: HostSet, Alias: lab, HostName: labName},
+	}})
+	p := plan(t, e, u)
+	assertFile(t, conf, initial)
+	assertMissing(t, u.hostFile)
+	run(t, e, u, p)
+	first := lastReceipt(t, journal)
+	assertFile(t, u.hostFile, fixture(t, "managed-hosts"))
+	const header = "# BEGIN wskit browser-tunnel include\n" +
+		"Include ~/.ssh/config.d/agent-workstations\n" +
+		"# END wskit browser-tunnel include\n"
+	assertFile(t, conf, append([]byte(header), initial...))
+	checkSSH(t, u, labName, "serveraliveinterval 19")
+
+	repeat := plan(t, e, u)
+	for _, ch := range repeat.Changes {
+		if ch.Action != contract.ActionNone {
+			t.Fatalf("repeat plan has change %+v", ch)
+		}
+	}
+	run(t, e, u, repeat)
+	status, err := u.Status(t.Context())
+	must(t, err)
+	if !status.Applied || len(status.Drift) != 0 {
+		t.Fatalf("after repeat apply: %+v", status)
+	}
+
+	update := newUnit(t, Options{Home: home, HostChanges: []HostChange{{Action: HostUpdate, Alias: lab, HostName: updatedName}}})
+	run(t, e, update, plan(t, e, update))
+	second := lastReceipt(t, journal)
+	// A file replacement can also record the loss of a protected attribute.
+	second.Changes = append(second.Changes, contract.AppliedChange{
+		Change: contract.Change{Target: u.hostFile + "#xattr:com.apple.macl", Action: contract.ActionRemove, Risk: contract.RiskMedium},
+		Backup: contract.BackupRef(string(second.RunID) + ":" + u.hostFile),
+	})
+	checkSSH(t, update, updatedName, "serveraliveinterval 19")
+	undo(t, e, update, second)
+	assertFile(t, u.hostFile, fixture(t, "managed-hosts"))
+	checkSSH(t, u, labName)
+
+	remove := newUnit(t, Options{Home: home, HostChanges: []HostChange{
+		{Action: HostRemove, Alias: lab},
+		{Action: HostRemove, Alias: "lab-backup"},
+	}})
+	run(t, e, remove, plan(t, e, remove))
+	third := lastReceipt(t, journal)
+	assertMissing(t, u.hostFile)
+	assertFile(t, conf, initial)
+	foreign := []byte("# Foreign edit made after apply.\r\n")
+	write(t, conf, append(slices.Clone(initial), foreign...))
+	undo(t, e, remove, third)
+	want := append(append([]byte(header), initial...), foreign...)
+	assertFile(t, conf, want)
+	checkSSH(t, u, labName, "serveraliveinterval 19")
+	undo(t, e, u, first)
+	assertMissing(t, u.hostFile)
+	assertFile(t, conf, append(slices.Clone(initial), foreign...))
+}
+
+// OpenSSH resolves ~ against the account database, so retarget just the home
+// prefix in a temporary copy. The parsed stanza and its order are unchanged.
+func checkSSH(t *testing.T, u *Unit, want string, options ...string) {
+	t.Helper()
+	if runtime.GOOS != linuxOS && runtime.GOOS != darwinOS {
+		t.Skip("OpenSSH client test runs on Linux and macOS")
+	}
+	data, err := os.ReadFile(u.sshConfig)
+	must(t, err)
+	data = bytes.Replace(data, []byte("~/.ssh/config.d/agent-workstations"), []byte(u.hostFile), 1)
+	conf := filepath.Join(t.TempDir(), "ssh-config")
+	write(t, conf, data)
+	// #nosec G204 -- the SSH process only parses a test-owned configuration.
+	out, err := exec.CommandContext(t.Context(), "/usr/bin/ssh", "-G", "-F", conf, "--", lab).Output()
+	must(t, err)
+	lines := strings.Split(string(out), "\n")
+	for _, want := range append(options, "hostname "+want) {
+		if !slices.Contains(lines, want) {
+			t.Fatalf("OpenSSH did not resolve %q", want)
+		}
+	}
+}
+
+func TestLinuxHookPreservesForeignBytes(t *testing.T) {
+	home, e, journal := setupEngine(t)
+	u := newUnit(t, Options{Home: home, OS: linuxOS, Hook: HookEnable})
+	initial := bytes.Replace(fixture(t, "zshenv"), []byte("\n"), []byte("\r\n"), 1)
+	write(t, u.zshenv, initial)
+	// #nosec G302 -- use a different mode on this test fixture to check preservation.
+	must(t, os.Chmod(u.zshenv, 0o640))
+	p := plan(t, e, u)
+	assertFile(t, u.zshenv, initial)
+	run(t, e, u, p)
+	enableReceipt := lastReceipt(t, journal)
+	got, err := os.ReadFile(u.zshenv)
+	must(t, err)
+	want := append(slices.Clone(initial), []byte("\n# BEGIN wskit browser-tunnel hook (added newline)\n"+
+		"if [[ -n ${SSH_CONNECTION:-} ]]; then\n    export BROWSER=wskit-browser-hook\nfi\n"+
+		"# END wskit browser-tunnel hook\n")...)
+	if !bytes.Equal(got, want) {
+		t.Fatal("hook did not preserve the existing shell bytes")
+	}
+	info, err := os.Stat(u.zshenv)
+	must(t, err)
+	if info.Mode().Perm() != 0o640 {
+		t.Fatalf("shell file mode = %v", info.Mode())
+	}
+	for _, tt := range []struct{ label, connection, want string }{
+		{label: "local", want: "local-browser"},
+		{label: "SSH", connection: "connection", want: hookProgram},
+	} {
+		t.Run(tt.label, func(t *testing.T) {
+			if _, err := os.Stat("/bin/zsh"); errors.Is(err, fs.ErrNotExist) {
+				t.Skip("zsh is unavailable")
+			}
+			// #nosec G204 -- the shell sources only the fixture created by this test.
+			cmd := exec.CommandContext(t.Context(), "/bin/zsh", "-dfc", `source "$1"; print -r -- "$BROWSER"`, "zsh", u.zshenv)
+			cmd.Env = []string{"SSH_CONNECTION=" + tt.connection}
+			out, err := cmd.Output()
+			must(t, err)
+			if strings.TrimSuffix(string(out), "\n") != tt.want {
+				t.Fatalf("BROWSER = %q, want %q", out, tt.want)
+			}
+		})
+	}
+	disable := newUnit(t, Options{Home: home, OS: linuxOS, Hook: HookDisable})
+	run(t, e, disable, plan(t, e, disable))
+	assertFile(t, u.zshenv, initial)
+	undo(t, e, disable, lastReceipt(t, journal))
+	assertFile(t, u.zshenv, want)
+	undo(t, e, u, enableReceipt)
+	assertFile(t, u.zshenv, initial)
+}
+
+func TestHookRevertPreservesEditsOnBothSides(t *testing.T) {
+	home, e, journal := setupEngine(t)
+	u := newUnit(t, Options{Home: home, OS: linuxOS, Hook: HookEnable})
+	write(t, u.zshenv, []byte("# Before\r\n# Unterminated"))
+	run(t, e, u, plan(t, e, u))
+	r := lastReceipt(t, journal)
+	got, err := os.ReadFile(u.zshenv)
+	must(t, err)
+	got = bytes.Replace(got, []byte("# Before"), []byte("# Edited before"), 1)
+	after := []byte("# Added after without a newline")
+	write(t, u.zshenv, append(got, after...))
+	undo(t, e, u, r)
+	assertFile(t, u.zshenv, append([]byte("# Edited before\r\n# Unterminated\n"), after...))
+}
+
+func TestRevertRefusesForeignTargets(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		suffix string
+	}{
+		{name: "file"},
+		{name: "xattr", suffix: "#xattr:com.apple.macl"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var writes int
+			home, e, journal := setupEngine(t, func(p engine.Point) {
+				if p == engine.PointMutation {
+					writes++
+				}
+			})
+			u := newUnit(t, Options{Home: home, HostChanges: []HostChange{{Action: HostSet, Alias: lab, HostName: labName}}})
+			foreign := newUnit(t, Options{Home: t.TempDir()})
+			run(t, e, u, plan(t, e, u))
+			r := lastReceipt(t, journal)
+			hosts, err := readFile(t.Context(), u.hostFile)
+			must(t, err)
+			config, err := readFile(t.Context(), u.sshConfig)
+			must(t, err)
+			// Revert reads the receipt in reverse. Put the unknown target first
+			// so the known edits have been prepared when it is reached.
+			foreignChange := contract.AppliedChange{Change: contract.Change{
+				Target: foreign.hostFile + tt.suffix, Action: contract.ActionRemove,
+			}}
+			r.Changes = append([]contract.AppliedChange{foreignChange}, r.Changes...)
+			step := revertStep{Unit: u, receipt: r}
+			writes = 0
+			err = e.Apply(t.Context(), step, contract.Plan{Unit: u.ID()})
+			if !errors.Is(err, ErrConfig) {
+				t.Errorf("revert error = %v, want ErrConfig", err)
+			}
+			if writes != 0 {
+				t.Errorf("revert changed %d files, want zero", writes)
+			}
+			assertFile(t, u.hostFile, hosts)
+			assertFile(t, u.sshConfig, config)
+			assertMissing(t, foreign.hostFile)
+		})
+	}
+}
+
+func TestRevertPreservesSeparatorAfterUnterminatedMarker(t *testing.T) {
+	b := hookBlock()
+	backup := []byte("# Before\n" + b.begin() + "\n# Prior managed body\n" + b.end())
+	applied, err := b.edit(backup, true)
+	must(t, err)
+	after := []byte("# Added after\n")
+	cur := append(slices.Clone(applied), after...)
+	got, err := b.revert(cur, backup, digest(applied))
+	must(t, err)
+	want := append(append(slices.Clone(backup), '\n'), after...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("revert merged the end marker and a foreign line: %q", got)
+	}
+}
+
+func TestApplyOnFreshHomeAndRejectStalePreview(t *testing.T) {
+	home, e, journal := setupEngine(t)
+	u := newUnit(t, Options{Home: home, HostChanges: []HostChange{{Action: HostSet, Alias: lab, HostName: labName}}})
+	p := plan(t, e, u)
+	assertMissing(t, filepath.Dir(u.sshConfig))
+	must(t, os.Mkdir(filepath.Dir(u.sshConfig), 0o700))
+	foreign := []byte("# Updated after preview\n")
+	write(t, u.sshConfig, foreign)
+	if err := e.Apply(t.Context(), u, p); !errors.Is(err, ErrDrift) {
+		t.Fatalf("stale preview: got %v", err)
+	}
+	assertFile(t, u.sshConfig, foreign)
+	assertMissing(t, u.hostFile)
+	must(t, os.Remove(u.sshConfig))
+	must(t, os.Remove(filepath.Dir(u.sshConfig)))
+
+	run(t, e, u, plan(t, e, u))
+	for _, path := range []string{u.hostFile, u.sshConfig} {
+		info, err := os.Stat(path)
+		must(t, err)
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s has mode %v", filepath.Base(path), info.Mode())
+		}
+	}
+	checkSSH(t, u, labName)
+	undo(t, e, u, lastReceipt(t, journal))
+	assertMissing(t, u.hostFile)
+	assertMissing(t, u.sshConfig)
+}
+
+func TestRemoveLastManagedBlock(t *testing.T) {
+	home, e, journal := setupEngine(t)
+	add := newUnit(t, Options{
+		Home: home, OS: linuxOS, Hook: HookEnable,
+		HostChanges: []HostChange{{Action: HostSet, Alias: lab, HostName: labName}},
+	})
+	remove := newUnit(t, Options{
+		Home: home, OS: linuxOS, Hook: HookDisable,
+		HostChanges: []HostChange{{Action: HostRemove, Alias: lab}},
+	})
+	run(t, e, add, plan(t, e, add))
+	applied := make(map[string][]byte)
+	for _, path := range []string{add.hostFile, add.sshConfig, add.zshenv} {
+		data, err := os.ReadFile(path) //nolint:gosec // test files under t.TempDir
+		must(t, err)
+		applied[path] = data
+	}
+	for _, ch := range plan(t, e, add).Changes {
+		if ch.Action != contract.ActionNone {
+			t.Fatalf("repeat plan has change %+v", ch)
+		}
+	}
+	run(t, e, remove, plan(t, e, remove))
+	for path := range applied {
+		assertMissing(t, path)
+	}
+	undo(t, e, remove, lastReceipt(t, journal))
+	for path, want := range applied {
+		assertFile(t, path, want)
+	}
+}
+
+func TestRemoveManagedBlockPreservesExistingFiles(t *testing.T) {
+	original := []byte("# Original\n")
+	later := []byte("# Later\r\n")
+	for _, block := range []managedBlock{includeBlock(), hookBlock()} {
+		for _, tc := range []struct {
+			name          string
+			initial       []byte
+			stripOriginal bool
+			appendForeign []byte
+			want          []byte
+		}{
+			{name: "existing empty file", initial: []byte{}, want: []byte{}},
+			{name: "existing file with original bytes removed", initial: original, stripOriginal: true, want: []byte{}},
+			{name: "kit-created file with later foreign bytes", appendForeign: later, want: later},
+		} {
+			t.Run(block.name+"/"+tc.name, func(t *testing.T) {
+				data, err := block.edit(tc.initial, true)
+				must(t, err)
+				if tc.stripOriginal {
+					data = bytes.Replace(data, original, nil, 1)
+				}
+				data = append(data, tc.appendForeign...)
+				got, err := block.edit(data, false)
+				must(t, err)
+				if got == nil || !bytes.Equal(got, tc.want) {
+					t.Fatalf("remaining file bytes = %q, want %q in an existing file", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestRefusesEditAfterBackupWithoutOverwritingIt(t *testing.T) {
+	var path string
+	foreign := []byte("# Updated while apply was starting\n")
+	var editErr error
+	home, e, _ := setupEngine(t, func(point engine.Point) {
+		if point == engine.PointIntent {
+			// #nosec G703 -- the test writes only to its temporary path.
+			editErr = os.WriteFile(path, foreign, 0o600)
+		}
+	})
+	u := newUnit(t, Options{Home: home, OS: linuxOS, Hook: HookEnable})
+	path = u.zshenv
+	write(t, path, []byte("# Original\n"))
+	p := plan(t, e, u)
+	if err := e.Apply(t.Context(), u, p); !errors.Is(err, ErrDrift) {
+		t.Fatalf("stale preview after backup: got %v", err)
+	}
+	must(t, editErr)
+	assertFile(t, path, foreign)
+}
+
+func TestPlatformAndTopologySkips(t *testing.T) {
+	home, e, _ := setupEngine(t)
+	host := HostChange{Action: HostSet, Alias: lab, HostName: labName}
+	mac := newUnit(t, Options{Home: home, OS: darwinOS, Hook: HookEnable, HostChanges: []HostChange{host}})
+	write(t, mac.zshenv, []byte("# The client keeps this file.\n"))
+	macPlan := plan(t, e, mac)
+	if len(macPlan.BlockedBy) != 1 || macPlan.BlockedBy[0] != macHookReason || len(macPlan.Changes) != 2 {
+		t.Fatalf("macOS plan: %+v", macPlan)
+	}
+	run(t, e, mac, macPlan)
+	assertFile(t, mac.zshenv, []byte("# The client keeps this file.\n"))
+	u := newUnit(t, Options{Home: home, OS: linuxOS, Hook: HookEnable, HostChanges: []HostChange{host}})
+	// A skipped plan must not even try to read or back up the hook target.
+	must(t, os.Remove(u.zshenv))
+	must(t, os.Symlink(u.sshConfig, u.zshenv))
+	p, err := e.Plan(t.Context(), u, contract.Inputs{Topology: contract.TopologySeparate})
+	must(t, err)
+	if !skipped(p) || len(p.BlockedBy) != 1 || p.BlockedBy[0] != separateReason {
+		t.Fatalf("separate-account plan: %+v", p)
+	}
+	must(t, e.Apply(t.Context(), u, p))
+	verified, err := u.Verify(t.Context(), p)
+	must(t, err)
+	if verified.Outcome != contract.OutcomeSkipped {
+		t.Fatalf("skipped verify: %+v", verified)
+	}
+}
+
+func TestRefusesForeignOrAmbiguousFiles(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		write func(t *testing.T, u *Unit)
+	}{
+		{"unowned host file", func(t *testing.T, u *Unit) {
+			write(t, u.hostFile, []byte("Host foreign\n    HostName foreign.example.com\n"))
+		}},
+		{"duplicate markers", func(t *testing.T, u *Unit) {
+			write(t, u.sshConfig, []byte(includeBlock().begin()+"\n"+includeBlock().begin()+"\n"))
+		}},
+		{"unpaired marker", func(t *testing.T, u *Unit) {
+			write(t, u.zshenv, []byte(hookBlock().end()+"\n"))
+		}},
+		{"symlink", func(t *testing.T, u *Unit) { must(t, os.Symlink(u.hostFile, u.sshConfig)) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			home, _, _ := setupEngine(t)
+			u := newUnit(t, Options{Home: home, OS: linuxOS, Hook: HookEnable, HostChanges: []HostChange{
+				{Action: HostSet, Alias: lab, HostName: labName},
+			}})
+			must(t, os.MkdirAll(filepath.Dir(u.hostFile), 0o700))
+			tt.write(t, u)
+			if _, err := u.Plan(t.Context(), contract.Inputs{}); err == nil {
+				t.Fatal("planned an unsafe edit")
+			}
+		})
+	}
+}
+
+func TestValidateAlias(t *testing.T) {
+	for _, alias := range []string{"a", "0-lab", "lab-", strings.Repeat("x", 63)} {
+		must(t, ValidateAlias(alias))
+	}
+	for _, alias := range []string{"", "-lab", "LAB", "lab_*", "*", "!lab", "a b", "a;b", "a$(id)", "a\nb", "a\x00b", "café", strings.Repeat("x", 64)} {
+		if err := ValidateAlias(alias); !errors.Is(err, ErrInvalidAlias) {
+			t.Errorf("accepted invalid alias %q", alias)
+		}
+	}
+	for _, name := range []string{"-arg", "name;id", "a\nProxyCommand id", "192.0.2.1", "2130706433", "0x7f000001", "a..b", "::1", "name%h", "name#comment"} {
+		if validHostName(name) {
+			t.Errorf("accepted invalid DNS name %q", name)
+		}
+	}
+}
+
+func FuzzValidateAlias(f *testing.F) {
+	for _, alias := range []string{"", lab, "a\nHost *", "-oProxyCommand", "a;b", "é", strings.Repeat("x", 63), strings.Repeat("x", 64)} {
+		f.Add(alias)
+	}
+	oracle := regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	f.Fuzz(func(t *testing.T, alias string) {
+		got := ValidateAlias(alias) == nil
+		if got != oracle.MatchString(alias) {
+			t.Fatalf("alias %q: accepted = %v", alias, got)
+		}
+		if got {
+			data := renderHosts(map[string]string{alias: labName})
+			hosts, err := readHosts(data)
+			must(t, err)
+			if len(hosts) != 1 || hosts[alias] != labName {
+				t.Fatal("alias changed the SSH stanza")
+			}
+		}
+	})
+}
+
+func setupEngine(t *testing.T, faults ...engine.FaultFunc) (string, *engine.Engine, string) {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	must(t, err)
+	home := filepath.Join(root, "account")
+	must(t, os.Mkdir(home, 0o700))
+	table := platformtest.NewProcessTable("boot")
+	journal := filepath.Join(root, "journal")
+	var fault engine.FaultFunc
+	if len(faults) > 0 {
+		fault = faults[0]
+	}
+	e, err := engine.New(engine.Options{
+		JournalDir: journal, HostLock: filepath.Join(root, "host.lock"), Scope: contract.ScopeUser,
+		Containment: platformtest.NewContainment(table), Inspector: table.Inspector(table.Spawn()), Fault: fault,
+	})
+	must(t, err)
+	return home, e, journal
+}
+
+func newUnit(t *testing.T, o Options) *Unit {
+	t.Helper()
+	u, err := New(o)
+	must(t, err)
+	return u
+}
+
+func plan(t *testing.T, e *engine.Engine, u *Unit) contract.Plan {
+	t.Helper()
+	p, err := e.Plan(t.Context(), u, contract.Inputs{Topology: contract.TopologySingle})
+	must(t, err)
+	return p
+}
+
+func run(t *testing.T, e *engine.Engine, u *Unit, p contract.Plan) {
+	t.Helper()
+	must(t, e.Apply(t.Context(), u, p))
+	r, err := u.Verify(t.Context(), p)
+	must(t, err)
+	if r.Outcome != contract.OutcomeVerified {
+		t.Fatalf("verify: %+v", r)
+	}
+}
+
+func lastReceipt(t *testing.T, journal string) contract.Receipt {
+	t.Helper()
+	// #nosec G304 -- the journal belongs to the test.
+	data, err := os.ReadFile(filepath.Join(journal, "record.json"))
+	must(t, err)
+	var record engine.Record
+	must(t, json.Unmarshal(data, &record))
+	// #nosec G304 -- this is the test engine's own receipt.
+	data, err = os.ReadFile(filepath.Join(journal, "receipts", string(record.RunID)+".json"))
+	must(t, err)
+	var r contract.Receipt
+	must(t, json.Unmarshal(data, &r))
+	return r
+}
+
+type revertStep struct {
+	*Unit
+	receipt contract.Receipt
+}
+
+func (s revertStep) Apply(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+	return s.Revert(ctx, tx, s.receipt)
+}
+
+func (s revertStep) Verify(ctx context.Context, _ contract.Plan) (contract.Result, error) {
+	return contract.Result{Unit: s.ID(), Outcome: contract.OutcomeVerified}, ctx.Err()
+}
+
+// T1 exposes Apply but has no revert runner. Run Unit.Revert inside a real
+// transaction so the tests exercise backup lookup and atomic file operations.
+func undo(t *testing.T, e *engine.Engine, u *Unit, r contract.Receipt) {
+	t.Helper()
+	step := revertStep{Unit: u, receipt: r}
+	must(t, e.Apply(t.Context(), step, contract.Plan{Unit: u.ID()}))
+}
+
+func fixture(t *testing.T, name string) []byte {
+	t.Helper()
+	// #nosec G304 -- the caller supplies a fixture filename.
+	data, err := os.ReadFile(filepath.Join("..", "..", "..", "testdata", "tunnel", name))
+	must(t, err)
+	return data
+}
+
+func write(t *testing.T, path string, content []byte) {
+	t.Helper()
+	// #nosec G703 -- the path is inside the test's temporary directory.
+	must(t, os.WriteFile(path, content, 0o600))
+}
+
+func assertFile(t *testing.T, path string, want []byte) {
+	t.Helper()
+	// #nosec G304 -- the caller supplies a test fixture or temporary path.
+	got, err := os.ReadFile(path)
+	must(t, err)
+	if !bytes.Equal(got, want) {
+		t.Errorf("%s differs from expected bytes\ngot:  %q\nwant: %q", filepath.Base(path), got, want)
+	}
+}
+
+func assertMissing(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("expected %s to be absent, got %v", filepath.Base(path), err)
+	}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
