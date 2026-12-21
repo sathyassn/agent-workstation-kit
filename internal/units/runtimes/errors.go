@@ -17,6 +17,7 @@ var (
 	ErrBackupMissing    = errors.New("runtimes: missing revert backup")
 	ErrMiseMissing      = errors.New("runtimes: mise binary not found")
 	ErrInstallFailed    = errors.New("runtimes: locked runtime install failed")
+	ErrFileTooLarge     = errors.New("runtimes: file exceeds the size limit")
 
 	ErrRepoPinInvalid     = errors.New("runtimes: invalid repository toolchain pin")
 	ErrRepoPinConflict    = errors.New("runtimes: conflicting repository toolchain pins")

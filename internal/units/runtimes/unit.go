@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -39,6 +40,17 @@ const (
 	maxCachedPlans             = 32
 	envKeyHome                 = "HOME"
 	envKeyPath                 = "PATH"
+	// probeTimeout bounds one read-only mise query; ls-remote may fetch.
+	probeTimeout = 2 * time.Minute
+	// maxReadBytes bounds every file OSHost.ReadFile reads.
+	maxReadBytes = maxPinFileBytes
+	// maxProbeOutput and maxProbeStderr bound what a mise query returns.
+	maxProbeOutput = 1 << 20
+	maxProbeStderr = 4 << 10
+	// Read-only mise subcommands the default probes run.
+	miseLsRemote = "ls-remote"
+	miseCurrent  = "current"
+	miseWhere    = "where"
 )
 
 // FileState summarises a target file inspected without following symlinks.
@@ -109,20 +121,41 @@ func WithActiveVersionProbe(fn ActiveVersionProbe) OSHostOption {
 	return func(h *OSHost) { h.activeVersion = fn }
 }
 
-// VerifyToolVersion verifies a repository-pinned tool version. When no
-// ToolVersionChecker is configured, it fails closed with ErrPinUnavailable.
+// VerifyToolVersion verifies a repository-pinned tool version. A configured
+// ToolVersionChecker replaces the default. The default asks mise which
+// versions the tool's upstream source publishes (`mise ls-remote <tool>
+// <version>`) and requires the exact version in that list; mise verifies the
+// download's checksum when Apply installs it. It fails closed with
+// ErrPinUnavailable when mise is missing, the query fails, or the version is
+// not listed.
 func (h *OSHost) VerifyToolVersion(ctx context.Context, tool, version string) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("verify %s@%s: %w", tool, version, err)
 	}
-	if h.toolChecker == nil {
-		return fmt.Errorf("%w: no toolchain version checker configured for %s@%s", ErrPinUnavailable, tool, version)
+	if h.toolChecker != nil {
+		return h.toolChecker(ctx, tool, version)
 	}
-	return h.toolChecker(ctx, tool, version)
+	if err := checkToolSpec(tool, version); err != nil {
+		return err
+	}
+	out, err := h.miseQuery(ctx, h.homeDir, miseLsRemote, tool, version)
+	if err != nil {
+		return fmt.Errorf("%w: cannot list upstream versions of %s: %w", ErrPinUnavailable, tool, err)
+	}
+	for line := range strings.SplitSeq(out, "\n") {
+		if strings.TrimSpace(line) == version {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: the upstream source does not list %s %s", ErrPinUnavailable, tool, version)
 }
 
-// ActiveVersion returns the version of tool active in dir, or "" when no
-// ActiveVersionProbe is configured, which Verify reports as a failure.
+// ActiveVersion returns the version of tool that mise activates in dir. A
+// configured ActiveVersionProbe replaces the default. The default runs
+// `mise current <tool>` in dir and reports the version only when
+// `mise where <tool>@<version>` confirms it is installed. It returns "" when
+// mise is missing or the active version is not installed, which never
+// matches a pin, so Plan schedules the install and Verify fails.
 func (h *OSHost) ActiveVersion(ctx context.Context, dir, tool string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", fmt.Errorf("probe active %s in %s: %w", tool, dir, err)
@@ -130,7 +163,94 @@ func (h *OSHost) ActiveVersion(ctx context.Context, dir, tool string) (string, e
 	if h.activeVersion != nil {
 		return h.activeVersion(ctx, dir, tool)
 	}
-	return "", nil
+	if toolAliases[tool] != tool {
+		return "", fmt.Errorf("%w: %q", ErrRepoPinUnsupported, tool)
+	}
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return "", fmt.Errorf("%w: repository path %q must be absolute and clean", ErrInvalidConfig, dir)
+	}
+	out, err := h.miseQuery(ctx, dir, miseCurrent, tool)
+	if errors.Is(err, ErrMiseMissing) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("probe active %s in %s: %w", tool, dir, err)
+	}
+	fields := strings.Fields(out)
+	if len(fields) != 1 || !exactSemVerPattern.MatchString(fields[0]) {
+		// Nothing, several versions or a non-exact value: never a pin match.
+		return strings.Join(fields, " "), nil
+	}
+	ver := fields[0]
+	_, err = h.miseQuery(ctx, h.homeDir, miseWhere, tool+"@"+ver)
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("probe installed %s@%s: %w", tool, ver, err)
+	}
+	return ver, nil
+}
+
+// checkToolSpec refuses a tool or version the default probes must not pass
+// to mise: only the supported core tools at an exact version.
+func checkToolSpec(tool, version string) error {
+	if toolAliases[tool] != tool {
+		return fmt.Errorf("%w: %q", ErrRepoPinUnsupported, tool)
+	}
+	if !exactSemVerPattern.MatchString(version) {
+		return fmt.Errorf("%w: %s version %q is not exact", ErrRepoPinInvalid, tool, version)
+	}
+	return nil
+}
+
+// miseQuery runs one read-only mise query in dir with only HOME and PATH in
+// its environment, and returns its standard output, bounded in size and time.
+func (h *OSHost) miseQuery(ctx context.Context, dir string, args ...string) (string, error) {
+	bin, err := h.MiseBinary(ctx)
+	if err != nil {
+		return "", err
+	}
+	if bin == "" {
+		return "", ErrMiseMissing
+	}
+	qctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(qctx, bin, args...) //nolint:gosec // bin is the located mise binary; args are a fixed subcommand and validated tool and version tokens
+	cmd.Dir = dir
+	cmd.Env = []string{envKeyHome + "=" + h.homeDir, envKeyPath + "=" + os.Getenv(envKeyPath)}
+	stdout := &cappedBuffer{limit: maxProbeOutput}
+	stderr := &cappedBuffer{limit: maxProbeStderr}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	query := "mise " + strings.Join(args, " ")
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("%s: %w (%s)", query, err, strings.TrimSpace(stderr.buf.String()))
+	}
+	if stdout.overflow {
+		return "", fmt.Errorf("%s: %w: output is larger than %d bytes", query, ErrFileTooLarge, maxProbeOutput)
+	}
+	return stdout.buf.String(), nil
+}
+
+// cappedBuffer keeps at most limit bytes and records whether more arrived.
+type cappedBuffer struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	room := c.limit - c.buf.Len()
+	if len(p) > room {
+		c.overflow = true
+		if room > 0 {
+			c.buf.Write(p[:room])
+		}
+		return len(p), nil
+	}
+	c.buf.Write(p)
+	return len(p), nil
 }
 
 // OSHostOption customises an OSHost.
@@ -209,12 +329,41 @@ func (h *OSHost) ReadFile(ctx context.Context, path string) (FileState, error) {
 	if !st.Regular || st.Symlink {
 		return st, nil
 	}
-	data, err := os.ReadFile(path) //nolint:gosec // path is an owned config path under HomeDir
+	data, err := readBounded(path, info)
 	if err != nil {
-		return FileState{}, fmt.Errorf("read %s: %w", path, err)
+		return FileState{}, err
 	}
 	st.Data = data
 	return st, nil
+}
+
+// readBounded reads at most maxReadBytes of the regular file at path. It
+// refuses a file whose size exceeds the bound before reading any of it, and
+// a file that changed identity since Lstat or grew past the bound while read.
+func readBounded(path string, lst fs.FileInfo) ([]byte, error) {
+	f, err := os.Open(path) //nolint:gosec // path is an owned config path or a managed repository pin file
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(lst, info) {
+		return nil, fmt.Errorf("%w: %s changed while it was read", ErrPlanDrifted, path)
+	}
+	if info.Size() > maxReadBytes {
+		return nil, fmt.Errorf("%w: %s is %d bytes, more than %d", ErrFileTooLarge, path, info.Size(), maxReadBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxReadBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	if len(data) > maxReadBytes {
+		return nil, fmt.Errorf("%w: %s grew past %d bytes while it was read", ErrFileTooLarge, path, maxReadBytes)
+	}
+	return data, nil
 }
 
 // EnsureDir creates dir (and any missing parents under HomeDir) after

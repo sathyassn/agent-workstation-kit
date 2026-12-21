@@ -41,12 +41,15 @@ const (
 )
 
 const (
-	// maxPinFileBytes bounds how much of one pin file the unit accepts.
+	// maxPinFileBytes bounds how much of one pin file the unit accepts. OSHost
+	// applies the same bound to every file it reads, before reading.
 	maxPinFileBytes = 1 << 20
 	// miseInstall is the mise subcommand that installs tools.
 	miseInstall = "install"
 	// msgEmptyWhenSet rejects a configuration key that is set but empty.
 	msgEmptyWhenSet = "must not be empty when set"
+	// msgPinFileTooLarge refuses a pin file over maxPinFileBytes.
+	msgPinFileTooLarge = "pin file is larger than 1 MiB"
 )
 
 // pinFileOrder is the fixed order in which pin files are read in a repository.
@@ -243,6 +246,9 @@ func parseGoMod(data []byte) ([]rawPin, error) {
 		if err != nil {
 			return nil, err
 		}
+		if goLine != "" && !semver.IsValid("v"+goLine) {
+			return nil, invalidPin(ToolGo, goLine, "go directive cannot be compared with the toolchain version")
+		}
 		if goLine != "" && semver.Compare("v"+ver, "v"+goLine) < 0 {
 			return nil, &pinParseError{
 				tool: ToolGo, version: ver,
@@ -341,6 +347,53 @@ func canonicalTool(name string) (string, error) {
 	return tool, nil
 }
 
+// singleExactVersion validates every version a pin file names for tool and
+// requires them to agree: the unit installs and activates exactly one
+// version per tool, so a fallback list with a second version is a conflict.
+func singleExactVersion(tool string, versions []string) (rawPin, error) {
+	if len(versions) == 0 {
+		return rawPin{}, invalidPin(tool, "", "names no version")
+	}
+	var first rawPin
+	for i, v := range versions {
+		pin, err := exactVersion(tool, v)
+		if err != nil {
+			return rawPin{}, err
+		}
+		if i == 0 {
+			first = pin
+			continue
+		}
+		if pin.version != first.version {
+			return rawPin{}, &pinParseError{
+				tool: tool, version: pin.version,
+				reason: fmt.Sprintf("names more than one version (%q and %q); pin exactly one", first.version, pin.version),
+				err:    ErrRepoPinConflict,
+			}
+		}
+	}
+	return first, nil
+}
+
+// addRawPin appends pin unless the file already pins its tool: the same
+// version is a harmless repeat, a different one is a conflict.
+func addRawPin(out []rawPin, pin rawPin) ([]rawPin, error) {
+	for _, cur := range out {
+		if cur.tool != pin.tool {
+			continue
+		}
+		if cur.version != pin.version {
+			return nil, &pinParseError{
+				tool: pin.tool, version: pin.version,
+				reason: fmt.Sprintf("pins the tool twice, as %q and %q", cur.version, pin.version),
+				err:    ErrRepoPinConflict,
+			}
+		}
+		return out, nil
+	}
+	return append(out, pin), nil
+}
+
 func parseToolVersions(data []byte) ([]rawPin, error) {
 	var out []rawPin
 	for _, line := range pinLines(data) {
@@ -352,12 +405,13 @@ func parseToolVersions(data []byte) ([]rawPin, error) {
 		if err != nil {
 			return nil, err
 		}
-		// The first version on a line is the active one.
-		pin, err := exactVersion(tool, fields[1])
+		pin, err := singleExactVersion(tool, fields[1:])
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, pin)
+		if out, err = addRawPin(out, pin); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
@@ -382,40 +436,54 @@ func parseMiseTOML(data []byte) ([]rawPin, error) {
 		if err != nil {
 			return nil, err
 		}
-		ver, err := miseToolVersion(tool, f.Tools[name])
+		vers, err := miseToolVersions(tool, f.Tools[name])
 		if err != nil {
 			return nil, err
 		}
-		pin, err := exactVersion(tool, ver)
+		pin, err := singleExactVersion(tool, vers)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, pin)
+		if out, err = addRawPin(out, pin); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
 
-// miseToolVersion reads a mise.toml tool value: a version string, a list whose
-// first entry is the active version, or a table with a version key.
-func miseToolVersion(tool string, v any) (string, error) {
+// miseToolVersions reads every version in a mise.toml tool value: a version
+// string, a non-empty list of version strings or tables, or a table with a
+// version key. Any other shape is invalid.
+func miseToolVersions(tool string, v any) ([]string, error) {
 	switch val := v.(type) {
 	case string:
-		return val, nil
+		return []string{val}, nil
 	case []any:
-		if len(val) > 0 {
-			if s, ok := val[0].(string); ok {
-				return s, nil
-			}
-			if m, ok := val[0].(map[string]any); ok {
-				return miseToolVersion(tool, m)
+		if len(val) == 0 {
+			break
+		}
+		out := make([]string, 0, len(val))
+		for _, item := range val {
+			switch it := item.(type) {
+			case string:
+				out = append(out, it)
+			case map[string]any:
+				vers, err := miseToolVersions(tool, it)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, vers...)
+			default:
+				return nil, invalidPin(tool, "", "every list entry must be a version string or a table with a version key")
 			}
 		}
+		return out, nil
 	case map[string]any:
 		if s, ok := val["version"].(string); ok {
-			return s, nil
+			return []string{s}, nil
 		}
 	}
-	return "", invalidPin(tool, "", "tool value must be a version string, a list of versions or a table with a version key")
+	return nil, invalidPin(tool, "", "tool value must be a version string, a list of versions or a table with a version key")
 }
 
 // DiscoverRepoPins reads every pin file in each repository without changing
@@ -448,6 +516,9 @@ func discoverRepo(ctx context.Context, host Host, repo string) ([]RepoPin, error
 	for _, name := range pinFileOrder {
 		path := filepath.Join(repo, name)
 		fst, err := host.ReadFile(ctx, path)
+		if errors.Is(err, ErrFileTooLarge) {
+			return nil, &RepoPinError{Repo: repo, File: name, Reason: msgPinFileTooLarge, Err: errors.Join(ErrRepoPinInvalid, err)}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("read pin file %s: %w", path, err)
 		}
@@ -458,7 +529,7 @@ func discoverRepo(ctx context.Context, host Host, repo string) ([]RepoPin, error
 			return nil, &RepoPinError{Repo: repo, File: name, Reason: "pin file is a link or not a regular file", Err: ErrRepoPinInvalid}
 		}
 		if len(fst.Data) > maxPinFileBytes {
-			return nil, &RepoPinError{Repo: repo, File: name, Reason: "pin file is larger than 1 MiB", Err: ErrRepoPinInvalid}
+			return nil, &RepoPinError{Repo: repo, File: name, Reason: msgPinFileTooLarge, Err: ErrRepoPinInvalid}
 		}
 		raws, err := parsePinFile(name, fst.Data)
 		if err != nil {

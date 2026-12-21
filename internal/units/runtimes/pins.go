@@ -34,10 +34,14 @@ const (
 
 var (
 	runtimeNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
-	exactSemVerPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$`)
-	sha256HexPattern   = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	releaseAgePattern  = regexp.MustCompile(`^[1-9][0-9]*[dhm]$`)
-	allowedPlatforms   = map[string]bool{
+	// exactSemVerPattern is SemVer 2.0.0 without build metadata: an optional
+	// prerelease is one or more dot-separated identifiers, each non-empty,
+	// and a numeric identifier has no leading zero.
+	exactSemVerPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)` +
+		`(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$`)
+	sha256HexPattern  = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	releaseAgePattern = regexp.MustCompile(`^[1-9][0-9]*[dhm]$`)
+	allowedPlatforms  = map[string]bool{
 		PlatformLinuxX64:   true,
 		PlatformLinuxARM64: true,
 		PlatformMacOSX64:   true,
