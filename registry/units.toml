@@ -212,6 +212,17 @@ epic = "EPC-010"
 milestone = "alpha"
 
 [[unit]]
+id = "agent-placement"
+# Puts agent work inside the agent-work ceiling whatever starts it: a shell
+# hook, optional app launchers and the agent-manager shell setting (TSK-046).
+domain = "ops"
+stage = { linux = "agent", macos = "agent" }
+privilege = { linux = "agent", macos = "agent" }
+depends = { linux = ["shell"], macos = ["shell"] }
+epic = "EPC-010"
+milestone = "alpha"
+
+[[unit]]
 id = "indexing"
 domain = "system"
 stage = { linux = "-", macos = "resources" }

@@ -61,21 +61,22 @@ type Gap struct {
 // Plan is the read-only workflow preview. Unit-level change details and the
 // execution journal have their own contracts.
 type Plan struct {
-	SchemaVersion int                        `json:"schema_version"`
-	Digest        contract.Digest            `json:"digest,omitempty"`
-	PreviewOnly   bool                       `json:"preview_only"`
-	Target        platform.Target            `json:"platform"`
-	Purpose       Purpose                    `json:"purpose"`
-	Tier          Tier                       `json:"tier"`
-	FormFactor    contract.FormFactor        `json:"form_factor"`
-	Topology      contract.Topology          `json:"topology"`
-	Settings      Settings                   `json:"settings"`
-	Accounts      Accounts                   `json:"accounts"`
-	Units         []Unit                     `json:"units"`
-	Phases        []Phase                    `json:"phases"`
-	Gaps          []Gap                      `json:"capability_gaps"`
-	Warnings      []string                   `json:"warnings"`
-	InputDigests  map[string]contract.Digest `json:"input_digests"`
+	SchemaVersion  int                        `json:"schema_version"`
+	Digest         contract.Digest            `json:"digest,omitempty"`
+	PreviewOnly    bool                       `json:"preview_only"`
+	Target         platform.Target            `json:"platform"`
+	Purpose        Purpose                    `json:"purpose"`
+	Tier           Tier                       `json:"tier"`
+	FormFactor     contract.FormFactor        `json:"form_factor"`
+	Topology       contract.Topology          `json:"topology"`
+	Settings       Settings                   `json:"settings"`
+	AgentPlacement *AgentPlacementSettings    `json:"agent_placement,omitempty"`
+	Accounts       Accounts                   `json:"accounts"`
+	Units          []Unit                     `json:"units"`
+	Phases         []Phase                    `json:"phases"`
+	Gaps           []Gap                      `json:"capability_gaps"`
+	Warnings       []string                   `json:"warnings"`
+	InputDigests   map[string]contract.Digest `json:"input_digests"`
 }
 
 // Build resolves a workflow from the embedded registries and planning inputs.
@@ -154,6 +155,9 @@ func Build(ctx context.Context, c Config, s Selectors) (Plan, error) {
 		}
 	}
 	p.Units = g.planUnits(entries, reg.presets)
+	if g.selected[contract.UnitAgentPlacement] || c.AgentPlacement.ShellHook != nil || len(c.AgentPlacement.Launchers) > 0 {
+		p.AgentPlacement = c.AgentPlacement.resolve(c.Topology)
+	}
 	p.Accounts, err = c.Accounts.resolve(c.Topology, g.selected[contract.UnitSSH])
 	if err != nil {
 		return Plan{}, err
@@ -161,6 +165,23 @@ func Build(ctx context.Context, c Config, s Selectors) (Plan, error) {
 	p.Phases = phases(g, p)
 	p.Digest, err = p.digest()
 	return p, err
+}
+
+// AgentPlacementConfig returns the planning overrides persisted in p, or the
+// zero value when the plan has no agent-placement settings.
+func (p Plan) AgentPlacementConfig() AgentPlacementConfig {
+	if p.AgentPlacement == nil {
+		return AgentPlacementConfig{}
+	}
+	var cfg AgentPlacementConfig
+	if p.AgentPlacement.ShellHookExplicit {
+		v := p.AgentPlacement.ShellHook
+		cfg.ShellHook = &v
+	}
+	if len(p.AgentPlacement.Launchers) > 0 {
+		cfg.Launchers = slices.Clone(p.AgentPlacement.Launchers)
+	}
+	return cfg
 }
 
 func (p Plan) digest() (contract.Digest, error) {
@@ -275,6 +296,18 @@ func (p Plan) validateExport() error {
 	for _, key := range []Setting{SettingPower, SettingRoaming, SettingRemote, SettingEncryption, SettingBackups} {
 		if len(p.Settings.Reasons) != 5 || !printableReason(p.Settings.Reasons[key]) {
 			return fmt.Errorf("%w: invalid exported setting explanation", ErrInput)
+		}
+	}
+	if p.AgentPlacement != nil {
+		if !p.AgentPlacement.ShellHookExplicit && p.AgentPlacement.ShellHook != (p.Topology == contract.TopologySeparate) {
+			return fmt.Errorf("%w: exported agent-placement shell_hook does not match topology default", ErrInput)
+		}
+		seenLaunchers := make(map[string]bool, len(p.AgentPlacement.Launchers))
+		for _, l := range p.AgentPlacement.Launchers {
+			if !printableReason(l) || seenLaunchers[l] {
+				return fmt.Errorf("%w: invalid exported agent-placement launcher", ErrInput)
+			}
+			seenLaunchers[l] = true
 		}
 	}
 	entries := catalog.Entries()

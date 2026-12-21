@@ -92,6 +92,7 @@ restating changing product choices, field definitions, or operating rules.
 | macOS development-volume indexing | [Indexing unit](units/indexing.md) |
 | GitHub, GitLab, Atlassian, and model identities | [Agent and provider identities](06-agent-and-source-control-identities.md) |
 | Host security and resource controls | [Security and resource controls](07-security-and-resources.md) |
+| Agent work inside the ceiling from any terminal or app | [Agent placement unit](agent-placement.md) |
 | Hardened SSH drop-in and S5 release | [SSH unit](ssh.md) |
 | Mesh VPN daemon and hand-over sign-in | [Mesh VPN unit](mesh-vpn.md) |
 | Filesystem snapshots at baseline and stable points | [Snapshots unit](snapshots.md) |

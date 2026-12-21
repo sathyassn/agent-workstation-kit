@@ -35,6 +35,7 @@ Configuration commands:
 
 Unit commands (wskit UNIT VERB):
   accounts         The accounts unit (identity)
+  agent-placement  The agent-placement unit (ops)
   agent-settings   The agent-settings unit (agent)
   agentctl         The agentctl unit (system)
   audit-agent      The audit-agent unit (ops)

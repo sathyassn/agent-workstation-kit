@@ -1438,6 +1438,34 @@ hours, while a guard that watched load and available memory stayed green.
     (`agent-placement`, TSK-046); the hook is on by default only for a
     dedicated agent account, and offered in `plan` in the single-account
     topology, so a person's own shells stay outside unless selected.
+- **Agent placement (TSK-046).** The `agent-placement` unit runs in the
+  agent stage as the agent account, after `shell`; its layers are settings
+  shown in `plan` with their defaults and reasons:
+  - one wrapper, `~/.local/bin/agent-work-shell`, starts a shell in the
+    ceiling (Linux `systemd-run --user --scope --slice=agent-work.slice`,
+    macOS `taskpolicy -c utility` and `nice 5`), sets `WSKIT_AGENT_PLACED`
+    as the loop guard, answers `--inside`, and starts the shell anyway,
+    with a warning, when the user manager or `taskpolicy` is unavailable,
+    so placement never blocks a login;
+  - the shell hook (`agent_placement.shell_hook`) is one marked block at
+    the top of `.zprofile`, `.zshrc`, the bash login file and `.bashrc`
+    that restarts an interactive shell through the wrapper once; it acts
+    only in interactive shells, so `ssh host cmd` is never restarted;
+  - launchers (`agent_placement.launchers`, off by default): user-unit
+    drop-ins with `Slice=agent-work.slice` and desktop-file overrides on
+    Linux, a LaunchAgent per app on macOS; a person's own override is never
+    replaced;
+  - the agent-manager terminal shell is the wrapper path, set by a guided
+    hand-over because the agent manager has no settings command;
+  - `verify` lists agent processes outside the ceiling (the agent CLIs and
+    their descendants, and on a dedicated account its shells); a move runs
+    only at the person's choice: on Linux each cgroup's processes go into a
+    new scope in `agent-work.slice` through `StartTransientUnit`, memory
+    already charged stays with the old group until freed, and processes in
+    a login session's scope cannot be moved by the user manager; on macOS
+    `taskpolicy` and `renice` apply to each process;
+  - revert removes the block, the wrapper and the launcher files and keeps
+    the person's own startup lines, including lines added after apply.
 - **The session side** is split at one boundary. The kit's resources unit
   ships the machine-wide controls and a small runner library and wrapper:
   the memory-pressure signal and the admission and stop policy (on macOS,
@@ -1569,7 +1597,7 @@ builds `registry/capabilities.toml` from it.
 | Agent terminal shell | `agent-work-shell`, set in the agent manager by hand-over | the agent-work wrapper, set the same way | the agent manager has no settings CLI on either OS | hand-over, a doctor check, and a recorded request for a CLI (EPC-010 AC-11, EPC-022 AC-9) |
 | Desktop-service ceilings | user-unit drop-ins with MemoryHigh, MemoryMax, CPUQuota and `Restart=on-failure` | none | launchd agents cannot be memory-capped | the doctor's runaway report (EPC-010, EPC-022) |
 | Agent jobs and containers in the ceiling | runner `--slice=agent-work.slice`; `Slice=` drop-ins for rootless Docker and Podman | runner applies the agent QoS | Docker Desktop and OrbStack run their own VMs | their VM memory setting recorded as the cap by a guided step (TSK-044) |
-| Agent placement | shell hook for login and interactive non-login shells into `agent-work.slice`; app launchers; scope move for running sessions | the same shell hook with `taskpolicy -c utility` and `nice 5`; launcher wrapper; `taskpolicy` and `renice` for running processes | no group memory ceiling on macOS; a shell started with `--norc` is not reached | QoS and nice only (TSK-046) |
+| Agent placement | shell hook for login and interactive non-login shells into `agent-work.slice` through `agent-work-shell`; user-unit drop-ins and desktop-file overrides; `StartTransientUnit` scope move for running processes outside a login session | the same shell hook with `taskpolicy -c utility` and `nice 5`; a LaunchAgent per GUI app; `taskpolicy` and `renice` for running processes; inside means nice 5 or more, since `ps` does not show the QoS clamp | no group memory ceiling on macOS; a shell started with `--norc`, `--noprofile` or `zsh -f`, a shell other than zsh or bash, and a moved `ZDOTDIR` are not reached; memory already charged stays with the old group after a Linux move | QoS and nice only on macOS, stated in `plan` (TSK-046) |
 | Remote desktop | `physical` mode shares the console session; blanking without the fade effect and lock on disconnect | Screen Sharing and NoMachine share the physical session; curtain mode where available | Wayland blanking does not block local input | stated in `plan` (TSK-048) |
 | Keyring health | one gnome-keyring-daemon per user; login collection unlocked | login keychain unlocked and the default | a virtual remote desktop never unlocks the keyring | `physical` mode by default; the doctor reports it (TSK-047) |
 | Long-uptime swap | swapped-out desktop processes reported with a reboot-window hint | no per-process swap figure | macOS reports no per-process swap | uptime with the memory-pressure history (EPC-022 AC-10) |
@@ -2225,6 +2253,7 @@ SPC-001's identical):
 | `browser-tunnel` | remote | agent | user | agent | user | none; none | EPC-006 | alpha |
 | `workspace` | workspace | agent | agent | agent | agent | tools, git-identity; tools, git-identity | EPC-021 | alpha |
 | `resource-limits` | ops | resources | root | resources | root | baseline; baseline | EPC-010 | alpha |
+| `agent-placement` | ops | agent | agent | agent | agent | shell; shell | EPC-010 | alpha |
 | `indexing` | system | none | none | resources | root | none; baseline | EPC-033 | alpha |
 | `snapshots` | data | resources | root | none | none | baseline; none | EPC-020 | alpha |
 | `doctor` | ops | audit | root | audit | root | none; none | EPC-022 | alpha |

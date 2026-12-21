@@ -432,6 +432,26 @@ func Entries() []Entry {
 			Milestone: "alpha",
 		},
 		{
+			ID:     contract.UnitAgentPlacement,
+			Domain: contract.DomainOps,
+			Linux: PlatformMeta{
+				Supported: true,
+				Stage:     contract.StageAgent,
+				Privilege: contract.PrivilegeAgent,
+				Scope:     contract.ScopeUser,
+				Depends:   []contract.UnitID{contract.UnitShell},
+			},
+			MacOS: PlatformMeta{
+				Supported: true,
+				Stage:     contract.StageAgent,
+				Privilege: contract.PrivilegeAgent,
+				Scope:     contract.ScopeUser,
+				Depends:   []contract.UnitID{contract.UnitShell},
+			},
+			Epic:      "EPC-010",
+			Milestone: "alpha",
+		},
+		{
 			ID:     contract.UnitIndexing,
 			Domain: contract.DomainSystem,
 			Linux:  PlatformMeta{},

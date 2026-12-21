@@ -115,7 +115,10 @@ type Options struct {
 	// AgentSettingsEngine overrides the user-scope engine constructor for
 	// wskit agent-settings apply. Nil constructs a real Linux user engine.
 	AgentSettingsEngine func(agentsettings.NotificationProvider) (*engine.Engine, error)
-	checkExecutable     func() error
+	// AgentPlacement overrides runtime hooks for the agent-placement unit in
+	// tests. Nil uses real OS defaults.
+	AgentPlacement  *AgentPlacementHooks
+	checkExecutable func() error
 }
 
 func (o Options) withDefaults() Options {
@@ -388,7 +391,14 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 	setup := newStubCommand(contract.CmdSetup.String(), "Run setup by stage (previews unless --apply is given)")
 	all := setup.Flags().Bool(flagAll, false, "run every stage in order")
 	units := addUnitFlag(setup)
-	setup.Flags().String(flagPlanFile, "", "use an exported setup plan")
+	planFile := setup.Flags().String(flagPlanFile, "", "use an exported setup plan")
+	setupStub := setup.RunE
+	setup.RunE = runE(func(cmd *cobra.Command, args []string) error {
+		if !*all && flags.stage.stage == "" && len(units.units) == 1 && units.units[0] == contract.UnitAgentPlacement {
+			return runAgentPlacementApply(cmd, opts, flags, "", *planFile)
+		}
+		return setupStub(cmd, args)
+	})
 	wireRootApply(setup, opts, flags, func() RootSelection {
 		return RootSelection{Stage: flags.stage.stage, Units: units.units, All: *all, Config: flags.config}
 	})
@@ -446,6 +456,10 @@ func addUnitCommands(root *cobra.Command, opts Options, flags *sharedFlags) {
 		}
 		if entry.ID == contract.UnitAgentSettings {
 			wireAgentSettingsUnit(unit, opts, flags)
+			continue
+		}
+		if entry.ID == contract.UnitAgentPlacement {
+			wireAgentPlacementUnit(unit, opts, flags)
 			continue
 		}
 		for _, v := range unitVerbs() {

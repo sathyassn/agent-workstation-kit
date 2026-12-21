@@ -88,6 +88,8 @@ func rootStepError(err error) error {
 		return NewError(ClassRecovery, err)
 	case contract.ExitCancelled:
 		return NewError(ClassCancelled, err)
+	case contract.ExitDriftFound:
+		return NewError(ClassDrift, err)
 	default:
 		return NewError(ClassFailed, err)
 	}

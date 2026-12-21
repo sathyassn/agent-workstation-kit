@@ -59,6 +59,38 @@ func SeedPublicBaselineReceipt(t testing.TB, baseDir string) string {
 	return filepath.Join(baseDir, "public")
 }
 
+// SeedAccountBaseline writes a valid account baseline into journalDir, creating
+// the private folder if needed, so a test can apply a user-scope unit through
+// an engine it does not build itself.
+func SeedAccountBaseline(t testing.TB, journalDir string) {
+	t.Helper()
+	if !testing.Testing() {
+		panic("enginetest.SeedAccountBaseline may only be called under go test")
+	}
+	if err := os.MkdirAll(journalDir, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", journalDir, err)
+	}
+	digest, err := engine.StateDigest(contract.StateView{})
+	if err != nil {
+		t.Fatalf("StateDigest: %v", err)
+	}
+	data, err := json.MarshalIndent(contract.BaselineRecord{
+		Version:     engine.BaselineRecordVersion,
+		Label:       contract.BaselineLabelPreKit,
+		Scope:       contract.ScopeUser,
+		CapturedAt:  time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC),
+		Coverage:    contract.BaselineCoverage(),
+		StateDigest: digest,
+	}, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal account baseline: %v", err)
+	}
+	path := filepath.Join(journalDir, engine.BaselineRecordFile)
+	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
+		t.Fatalf("write account baseline %s: %v", path, err)
+	}
+}
+
 // NewRootEngine constructs a ScopeRoot engine rooted under opts.Root that
 // simulates effective root privileges for unit tests. It does not bypass root
 // approval: direct Apply still fails with engine.ErrRootApprovalRequired, and
