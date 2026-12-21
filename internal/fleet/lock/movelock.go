@@ -246,15 +246,10 @@ func (l *moveLock) unlink(name string) error {
 
 // sync makes directory entries in the locked fleet root durable.
 func (l *moveLock) sync() error {
-	for {
-		err := unix.Fsync(l.fd)
-		if !errors.Is(err, unix.EINTR) {
-			if err != nil {
-				return fmt.Errorf("sync %s: %w", l.root, err)
-			}
-			return nil
-		}
+	if err := syncDirFD(l.fd); err != nil {
+		return fmt.Errorf("sync %s: %w", l.root, err)
 	}
+	return nil
 }
 
 // release unlocks and closes the folder. Closing alone would release the
