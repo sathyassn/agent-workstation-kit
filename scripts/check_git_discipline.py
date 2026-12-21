@@ -197,8 +197,13 @@ def validate_branch(
         ):
             return
         raise DisciplineError("Dependabot branch description is invalid")
-    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", remainder):
-        raise DisciplineError("branch description must be lower-case kebab-case")
+    if not re.fullmatch(
+        r"(?:TSK-[0-9]+|[a-z0-9]+)(?:-(?:TSK-[0-9]+|[a-z0-9]+))*", remainder
+    ):
+        raise DisciplineError(
+            "branch description must be lower-case kebab-case "
+            "(with optional TSK-<digits> token)"
+        )
 
 
 def _visible_message_lines(message: str) -> list[str]:
