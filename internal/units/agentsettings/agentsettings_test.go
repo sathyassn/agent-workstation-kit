@@ -14,6 +14,7 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/agentsettings"
@@ -311,11 +312,12 @@ func TestMultiHomeApplyAgyEffectiveModeVerifyMissingDirBlockerAndInterruptedReve
 	u := agentsettings.New(fh)
 
 	eng, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Scope:       contract.ScopeUser,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc009")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc009"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Scope:           contract.ScopeUser,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, t.TempDir()),
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-epc009")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc009"}},
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -501,11 +503,12 @@ func TestMultiHomeApplyAgyEffectiveModeVerifyMissingDirBlockerAndInterruptedReve
 	agyFH := &fakeHost{OSHost: agyHostOS, username: "agent-01", uid: os.Getuid(), gid: os.Getgid()}
 	agyUnit := agentsettings.New(agyFH)
 	agyEng, err := engine.New(engine.Options{
-		JournalDir:  filepath.Join(realTmp, "journal-agy-replace"),
-		HostLock:    filepath.Join(realTmp, "host-agy-replace.lock"),
-		Scope:       contract.ScopeUser,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc009-agy")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc009-agy"}},
+		JournalDir:      filepath.Join(realTmp, "journal-agy-replace"),
+		HostLock:        filepath.Join(realTmp, "host-agy-replace.lock"),
+		Scope:           contract.ScopeUser,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, t.TempDir()),
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-epc009-agy")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc009-agy"}},
 	})
 	if err != nil {
 		t.Fatalf("engine.New(agyReplace): %v", err)

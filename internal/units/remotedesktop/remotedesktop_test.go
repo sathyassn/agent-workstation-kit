@@ -599,13 +599,14 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 	}
 	u := remotedesktop.New(host)
 	eng, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-rd")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-rd"}},
-		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeRoot,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-rd")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-rd"}},
+		Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine: %v", err)
@@ -756,14 +757,15 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 	uRes := remotedesktop.New(hostRes)
 	deadPID := 999992
 	eng1, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  resumeJournal,
-		HostLock:    resumeLock,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Grace:       15 * time.Millisecond,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-rd-res")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: deadPID, BootID: "boot-rd-res"}},
-		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcResProv},
+		JournalDir:      resumeJournal,
+		HostLock:        resumeLock,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeRoot,
+		Grace:           15 * time.Millisecond,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-rd-res")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: deadPID, BootID: "boot-rd-res"}},
+		Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcResProv},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine(resume 1): %v", err)
@@ -776,13 +778,14 @@ func TestApplyRollbackVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) 
 		t.Fatalf("eng1.ApplyRoot(cancelled) = %v, want engine.ErrCancelled", err)
 	}
 	eng2, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  resumeJournal,
-		HostLock:    resumeLock,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-rd-res")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-rd-res"}, deadPIDs: map[int]bool{deadPID: true}},
-		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcResProv},
+		JournalDir:      resumeJournal,
+		HostLock:        resumeLock,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeRoot,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-rd-res")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-rd-res"}, deadPIDs: map[int]bool{deadPID: true}},
+		Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcResProv},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine(resume 2): %v", err)
@@ -853,13 +856,14 @@ func TestRootApprovalGateRefusesUnapprovedApply(t *testing.T) {
 	}
 	u := remotedesktop.New(host)
 	eng, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-rd-gate")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-rd-gate"}},
-		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeRoot,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-rd-gate")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-rd-gate"}},
+		Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine: %v", err)
@@ -902,13 +906,14 @@ func TestRootApprovalGateRefusesUnapprovedApply(t *testing.T) {
 			t.Fatalf("mkdir nonRootJournal: %v", err)
 		}
 		nonRootEng, err := engine.New(engine.Options{
-			JournalDir:  nonRootJournal,
-			HostLock:    filepath.Join(realTmp, "host-nonroot.lock"),
-			Root:        fsRoot,
-			Scope:       contract.ScopeRoot,
-			Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-rd-gate")),
-			Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-rd-gate"}},
-			Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
+			JournalDir:      nonRootJournal,
+			HostLock:        filepath.Join(realTmp, "host-nonroot.lock"),
+			Root:            fsRoot,
+			PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+			Scope:           contract.ScopeRoot,
+			Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-rd-gate")),
+			Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-rd-gate"}},
+			Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
 		})
 		if err != nil {
 			t.Fatalf("engine.New(non-root): %v", err)

@@ -15,6 +15,7 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/workspace"
@@ -364,12 +365,13 @@ func TestRealGitCloneVerifyDirtyGuardAndInterruptedRevertThroughRealEngine(t *te
 	fh := &faultHost{OSHost: osHost}
 	u := workspace.New(fh)
 	eng, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Scope:       contract.ScopeUser,
-		Providers:   map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u.Provider()},
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-ws")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc021-ws"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Scope:           contract.ScopeUser,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, t.TempDir()),
+		Providers:       map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u.Provider()},
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-ws")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc021-ws"}},
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -511,12 +513,13 @@ func TestApplyRollbackOnSecondRepoFailureAndOriginMismatchGuard(t *testing.T) {
 	}
 	u := workspace.New(fh)
 	eng, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Scope:       contract.ScopeUser,
-		Providers:   map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u.Provider()},
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-rb")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc021-rb"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Scope:           contract.ScopeUser,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, t.TempDir()),
+		Providers:       map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u.Provider()},
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-rb")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc021-rb"}},
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -586,12 +589,13 @@ func TestCleanlinessFailClosedIgnoredStashUnpushedAndMissingGit(t *testing.T) {
 	host := workspace.NewOSHost(workspace.WithManifestPath(manifestPath), workspace.WithDefaultRoot(wsRoot))
 	u := workspace.New(host)
 	eng, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Scope:       contract.ScopeUser,
-		Providers:   map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u.Provider()},
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-clean")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc021-clean"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Scope:           contract.ScopeUser,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, t.TempDir()),
+		Providers:       map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u.Provider()},
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-clean")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc021-clean"}},
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -689,12 +693,13 @@ func TestReplaceReceiptDeltaRevertTombstoneSweepAndNonEmptyDirPreservation(t *te
 	host := workspace.NewOSHost(workspace.WithManifestPath(manifestPath), workspace.WithDefaultRoot(wsRoot))
 	u := workspace.New(host)
 	eng, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Scope:       contract.ScopeUser,
-		Providers:   map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u.Provider()},
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-delta")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc021-delta"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Scope:           contract.ScopeUser,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, t.TempDir()),
+		Providers:       map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u.Provider()},
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-delta")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc021-delta"}},
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -870,13 +875,14 @@ func TestFreshProviderResumeRestoresInterruptedApply(t *testing.T) {
 	u1 := workspace.New(fh1)
 	proc1 := platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc021-resume", StartTime: "proc-1"}
 	eng1, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Scope:       contract.ScopeUser,
-		Grace:       10 * time.Millisecond,
-		Providers:   map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u1.Provider()},
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-resume")),
-		Inspector:   fakeInspector{id: proc1},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Scope:           contract.ScopeUser,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, t.TempDir()),
+		Grace:           10 * time.Millisecond,
+		Providers:       map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u1.Provider()},
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-resume")),
+		Inspector:       fakeInspector{id: proc1},
 	})
 	if err != nil {
 		t.Fatalf("engine.New(1): %v", err)
@@ -903,12 +909,13 @@ func TestFreshProviderResumeRestoresInterruptedApply(t *testing.T) {
 	u2 := workspace.New(host2)
 	proc2 := platform.ProcessIdentity{PID: os.Getpid() + 1, BootID: "boot-epc021-resume", StartTime: "proc-2"}
 	eng2, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Scope:       contract.ScopeUser,
-		Providers:   map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u2.Provider()},
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-resume")),
-		Inspector:   staticInspector{self: proc2, alive: map[platform.ProcessIdentity]bool{proc2: true}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Scope:           contract.ScopeUser,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, t.TempDir()),
+		Providers:       map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u2.Provider()},
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-resume")),
+		Inspector:       staticInspector{self: proc2, alive: map[platform.ProcessIdentity]bool{proc2: true}},
 	})
 	if err != nil {
 		t.Fatalf("engine.New(2): %v", err)
@@ -949,12 +956,13 @@ func TestCleanlinessFailClosedDetachedHeadUnpushedTagAndLinkedWorktree(t *testin
 	host := workspace.NewOSHost(workspace.WithManifestPath(manifestPath), workspace.WithDefaultRoot(wsRoot))
 	u := workspace.New(host)
 	eng, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Scope:       contract.ScopeUser,
-		Providers:   map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u.Provider()},
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-clean2")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc021-clean2"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Scope:           contract.ScopeUser,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, t.TempDir()),
+		Providers:       map[contract.StateProviderName]contract.StateProvider{workspace.ProviderName: u.Provider()},
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-epc021-clean2")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc021-clean2"}},
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)

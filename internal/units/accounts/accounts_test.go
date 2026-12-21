@@ -841,12 +841,13 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 	// accounts-state.json was already written first and is rolled back by the engine.
 	table := platformtest.NewProcessTable("boot-epc014-acct")
 	eng, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: platformtest.NewContainment(table),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-acct"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeRoot,
+		Containment:     platformtest.NewContainment(table),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-acct"}},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine: %v", err)
@@ -1013,12 +1014,13 @@ func TestRootApplyRequiresApproval(t *testing.T) {
 	}
 
 	eng, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-acct-approval")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-acct-approval"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeRoot,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-acct-approval")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-acct-approval"}},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine: %v", err)
@@ -1058,12 +1060,13 @@ func TestRootApplyRequiresApproval(t *testing.T) {
 			t.Fatalf("mkdir nonRootJournal: %v", err)
 		}
 		nonRootEng, err := engine.New(engine.Options{
-			JournalDir:  nonRootJournal,
-			HostLock:    filepath.Join(realTmp, "host-nonroot.lock"),
-			Root:        fsRoot,
-			Scope:       contract.ScopeRoot,
-			Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-acct-approval")),
-			Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-acct-approval"}},
+			JournalDir:      nonRootJournal,
+			HostLock:        filepath.Join(realTmp, "host-nonroot.lock"),
+			Root:            fsRoot,
+			PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+			Scope:           contract.ScopeRoot,
+			Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-acct-approval")),
+			Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-acct-approval"}},
 		})
 		if err != nil {
 			t.Fatalf("engine.New(non-root): %v", err)

@@ -14,6 +14,7 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/mcp"
@@ -374,11 +375,12 @@ func TestPerHomeOwnershipRefusesCollisionInNewlyAddedHome(t *testing.T) {
 	}
 	u1 := mcp.New(host1)
 	eng, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Scope:       contract.ScopeUser,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc012-owner")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc012-owner"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Scope:           contract.ScopeUser,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, t.TempDir()),
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-epc012-owner")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc012-owner"}},
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -518,12 +520,13 @@ func TestMultiHomeApplyHandoversVerifyAndEveryBoundaryRevertThroughRealEngine(t 
 	u := mcp.New(host)
 	sink := &recordingSink{}
 	eng, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Scope:       contract.ScopeUser,
-		Sink:        sink,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc012-mcp")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc012-mcp"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Scope:           contract.ScopeUser,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, t.TempDir()),
+		Sink:            sink,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-epc012-mcp")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc012-mcp"}},
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)

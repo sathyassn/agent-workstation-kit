@@ -318,12 +318,13 @@ func TestApplyVisudoRollbackVerifyAndEveryBoundaryInterruptedRevertThroughRealEn
 	}
 	u := agentctl.New(fh)
 	eng, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc019-ac")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc019-ac"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeRoot,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-epc019-ac")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc019-ac"}},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine: %v", err)
@@ -452,12 +453,13 @@ func TestReplaceRevertValidatesBackupSudoersAndRestoresMode(t *testing.T) {
 	}
 	u := agentctl.New(fh)
 	eng, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc019-rep")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc019-rep"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeRoot,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-epc019-rep")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc019-rep"}},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine: %v", err)
@@ -574,12 +576,13 @@ func TestRootApprovalGateRefusesUnapprovedApplyAndDriftedPreconditions(t *testin
 		agentctl.ConfigKeySubcommands:  "version,status",
 	}}
 	eng, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-approval-gate")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-approval-gate"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeRoot,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-approval-gate")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-approval-gate"}},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine: %v", err)
@@ -619,12 +622,13 @@ func TestRootApprovalGateRefusesUnapprovedApplyAndDriftedPreconditions(t *testin
 			t.Fatalf("mkdir nonRootJournal: %v", err)
 		}
 		nonRootEng, err := engine.New(engine.Options{
-			JournalDir:  nonRootJournal,
-			HostLock:    filepath.Join(realTmp, "host-nonroot.lock"),
-			Root:        fsRoot,
-			Scope:       contract.ScopeRoot,
-			Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-approval-gate")),
-			Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-approval-gate"}},
+			JournalDir:      nonRootJournal,
+			HostLock:        filepath.Join(realTmp, "host-nonroot.lock"),
+			Root:            fsRoot,
+			PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+			Scope:           contract.ScopeRoot,
+			Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-approval-gate")),
+			Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-approval-gate"}},
 		})
 		if err != nil {
 			t.Fatalf("engine.New(non-root): %v", err)

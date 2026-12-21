@@ -16,6 +16,7 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/contract/contracttest"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/linux"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
@@ -346,14 +347,15 @@ func newTestEngineWithOptions(
 	}
 	sink := &recordingSink{}
 	eng, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockFile,
-		Root:        root,
-		Scope:       scope,
-		Containment: cont,
-		Inspector:   table.Inspector(table.Spawn()),
-		Providers:   providers,
-		Sink:        sink,
+		JournalDir:      journalDir,
+		HostLock:        lockFile,
+		Root:            root,
+		Scope:           scope,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, base),
+		Containment:     cont,
+		Inspector:       table.Inspector(table.Spawn()),
+		Providers:       providers,
+		Sink:            sink,
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -399,7 +401,9 @@ func (s revertStep) Verify(ctx context.Context, _ contract.Plan) (contract.Resul
 
 func runRevertInEngine(t *testing.T, eng *engine.Engine, u *resourcelimits.Unit, r contract.Receipt) {
 	t.Helper()
-	if err := eng.Apply(t.Context(), revertStep{Unit: u, receipt: r}, contract.Plan{Unit: u.ID()}); err != nil {
+	// The revert runs as an apply over state the test may have changed on
+	// purpose, so it re-applies through any drift the engine reports.
+	if err := eng.ApplyWithDrift(t.Context(), revertStep{Unit: u, receipt: r}, contract.Plan{Unit: u.ID()}, engine.DriftReapply); err != nil {
 		t.Fatalf("engine revert apply: %v", err)
 	}
 }

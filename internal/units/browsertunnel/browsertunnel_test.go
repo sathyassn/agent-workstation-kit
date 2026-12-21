@@ -19,6 +19,7 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/browsertunnel"
@@ -728,11 +729,12 @@ func TestUnitTopologyApplyVerifyStatusAndInterruptedRevertThroughRealEngine(t *t
 
 	// 2. AC-7 & AC-10: Single-account Linux Apply, Verify, disk-backed Status, and interrupted Revert through real engine!
 	eng, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Scope:       contract.ScopeUser,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-bt")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-bt"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Scope:           contract.ScopeUser,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, t.TempDir()),
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-bt")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-bt"}},
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -822,11 +824,12 @@ func TestUnitTopologyApplyVerifyStatusAndInterruptedRevertThroughRealEngine(t *t
 	)
 	macUnit := browsertunnel.NewTunnelUnit(macHost)
 	macEng, err := engine.New(engine.Options{
-		JournalDir:  macJournal,
-		HostLock:    macLock,
-		Scope:       contract.ScopeUser,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-bt-mac")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-bt-mac"}},
+		JournalDir:      macJournal,
+		HostLock:        macLock,
+		Scope:           contract.ScopeUser,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, t.TempDir()),
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-bt-mac")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-bt-mac"}},
 	})
 	if err != nil {
 		t.Fatalf("engine.New(mac): %v", err)

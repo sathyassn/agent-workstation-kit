@@ -16,6 +16,7 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/shell"
@@ -143,11 +144,12 @@ func TestExistingZshrcPreservesForeignContentThroughRealEngineAndExactRevert(t *
 
 	table := platformtest.NewProcessTable("boot-epc008")
 	eng, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Scope:       contract.ScopeUser,
-		Containment: platformtest.NewContainment(table),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc008"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Scope:           contract.ScopeUser,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, t.TempDir()),
+		Containment:     platformtest.NewContainment(table),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc008"}},
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)

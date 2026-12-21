@@ -431,13 +431,14 @@ func TestLinuxRootAndMacOSUserPlanSideEffectFreeHandoverVerifyAndInterruptedReve
 
 			sink := &recordingSink{}
 			opts := engine.Options{
-				JournalDir:  journalDir,
-				HostLock:    lockPath,
-				Root:        fsRoot,
-				Scope:       tc.wantScope,
-				Sink:        sink,
-				Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc019-" + tc.name)),
-				Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc019-" + tc.name}},
+				JournalDir:      journalDir,
+				HostLock:        lockPath,
+				Root:            fsRoot,
+				PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+				Scope:           tc.wantScope,
+				Sink:            sink,
+				Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-epc019-" + tc.name)),
+				Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc019-" + tc.name}},
 			}
 			var eng *engine.Engine
 			if tc.wantScope == contract.ScopeRoot {
@@ -607,12 +608,13 @@ func TestLinuxRootApprovalGateRefusesUnapprovedApplyAndDriftedPreconditions(t *t
 		workloads.ConfigKeyBinaryPath:   "/usr/bin/podman",
 	}}
 	eng, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-approval-gate")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-approval-gate"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeRoot,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-approval-gate")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-approval-gate"}},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine: %v", err)
@@ -646,12 +648,13 @@ func TestLinuxRootApprovalGateRefusesUnapprovedApplyAndDriftedPreconditions(t *t
 			t.Fatalf("mkdir nonRootJournal: %v", err)
 		}
 		nonRootEng, err := engine.New(engine.Options{
-			JournalDir:  nonRootJournal,
-			HostLock:    filepath.Join(realTmp, "host-nonroot.lock"),
-			Root:        fsRoot,
-			Scope:       contract.ScopeRoot,
-			Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-approval-gate")),
-			Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-approval-gate"}},
+			JournalDir:      nonRootJournal,
+			HostLock:        filepath.Join(realTmp, "host-nonroot.lock"),
+			Root:            fsRoot,
+			PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+			Scope:           contract.ScopeRoot,
+			Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-approval-gate")),
+			Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-approval-gate"}},
 		})
 		if err != nil {
 			t.Fatalf("engine.New(non-root): %v", err)

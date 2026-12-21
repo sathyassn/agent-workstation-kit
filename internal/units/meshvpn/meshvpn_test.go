@@ -15,6 +15,7 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/meshvpn"
@@ -288,14 +289,15 @@ func TestApplyHandoverVerifyAndEveryBoundaryInterruptedRevertThroughRealEngine(t
 	// A test Root with ScopeUser passes the Wave 1 root admission check; the
 	// unit still describes its own scope.
 	eng, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeUser,
-		Sink:        sink,
-		Providers:   map[contract.StateProviderName]contract.StateProvider{meshvpn.ProviderName: u.Provider()},
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc016-mv")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc016-mv"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeUser,
+		Sink:            sink,
+		Providers:       map[contract.StateProviderName]contract.StateProvider{meshvpn.ProviderName: u.Provider()},
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-epc016-mv")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc016-mv"}},
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -438,13 +440,14 @@ func TestDaemonRollbackApplyPrefsVerifyMismatchesAndReplaceRevert(t *testing.T) 
 	// A test Root with ScopeUser passes the Wave 1 root admission check; the
 	// unit still describes its own scope.
 	engFail, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeUser,
-		Providers:   map[contract.StateProviderName]contract.StateProvider{meshvpn.ProviderName: uFail.Provider()},
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc016-fail")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc016-fail"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeUser,
+		Providers:       map[contract.StateProviderName]contract.StateProvider{meshvpn.ProviderName: uFail.Provider()},
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-epc016-fail")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc016-fail"}},
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -495,14 +498,15 @@ func TestDaemonRollbackApplyPrefsVerifyMismatchesAndReplaceRevert(t *testing.T) 
 	uRun := meshvpn.New(runningHost)
 	sink := &recordingSink{}
 	engRun, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeUser,
-		Sink:        sink,
-		Providers:   map[contract.StateProviderName]contract.StateProvider{meshvpn.ProviderName: uRun.Provider()},
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc016-run")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc016-run"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeUser,
+		Sink:            sink,
+		Providers:       map[contract.StateProviderName]contract.StateProvider{meshvpn.ProviderName: uRun.Provider()},
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-epc016-run")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc016-run"}},
 	})
 	if err != nil {
 		t.Fatalf("engine.New(run): %v", err)

@@ -412,13 +412,14 @@ func TestRevertPreflightRefusesDriftAndCorruptSnapshotWithoutMutatingHosts(t *te
 	cont := platformtest.NewContainment(platformtest.NewProcessTable("boot-epc014-preflight"))
 	wireHostnameRunner(cont, runner)
 	eng, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: cont,
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-preflight"}},
-		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: prov},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeRoot,
+		Containment:     cont,
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-preflight"}},
+		Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: prov},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine: %v", err)
@@ -540,13 +541,14 @@ func TestLinuxApplyVerifyAndInterruptedRevertThroughRealEngine(t *testing.T) {
 	cont := platformtest.NewContainment(table)
 	wireHostnameRunner(cont, fr)
 	eng, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: cont,
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-mi-linux"}},
-		Providers:   providers,
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeRoot,
+		Containment:     cont,
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-mi-linux"}},
+		Providers:       providers,
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine: %v", err)
@@ -751,13 +753,14 @@ func TestMacOSApplyVerifyStatusAndInterruptedRevertThroughRealEngine(t *testing.
 	cont := platformtest.NewContainment(table)
 	wireHostnameRunner(cont, fr)
 	eng, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: cont,
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-mi-macos"}},
-		Providers:   providers,
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeRoot,
+		Containment:     cont,
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-mi-macos"}},
+		Providers:       providers,
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine: %v", err)
@@ -918,13 +921,14 @@ func TestRevertClearsOnlyPreviouslyUnsetKeyWithoutTouchingOthers(t *testing.T) {
 	cont := platformtest.NewContainment(platformtest.NewProcessTable("boot-epc014-unset"))
 	wireHostnameRunner(cont, rec)
 	eng, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: cont,
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-unset"}},
-		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: prov},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeRoot,
+		Containment:     cont,
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-unset"}},
+		Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: prov},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine: %v", err)
@@ -1018,13 +1022,14 @@ func TestRootApplyRefusedWithoutApprovalAndSucceedsWithApproval(t *testing.T) {
 	cont := platformtest.NewContainment(platformtest.NewProcessTable("boot-epc014-approval"))
 	wireHostnameRunner(cont, runner)
 	eng, err := enginetest.NewRootEngine(t, engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeRoot,
-		Containment: cont,
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-approval"}},
-		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: prov},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeRoot,
+		Containment:     cont,
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-approval"}},
+		Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: prov},
 	})
 	if err != nil {
 		t.Fatalf("enginetest.NewRootEngine: %v", err)
@@ -1066,13 +1071,14 @@ func TestRootApplyRefusedWithoutApprovalAndSucceedsWithApproval(t *testing.T) {
 		nonRootCont := platformtest.NewContainment(platformtest.NewProcessTable("boot-epc014-approval-nonroot"))
 		wireHostnameRunner(nonRootCont, runner)
 		nonRootEng, err := engine.New(engine.Options{
-			JournalDir:  nonRootJournal,
-			HostLock:    filepath.Join(realTmp, "host-nonroot.lock"),
-			Root:        fsRoot,
-			Scope:       contract.ScopeRoot,
-			Containment: nonRootCont,
-			Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-approval-nonroot"}},
-			Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: prov},
+			JournalDir:      nonRootJournal,
+			HostLock:        filepath.Join(realTmp, "host-nonroot.lock"),
+			Root:            fsRoot,
+			PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+			Scope:           contract.ScopeRoot,
+			Containment:     nonRootCont,
+			Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-approval-nonroot"}},
+			Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: prov},
 		})
 		if err != nil {
 			t.Fatalf("engine.New(non-root): %v", err)

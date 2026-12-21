@@ -16,6 +16,7 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/firewall"
@@ -634,12 +635,13 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 	// A test Root with ScopeUser passes the Wave 1 root admission check; the
 	// unit still describes its own scope.
 	eng, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeUser,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-fw")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-fw"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeUser,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-fw")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-fw"}},
 		Providers: map[contract.StateProviderName]contract.StateProvider{
 			contract.ProviderUFW:       ufwProv,
 			contract.ProviderUnitMasks: avahiProv,
@@ -722,12 +724,13 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 		t.Fatalf("mkdir onJournal: %v", err)
 	}
 	engOn, err := engine.New(engine.Options{
-		JournalDir:  onJournal,
-		HostLock:    onLock,
-		Root:        fsRoot,
-		Scope:       contract.ScopeUser,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-fw")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-fw"}},
+		JournalDir:      onJournal,
+		HostLock:        onLock,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeUser,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-fw")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-fw"}},
 		Providers: map[contract.StateProviderName]contract.StateProvider{
 			contract.ProviderUFW:       ufwProv,
 			contract.ProviderUnitMasks: avahiProv,
@@ -776,12 +779,13 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 		t.Fatalf("mkdir offJournal: %v", err)
 	}
 	engOff, err := engine.New(engine.Options{
-		JournalDir:  offJournal,
-		HostLock:    offLock,
-		Root:        fsRoot,
-		Scope:       contract.ScopeUser,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-fw")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-fw"}},
+		JournalDir:      offJournal,
+		HostLock:        offLock,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeUser,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-fw")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-fw"}},
 		Providers: map[contract.StateProviderName]contract.StateProvider{
 			contract.ProviderUFW:       ufwProv,
 			contract.ProviderUnitMasks: avahiProv,
@@ -828,13 +832,14 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 	}
 	deadPID := 999993
 	eng1, err := engine.New(engine.Options{
-		JournalDir:  resJournal,
-		HostLock:    resLock,
-		Root:        fsRoot,
-		Scope:       contract.ScopeUser,
-		Grace:       15 * time.Millisecond,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-fw-res")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: deadPID, BootID: "boot-fw-res"}},
+		JournalDir:      resJournal,
+		HostLock:        resLock,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeUser,
+		Grace:           15 * time.Millisecond,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-fw-res")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: deadPID, BootID: "boot-fw-res"}},
 		Providers: map[contract.StateProviderName]contract.StateProvider{
 			contract.ProviderUFW:       ufwProv,
 			contract.ProviderUnitMasks: avahiProv,
@@ -852,12 +857,13 @@ func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testin
 	}
 	ufw.onApply = nil
 	eng2, err := engine.New(engine.Options{
-		JournalDir:  resJournal,
-		HostLock:    resLock,
-		Root:        fsRoot,
-		Scope:       contract.ScopeUser,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-fw-res")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-fw-res"}, deadPIDs: map[int]bool{deadPID: true}},
+		JournalDir:      resJournal,
+		HostLock:        resLock,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeUser,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-fw-res")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-fw-res"}, deadPIDs: map[int]bool{deadPID: true}},
 		Providers: map[contract.StateProviderName]contract.StateProvider{
 			contract.ProviderUFW:       ufwProv,
 			contract.ProviderUnitMasks: avahiProv,
@@ -903,13 +909,14 @@ func TestMacOSAppFirewallModesAndRevert(t *testing.T) {
 	)
 	u := firewall.New(host)
 	eng, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeUser,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-mac-fw")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-mac-fw"}},
-		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderAppFirewall: appProv},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeUser,
+		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-mac-fw")),
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-mac-fw"}},
+		Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderAppFirewall: appProv},
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -933,13 +940,14 @@ func TestMacOSAppFirewallModesAndRevert(t *testing.T) {
 			t.Fatalf("mkdir %s: %v", modeJournal, err)
 		}
 		modeEng, err := engine.New(engine.Options{
-			JournalDir:  modeJournal,
-			HostLock:    modeLock,
-			Root:        fsRoot,
-			Scope:       contract.ScopeUser,
-			Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-mac-fw")),
-			Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-mac-fw"}},
-			Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderAppFirewall: appProv},
+			JournalDir:      modeJournal,
+			HostLock:        modeLock,
+			Root:            fsRoot,
+			PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+			Scope:           contract.ScopeUser,
+			Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-mac-fw")),
+			Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-mac-fw"}},
+			Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderAppFirewall: appProv},
 		})
 		if err != nil {
 			t.Fatalf("engine.New(%s): %v", tc.name, err)

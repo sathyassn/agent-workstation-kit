@@ -20,6 +20,7 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 )
 
@@ -622,11 +623,12 @@ func TestFreshInstallNotReportedAsDriftAndDetectsManagedDrift(t *testing.T) {
 	var planWarnings []string
 	table := platformtest.NewProcessTable("boot-m1")
 	e, err := engine.New(engine.Options{
-		JournalDir:  filepath.Join(root, "journal"),
-		HostLock:    filepath.Join(root, "host.lock"),
-		Scope:       contract.ScopeUser,
-		Containment: platformtest.NewContainment(table),
-		Inspector:   table.Inspector(table.Spawn()),
+		JournalDir:      filepath.Join(root, "journal"),
+		HostLock:        filepath.Join(root, "host.lock"),
+		Scope:           contract.ScopeUser,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, root),
+		Containment:     platformtest.NewContainment(table),
+		Inspector:       table.Inspector(table.Spawn()),
 		Sink: sinkFunc(func(ev contract.Event) {
 			if ev.Step == contract.StepPlan && ev.Kind == contract.EventWarning {
 				planWarnings = append(planWarnings, ev.Text)
@@ -729,11 +731,12 @@ func TestCompleteHookBlockRemovalRequiresDriftChoice(t *testing.T) {
 		t.Helper()
 		table := platformtest.NewProcessTable(boot)
 		opts := engine.Options{
-			JournalDir:  journal,
-			HostLock:    hostLock,
-			Scope:       contract.ScopeUser,
-			Containment: platformtest.NewContainment(table),
-			Inspector:   table.Inspector(table.Spawn()),
+			JournalDir:      journal,
+			HostLock:        hostLock,
+			Scope:           contract.ScopeUser,
+			PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, root),
+			Containment:     platformtest.NewContainment(table),
+			Inspector:       table.Inspector(table.Spawn()),
 		}
 		if warnings != nil {
 			opts.Sink = sinkFunc(func(ev contract.Event) {
