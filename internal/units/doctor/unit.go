@@ -463,6 +463,39 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	}, nil
 }
 
+// CheckPreconditions verifies live host facts for an approved root plan under
+// the engine's host and journal locks before Apply mutates the target.
+func (u *Unit) CheckPreconditions(ctx context.Context, p contract.Plan) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	b, err := u.lookup(p.ID)
+	if err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if p.Unit != u.ID() || !slices.Equal(p.Changes, b.changes) {
+		return fmt.Errorf("preconditions %s: %w: plan does not match approved change set", u.ID(), ErrPlanDrifted)
+	}
+	if len(b.blockers) > 0 {
+		return fmt.Errorf("preconditions %s: %w: %s", u.ID(), ErrPlanBlocked, strings.Join(b.blockers, "; "))
+	}
+	for _, pair := range []struct {
+		path string
+		st   FileState
+	}{
+		{b.cfg.FullReportPath, b.reportBefore},
+		{b.cfg.ExportPath, b.exportBefore},
+	} {
+		if err := u.host.VerifyRootPathTrust(ctx, pair.path); err != nil {
+			return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+		}
+		if err := verifyPreApplyFile(ctx, u.host, pair.path, pair.st); err != nil {
+			return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+		}
+	}
+	return nil
+}
+
 // Apply collects read-only host audit data, evaluates drift/EOS/policy/health,
 // masks the serialised full report and public export bytes, writes both 0600
 // files via tx.WriteFile, and emits a redacted summary event. Apply returns

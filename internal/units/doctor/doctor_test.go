@@ -16,10 +16,15 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/doctor"
 )
+
+var _ engine.RootUnit = (*doctor.Unit)(nil)
+
+const testRootFleetCommit = "test-fleet-commit"
 
 type fakeInspector struct{ id platform.ProcessIdentity }
 
@@ -46,10 +51,18 @@ func (p *fakeProvider) CollectHostAudit(context.Context, doctor.Config) (doctor.
 
 type fakeHost struct {
 	*doctor.OSHost
+	root string
 }
 
 func (f *fakeHost) Owner(context.Context) (contract.Owner, error) {
 	return contract.Owner{UID: os.Getuid(), GID: os.Getgid()}, nil
+}
+
+func (f *fakeHost) ReadFile(ctx context.Context, path string) (doctor.FileState, error) {
+	if f.root != "" {
+		return f.OSHost.ReadFile(ctx, filepath.Join(f.root, path))
+	}
+	return f.OSHost.ReadFile(ctx, path)
 }
 
 func (f *fakeHost) VerifyRootPathTrust(context.Context, string) error {
@@ -64,12 +77,20 @@ type backupMetaEntry struct {
 // revertTx is a unit-local revert harness exercising Unit.Revert directly until
 // EPC-005 wires full engine-driven revert transactions.
 type revertTx struct {
+	root       string
 	declared   map[string]bool
 	backups    map[contract.BackupRef][]byte
 	backupMeta map[contract.BackupRef]backupMetaEntry
 	failPath   string
 	failedOnce map[string]bool
 	events     []contract.Event
+}
+
+func (r *revertTx) resolve(path string) string {
+	if r.root == "" {
+		return path
+	}
+	return filepath.Join(r.root, path)
 }
 
 var (
@@ -112,7 +133,8 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 	if r.shouldFail(path) {
 		return errors.New("injected mid-revert write interruption")
 	}
-	tmp := path + ".revert-tmp"
+	target := r.resolve(path)
+	tmp := target + ".revert-tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
@@ -120,7 +142,7 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 		_ = os.Remove(tmp)
 		return fmt.Errorf("chmod %s: %w", path, err)
 	}
-	return os.Rename(tmp, path)
+	return os.Rename(tmp, target)
 }
 
 func (r *revertTx) Remove(_ context.Context, path string) error {
@@ -130,7 +152,7 @@ func (r *revertTx) Remove(_ context.Context, path string) error {
 	if r.shouldFail(path) {
 		return errors.New("injected mid-revert remove interruption")
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(r.resolve(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
 	return nil
@@ -315,15 +337,20 @@ func TestDualOutputDriftExit6MissingDirBlockerAndInterruptedRevertBothOS(t *test
 			if err != nil {
 				t.Fatalf("EvalSymlinks: %v", err)
 			}
-			logDir := filepath.Join(realTmp, "log")
-			exportDir := filepath.Join(realTmp, "export")
+			fsRoot := filepath.Join(realTmp, "fsroot")
+			virtualReportPath := "/log/latest.json"
+			virtualExportPath := "/export/doctor-latest.json"
+			logDir := filepath.Join(fsRoot, "log")
+			exportDir := filepath.Join(fsRoot, "export")
 			journalDir := filepath.Join(realTmp, "journal")
 			lockPath := filepath.Join(realTmp, "host.lock")
-			if err := os.MkdirAll(journalDir, 0o700); err != nil {
-				t.Fatalf("mkdir journalDir: %v", err)
+			for _, d := range []string{fsRoot, journalDir} {
+				if err := os.MkdirAll(d, 0o700); err != nil {
+					t.Fatalf("mkdir %s: %v", d, err)
+				}
 			}
-			reportPath := filepath.Join(logDir, "latest.json")
-			exportPath := filepath.Join(exportDir, "doctor-latest.json")
+			reportPath := filepath.Join(fsRoot, virtualReportPath)
+			exportPath := filepath.Join(fsRoot, virtualExportPath)
 
 			now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 			// Build synthetic token fixtures dynamically so static secret scanners do not
@@ -365,24 +392,25 @@ func TestDualOutputDriftExit6MissingDirBlockerAndInterruptedRevertBothOS(t *test
 			}
 			osHost := doctor.NewOSHost(
 				doctor.WithOS(goos),
-				doctor.WithReportPath(reportPath),
-				doctor.WithExportPath(exportPath),
+				doctor.WithReportPath(virtualReportPath),
+				doctor.WithExportPath(virtualExportPath),
 				doctor.WithAuditProvider(prov),
 			)
-			fh := &fakeHost{OSHost: osHost}
+			fh := &fakeHost{OSHost: osHost, root: fsRoot}
 			u := doctor.New(fh)
 
 			sink := &recordingSink{}
-			eng, err := engine.New(engine.Options{
+			eng, err := enginetest.NewRootEngine(t, engine.Options{
 				JournalDir:  journalDir,
 				HostLock:    lockPath,
+				Root:        fsRoot,
 				Scope:       contract.ScopeRoot,
 				Sink:        sink,
 				Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc022-doc-" + goos)),
 				Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc022-doc-" + goos}},
 			})
 			if err != nil {
-				t.Fatalf("engine.New: %v", err)
+				t.Fatalf("enginetest.NewRootEngine: %v", err)
 			}
 
 			// 0. Missing parent dirs: Plan MUST report explicit blockers matching engine.backupOne.
@@ -403,16 +431,16 @@ func TestDualOutputDriftExit6MissingDirBlockerAndInterruptedRevertBothOS(t *test
 				}
 			}
 
-			plan, err := eng.Plan(ctx, u, contract.Inputs{})
+			plan, err := eng.StageRootPlan(ctx, u, contract.Inputs{}, testRootFleetCommit)
 			if err != nil || len(plan.BlockedBy) != 0 {
-				t.Fatalf("eng.Plan(ready) = (%+v, %v), want 0 blockers", plan, err)
+				t.Fatalf("eng.StageRootPlan(ready) = (%+v, %v), want 0 blockers", plan, err)
 			}
 
-			// 1. Drift detected -> Apply MUST commit both 0600 reports on disk (never rolled back!),
+			// 1. Drift detected -> ApplyRoot MUST commit both 0600 reports on disk (never rolled back!),
 			// mask every secret token in both files and events, and expose drift via Verify,
 			// Status().Drift, and ReadDriftError (ExitCode 6)!
-			if err := eng.Apply(ctx, u, plan); err != nil {
-				t.Fatalf("Apply(with drift) must commit reports on disk, got err=%v", err)
+			if err := eng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); err != nil {
+				t.Fatalf("ApplyRoot(with drift) must commit reports on disk, got err=%v", err)
 			}
 			secrets := []string{
 				tokGH,
@@ -476,8 +504,9 @@ func TestDualOutputDriftExit6MissingDirBlockerAndInterruptedRevertBothOS(t *test
 				t.Fatalf("did not find verified receipt")
 			}
 			rtx := &revertTx{
-				declared: map[string]bool{reportPath: true, exportPath: true},
-				failPath: reportPath,
+				root:     fsRoot,
+				declared: map[string]bool{virtualReportPath: true, virtualExportPath: true},
+				failPath: virtualReportPath,
 			}
 			if err := doctor.New(fh).Revert(ctx, rtx, receipt); err == nil {
 				t.Fatalf("expected injected revert interruption")
@@ -495,5 +524,149 @@ func TestDualOutputDriftExit6MissingDirBlockerAndInterruptedRevertBothOS(t *test
 				t.Fatalf("idempotent repeat Revert: %v", err)
 			}
 		})
+	}
+}
+
+func TestRootApprovalGateRefusesUnapprovedApply(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	virtualReportPath := "/log/latest.json"
+	virtualExportPath := "/export/doctor-latest.json"
+	realReportPath := filepath.Join(fsRoot, virtualReportPath)
+	realExportPath := filepath.Join(fsRoot, virtualExportPath)
+	journalDir := filepath.Join(realTmp, "journal")
+	lockPath := filepath.Join(realTmp, "host.lock")
+	for _, d := range []string{filepath.Dir(realReportPath), filepath.Dir(realExportPath), journalDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	prov := &fakeProvider{
+		snap: doctor.HostAuditSnapshot{
+			OSName:      "linux",
+			Now:         now,
+			OSEndOfLife: now.AddDate(0, 0, 180),
+			Policy: doctor.ObservedPolicy{
+				SSHAccountTopology:   "separate",
+				NewTerminalInCeiling: true,
+			},
+			Health: doctor.HostHealthInput{
+				KeyringHealthy:    true,
+				DNSTimingObserved: true,
+				DNSLookupDuration: 25 * time.Millisecond,
+			},
+		},
+	}
+	osHost := doctor.NewOSHost(
+		doctor.WithOS("linux"),
+		doctor.WithReportPath(virtualReportPath),
+		doctor.WithExportPath(virtualExportPath),
+		doctor.WithAuditProvider(prov),
+	)
+	fh := &fakeHost{OSHost: osHost, root: fsRoot}
+	u := doctor.New(fh)
+
+	eng, err := enginetest.NewRootEngine(t, engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Root:        fsRoot,
+		Scope:       contract.ScopeRoot,
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-doctor-gate")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-doctor-gate"}},
+	})
+	if err != nil {
+		t.Fatalf("enginetest.NewRootEngine: %v", err)
+	}
+	plan, err := eng.StageRootPlan(ctx, u, contract.Inputs{}, testRootFleetCommit)
+	if err != nil {
+		t.Fatalf("StageRootPlan: %v", err)
+	}
+
+	// 1. Direct Apply without root approval must fail with ErrRootApprovalRequired
+	// and write neither report file.
+	if err := eng.Apply(ctx, u, plan); !errors.Is(err, engine.ErrRootApprovalRequired) {
+		t.Fatalf("eng.Apply(root doctor without approval) = %v, want ErrRootApprovalRequired", err)
+	}
+	for _, p := range []string{realReportPath, realExportPath} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s created on unapproved Apply, stat err=%v", p, err)
+		}
+	}
+	if prov.calls != 0 {
+		t.Fatalf("provider called %d times on unapproved Apply, want 0", prov.calls)
+	}
+
+	// 2. ApplyRoot with a wrong approval phrase must fail closed with ExitPersonMustAct.
+	if err := eng.ApplyRoot(ctx, u, plan, "wrong-phrase"); !errors.Is(err, engine.ErrRootApprovalRequired) || engine.ExitCode(err) != contract.ExitPersonMustAct {
+		t.Fatalf("eng.ApplyRoot(wrong phrase) = %v (exit %d), want ErrRootApprovalRequired (exit %d)", err, engine.ExitCode(err), contract.ExitPersonMustAct)
+	}
+	for _, p := range []string{realReportPath, realExportPath} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s created on declined ApplyRoot, stat err=%v", p, err)
+		}
+	}
+
+	// 3. Real non-root engine (os.Geteuid() != 0) refuses StageRootPlan, Apply, and ApplyRoot.
+	if os.Geteuid() != 0 {
+		nonRootJournal := filepath.Join(realTmp, "journal-nonroot")
+		if err := os.MkdirAll(nonRootJournal, 0o700); err != nil {
+			t.Fatalf("mkdir nonRootJournal: %v", err)
+		}
+		nonRootEng, err := engine.New(engine.Options{
+			JournalDir:  nonRootJournal,
+			HostLock:    filepath.Join(realTmp, "host-nonroot.lock"),
+			Root:        fsRoot,
+			Scope:       contract.ScopeRoot,
+			Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-doctor-gate")),
+			Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-doctor-gate"}},
+		})
+		if err != nil {
+			t.Fatalf("engine.New(non-root): %v", err)
+		}
+		if _, err := nonRootEng.StageRootPlan(ctx, u, contract.Inputs{}, testRootFleetCommit); !errors.Is(err, engine.ErrRootApprovalRequired) {
+			t.Fatalf("nonRootEng.StageRootPlan = %v, want ErrRootApprovalRequired", err)
+		}
+		if err := nonRootEng.Apply(ctx, u, plan); !errors.Is(err, engine.ErrRootApprovalRequired) {
+			t.Fatalf("nonRootEng.Apply = %v, want ErrRootApprovalRequired", err)
+		}
+		if err := nonRootEng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); !errors.Is(err, engine.ErrRootApprovalRequired) {
+			t.Fatalf("nonRootEng.ApplyRoot = %v, want ErrRootApprovalRequired", err)
+		}
+	}
+
+	// 4. Live drift between StageRootPlan and ApplyRoot is caught by
+	// CheckPreconditions under both locks and refused with ErrRootInputsChanged.
+	if err := os.WriteFile(realReportPath, []byte(`{"drifted":true}`), 0o600); err != nil {
+		t.Fatalf("write drifted report: %v", err)
+	}
+	if err := eng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); !errors.Is(err, engine.ErrRootInputsChanged) || !errors.Is(err, doctor.ErrPlanDrifted) {
+		t.Fatalf("eng.ApplyRoot(drifted target) = %v, want ErrRootInputsChanged wrapping ErrPlanDrifted", err)
+	}
+	if _, err := os.Stat(realExportPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("export file created on drifted precondition refusal, stat err=%v", err)
+	}
+	if prov.calls != 0 {
+		t.Fatalf("provider called %d times on drifted precondition refusal, want 0", prov.calls)
+	}
+	if err := os.Remove(realReportPath); err != nil {
+		t.Fatalf("remove drifted report: %v", err)
+	}
+
+	// 5. Control: the exact same staged plan succeeds when supplied with the valid
+	// approval phrase through ApplyRoot.
+	if err := eng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); err != nil {
+		t.Fatalf("eng.ApplyRoot(valid phrase) = %v, want nil", err)
+	}
+	for _, p := range []string{realReportPath, realExportPath} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected %s after approved ApplyRoot: %v", p, err)
+		}
 	}
 }
