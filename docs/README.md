@@ -78,6 +78,7 @@ restating changing product choices, field definitions, or operating rules.
 | Linux configuration phases | [Linux setup](02-linux-setup.md) |
 | macOS configuration phases | [macOS setup](03-macos-setup.md) |
 | Local users, privileges, and `agentctl` | [Accounts and access](04-accounts-and-access.md) |
+| Hostnames and Linux `/etc/hosts` loopback | [Machine identity unit](machine-identity.md) |
 | Installed developer tools | [Development tooling](05-tooling.md) |
 | Pinned language runtimes (`mise`) | [Runtimes unit](runtimes.md) |
 | Exact-pinned OS packages and S5 masks | [Packages unit](packages.md) |
