@@ -1304,6 +1304,20 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 	return nil
 }
 
+// StatusWithReceipt reports Status, with no drift until the kit holds a
+// verified receipt for this unit: slices the kit has not written yet have not
+// drifted from anything the kit left there.
+func (u *Unit) StatusWithReceipt(ctx context.Context, last *contract.Receipt) (contract.Status, error) {
+	st, err := u.Status(ctx)
+	if err != nil {
+		return contract.Status{}, err
+	}
+	if last == nil {
+		st.Drift = []string{}
+	}
+	return st, nil
+}
+
 // Status reports whether both agent-work.slice and the agent.slice drop-in are
 // currently present on the machine.
 func (u *Unit) Status(ctx context.Context) (contract.Status, error) {

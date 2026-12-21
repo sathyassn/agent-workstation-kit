@@ -707,6 +707,20 @@ func (u *Unit) Describe(context.Context) (contract.Description, error) {
 	}, nil
 }
 
+// StatusWithReceipt reports Status, with no drift until the kit holds a
+// verified receipt for this unit: a firewall the kit has not changed yet has
+// not drifted from anything the kit left there.
+func (u *Unit) StatusWithReceipt(ctx context.Context, last *contract.Receipt) (contract.Status, error) {
+	st, err := u.Status(ctx)
+	if err != nil {
+		return contract.Status{}, err
+	}
+	if last == nil {
+		st.Drift = []string{}
+	}
+	return st, nil
+}
+
 // Status reports live applied status and drift for Linux UFW+Avahi or macOS
 // Application Firewall.
 func (u *Unit) Status(ctx context.Context) (contract.Status, error) {

@@ -444,6 +444,20 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 	return nil
 }
 
+// StatusWithReceipt reports Status, with no drift until the kit holds a
+// verified receipt for this unit: a home the kit has not changed yet has not
+// drifted from anything the kit left there.
+func (u *Unit) StatusWithReceipt(ctx context.Context, last *contract.Receipt) (contract.Status, error) {
+	st, err := u.Status(ctx)
+	if err != nil {
+		return contract.Status{}, err
+	}
+	if last == nil {
+		st.Drift = []string{}
+	}
+	return st, nil
+}
+
 // Status reports whether the live home matches the default shell baseline.
 func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
 	p, err := u.Plan(ctx, contract.Inputs{Platform: contract.PlatformFacts{OS: u.host.OS()}})
