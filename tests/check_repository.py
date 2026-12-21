@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import importlib.util
 import json
 import os
 import re
@@ -90,7 +91,20 @@ def fleetctl_run_apply_issues(root: Path) -> list[str]:
 
 
 CHANGELOG_GUARDED = ("scripts/", "config/", "templates/")
-RELEASE_HEADING = re.compile(r"^## \[[^\]]+\] - \d{4}-\d{2}-\d{2}$", re.MULTILINE)
+CHANGELOG_FRAGMENTS = "changelog.d/"
+VERSION_HEADING = re.compile(r"## \[([^\]]+)\]")
+
+
+def _load_assembler():
+    """Load scripts/assemble_changelog.py, which defines what a release heading is."""
+    spec = importlib.util.spec_from_file_location("_assemble_changelog", ROOT / "scripts/assemble_changelog.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+ASSEMBLER = _load_assembler()
 
 
 def _git(root: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
@@ -102,24 +116,33 @@ def _normal(line: str) -> str:
     return " ".join(line.split())
 
 
-def unreleased_bullets(text: str) -> set[str]:
-    """Return the bullet lines of the [Unreleased] section, whitespace-normalised."""
-    section = text.split("\n## [Unreleased]", 1)
-    if len(section) < 2:
-        return set()
-    body = section[1].split("\n## ", 1)[0]
-    return {_normal(line) for line in body.splitlines() if line.lstrip().startswith("- ")}
+def changelog_sections(text: str) -> dict[str, list[str]]:
+    """The bullets of each `## ` section, whitespace-normalised.
+
+    A version section is keyed by its version without the date, so a changed
+    date is not a new section. Bullets above the first section have the key "".
+    A bullet without text does not count.
+    """
+    sections: dict[str, list[str]] = {"": []}
+    key = ""
+    for line in text.splitlines():
+        if line.startswith("## "):
+            key = section_key(line)
+            sections.setdefault(key, [])
+        elif _normal(line).startswith(("- ", "* ", "+ ")):
+            sections[key].append(_normal(line))
+    return sections
 
 
-def first_release_heading(text: str) -> str | None:
-    """The first version heading after [Unreleased], if it is a dated release."""
+def section_key(heading: str) -> str:
+    version = VERSION_HEADING.match(heading)
+    return version.group(1) if version else _normal(heading)
+
+
+def heading_below_unreleased(text: str) -> str | None:
     section = text.split("\n## [Unreleased]", 1)
-    if len(section) < 2:
-        return None
-    following = re.search(r"^## .*$", section[1], re.MULTILINE)
-    if following and RELEASE_HEADING.fullmatch(following.group(0)):
-        return following.group(0)
-    return None
+    following = re.search(r"^## .*$", section[1], re.MULTILINE) if len(section) == 2 else None
+    return following.group(0) if following else None
 
 
 def changelog_base(root: Path) -> str | None:
@@ -131,32 +154,74 @@ def changelog_base(root: Path) -> str | None:
     return merge_base.stdout.strip() if merge_base.returncode == 0 and merge_base.stdout.strip() else None
 
 
+def is_changelog_fragment(relative: str) -> bool:
+    return (relative.startswith(CHANGELOG_FRAGMENTS) and relative.endswith(".md")
+            and relative != CHANGELOG_FRAGMENTS + "README.md")
+
+
 def changelog_entry_issue(root: Path, base: str | None) -> str | None:
-    """Fail a change to scripts/, config/ or templates/ that adds no [Unreleased] bullet."""
+    """Check where a change records its changelog entry.
+
+    A change to scripts/, config/ or templates/ needs a new bullet in a
+    changelog.d/ fragment. Only a release adds to CHANGELOG.md, and it leaves no
+    fragment behind. `scripts/assemble_changelog.py --check` checks the format.
+    """
     if base is None:
         return None
+    unreadable = "cannot compare the branch with its base " + base + " to check the changelog"
     # --no-renames: a file moved out of scripts/ still counts as a change there.
     changed = _git(root, "diff", "--name-only", "--no-renames", base)
     untracked = _git(root, "ls-files", "--others", "--exclude-standard")
-    if changed.returncode or untracked.returncode:
-        return "cannot compare the branch with its base " + base + " to check CHANGELOG.md"
+    base_files = _git(root, "ls-tree", "-r", "-z", "--name-only", base, "--", CHANGELOG_FRAGMENTS)
+    previous = _git(root, "show", base + ":CHANGELOG.md")
+    if changed.returncode or untracked.returncode or base_files.returncode or previous.returncode:
+        return unreadable
+    current = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    before, after = changelog_sections(previous.stdout), changelog_sections(current)
+    fragments = [path for path in sorted((root / CHANGELOG_FRAGMENTS).glob("*.md"))
+                 if is_changelog_fragment(CHANGELOG_FRAGMENTS + path.name)]
+    # A release adds one new version directly below [Unreleased] and keeps every
+    # earlier one. Changing the date or version of an existing heading is no release.
+    release = None
+    heading = heading_below_unreleased(current)
+    if heading and section_key(heading) not in before and before.keys() <= after.keys():
+        release = section_key(heading)
+        if not ASSEMBLER.is_release_heading(heading) or not after[release]:
+            return (f"the new heading {heading!r} in CHANGELOG.md is not a release; a release has a "
+                    "'## [X.Y.Z] - YYYY-MM-DD' heading with a valid version and date, and at least one entry")
+    # Only the new release section may gain entries. An existing entry may be
+    # corrected in a past section, but [Unreleased] takes no new text at all.
+    known = {_normal(line) for line in previous.stdout.splitlines()}
+    for section, bullets in after.items():
+        if section == release:
+            continue
+        grown = len(bullets) > len(before.get(section, []))
+        if grown or (section == "Unreleased" and any(bullet not in known for bullet in bullets)):
+            place = f"the {section!r} section" if section else "the introduction"
+            return (f"this change adds an entry to {place} of CHANGELOG.md; move it to its own file, "
+                    "changelog.d/TSK-NNN.md (see changelog.d/README.md)")
+    if release:
+        # A fragment left behind would miss the release notes.
+        if fragments:
+            return ("this release leaves fragments in changelog.d/: " + ", ".join(path.name for path in fragments)
+                    + "; restore CHANGELOG.md and changelog.d/ from main and run make changelog-assemble again")
+        return None
+    # A new entry is a bullet whose text appears nowhere in the base changelog
+    # or fragments, so moving an old bullet or re-spacing one does not count.
     paths = set(changed.stdout.split()) | set(untracked.stdout.split())
     if not any(path.startswith(CHANGELOG_GUARDED) for path in paths):
         return None
-    current = (root / "CHANGELOG.md").read_text(encoding="utf-8")
-    previous = _git(root, "show", base + ":CHANGELOG.md")
-    before = previous.stdout if previous.returncode == 0 else ""
-    # A new entry is a bullet whose text appears nowhere in the base changelog,
-    # so moving an old bullet or re-spacing one does not count.
-    known = {_normal(line) for line in before.splitlines()}
-    if any(bullet not in known for bullet in unreleased_bullets(current)):
-        return None
-    # A release moves [Unreleased] under a new dated heading directly below it.
-    release = first_release_heading(current)
-    if release and release not in before.splitlines():
-        return None
-    return ("this change touches scripts/, config/ or templates/ but adds no bullet under "
-            "## [Unreleased] in CHANGELOG.md; add one short entry linked to the pull request")
+    for name in filter(is_changelog_fragment, base_files.stdout.split("\0")):
+        shown = _git(root, "show", base + ":" + name)
+        if shown.returncode:
+            return unreadable
+        known.update(_normal(line) for line in shown.stdout.splitlines())
+    for path in fragments:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if any(line.startswith("- ") and _normal(line) not in known for line in lines):
+            return None
+    return ("this change touches scripts/, config/ or templates/ but adds no changelog entry; "
+            "add one in changelog.d/TSK-NNN.md (see changelog.d/README.md)")
 
 
 AGENTS_PATH = re.compile(r"(?<![\w/.-])((?:scripts|config|templates|docs|skills|tests)/[\w./-]*[\w/])")

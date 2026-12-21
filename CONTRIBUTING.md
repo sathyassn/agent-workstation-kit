@@ -48,11 +48,13 @@ fleet data, organization-only policy, personal paths, or credentials.
 7. Preserve preview behavior. A mutating path must require explicit `--apply`;
    privileged or recovery-sensitive changes need the documented human gate.
 8. Update examples, tests and documentation when behavior or profile fields
-   change. Add one short bullet per change under `## [Unreleased]` in
-   `CHANGELOG.md`, linked to the pull request; `make repo-check` fails when
-   `scripts/`, `config/` or `templates/` change without one. It compares with
-   `origin/main` (or `CHANGELOG_BASE`); without either it prints a note and
-   skips, and hosted CI always sets the base. When a change
+   change. Record each change in your own file under
+   [changelog.d/](changelog.d/README.md), never in `CHANGELOG.md`, which only a
+   release edits. `make repo-check` fails when `scripts/`, `config/` or
+   `templates/` change without a new entry there, and when a pull request adds
+   an entry to `CHANGELOG.md`. It compares with `origin/main` (or
+   `CHANGELOG_BASE`); without either it prints a note and skips the comparison,
+   and hosted CI always sets the base for a pull request. When a change
    adds, renames or removes a command, flag or file location, update
    `AGENTS.md` in the same pull request.
 9. Run `make ci-check` and `make public-check` before requesting review. On

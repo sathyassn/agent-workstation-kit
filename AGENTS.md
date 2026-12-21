@@ -27,7 +27,8 @@ it before acting. `CLAUDE.md` includes it.
 | `docs/` | Guides; `docs/README.md` is the index, `docs/runbooks/` the task runbooks |
 | `skills/setup-agent-workstation/` | The setup skill for agents |
 | `tests/` | Unit, fixture and repository checks run by `make check` |
-| `CHANGELOG.md`, `VERSION` | Release history and the current version |
+| `changelog.d/` | One changelog fragment per change; `scripts/assemble_changelog.py` checks and assembles them |
+| `CHANGELOG.md`, `VERSION` | Release history and the current version; only a release edits them |
 
 ## 3. Rules an agent never breaks
 
@@ -238,7 +239,7 @@ issue #5, step 4).
    check before acting, and be idempotent.
 2. Add its live check to `scripts/lib/phase_verification.py`, with tests.
 3. Record the upstream source in [primary sources](docs/11-primary-sources.md).
-4. Add a `CHANGELOG.md` entry, and update this file if a command or path changed.
+4. Add a `changelog.d/` fragment, and update this file if a command or path changed.
 5. Run the gates:
 
    ```bash
@@ -256,7 +257,7 @@ issue #5, step 4).
 
 1. Check the component's upstream source in [primary sources](docs/11-primary-sources.md).
 2. Change the pin, checksum or config key in a focused pull request, with a test.
-3. Note the change under `Changed` or `Fixed` in `CHANGELOG.md`.
+3. Note the change under `Changed` or `Fixed` in a `changelog.d/` fragment.
 
 - Success: `make ci-check` and `make public-check` exit 0 with the new pin.
 - Verify: the recorded checksum matches the vendor's published value.
@@ -358,8 +359,9 @@ open until the operator provides evidence that the required step is complete.
   short body bullets, and no AI attribution or emoji. Keep each commit focused,
   and mark a breaking interface or schema change explicitly.
 - Keep the hooks on: `git config core.hooksPath .codeflow/git-hooks`.
-- Every change to `scripts/`, `config/` or `templates/` adds a bullet under
-  `## [Unreleased]` in `CHANGELOG.md`; `make repo-check` enforces it against
+- Every change to `scripts/`, `config/` or `templates/` adds an entry in its own
+  file, `changelog.d/TSK-NNN.md` ([format](changelog.d/README.md)). Never add an
+  entry to `CHANGELOG.md`. `make repo-check` enforces both against
   `origin/main` (or `CHANGELOG_BASE`), and prints a note when it has no base.
 - When a change adds, renames or removes a command, flag or file location,
   update this file in the same pull request. `make repo-check` checks that
@@ -380,7 +382,7 @@ open until the operator provides evidence that the required step is complete.
   (non-rc) release; see [releasing](docs/maintenance/releasing.md). The Python
   `0.2.0-rc` line is frozen; the Go `wskit` releases as `1.0.0-alpha.N`,
   `-beta.N`, `-rc.N`, then `1.0.0`. Note every change to the unit catalog,
-  registries and presets in `CHANGELOG.md`.
+  registries and presets in a `changelog.d/` fragment.
 - Every pull request meets the [engineering standard](docs/standards/engineering.md).
 - A person reviews and merges every pull request.
 

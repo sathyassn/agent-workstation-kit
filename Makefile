@@ -3,7 +3,7 @@ PYTHON ?= python3
 BASH_BIN ?= bash
 IDENTITY_SOURCE ?= $(if $(filter true,$(GITHUB_ACTIONS)),ci,local)
 
-.PHONY: bash-check check ci-check git-discipline-check go-check go-release-check public-check public-draft-check repo-check repo-ci-check repo-non-privacy-check skill-check shell-check stage-wskit-release unit-check unit-non-privacy-check unit-public-scan-check python-check
+.PHONY: bash-check changelog-assemble changelog-check check ci-check git-discipline-check go-check go-release-check public-check public-draft-check repo-check repo-ci-check repo-non-privacy-check skill-check shell-check stage-wskit-release unit-check unit-non-privacy-check unit-public-scan-check python-check
 
 check: bash-check shell-check python-check unit-check skill-check repo-check git-discipline-check public-draft-check
 
@@ -94,13 +94,21 @@ unit-public-scan-check:
 
 unit-check: unit-non-privacy-check unit-public-scan-check
 
-repo-non-privacy-check:
+repo-non-privacy-check: changelog-check
 	@$(PYTHON) tests/check_repository.py --skip-privacy-checks
 	@$(PYTHON) tests/catalog_tables.py
 
-repo-check:
+repo-check: changelog-check
 	@$(PYTHON) tests/check_repository.py
 	@$(PYTHON) tests/catalog_tables.py
+
+changelog-check:
+	@$(PYTHON) scripts/assemble_changelog.py --check
+
+# Release step: make changelog-assemble VERSION=X.Y.Z DATE=YYYY-MM-DD
+# previews; add APPLY=1 to write CHANGELOG.md and delete the fragments.
+changelog-assemble:
+	@$(PYTHON) scripts/assemble_changelog.py --version "$(VERSION)" --date "$(DATE)" $(if $(filter 1,$(APPLY)),--apply)
 
 git-discipline-check:
 	@$(PYTHON) scripts/check_git_discipline.py policy

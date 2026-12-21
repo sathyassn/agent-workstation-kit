@@ -2,15 +2,15 @@
 
 [Documentation home](../README.md) · [Changelog](../../CHANGELOG.md) · [Contributing](../../CONTRIBUTING.md)
 
-A release turns the `[Unreleased]` changelog section into a tagged version that
+A release turns the pending changelog entries into a tagged version that
 private fleets can pin. The repository owner decides when to release; an agent
 prepares the release pull request and never tags or publishes on its own.
 
 ```text
-merged pull requests, each with an [Unreleased] entry
+merged pull requests, each with its own changelog.d/ fragment
         |
         v
-release PR: pick version -> move [Unreleased] under it -> bump VERSION
+release PR: pick version -> assemble the fragments under it -> bump VERSION
         |                                (+ template kit.lock)
         v
 owner merges -> owner tags vX.Y.Z[-rc.N] -> owner publishes GitHub release
@@ -21,15 +21,20 @@ private fleets set kit.lock to the version (without the v)
 
 ## Every pull request
 
-- Add one short bullet per change under `## [Unreleased]` in `CHANGELOG.md`.
-- Put it in the matching group: Added, Changed, Deprecated, Removed, Fixed or
-  Security. Create the group heading if it is missing.
-- End the bullet with the pull request link, for example `([#12])`, and add the
-  `[#12]: https://github.com/sathyassn/agent-workstation-kit/pull/12` reference
-  below the section.
-- `make repo-check` fails when a branch changes `scripts/`, `config/` or
-  `templates/` without a new `[Unreleased]` bullet. Docs-only changes may add
-  one but do not have to.
+- Add one file, `changelog.d/TSK-NNN.md`, with one short entry per change. The
+  [fragment guide](../../changelog.d/README.md) has the template and the format.
+- Do not add entries to `CHANGELOG.md`. Only the release pull request does.
+- `make changelog-check` validates the fragments. `make repo-check` runs it too,
+  and fails when a branch:
+  - changes `scripts/`, `config/` or `templates/` without a new fragment entry;
+  - adds an entry to any section of `CHANGELOG.md` other than the one a release
+    creates; or
+  - is a release that leaves fragments behind.
+- A pull request may correct the text of an entry in a past release. Correct an
+  entry still under `[Unreleased]` in the release pull request.
+- Docs-only changes may add a fragment but do not have to.
+- An open branch that already added an entry to `CHANGELOG.md` moves it to its
+  own fragment and restores `CHANGELOG.md` from `main`.
 
 ## Pick the version
 
@@ -48,10 +53,32 @@ upgrade notes.
 
 On a branch such as `chore/release-0.3.0-rc.1`:
 
-1. In `CHANGELOG.md`, add a heading `## [0.3.0-rc.1] - YYYY-MM-DD` directly
-   under `## [Unreleased]`, so the existing entries now sit under the new
-   version. Leave `## [Unreleased]` empty above it, and remove its "Planned as
-   release" line.
+1. Preview the release section, then write it:
+
+   ```bash
+   make changelog-assemble VERSION=0.3.0-rc.1 DATE=YYYY-MM-DD
+   make changelog-assemble VERSION=0.3.0-rc.1 DATE=YYYY-MM-DD APPLY=1
+   ```
+
+   The preview prints the section and writes nothing. With `APPLY=1` it:
+   - adds `## [0.3.0-rc.1] - YYYY-MM-DD` directly under `## [Unreleased]`;
+   - moves every `[Unreleased]` entry there, then the fragment entries in task
+     order, and leaves `## [Unreleased]` empty;
+   - drops the "Planned as release" line and deletes the fragments.
+
+   Edit the wording of the new section afterwards if it needs it.
+
+   A release section is always assembled from all of its sources, so the script
+   refuses a version that `CHANGELOG.md` already has. To assemble it again, for
+   example because `main` gained fragments before the release merged or a run
+   stopped halfway, restore the sources from `main` first. Then redo any wording
+   edits:
+
+   ```bash
+   git merge origin/main
+   git restore --source=origin/main -- CHANGELOG.md changelog.d
+   make changelog-assemble VERSION=0.3.0-rc.1 DATE=YYYY-MM-DD APPLY=1
+   ```
 2. Write `0.3.0-rc.1` to `VERSION` and to `templates/private-fleet/kit.lock`.
 3. Update the version mentioned in `README.md`.
 4. Run `make ci-check` and `make public-check`; both must pass.
