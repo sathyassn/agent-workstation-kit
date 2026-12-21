@@ -554,3 +554,578 @@ func TestApplyVerifyInterruptedRevertAndBackupDigestCheckThroughRealEngine(t *te
 		t.Fatalf("idempotent repeat Revert: %v", err)
 	}
 }
+
+// --- TSK-1052: repository-pinned toolchains -------------------------------
+
+const fixtureGoMod = "module example.com/fixture\n\ngo 1.26.11\n"
+
+func osNameForTest() string {
+	if runtime.GOOS == "darwin" {
+		return "macos"
+	}
+	return "linux"
+}
+
+// repoFixture writes files into a new repository folder under root.
+func repoFixture(t *testing.T, root, name string, files map[string]string) string {
+	t.Helper()
+	repo := filepath.Join(root, name)
+	if err := os.MkdirAll(repo, 0o700); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	for f, body := range files {
+		if err := os.WriteFile(filepath.Join(repo, f), []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", f, err)
+		}
+	}
+	return repo
+}
+
+// treeDigest records every file's bytes and mode under root.
+func treeDigest(t *testing.T, root string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		entry := info.Mode().String()
+		if d.Type().IsRegular() {
+			data, err := os.ReadFile(path) //nolint:gosec // path under t.TempDir()
+			if err != nil {
+				return err
+			}
+			entry += ":" + string(data)
+		}
+		out[path] = entry
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	return out
+}
+
+func reposConfig(t *testing.T, repos ...string) map[contract.ConfigKey]string {
+	t.Helper()
+	raw, err := json.Marshal(repos)
+	if err != nil {
+		t.Fatalf("marshal repos: %v", err)
+	}
+	return map[contract.ConfigKey]string{runtimes.ConfigKeyRepos: string(raw)}
+}
+
+func TestParsePinFileFormats(t *testing.T) {
+	t.Parallel()
+	type want struct{ tool, version string }
+	cases := []struct {
+		name    string
+		file    string
+		body    string
+		want    []want
+		wantErr error
+	}{
+		{name: "go.mod go directive", file: runtimes.PinFileGoMod, body: fixtureGoMod, want: []want{{"go", "1.26.11"}}},
+		{name: "go.mod toolchain wins", file: runtimes.PinFileGoMod, body: "module m\n\ngo 1.26.0\n\ntoolchain go1.26.12\n", want: []want{{"go", "1.26.12"}}},
+		{name: "go.mod without go line", file: runtimes.PinFileGoMod, body: "module m\n", want: nil},
+		{name: "go.mod minor only", file: runtimes.PinFileGoMod, body: "module m\n\ngo 1.26\n", wantErr: runtimes.ErrRepoPinInvalid},
+		{name: "go.mod toolchain older than go", file: runtimes.PinFileGoMod, body: "module m\n\ngo 1.26.11\n\ntoolchain go1.26.2\n", wantErr: runtimes.ErrRepoPinConflict},
+		{name: "go.mod toolchain default", file: runtimes.PinFileGoMod, body: "module m\n\ngo 1.26.11\n\ntoolchain default\n", wantErr: runtimes.ErrRepoPinInvalid},
+		{name: "go.mod unparseable", file: runtimes.PinFileGoMod, body: "module m\n\ngo one.two\n", wantErr: runtimes.ErrRepoPinInvalid},
+		{name: "rust-toolchain plain", file: runtimes.PinFileRustToolchain, body: "1.83.0\n", want: []want{{"rust", "1.83.0"}}},
+		{name: "rust-toolchain legacy toml", file: runtimes.PinFileRustToolchain, body: "[toolchain]\nchannel = \"1.83.0\"\n", want: []want{{"rust", "1.83.0"}}},
+		{name: "rust-toolchain stable", file: runtimes.PinFileRustToolchain, body: "stable\n", wantErr: runtimes.ErrRepoPinInvalid},
+		{name: "rust-toolchain empty", file: runtimes.PinFileRustToolchain, body: "\n", wantErr: runtimes.ErrRepoPinInvalid},
+		{name: "rust-toolchain.toml", file: runtimes.PinFileRustToolchainTOML, body: "[toolchain]\nchannel = \"1.83.0\"\ncomponents = [\"clippy\"]\n", want: []want{{"rust", "1.83.0"}}},
+		{name: "rust-toolchain.toml no channel", file: runtimes.PinFileRustToolchainTOML, body: "[toolchain]\ncomponents = [\"clippy\"]\n", wantErr: runtimes.ErrRepoPinInvalid},
+		{name: "rust-toolchain.toml bad toml", file: runtimes.PinFileRustToolchainTOML, body: "[toolchain\n", wantErr: runtimes.ErrRepoPinInvalid},
+		{name: ".nvmrc v prefix", file: runtimes.PinFileNvmrc, body: "v22.16.0\n", want: []want{{"node", "22.16.0"}}},
+		{name: ".nvmrc lts alias", file: runtimes.PinFileNvmrc, body: "lts/*\n", wantErr: runtimes.ErrRepoPinInvalid},
+		{name: ".node-version", file: runtimes.PinFileNodeVersion, body: "22.16.0", want: []want{{"node", "22.16.0"}}},
+		{name: ".node-version partial", file: runtimes.PinFileNodeVersion, body: "22\n", wantErr: runtimes.ErrRepoPinInvalid},
+		{name: ".tool-versions", file: runtimes.PinFileToolVersions, body: "# comment\ngolang 1.26.11\nnodejs 22.16.0 20.0.0\npython 3.13.1 # trailing\n", want: []want{{"go", "1.26.11"}, {"node", "22.16.0"}, {"python", "3.13.1"}}},
+		{name: ".tool-versions unsupported tool", file: runtimes.PinFileToolVersions, body: "terraform 1.9.0\n", wantErr: runtimes.ErrRepoPinUnsupported},
+		{name: ".tool-versions missing version", file: runtimes.PinFileToolVersions, body: "golang\n", wantErr: runtimes.ErrRepoPinInvalid},
+		{name: ".tool-versions system", file: runtimes.PinFileToolVersions, body: "nodejs system\n", wantErr: runtimes.ErrRepoPinInvalid},
+		{name: "mise.toml forms", file: runtimes.PinFileMiseTOML, body: "[tools]\ngo = \"1.26.11\"\nnode = [\"22.16.0\", \"20.0.0\"]\npython = { version = \"3.13.1\" }\n", want: []want{{"go", "1.26.11"}, {"node", "22.16.0"}, {"python", "3.13.1"}}},
+		{name: "mise.toml no tools", file: runtimes.PinFileDotMiseTOML, body: "[env]\nFOO = \"bar\"\n", want: nil},
+		{name: "mise.toml latest", file: runtimes.PinFileMiseTOML, body: "[tools]\nnode = \"latest\"\n", wantErr: runtimes.ErrRepoPinInvalid},
+		{name: "mise.toml unsupported backend", file: runtimes.PinFileMiseTOML, body: "[tools]\n\"npm:prettier\" = \"3.0.0\"\n", wantErr: runtimes.ErrRepoPinUnsupported},
+		{name: "mise.toml bad value", file: runtimes.PinFileMiseTOML, body: "[tools]\nnode = 22\n", wantErr: runtimes.ErrRepoPinInvalid},
+		{name: "mise.toml bad toml", file: runtimes.PinFileMiseTOML, body: "[tools\n", wantErr: runtimes.ErrRepoPinInvalid},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := runtimes.ParsePinFile(tc.file, []byte(tc.body))
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("ParsePinFile(%s) error = %v, want %v", tc.file, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParsePinFile(%s): %v", tc.file, err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("ParsePinFile(%s) = %+v, want %+v", tc.file, got, tc.want)
+			}
+			for i, w := range tc.want {
+				if got[i].Tool != w.tool || got[i].Version != w.version {
+					t.Fatalf("pin %d = %s@%s, want %s@%s", i, got[i].Tool, got[i].Version, w.tool, w.version)
+				}
+			}
+		})
+	}
+}
+
+func TestParseRepoRoots(t *testing.T) {
+	t.Parallel()
+	if repos, err := runtimes.ParseRepoRoots(nil); err != nil || repos != nil {
+		t.Fatalf("unset = %v, %v; want nil, nil", repos, err)
+	}
+	for _, raw := range []string{"", "not json", "[]", `["relative/repo"]`, `["/a/../b"]`, `["/a","/a"]`} {
+		_, err := runtimes.ParseRepoRoots(map[contract.ConfigKey]string{runtimes.ConfigKeyRepos: raw})
+		if !errors.Is(err, runtimes.ErrInvalidConfig) {
+			t.Fatalf("ParseRepoRoots(%q) = %v, want ErrInvalidConfig", raw, err)
+		}
+	}
+}
+
+func TestPlanDiscoversRepoPinsWithoutMutation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	homeDir := filepath.Join(realTmp, "home")
+	if err := os.MkdirAll(filepath.Join(homeDir, ".config", "mise"), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	reposRoot := filepath.Join(realTmp, "repos")
+	goRepo := repoFixture(t, reposRoot, "go-repo", map[string]string{runtimes.PinFileGoMod: fixtureGoMod})
+	polyRepo := repoFixture(t, reposRoot, "poly-repo", map[string]string{
+		runtimes.PinFileRustToolchainTOML: "[toolchain]\nchannel = \"1.83.0\"\n",
+		runtimes.PinFileNvmrc:             "v22.16.0\n",
+		runtimes.PinFileToolVersions:      "nodejs 22.16.0\npython 3.13.1\n",
+		runtimes.PinFileMiseTOML:          "[tools]\nnode = \"22.16.0\"\n",
+	})
+	emptyRepo := repoFixture(t, reposRoot, "no-pins", nil)
+
+	// A mise stub that leaves a marker if anything runs it.
+	marker := filepath.Join(realTmp, "mise-ran")
+	miseStub := filepath.Join(realTmp, "mise")
+	if err := os.WriteFile(miseStub, []byte("#!/bin/sh\ntouch "+marker+"\n"), 0o700); err != nil { //nolint:gosec // temp stub binary
+		t.Fatalf("write mise stub: %v", err)
+	}
+	var checked []string
+	host := runtimes.NewOSHost(osNameForTest(), homeDir,
+		runtimes.WithMiseBinary(miseStub),
+		runtimes.WithPinChecker(func(context.Context, runtimes.RuntimePin) error { return nil }),
+		runtimes.WithToolVersionChecker(func(_ context.Context, tool, version string) error {
+			checked = append(checked, tool+"@"+version)
+			return nil
+		}),
+	)
+
+	beforeHome, beforeRepos := treeDigest(t, homeDir), treeDigest(t, reposRoot)
+
+	pins, err := runtimes.DiscoverRepoPins(ctx, host, []string{emptyRepo, goRepo, polyRepo})
+	if err != nil {
+		t.Fatalf("DiscoverRepoPins: %v", err)
+	}
+	gotPins := []string{}
+	for _, p := range pins {
+		gotPins = append(gotPins, filepath.Base(p.Repo)+":"+p.Tool+"@"+p.Version+":"+strings.Join(p.Files, ","))
+	}
+	wantPins := []string{
+		"go-repo:go@1.26.11:go.mod",
+		"poly-repo:node@22.16.0:.nvmrc,.tool-versions,mise.toml",
+		"poly-repo:python@3.13.1:.tool-versions",
+		"poly-repo:rust@1.83.0:rust-toolchain.toml",
+	}
+	if strings.Join(gotPins, "|") != strings.Join(wantPins, "|") {
+		t.Fatalf("pins = %v, want %v", gotPins, wantPins)
+	}
+
+	plan, err := runtimes.New(host).Plan(ctx, contract.Inputs{Config: reposConfig(t, goRepo, polyRepo, emptyRepo)})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	planned := map[string]contract.ChangeAction{}
+	for _, ch := range plan.Changes {
+		planned[ch.Target] = ch.Action
+	}
+	for _, spec := range []string{"go@1.26.11", "node@22.16.0", "python@3.13.1", "rust@1.83.0"} {
+		if planned[runtimes.RepoInstallTargetPrefix+spec] != contract.ActionSet {
+			t.Fatalf("plan missing install of %s: %+v", spec, plan.Changes)
+		}
+	}
+	if strings.Join(checked, ",") != "go@1.26.11,node@22.16.0,python@3.13.1,rust@1.83.0" {
+		t.Fatalf("upstream checks = %v", checked)
+	}
+
+	// Preview leaves the home, the repositories and mise untouched.
+	if got := treeDigest(t, homeDir); fmt.Sprint(got) != fmt.Sprint(beforeHome) {
+		t.Fatalf("Plan changed the home folder")
+	}
+	if got := treeDigest(t, reposRoot); fmt.Sprint(got) != fmt.Sprint(beforeRepos) {
+		t.Fatalf("Plan changed a repository")
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Plan ran mise (marker err=%v)", err)
+	}
+
+	// The rendered config enables only idiomatic-file tools.
+	cfg, err := runtimes.RenderMiseConfigWithRepoPins(runtimes.DefaultPinSet(), pins)
+	if err != nil {
+		t.Fatalf("RenderMiseConfigWithRepoPins: %v", err)
+	}
+	if !strings.Contains(string(cfg), `idiomatic_version_file_enable_tools = ["go", "node", "rust"]`) {
+		t.Fatalf("config lacks idiomatic tools:\n%s", cfg)
+	}
+	base, err := runtimes.RenderMiseConfig(runtimes.DefaultPinSet())
+	if err != nil {
+		t.Fatalf("RenderMiseConfig: %v", err)
+	}
+	if strings.Contains(string(base), "idiomatic_version_file_enable_tools") {
+		t.Fatalf("config without repository pins must not enable idiomatic files:\n%s", base)
+	}
+}
+
+func TestRepoPinFailuresNameRepoFileAndVersion(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	homeDir := filepath.Join(realTmp, "home")
+	if err := os.MkdirAll(filepath.Join(homeDir, ".config", "mise"), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	miseStub := filepath.Join(realTmp, "mise")
+	if err := os.WriteFile(miseStub, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // temp stub binary
+		t.Fatalf("write mise stub: %v", err)
+	}
+	okChecker := func(context.Context, string, string) error { return nil }
+
+	cases := []struct {
+		name     string
+		files    map[string]string
+		checker  runtimes.ToolVersionChecker
+		wantErr  error
+		wantFile string
+		wantVer  string
+	}{
+		{
+			name:     "unparseable go.mod",
+			files:    map[string]string{runtimes.PinFileGoMod: "module m\n\ngo one.two\n"},
+			checker:  okChecker,
+			wantErr:  runtimes.ErrRepoPinInvalid,
+			wantFile: runtimes.PinFileGoMod,
+		},
+		{
+			name:     "inexact .nvmrc",
+			files:    map[string]string{runtimes.PinFileNvmrc: "lts/iron\n"},
+			checker:  okChecker,
+			wantErr:  runtimes.ErrRepoPinInvalid,
+			wantFile: runtimes.PinFileNvmrc,
+			wantVer:  "lts/iron",
+		},
+		{
+			name: "conflicting node pins",
+			files: map[string]string{
+				runtimes.PinFileNvmrc:        "22.16.0\n",
+				runtimes.PinFileToolVersions: "nodejs 20.11.1\n",
+			},
+			checker:  okChecker,
+			wantErr:  runtimes.ErrRepoPinConflict,
+			wantFile: runtimes.PinFileToolVersions,
+			wantVer:  "20.11.1",
+		},
+		{
+			name:     "unsupported tool",
+			files:    map[string]string{runtimes.PinFileToolVersions: "terraform 1.9.0\n"},
+			checker:  okChecker,
+			wantErr:  runtimes.ErrRepoPinUnsupported,
+			wantFile: runtimes.PinFileToolVersions,
+		},
+		{
+			name:  "unavailable upstream version",
+			files: map[string]string{runtimes.PinFileGoMod: fixtureGoMod},
+			checker: func(_ context.Context, tool, version string) error {
+				return fmt.Errorf("%w: no %s %s release", runtimes.ErrPinUnavailable, tool, version)
+			},
+			wantErr:  runtimes.ErrPinUnavailable,
+			wantFile: runtimes.PinFileGoMod,
+			wantVer:  "1.26.11",
+		},
+		{
+			name:  "unverified checksum",
+			files: map[string]string{runtimes.PinFileGoMod: fixtureGoMod},
+			checker: func(_ context.Context, tool, version string) error {
+				return fmt.Errorf("%w: %s %s digest not published", runtimes.ErrChecksumMismatch, tool, version)
+			},
+			wantErr:  runtimes.ErrChecksumMismatch,
+			wantFile: runtimes.PinFileGoMod,
+			wantVer:  "1.26.11",
+		},
+		{
+			name:     "no checker configured fails closed",
+			files:    map[string]string{runtimes.PinFileGoMod: fixtureGoMod},
+			checker:  nil,
+			wantErr:  runtimes.ErrPinUnavailable,
+			wantFile: runtimes.PinFileGoMod,
+			wantVer:  "1.26.11",
+		},
+	}
+	for i, tc := range cases {
+		repo := repoFixture(t, filepath.Join(realTmp, "repos"), fmt.Sprintf("repo-%d", i), tc.files)
+		before := treeDigest(t, repo)
+		var activeProbed atomic.Bool
+		host := runtimes.NewOSHost(osNameForTest(), homeDir,
+			runtimes.WithMiseBinary(miseStub),
+			runtimes.WithPinChecker(func(context.Context, runtimes.RuntimePin) error { return nil }),
+			runtimes.WithToolVersionChecker(tc.checker),
+			runtimes.WithActiveVersionProbe(func(context.Context, string, string) (string, error) {
+				activeProbed.Store(true)
+				return "1.25.0", nil
+			}),
+		)
+		_, err := runtimes.New(host).Plan(ctx, contract.Inputs{Config: reposConfig(t, repo)})
+		if !errors.Is(err, tc.wantErr) {
+			t.Fatalf("%s: Plan = %v, want %v", tc.name, err, tc.wantErr)
+		}
+		var rpe *runtimes.RepoPinError
+		if !errors.As(err, &rpe) {
+			t.Fatalf("%s: Plan error %v is not a RepoPinError", tc.name, err)
+		}
+		msg := err.Error()
+		for _, want := range []string{repo, tc.wantFile, tc.wantVer} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("%s: diagnostic %q lacks %q", tc.name, msg, want)
+			}
+		}
+		// No fallback to the host version: the plan stops before probing it.
+		if activeProbed.Load() {
+			t.Fatalf("%s: Plan probed the host version after refusing the pin", tc.name)
+		}
+		if fmt.Sprint(treeDigest(t, repo)) != fmt.Sprint(before) {
+			t.Fatalf("%s: Plan changed the repository", tc.name)
+		}
+	}
+
+	// A missing repository is refused with its path named.
+	host := runtimes.NewOSHost(osNameForTest(), homeDir,
+		runtimes.WithMiseBinary(miseStub),
+		runtimes.WithPinChecker(func(context.Context, runtimes.RuntimePin) error { return nil }),
+		runtimes.WithToolVersionChecker(okChecker),
+	)
+	missing := filepath.Join(realTmp, "repos", "absent")
+	_, err = runtimes.New(host).Plan(ctx, contract.Inputs{Config: reposConfig(t, missing)})
+	if !errors.Is(err, runtimes.ErrInvalidConfig) || !strings.Contains(err.Error(), missing) {
+		t.Fatalf("missing repo Plan = %v, want ErrInvalidConfig naming %s", err, missing)
+	}
+}
+
+// TestJourneyApplyInstallsAndActivatesRepoPinnedGo is the TSK-1052 AC-2
+// journey: a fixture repository pins go 1.26.11 in go.mod while the host Go
+// is older; applying the unit through the real engine installs and activates
+// exactly that version in the repository, Verify passes, and a repeat apply
+// changes nothing. The mise binary and the upstream check are simulated: the
+// simulated mise activates a version in a directory only when it is installed
+// and the managed config enables the tool's idiomatic version file.
+func TestJourneyApplyInstallsAndActivatesRepoPinnedGo(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	osName := osNameForTest()
+	homeDir := filepath.Join(realTmp, "home")
+	journalDir := filepath.Join(realTmp, "journal")
+	for _, dir := range []string{filepath.Join(homeDir, ".config", "mise"), journalDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	repo := repoFixture(t, filepath.Join(realTmp, "repos"), "release-repo", map[string]string{runtimes.PinFileGoMod: fixtureGoMod})
+	repoBefore := treeDigest(t, repo)
+	miseStub := filepath.Join(realTmp, "mise")
+	if err := os.WriteFile(miseStub, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // temp stub binary
+		t.Fatalf("write mise stub: %v", err)
+	}
+	cfgPath := filepath.Join(homeDir, runtimes.MiseConfigRelPath)
+
+	const hostGo = "1.25.4"
+	var installedGo atomic.Value
+	installedGo.Store("")
+	var lockedInstalled atomic.Bool
+	pinByName := map[string]string{}
+	for _, p := range runtimes.DefaultPinSet().Pins {
+		pinByName[p.Name] = p.Version
+	}
+
+	host := runtimes.NewOSHost(osName, homeDir,
+		runtimes.WithMiseBinary(miseStub),
+		runtimes.WithPinChecker(func(context.Context, runtimes.RuntimePin) error { return nil }),
+		runtimes.WithVersionProbe(func(_ context.Context, name string) (string, error) {
+			if lockedInstalled.Load() {
+				return pinByName[name], nil
+			}
+			return "", nil
+		}),
+		runtimes.WithToolVersionChecker(func(_ context.Context, tool, version string) error {
+			if tool == runtimes.ToolGo && version == "1.26.11" {
+				return nil
+			}
+			return fmt.Errorf("%w: %s@%s", runtimes.ErrPinUnavailable, tool, version)
+		}),
+		runtimes.WithActiveVersionProbe(func(_ context.Context, dir, tool string) (string, error) {
+			cfg, err := os.ReadFile(cfgPath) //nolint:gosec // path under t.TempDir()
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return "", err
+			}
+			data, err := os.ReadFile(filepath.Join(dir, runtimes.PinFileGoMod)) //nolint:gosec // path under t.TempDir()
+			if err != nil {
+				return hostGo, nil //nolint:nilerr // no go.mod: the host Go is active
+			}
+			pins, err := runtimes.ParsePinFile(runtimes.PinFileGoMod, data)
+			if err != nil || len(pins) == 0 || tool != runtimes.ToolGo {
+				return hostGo, nil //nolint:nilerr // simulated mise falls back to the host Go
+			}
+			enabled := strings.Contains(string(cfg), `idiomatic_version_file_enable_tools = ["go"]`)
+			if enabled && installedGo.Load() == pins[0].Version {
+				return pins[0].Version, nil
+			}
+			return hostGo, nil
+		}),
+	)
+
+	var runs [][]string
+	var runDirs []string
+	table := platformtest.NewProcessTable("boot-tsk1052")
+	cont := platformtest.NewContainment(table)
+	cont.SetRun(func(_ context.Context, spec platform.LaunchSpec) (contract.CommandResult, error) {
+		runs = append(runs, append([]string(nil), spec.Argv...))
+		runDirs = append(runDirs, spec.Dir)
+		switch {
+		case len(spec.Argv) == 3 && spec.Argv[2] == "--locked":
+			lockedInstalled.Store(true)
+		case len(spec.Argv) == 3 && strings.HasPrefix(spec.Argv[2], "go@"):
+			installedGo.Store(strings.TrimPrefix(spec.Argv[2], "go@"))
+		}
+		return contract.CommandResult{ExitCode: 0}, nil
+	})
+	eng, err := engine.New(engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    filepath.Join(realTmp, "host.lock"),
+		Scope:       contract.ScopeUser,
+		Containment: cont,
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-tsk1052"}},
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+
+	unit := runtimes.New(host)
+	in := contract.Inputs{Platform: contract.PlatformFacts{OS: osName}, Config: reposConfig(t, repo)}
+	plan, err := unit.Plan(ctx, in)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	var sawInstall bool
+	for _, ch := range plan.Changes {
+		if ch.Target == runtimes.RepoInstallTargetPrefix+"go@1.26.11" && ch.Action == contract.ActionSet {
+			sawInstall = true
+		}
+	}
+	if !sawInstall {
+		t.Fatalf("plan does not install go@1.26.11: %+v", plan.Changes)
+	}
+	if got, _ := host.ActiveVersion(ctx, repo, runtimes.ToolGo); got != hostGo {
+		t.Fatalf("before apply the repository uses %q, want host %q", got, hostGo)
+	}
+
+	if err := eng.Apply(ctx, unit, plan); err != nil {
+		t.Fatalf("engine.Apply: %v", err)
+	}
+	wantRun := miseStub + " install go@1.26.11"
+	var ranExact bool
+	for i, argv := range runs {
+		if strings.Join(argv, " ") == wantRun {
+			ranExact = true
+			if runDirs[i] == repo {
+				t.Fatalf("mise install ran inside the repository; it must not read repository config")
+			}
+		}
+	}
+	if !ranExact {
+		t.Fatalf("runs = %v, want %q", runs, wantRun)
+	}
+
+	// The exact pinned version is active in the repository.
+	if got, err := host.ActiveVersion(ctx, repo, runtimes.ToolGo); err != nil || got != "1.26.11" {
+		t.Fatalf("active go in repo = %q, %v; want 1.26.11", got, err)
+	}
+	res, err := unit.Verify(ctx, plan)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if res.Outcome != contract.OutcomeVerified {
+		t.Fatalf("Verify outcome = %v, checks %+v", res.Outcome, res.Checks)
+	}
+	var repoCheck bool
+	for _, c := range res.Checks {
+		if c.Name == runtimes.CheckRepoPins && c.OK {
+			repoCheck = true
+		}
+	}
+	if !repoCheck {
+		t.Fatalf("Verify lacks a passing %s check: %+v", runtimes.CheckRepoPins, res.Checks)
+	}
+	if fmt.Sprint(treeDigest(t, repo)) != fmt.Sprint(repoBefore) {
+		t.Fatal("apply changed the repository's pin files")
+	}
+
+	// A repeat apply reports no changes and runs nothing.
+	again, err := unit.Plan(ctx, in)
+	if err != nil {
+		t.Fatalf("repeat Plan: %v", err)
+	}
+	for _, ch := range again.Changes {
+		if ch.Action != contract.ActionNone {
+			t.Fatalf("repeat plan has change %+v", ch)
+		}
+	}
+	runsBefore := len(runs)
+	if err := eng.Apply(ctx, unit, again); err != nil {
+		t.Fatalf("repeat engine.Apply: %v", err)
+	}
+	if len(runs) != runsBefore {
+		t.Fatalf("repeat apply ran %v", runs[runsBefore:])
+	}
+
+	// Pins changed after planning are drift: Apply refuses before mutating.
+	stale, err := unit.Plan(ctx, in)
+	if err != nil {
+		t.Fatalf("Plan before drift: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, runtimes.PinFileGoMod), []byte("module example.com/fixture\n\ngo 1.26.12\n"), 0o600); err != nil {
+		t.Fatalf("rewrite go.mod: %v", err)
+	}
+	rtx := &revertTx{declared: map[string]bool{}}
+	if err := unit.Apply(ctx, rtx, stale); !errors.Is(err, runtimes.ErrPlanDrifted) {
+		t.Fatalf("Apply after pin drift = %v, want ErrPlanDrifted", err)
+	}
+	if rtx.writeCalled || rtx.runCalled {
+		t.Fatal("Apply wrote or ran after pin drift")
+	}
+}

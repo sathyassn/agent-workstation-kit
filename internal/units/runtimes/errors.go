@@ -17,6 +17,10 @@ var (
 	ErrBackupMissing    = errors.New("runtimes: missing revert backup")
 	ErrMiseMissing      = errors.New("runtimes: mise binary not found")
 	ErrInstallFailed    = errors.New("runtimes: locked runtime install failed")
+
+	ErrRepoPinInvalid     = errors.New("runtimes: invalid repository toolchain pin")
+	ErrRepoPinConflict    = errors.New("runtimes: conflicting repository toolchain pins")
+	ErrRepoPinUnsupported = errors.New("runtimes: unsupported repository toolchain")
 )
 
 // ValidationError describes a rejected configuration value on a specific field.

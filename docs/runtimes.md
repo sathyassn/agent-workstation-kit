@@ -25,6 +25,51 @@ pinned language runtimes through `mise`. Developer CLIs (`gh`, `glab`, `codex`,
   differ from the approved plan (surfaced explicitly as `mise:install` in the
   plan and bound into `Plan.ID`).
 
+## Toolchains pinned by managed repositories
+
+Set `runtimes.repos` to a JSON array of absolute repository paths. For each
+repository, `Plan` reads these pin files and changes nothing:
+
+| File | What it pins |
+|---|---|
+| `go.mod` | Go: the `toolchain goX.Y.Z` line, else the `go X.Y.Z` line |
+| `rust-toolchain`, `rust-toolchain.toml` | Rust: the channel, which must be `X.Y.Z` |
+| `.nvmrc`, `.node-version` | Node.js (a leading `v` is accepted) |
+| `.tool-versions` | Go (`golang`), Node.js (`nodejs`), Rust, Python; the first version on a line |
+| `mise.toml`, `.mise.toml` | The same tools under `[tools]` |
+
+The plan lists one `mise:install:<tool>@<version>` change for each distinct
+pinned version. It is `set` when that version is not yet active in every
+repository that pins it, and `none` otherwise, so a repeat apply changes nothing.
+
+`Apply` runs `mise install <tool>@<version>` in `~/.config/mise`, never inside
+the repository, so mise does not read or trust the repository's own config
+while installing. mise keeps its checksum checks and the `minimum_release_age`
+policy. To activate the pinned version inside the repository, the managed
+`config.toml` sets `idiomatic_version_file_enable_tools` for tools pinned
+through `go.mod`, `rust-toolchain`, `.nvmrc` or `.node-version`. mise reads
+`go.mod` from version 2026.7.13, and the kit already requires 2026.8.0.
+Repository files are never changed. A repository `mise.toml` still needs the
+operator's own `mise trust` before mise reads it.
+
+`Verify` adds the `runtimes.repo_pins` check: the version mise activates in
+each repository must equal the pin.
+
+The unit refuses, before any change, and names the repository, pin file and
+version when:
+
+- a pin cannot be parsed or is not an exact `X.Y.Z` version (`go 1.26`,
+  `lts/*`, `stable`, `latest`, `system`);
+- a tool is not Go, Node.js, Rust or Python (`ErrRepoPinUnsupported`);
+- two pin files in one repository name different versions of a tool, or a
+  `go.mod` toolchain is older than its `go` line (`ErrRepoPinConflict`);
+- the upstream source does not serve the version with a verifiable checksum
+  (`ErrPinUnavailable`, `ErrChecksumMismatch`); with no checker configured
+  the unit fails closed;
+- the pins changed between `Plan` and `Apply` (`ErrPlanDrifted`).
+
+It never falls back to the host's version.
+
 ## Fail-closed pin policy
 
 Moving tags (`latest`, `lts`), partial versions (`3.13`), `v`-prefixed strings,

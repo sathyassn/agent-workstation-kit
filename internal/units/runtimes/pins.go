@@ -78,7 +78,7 @@ func DefaultPinSet() PinSet {
 		MinimumReleaseAge: DefaultReleaseAge,
 		Pins: []RuntimePin{
 			{
-				Name:    "node",
+				Name:    ToolNode,
 				Version: "22.16.0",
 				Platforms: []PlatformArtifact{
 					{
@@ -174,7 +174,7 @@ func ParsePinSet(cfg map[contract.ConfigKey]string) (PinSet, bool, error) {
 		return ps, false, ValidatePinSet(ps)
 	}
 	if strings.TrimSpace(raw) == "" {
-		return PinSet{}, false, &ValidationError{Field: ConfigKeyPinsJSON, Message: "must not be empty when set"}
+		return PinSet{}, false, &ValidationError{Field: ConfigKeyPinsJSON, Message: msgEmptyWhenSet}
 	}
 	var pins []RuntimePin
 	if err := json.Unmarshal([]byte(raw), &pins); err != nil {
@@ -209,6 +209,15 @@ func sortedArtifacts(arts []PlatformArtifact) []PlatformArtifact {
 
 // RenderMiseConfig produces deterministic ~/.config/mise/config.toml bytes.
 func RenderMiseConfig(ps PinSet) ([]byte, error) {
+	return RenderMiseConfigWithRepoPins(ps, nil)
+}
+
+// RenderMiseConfigWithRepoPins produces the managed config.toml bytes and,
+// when repository pins come from idiomatic files (go.mod, rust-toolchain,
+// .nvmrc, .node-version), enables those tools in
+// idiomatic_version_file_enable_tools so mise activates the pinned version
+// inside each repository without any change to the repository.
+func RenderMiseConfigWithRepoPins(ps PinSet, repoPins []RepoPin) ([]byte, error) {
 	if err := ValidatePinSet(ps); err != nil {
 		return nil, err
 	}
@@ -217,7 +226,11 @@ func RenderMiseConfig(ps PinSet) ([]byte, error) {
 	b.WriteString("min_version = \"" + ps.MinMiseVersion + "\"\n\n")
 	b.WriteString("[settings]\n")
 	b.WriteString("lockfile = true\n")
-	b.WriteString("minimum_release_age = \"" + ps.MinimumReleaseAge + "\"\n\n")
+	b.WriteString("minimum_release_age = \"" + ps.MinimumReleaseAge + "\"\n")
+	if tools := idiomaticTools(repoPins); len(tools) > 0 {
+		b.WriteString("idiomatic_version_file_enable_tools = [\"" + strings.Join(tools, "\", \"") + "\"]\n")
+	}
+	b.WriteString("\n")
 	b.WriteString("[tools]\n")
 	for _, p := range sortedPins(ps.Pins) {
 		b.WriteString(p.Name + " = \"" + p.Version + "\"\n")
