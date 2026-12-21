@@ -113,8 +113,8 @@ installs it only on selected repositories, and starts with:
 - Contents: read/write
 - Pull requests: read/write
 
-Add Issues or Workflows permission only for a reviewed need. Keep the App private
-key in a central vault or broker—not on every workstation. The broker should mint
+Add Issues or Workflows permission only for a reviewed need. The maintained
+deployment uses one App private key per machine. An approved broker should mint
 a short-lived installation token and make it available only for the command that
 needs it. `gh` accepts such a token through `GH_TOKEN`; do not run interactive
 `gh auth login` for an App or persist its one-hour installation token.
