@@ -527,6 +527,47 @@ resource_guardrail_problems() {
   fi
 }
 
+agent_work_service_dropin() {
+  printf '%s\n' '50-agent-workstation-kit.conf'
+}
+
+valid_agent_work_service() {
+  local service=$1
+  # Leave room for .d in a 255-byte filename. Accept concrete unit names.
+  [[ ${#service} -le 253 && "$service" =~ ^[a-zA-Z0-9_.:-]+(@[a-zA-Z0-9_.:-]+)?\.service$ && "$service" != -* ]]
+}
+
+# Print a problem with the configuration loaded for a user service.
+agent_work_service_config_problem() {
+  local service=$1 state=$2 dropins dropin_suffix
+  dropins=$(sed -n 's/^DropInPaths=//p' <<<"$state")
+  dropin_suffix="/$service.d/$(agent_work_service_dropin)"
+  if ! grep -Fxq 'LoadState=loaded' <<<"$state"; then
+    printf 'user service %s is not loaded\n' "$service"
+  # systemctl quotes paths containing spaces in the DropInPaths list.
+  elif [[ " $dropins " != *"$dropin_suffix "* && " $dropins " != *"$dropin_suffix\" "* ]]; then
+    printf 'user service %s has not loaded the kit placement drop-in\n' "$service"
+  elif ! grep -Fxq 'Slice=agent-work.slice' <<<"$state"; then
+    printf 'user service %s does not have Slice=agent-work.slice\n' "$service"
+  fi
+}
+
+# Include the running unit's cgroup to catch services still in their old slice.
+agent_work_service_problem() {
+  local agent=$1 uid=$2 service=$3 state problem
+  if ! state=$(systemctl --user -M "$agent@" show --property=LoadState,DropInPaths,Slice,ActiveState,ControlGroup -- "$service" 2>/dev/null); then
+    printf 'cannot inspect %s in the user manager for %s\n' "$service" "$agent"
+    return
+  fi
+  problem=$(agent_work_service_config_problem "$service" "$state")
+  if [[ -n "$problem" ]]; then
+    printf '%s\n' "$problem"
+  elif ! grep -Fxq 'ActiveState=active' <<<"$state" ||
+    ! grep -Fxq "ControlGroup=/user.slice/user-$uid.slice/user@$uid.service/agent.slice/agent-work.slice/$service" <<<"$state"; then
+    printf 'user service %s has no live cgroup under agent-work.slice\n' "$service"
+  fi
+}
+
 # Print "PID NAME CGROUP" for each agent process of account UID that runs
 # outside agent-work.slice: a claude, codex or grok process, or any process in
 # an agent manager's pty slice (orca_ptys_*.slice). PROC_ROOT is /proc, or a

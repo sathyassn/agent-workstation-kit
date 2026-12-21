@@ -8,10 +8,20 @@ source "$script_dir/lib/common.sh"
 
 agent_account=${1:-}
 nomachine_port=${2:-4000}
+agent_work_service=${3:-}
 failures=0
 warnings=0
 
 [[ "$nomachine_port" =~ ^[0-9]+$ ]] || { printf 'NoMachine port must be numeric.\n' >&2; exit 2; }
+if (( $# > 3 )) || { (( $# == 3 )) && [[ -z "$agent_account" || -z "$agent_work_service" ]]; }; then
+  printf 'Usage: validate-host.sh [AGENT_ACCOUNT [NOMACHINE_PORT [AGENT_WORK_SERVICE]]]\n' >&2
+  exit 2
+fi
+host_os=$(uname -s)
+if [[ -n "$agent_work_service" ]] && { [[ "$host_os" != Linux ]] || ! valid_agent_work_service "$agent_work_service"; }; then
+  printf 'AGENT_WORK_SERVICE must name a Linux user service.\n' >&2
+  exit 2
+fi
 
 pass() { printf 'PASS %s\n' "$*"; }
 warn() { printf 'WARN %s\n' "$*"; warnings=$((warnings + 1)); }
@@ -64,7 +74,7 @@ for command_name in git zsh tmux mise node python3 bun pnpm gh glab herdr codex 
   target_command_path "$command_name"
 done
 
-if [[ $(uname -s) == Linux ]]; then
+if [[ "$host_os" == Linux ]]; then
   for command_name in docker podman chromium-browser Xvfb; do
     target_command_path "$command_name"
   done
@@ -238,6 +248,14 @@ if [[ $(uname -s) == Linux ]]; then
       else
         pass "$agent_account has no user-level agent-work.slice, agent.slice, or orca_agents.slice override"
       fi
+      if [[ -n "$agent_work_service" ]]; then
+        service_problem=$(agent_work_service_problem "$agent_account" "$uid" "$agent_work_service")
+        if [[ -n "$service_problem" ]]; then
+          fail "$service_problem"
+        else
+          pass "user service $agent_work_service runs in agent-work.slice"
+        fi
+      fi
       if systemctl is-active --quiet systemd-oomd.service; then
         pass 'systemd-oomd is active'
         sys_user_props=$(systemctl show "user-$uid.slice" \
@@ -320,7 +338,7 @@ if [[ $(uname -s) == Linux ]]; then
       fail 'root filesystem encryption is not detected'
     fi
   fi
-elif [[ $(uname -s) == Darwin ]]; then
+elif [[ "$host_os" == Darwin ]]; then
   target_command_path docker
   if [[ -d '/Applications/Google Chrome.app' ]]; then
     pass 'Google Chrome application is installed'

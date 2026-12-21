@@ -120,10 +120,10 @@ An agent manager such as Orca starts each terminal in its own pty slice,
 `systemd-run --user --scope --slice=agent-work.slice` around the account's
 login shell (`$SHELL -l`), so the terminal and every agent started in it move
 under the ceiling. It runs the shell directly when it is already inside the
-slice or the policy is not installed. When it cannot start the scope (no user
-bus, or a scope error), it prints a one-line warning on standard error and
-runs the plain shell, so a terminal never closes immediately; `validate-host.sh`
-then reports that terminal's agents as outside the slice.
+slice or the policy is not installed. If the scope probe fails, the wrapper
+warns and opens a plain shell. If the probe succeeds but the subsequent scope
+start fails, the terminal can close. Check that each new terminal opens and
+that its shell runs in the slice before starting work.
 
 Set it as the agent manager's terminal shell, in the agent account:
 
@@ -135,6 +135,46 @@ Set it as the agent manager's terminal shell, in the agent account:
   with `cat /proc/self/cgroup` that the path contains `/agent-work.slice/`.
 - Another agent manager: set its terminal shell or shell command to the same
   path, then make the same check.
+
+For a launch path that uses its own terminal-worker user service, install a
+drop-in on the unit you observed on the host. Use it for a service whose jobs
+inherit its cgroup. Keep `agent-work-shell` for Orca terminals launched in
+separate PTY scopes. Leave the Orca server outside the slice so it remains
+available if oomd kills work in the slice.
+
+On Linux, run the first command from the agent account's session with the
+resource policy installed. Substitute the actual worker unit for
+`terminal-worker.service`. Run the second command after approving the preview.
+
+```bash
+/opt/agent-workstation-kit/scripts/configure-agent-work-service-linux.sh terminal-worker.service
+/opt/agent-workstation-kit/scripts/configure-agent-work-service-linux.sh terminal-worker.service --apply
+```
+
+Apply adds `[Service]` and `Slice=agent-work.slice` in
+`$XDG_CONFIG_HOME/systemd/user/terminal-worker.service.d/50-agent-workstation-kit.conf`
+(`XDG_CONFIG_HOME` defaults to `~/.config`) and reloads the user manager.
+Drain the worker's existing jobs before restarting the service. A person runs
+the audit from the staged kit, substituting the agent account and the host's
+NoMachine port.
+
+```bash
+sudo /bin/bash /opt/agent-workstation-kit/scripts/validate-host.sh ACCOUNT 4000 terminal-worker.service
+```
+
+The third argument checks that the user manager loaded the drop-in and that
+the running unit is in `agent-work.slice`. Existing terminals keep their
+placement until restarted. Start with one or two terminals under normal load.
+Use `cat /proc/PID/cgroup` to confirm the path contains `/agent-work.slice/`
+for a fresh terminal, a resumed session and a representative job from each
+launch path. Stop starting new work if a terminal fails the placement check,
+a session is lost, or oomd kills a worker.
+
+To undo the service change, drain its jobs, remove the drop-in if apply created
+it, reload with `systemctl --user daemon-reload`, and restart the worker. If
+you changed Orca's terminal shell, restore the previous `terminalDefaultShell`
+value or remove the setting if it was absent. Check placement in a fresh
+terminal after restoring it.
 
 **Slice naming.** systemd places a slice in the tree by its name: each dash
 marks a level, so `foo-bar.slice` is a child of `foo.slice`

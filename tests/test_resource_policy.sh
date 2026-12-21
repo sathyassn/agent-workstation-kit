@@ -1411,4 +1411,86 @@ swap_warn_out=$(policy "$host" --swap-max-percent 10 --apply 2>&1)
 grep -Fq 'above the 1 GiB disk-only swap guardrail' <<<"$swap_warn_out" ||
   fail "expected disk-only swap > 1 GiB warning, got: $swap_warn_out"
 
+# 13. A user service drop-in is opt-in and leaves the existing slice intact.
+service_dir="$work/service fixture"
+mkdir -p "$service_dir/bin"
+cp "$stubs/uname" "$service_dir/bin/"
+cat >"$service_dir/bin/id" <<'EOF'
+#!/bin/sh
+[ "$*" = '-un' ] && echo agent-01
+EOF
+cat >"$service_dir/bin/systemctl" <<'EOF'
+#!/bin/sh
+case "$*" in
+  '--user show --property=Id,LoadState -- terminal-worker.service')
+    printf 'Id=terminal-worker.service\nLoadState=%s\n' "${SERVICE_LOAD_STATE:-loaded}" ;;
+  '--user cat -- agent-work.slice') printf 'ConditionUser=%s\n' "${SLICE_USER:-agent-01}" ;;
+  '--user daemon-reload') printf 'reload\n' >>"$RELOAD_LOG"; exit "${RELOAD_STATUS:-0}" ;;
+  '--user show --property=LoadState,DropInPaths,Slice -- terminal-worker.service')
+    dropin="${XDG_CONFIG_HOME%/}/systemd/user/terminal-worker.service.d/50-agent-workstation-kit.conf"
+    printf 'LoadState=loaded\nDropInPaths="%s"\nSlice=%s\n' "${LOADED_DROPIN-$dropin}" "${LOADED_SLICE:-agent-work.slice}" ;;
+  '--user cat -- terminal-worker.service')
+    dropin="${XDG_CONFIG_HOME%/}/systemd/user/terminal-worker.service.d/50-agent-workstation-kit.conf"
+    printf '# %s\n[Service]\nSlice=agent-work.slice\n' "${CAT_DROPIN:-$dropin}" ;;
+  '--user -M agent-01@ show --property=LoadState,DropInPaths,Slice,ActiveState,ControlGroup -- terminal-worker.service')
+    printf '%s\n' "${SERVICE_AUDIT_STATE:?}" ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$service_dir/bin/id" "$service_dir/bin/systemctl"
+
+service=terminal-worker.service
+dropin="$service_dir/config/systemd/user/$service.d/50-agent-workstation-kit.conf"
+configure_service() {
+  PATH="$service_dir/bin:$PATH" XDG_CONFIG_HOME="$service_dir/config/" RELOAD_LOG="$service_dir/reloads" \
+    "$repo_dir/scripts/configure-agent-work-service-linux.sh" "$@"
+}
+
+out=$(configure_service "$service") || fail 'service preview failed'
+grep -Fxq "Create $dropin" <<<"$out" || fail 'service preview omitted the drop-in path'
+grep -Fxq 'Slice=agent-work.slice' <<<"$out" || fail 'service preview omitted its slice setting'
+[[ ! -e "$service_dir/config" && ! -e "$service_dir/reloads" ]] || fail 'service preview made changes'
+if configure_service '../terminal-worker.service' >/dev/null 2>&1; then fail 'service preview accepted a path'; fi
+if SERVICE_LOAD_STATE=not-found configure_service "$service" >/dev/null 2>&1; then fail 'service preview accepted a missing unit'; fi
+if SLICE_USER=agent-02 configure_service "$service" >/dev/null 2>&1; then fail 'service preview accepted a policy for a different account'; fi
+
+if RELOAD_STATUS=1 configure_service "$service" --apply >/dev/null 2>&1; then fail 'service apply ignored a failed reload'; fi
+cmp -s "$dropin" <(printf '[Service]\nSlice=agent-work.slice\n') || fail 'service apply wrote the wrong drop-in'
+out=$(configure_service "$service" --apply) || fail 'service apply could not retry the reload'
+grep -Fxq "Keep $dropin" <<<"$out" || fail 'repeat service apply did not keep the installed file'
+[[ $(cat "$service_dir/reloads") == $'reload\nreload' ]] || fail 'service apply did not reload the user manager'
+if out=$(LOADED_DROPIN='' configure_service "$service" --apply 2>&1); then fail 'service apply accepted a missing loaded drop-in'; fi
+grep -Fq 'has not loaded the kit placement drop-in' <<<"$out" || fail 'service apply did not explain the missing drop-in'
+if out=$(LOADED_SLICE=app.slice configure_service "$service" --apply 2>&1); then fail 'service apply accepted a slice override'; fi
+grep -Fq 'does not have Slice=agent-work.slice' <<<"$out" || fail 'service apply did not explain the slice override'
+if out=$(CAT_DROPIN=/etc/systemd/user/terminal-worker.service.d/50-agent-workstation-kit.conf configure_service "$service" --apply 2>&1); then
+  fail 'service apply accepted a drop-in in a different config directory'
+fi
+grep -Fq 'loading the drop-in from a different path' <<<"$out" || fail 'service apply did not explain the path mismatch'
+printf 'operator configuration\n' >"$dropin"
+if configure_service "$service" --apply >/dev/null 2>&1; then fail 'service apply accepted conflicting configuration'; fi
+grep -Fxq 'operator configuration' "$dropin" || fail 'service apply replaced existing configuration'
+mv "$dropin" "$service_dir/operator.conf"
+ln -s "$service_dir/operator.conf" "$dropin"
+if configure_service "$service" --apply >/dev/null 2>&1; then fail 'service apply accepted a symlinked drop-in'; fi
+
+service_audit() {
+  PATH="$service_dir/bin:$PATH" SERVICE_AUDIT_STATE=$1 agent_work_service_problem agent-01 1001 "$service"
+}
+applied_state="LoadState=loaded
+DropInPaths=\"$dropin\" /etc/systemd/user/terminal-worker.service.d/90-local.conf
+Slice=agent-work.slice
+ActiveState=active
+ControlGroup=$manager/agent.slice/agent-work.slice/$service"
+[[ -z $(service_audit "$applied_state") ]] || fail 'service audit rejected a correctly placed service'
+grep -Fq 'has not loaded the kit placement drop-in' \
+  <<<"$(service_audit "${applied_state/\"$dropin\" /}")" || fail 'service audit accepted a missing drop-in'
+grep -Fq 'does not have Slice=agent-work.slice' \
+  <<<"$(service_audit "${applied_state/Slice=agent-work.slice/Slice=app.slice}")" || fail 'service audit accepted an overridden slice'
+grep -Fq 'has no live cgroup under agent-work.slice' \
+  <<<"$(service_audit "${applied_state/ActiveState=active/ActiveState=inactive}")" || fail 'service audit accepted an inactive service'
+grep -Fq 'has no live cgroup under agent-work.slice' \
+  <<<"$(service_audit "${applied_state/agent.slice\/agent-work.slice/app.slice}")" || fail 'service audit accepted a service running in its old slice'
+grep -Fq 'cannot inspect' <<<"$(service_audit '')" || fail 'service audit accepted an unavailable manager'
+
 printf 'Resource policy tests passed.\n'

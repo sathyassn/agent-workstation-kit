@@ -199,6 +199,10 @@ layered configuration that `wskit config` manages yet; EPC-025 joins them.
    sudo /bin/bash /opt/agent-workstation-kit/scripts/validate-host.sh AGENT_ACCOUNT
    ```
 
+   On Linux, add the NoMachine port and user service name as the second and
+   third arguments to check a worker configured with
+   `scripts/configure-agent-work-service-linux.sh SERVICE [--apply]`.
+
 - Success: the doctor's table shows no `missing` entry and exits 0. The audit
   prints no `FAIL` line.
 - Verify: rerun both after acting on a finding.
