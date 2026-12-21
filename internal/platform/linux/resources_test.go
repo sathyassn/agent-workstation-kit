@@ -1,0 +1,495 @@
+package linux_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform/linux"
+)
+
+type fakeSystemctlRunner struct {
+	mu               sync.Mutex
+	version          string
+	delegated        string
+	desktopUnit      string
+	oomdEnabled      bool
+	oomdActive       bool
+	userMgrActive    bool
+	sliceProps       map[string]string
+	parentProps      map[string]string
+	reloads          int
+	userReloads      int
+	failNextWrite    bool
+	recordedCommands [][]string
+}
+
+func newFakeSystemctlRunner() *fakeSystemctlRunner {
+	return &fakeSystemctlRunner{
+		version:       "systemd 255 (255.4-1ubuntu8)\n+PAM +AUDIT\n",
+		delegated:     "cpu cpuset io memory pids\n",
+		desktopUnit:   "graphical.target",
+		oomdEnabled:   false,
+		oomdActive:    false,
+		userMgrActive: true,
+		sliceProps:    map[string]string{},
+		parentProps:   map[string]string{},
+	}
+}
+
+func (f *fakeSystemctlRunner) Run(_ context.Context, spec platform.ExecSpec) (platform.ExecResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.recordedCommands = append(f.recordedCommands, append([]string(nil), spec.Argv...))
+	args := spec.Argv[1:]
+	if len(args) == 0 {
+		return platform.ExecResult{ExitCode: 2, Stderr: "missing args"}, nil
+	}
+	if args[0] == "--version" {
+		return platform.ExecResult{Stdout: f.version}, nil
+	}
+	if args[0] == "daemon-reload" {
+		f.reloads++
+		return platform.ExecResult{}, nil
+	}
+	if args[0] == "--user" {
+		return f.handleUserLocked(args)
+	}
+	switch args[0] {
+	case "show":
+		for _, a := range args[1:] {
+			if strings.HasPrefix(a, "--property=DelegateControllers") {
+				return platform.ExecResult{Stdout: f.delegated}, nil
+			}
+		}
+	case "is-active":
+		unit := args[len(args)-1]
+		switch {
+		case unit == "systemd-oomd.service":
+			if f.oomdActive {
+				return platform.ExecResult{Stdout: "active\n"}, nil
+			}
+			return platform.ExecResult{ExitCode: 3, Stdout: "inactive\n"}, nil
+		case strings.HasPrefix(unit, "user@"):
+			if f.userMgrActive {
+				return platform.ExecResult{Stdout: "active\n"}, nil
+			}
+			return platform.ExecResult{ExitCode: 3, Stdout: "inactive\n"}, nil
+		case unit == f.desktopUnit:
+			return platform.ExecResult{Stdout: "active\n"}, nil
+		default:
+			return platform.ExecResult{ExitCode: 3, Stdout: "inactive\n"}, nil
+		}
+	case "is-enabled":
+		if f.oomdEnabled {
+			return platform.ExecResult{Stdout: "enabled\n"}, nil
+		}
+		return platform.ExecResult{ExitCode: 1, Stdout: "disabled\n"}, nil
+	case "enable":
+		if f.failNextWrite {
+			f.failNextWrite = false
+			return platform.ExecResult{ExitCode: 1, Stderr: "injected enable failure"}, nil
+		}
+		f.oomdEnabled = true
+		for _, a := range args[1:] {
+			if a == "--now" {
+				f.oomdActive = true
+			}
+		}
+		return platform.ExecResult{}, nil
+	case "disable":
+		if f.failNextWrite {
+			f.failNextWrite = false
+			return platform.ExecResult{ExitCode: 1, Stderr: "injected disable failure"}, nil
+		}
+		f.oomdEnabled = false
+		for _, a := range args[1:] {
+			if a == "--now" {
+				f.oomdActive = false
+			}
+		}
+		return platform.ExecResult{}, nil
+	case "start":
+		f.oomdActive = true
+		return platform.ExecResult{}, nil
+	case "stop":
+		f.oomdActive = false
+		return platform.ExecResult{}, nil
+	}
+	return platform.ExecResult{ExitCode: 1, Stderr: "unhandled systemctl args"}, nil
+}
+
+func (f *fakeSystemctlRunner) handleUserLocked(args []string) (platform.ExecResult, error) {
+	for _, a := range args {
+		if a == "daemon-reload" {
+			f.userReloads++
+			return platform.ExecResult{}, nil
+		}
+	}
+	if len(args) >= 4 && args[2] == "show" {
+		unit := args[3]
+		var b strings.Builder
+		props := f.sliceProps
+		if unit == linux.AgentParentSliceName {
+			props = f.parentProps
+		}
+		for k, v := range props {
+			b.WriteString(k + "=" + v + "\n")
+		}
+		return platform.ExecResult{Stdout: b.String()}, nil
+	}
+	return platform.ExecResult{ExitCode: 1, Stderr: "unhandled user systemctl"}, nil
+}
+
+func seedTestLinuxRoot(t *testing.T, cores int, withOOMD bool) string {
+	t.Helper()
+	const ramGiB uint64 = 60
+	root := t.TempDir()
+	mustMkdirAll(t, filepath.Join(root, "run", "systemd", "system"))
+	mustMkdirAll(t, filepath.Join(root, "sys", "fs", "cgroup"))
+	mustMkdirAll(t, filepath.Join(root, "proc"))
+	mustMkdirAll(t, filepath.Join(root, "etc", "systemd", "user"))
+	mustMkdirAll(t, filepath.Join(root, "etc", "systemd", "system"))
+	mustMkdirAll(t, filepath.Join(root, "srv", "agents", "agent-01"))
+
+	mustWriteFile(t, filepath.Join(root, "etc", "passwd"),
+		"root:x:0:0:root:/root:/bin/bash\nagent-01:x:1001:1001:Agent:/srv/agents/agent-01:/bin/zsh\n", 0o644)
+	mustWriteFile(t, filepath.Join(root, "sys", "fs", "cgroup", "cgroup.controllers"),
+		"cpuset cpu io memory hugetlb pids\n", 0o644)
+	mustWriteFile(t, filepath.Join(root, "proc", "meminfo"),
+		"MemTotal:       "+strconvUint64(ramGiB*1024*1024)+" kB\nMemFree:        1048576 kB\n", 0o644)
+
+	var cpuinfo strings.Builder
+	for i := range cores {
+		cpuinfo.WriteString("processor\t: " + strconvInt(i) + "\nmodel name\t: Test CPU\n\n")
+	}
+	mustWriteFile(t, filepath.Join(root, "proc", "cpuinfo"), cpuinfo.String(), 0o644)
+
+	if withOOMD {
+		mustMkdirAll(t, filepath.Join(root, "usr", "lib", "systemd", "system", "user@.service.d"))
+		mustMkdirAll(t, filepath.Join(root, "usr", "lib", "systemd", "system", "-.slice.d"))
+		mustWriteFile(t, filepath.Join(root, "usr", "lib", "systemd", "systemd-oomd"), "#!/bin/sh\n", 0o755)
+		mustWriteFile(t, filepath.Join(root, "usr", "lib", "systemd", "system", "user@.service.d", "10-oomd-user-service-defaults.conf"),
+			"[Service]\nManagedOOMMemoryPressure=kill\n", 0o644)
+		mustWriteFile(t, filepath.Join(root, "usr", "lib", "systemd", "system", "-.slice.d", "10-oomd-root-slice-defaults.conf"),
+			"[Slice]\nManagedOOMSwap=kill\n", 0o644)
+	}
+	return root
+}
+
+func mustMkdirAll(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+}
+
+func mustWriteFile(t *testing.T, path, content string, perm os.FileMode) {
+	t.Helper()
+	mustMkdirAll(t, filepath.Dir(path))
+	if err := os.WriteFile(path, []byte(content), perm); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func strconvUint64(v uint64) string {
+	return strings.TrimSpace(string(appendUint(nil, v)))
+}
+
+func strconvInt(v int) string {
+	if v < 0 {
+		return "0"
+	}
+	return strconvUint64(uint64(v))
+}
+
+func appendUint(dst []byte, v uint64) []byte {
+	if v == 0 {
+		return append(dst, '0')
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return append(dst, buf[i:]...)
+}
+
+func TestOomdServiceProviderSnapshotAndRestore(t *testing.T) {
+	runner := newFakeSystemctlRunner()
+	prov := linux.NewOomdServiceProvider(runner, "")
+	ctx := t.Context()
+
+	if prov.Name() != linux.ProviderOOMD {
+		t.Fatalf("Name() = %q, want %q", prov.Name(), linux.ProviderOOMD)
+	}
+	snap, err := prov.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if snap.Provider != linux.ProviderOOMD || len(snap.Data) == 0 {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+	if err := prov.Write(ctx, linux.OomdServiceStateKey, contract.State{Value: linux.OomdStateEnabledActive}); err != nil {
+		t.Fatalf("Write enabled,active: %v", err)
+	}
+	mid, err := prov.Read(ctx, linux.OomdServiceStateKey)
+	if err != nil || mid.Value != linux.OomdStateEnabledActive {
+		t.Fatalf("Read after write = %+v (err=%v), want %q", mid, err, linux.OomdStateEnabledActive)
+	}
+	if err := prov.Restore(ctx, snap); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	got, err := prov.Read(ctx, linux.OomdServiceStateKey)
+	if err != nil {
+		t.Fatalf("Read after restore: %v", err)
+	}
+	if got.Value != linux.OomdStateDisabledInactive {
+		t.Fatalf("state after restore = %q, want %q", got.Value, linux.OomdStateDisabledInactive)
+	}
+}
+
+func TestOomdServiceProviderValidationAndSnapshotErrors(t *testing.T) {
+	runner := newFakeSystemctlRunner()
+	prov := linux.NewOomdServiceProvider(runner, "")
+	ctx := t.Context()
+
+	if _, err := prov.Read(ctx, "unknown.key"); !errors.Is(err, platform.ErrStateKeyNotFound) {
+		t.Fatalf("Read unknown key = %v, want ErrStateKeyNotFound", err)
+	}
+	if err := prov.Write(ctx, linux.OomdServiceStateKey, contract.State{Value: "bogus"}); !errors.Is(err, platform.ErrInvalidStateValue) {
+		t.Fatalf("Write bogus = %v, want ErrInvalidStateValue", err)
+	}
+	if err := prov.Restore(ctx, contract.Snapshot{Provider: contract.ProviderHostname, Data: []byte(`{}`)}); !errors.Is(err, platform.ErrSnapshotProviderMismatch) {
+		t.Fatalf("Restore wrong provider = %v, want ErrSnapshotProviderMismatch", err)
+	}
+	if err := prov.Restore(ctx, contract.Snapshot{Provider: linux.ProviderOOMD, Data: []byte(`{"version":99,"state":"enabled,active"}`)}); !errors.Is(err, platform.ErrCorruptSnapshot) {
+		t.Fatalf("Restore bad version = %v, want ErrCorruptSnapshot", err)
+	}
+
+	// Verify all four canonical states round-trip.
+	for _, st := range []string{
+		linux.OomdStateEnabledActive,
+		linux.OomdStateEnabledInactive,
+		linux.OomdStateDisabledActive,
+		linux.OomdStateDisabledInactive,
+	} {
+		if err := prov.Write(ctx, linux.OomdServiceStateKey, contract.State{Value: st}); err != nil {
+			t.Fatalf("Write %q: %v", st, err)
+		}
+		got, err := prov.Read(ctx, linux.OomdServiceStateKey)
+		if err != nil {
+			t.Fatalf("Read %q: %v", st, err)
+		}
+		if got.Value != st {
+			t.Fatalf("state = %q, want %q", got.Value, st)
+		}
+	}
+}
+
+func TestResourceAdapterProbeAndPrerequisites(t *testing.T) {
+	root := seedTestLinuxRoot(t, 16, true)
+	runner := newFakeSystemctlRunner()
+	adapter, err := linux.NewResourceAdapter(root, runner, linux.DefaultResourceBinaries())
+	if err != nil {
+		t.Fatalf("NewResourceAdapter: %v", err)
+	}
+
+	info, err := adapter.Probe(t.Context(), "agent-01")
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if info.Account.UID != 1001 || info.Account.HomeDir != "/srv/agents/agent-01" {
+		t.Fatalf("unexpected account info: %+v", info.Account)
+	}
+	if info.MemTotalKiB != 60*1024*1024 || info.CPUCores != 16 {
+		t.Fatalf("unexpected host sizing: %+v", info)
+	}
+	if info.Role != linux.RoleDesktop {
+		t.Fatalf("role = %q, want desktop", info.Role)
+	}
+	if !info.OOMD.Available || info.OOMD.Enabled || len(info.OOMD.VendorOverrides) != 2 {
+		t.Fatalf("unexpected oomd info: %+v", info.OOMD)
+	}
+
+	// Headless detection when no graphical target or display manager is active.
+	runner.desktopUnit = ""
+	infoHeadless, err := adapter.Probe(t.Context(), "agent-01")
+	if err != nil {
+		t.Fatalf("Probe headless: %v", err)
+	}
+	if infoHeadless.Role != linux.RoleHeadless {
+		t.Fatalf("role = %q, want headless", infoHeadless.Role)
+	}
+
+	// Systemd version below 248 is refused.
+	runner.version = "systemd 247 (247.3-7)\n"
+	if _, err := adapter.Probe(t.Context(), "agent-01"); !errors.Is(err, linux.ErrSystemdTooOld) {
+		t.Fatalf("old systemd err = %v, want ErrSystemdTooOld", err)
+	}
+	runner.version = "systemd 255 (255.4-1ubuntu8)\n"
+
+	// Missing cpu delegation is refused.
+	runner.delegated = "memory pids\n"
+	if _, err := adapter.Probe(t.Context(), "agent-01"); !errors.Is(err, linux.ErrControllerNotDelegated) {
+		t.Fatalf("missing cpu delegation err = %v, want ErrControllerNotDelegated", err)
+	}
+	runner.delegated = "cpu memory pids\n"
+
+	// Missing memory controller in cgroup.controllers is refused.
+	mustWriteFile(t, filepath.Join(root, "sys", "fs", "cgroup", "cgroup.controllers"), "cpu pids\n", 0o644)
+	if _, err := adapter.Probe(t.Context(), "agent-01"); !errors.Is(err, linux.ErrCgroupControllerMissing) {
+		t.Fatalf("missing memory controller err = %v, want ErrCgroupControllerMissing", err)
+	}
+}
+
+func TestResourceAdapterRefusesSymlinkInsideRoot(t *testing.T) {
+	root := seedTestLinuxRoot(t, 8, false)
+	adapter, err := linux.NewResourceAdapter(root, newFakeSystemctlRunner(), linux.DefaultResourceBinaries())
+	if err != nil {
+		t.Fatalf("NewResourceAdapter: %v", err)
+	}
+
+	linkPath := filepath.Join(root, "etc", "systemd", "user", "agent-work.slice")
+	if err := os.Symlink("/tmp/escape", linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	st, err := adapter.ReadFile(t.Context(), linux.AgentWorkSlicePath)
+	if err != nil {
+		t.Fatalf("ReadFile symlink: %v", err)
+	}
+	if !st.Exists || !st.Symlink {
+		t.Fatalf("expected Symlink=true, got %+v", st)
+	}
+
+	// Symlink directory component fails EnsureDir closed.
+	dirLink := filepath.Join(root, "etc", "systemd", "user", "agent.slice.d")
+	if err := os.Symlink("/tmp", dirLink); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+	if err := adapter.EnsureDir(t.Context(), linux.AgentParentSliceDir, 0o755); !errors.Is(err, linux.ErrUnsafePath) {
+		t.Fatalf("EnsureDir symlink dir = %v, want ErrUnsafePath", err)
+	}
+}
+
+func TestProcessesOutsideSlice(t *testing.T) {
+	root := seedTestLinuxRoot(t, 8, false)
+	seedProc := func(pid, uid, comm, cmdline, cgroup string) {
+		dir := filepath.Join(root, "proc", pid)
+		mustWriteFile(t, filepath.Join(dir, "status"), "Name:\t"+comm+"\nUid:\t"+uid+"\t"+uid+"\t"+uid+"\t"+uid+"\n", 0o644)
+		mustWriteFile(t, filepath.Join(dir, "comm"), comm+"\n", 0o644)
+		mustWriteFile(t, filepath.Join(dir, "cmdline"), cmdline, 0o644)
+		mustWriteFile(t, filepath.Join(dir, "cgroup"), cgroup+"\n", 0o644)
+	}
+
+	// Compliant: claude inside agent-work.slice.
+	seedProc("100", "1001", "claude", "/usr/local/bin/claude\x00", "0::/user.slice/user-1001.slice/user@1001.service/agent.slice/agent-work.slice/run-r1.scope")
+	// Compliant: non-agent desktop browser outside agent-work.slice.
+	seedProc("101", "1001", "firefox", "/usr/bin/firefox\x00", "0::/user.slice/user-1001.slice/user@1001.service/app.slice/firefox.scope")
+	// Compliant: another user's claude outside agent-work.slice.
+	seedProc("102", "1000", "claude", "/usr/local/bin/claude\x00", "0::/user.slice/user-1000.slice/user@1000.service/app.slice/term.scope")
+
+	// Non-compliant 1: codex in app.slice.
+	seedProc("201", "1001", "codex", "/usr/local/bin/codex\x00", "0::/user.slice/user-1001.slice/user@1001.service/app.slice/term.scope")
+	// Non-compliant 2: node-launched claude in session scope.
+	seedProc("202", "1001", "node", "/usr/bin/node\x00/opt/bin/claude\x00--help\x00", "0::/user.slice/user-1001.slice/session-2.scope")
+	// Non-compliant 3: shell in orca_ptys_*.slice.
+	seedProc("203", "1001", "zsh", "/bin/zsh\x00-l\x00", "0::/user.slice/user-1001.slice/user@1001.service/orca_ptys_daemon.slice/pty-1.scope")
+	// Non-compliant 4: grok-cli outside slice.
+	seedProc("204", "1001", "grok-cli", "/usr/local/bin/grok-cli\x00", "0::/user.slice/user-1001.slice/user@1001.service/app.slice/grok.scope")
+
+	adapter, err := linux.NewResourceAdapter(root, newFakeSystemctlRunner(), linux.DefaultResourceBinaries())
+	if err != nil {
+		t.Fatalf("NewResourceAdapter: %v", err)
+	}
+	outside, err := adapter.ProcessesOutsideSlice(t.Context(), 1001)
+	if err != nil {
+		t.Fatalf("ProcessesOutsideSlice: %v", err)
+	}
+	if len(outside) != 4 {
+		t.Fatalf("got %d outside processes (%+v), want 4", len(outside), outside)
+	}
+	wantPIDs := []int{201, 202, 203, 204}
+	for i, want := range wantPIDs {
+		if outside[i].PID != want {
+			t.Errorf("outside[%d].PID = %d, want %d", i, outside[i].PID, want)
+		}
+	}
+}
+
+func TestUserSliceOverrides(t *testing.T) {
+	root := seedTestLinuxRoot(t, 8, false)
+	adapter, err := linux.NewResourceAdapter(root, newFakeSystemctlRunner(), linux.DefaultResourceBinaries())
+	if err != nil {
+		t.Fatalf("NewResourceAdapter: %v", err)
+	}
+
+	// Clean home has zero overrides.
+	clean, err := adapter.UserSliceOverrides(t.Context(), "/srv/agents/agent-01", 1001)
+	if err != nil {
+		t.Fatalf("UserSliceOverrides clean: %v", err)
+	}
+	if len(clean) != 0 {
+		t.Fatalf("expected 0 overrides on clean home, got %+v", clean)
+	}
+
+	// Add persistent user override, set-property user.control drop-in, parent slice override, and runtime override.
+	mustWriteFile(t, filepath.Join(root, "srv", "agents", "agent-01", ".config", "systemd", "user", "agent-work.slice"), "[Slice]\nMemoryMax=infinity\n", 0o644)
+	mustWriteFile(t, filepath.Join(root, "srv", "agents", "agent-01", ".config", "systemd", "user.control", "agent-work.slice.d", "50-MemoryMax.conf"), "[Slice]\nMemoryMax=infinity\n", 0o644)
+	mustWriteFile(t, filepath.Join(root, "srv", "agents", "agent-01", ".config", "systemd", "user", "agent.slice.d", "99-weight.conf"), "[Slice]\nCPUWeight=1000\n", 0o644)
+	mustWriteFile(t, filepath.Join(root, "run", "user", "1001", "systemd", "user.control", "agent-work.slice.d", "50-CPUQuota.conf"), "[Slice]\nCPUQuota=\n", 0o644)
+
+	overrides, err := adapter.UserSliceOverrides(t.Context(), "/srv/agents/agent-01", 1001)
+	if err != nil {
+		t.Fatalf("UserSliceOverrides populated: %v", err)
+	}
+	if len(overrides) != 4 {
+		t.Fatalf("got %d overrides (%+v), want 4", len(overrides), overrides)
+	}
+}
+
+func TestParseSystemdTimespanUSec(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    uint64
+		wantErr bool
+	}{
+		{in: "1s", want: 1_000_000},
+		{in: "14s", want: 14_000_000},
+		{in: "1min", want: 60_000_000},
+		{in: "2min 4s", want: 124_000_000},
+		{in: "500ms", want: 500_000},
+		{in: "1s 500ms", want: 1_500_000},
+		{in: "250us", want: 250},
+		{in: "1.5s", want: 1_500_000},
+		{in: "infinity", wantErr: true},
+		{in: "", wantErr: true},
+		{in: "-5s", wantErr: true},
+		{in: "10bogus", wantErr: true},
+	}
+	for _, tc := range cases {
+		got, err := linux.ParseSystemdTimespanUSec(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("ParseSystemdTimespanUSec(%q) = %d, want error", tc.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("ParseSystemdTimespanUSec(%q) unexpected error: %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("ParseSystemdTimespanUSec(%q) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
