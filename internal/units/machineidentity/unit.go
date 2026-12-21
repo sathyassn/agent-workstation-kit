@@ -540,6 +540,43 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	}, nil
 }
 
+// CheckPreconditions verifies live host facts for an approved root plan under
+// the engine's host and journal locks before Apply mutates the target.
+func (u *Unit) CheckPreconditions(ctx context.Context, p contract.Plan) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	b, err := u.lookup(p.ID)
+	if err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if p.Unit != u.ID() || !slices.Equal(p.Changes, b.changes) {
+		return fmt.Errorf("preconditions %s: %w: plan does not match approved change set", u.ID(), ErrPlanDrifted)
+	}
+	if p.StagedInputs == nil && p.Digest != b.planDigest {
+		return fmt.Errorf("preconditions %s: %w: plan does not match approved digest", u.ID(), ErrPlanDrifted)
+	}
+	prov := u.host.HostnameProvider()
+	if prov == nil {
+		return fmt.Errorf("preconditions %s: %w: no hostname provider configured", u.ID(), ErrInvalidConfig)
+	}
+	for _, s := range b.states {
+		cur, err := prov.Read(ctx, s.key)
+		if err != nil {
+			return fmt.Errorf("preconditions %s: read %s: %w", u.ID(), s.key, err)
+		}
+		if cur.Value != s.before {
+			return fmt.Errorf("preconditions %s: %w: %s changed since plan", u.ID(), ErrPlanDrifted, s.key)
+		}
+	}
+	if b.osName == OSLinux {
+		if err := verifyPreApplyState(ctx, u.host, b.hostsPath, b.hostsBefore); err != nil {
+			return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+		}
+	}
+	return nil
+}
+
 // Apply verifies the approved plan digest and change set, re-checks pre-apply
 // state and file drift, sets hostname state keys via tx.SetState, and updates
 // Linux /etc/hosts via tx.WriteFile / tx.EnsureBlock.
@@ -551,8 +588,14 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	if err != nil {
 		return fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
-	if p.Unit != u.ID() || p.Digest != b.planDigest || !slices.Equal(p.Changes, b.changes) {
-		return fmt.Errorf("apply %s: %w: plan does not match approved digest or change set", u.ID(), ErrPlanDrifted)
+	// StageRootPlan replaces Plan.Digest with the engine's canonical digest
+	// and populates Plan.StagedInputs after verifying the approval phrase;
+	// direct unstaged Apply calls still bind strictly to b.planDigest.
+	if p.Unit != u.ID() || !slices.Equal(p.Changes, b.changes) {
+		return fmt.Errorf("apply %s: %w: plan does not match approved change set", u.ID(), ErrPlanDrifted)
+	}
+	if p.StagedInputs == nil && p.Digest != b.planDigest {
+		return fmt.Errorf("apply %s: %w: plan does not match approved digest", u.ID(), ErrPlanDrifted)
 	}
 	prov := u.host.HostnameProvider()
 	if prov == nil {
