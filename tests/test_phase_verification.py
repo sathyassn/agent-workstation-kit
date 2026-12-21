@@ -274,8 +274,8 @@ COMMAND = ["apply-resource-policy-linux.sh", "--agent", "agent-01"]
 
 
 def receipt_text(inputs=None, readings=None, values=None, complete=True, states=None,
-                 version="2", formula="2", omit_formula=False, omit_readings=()):
-    """A version 2, formula 2 receipt as apply writes it for 64 GiB desktop, 8 GiB swap, 16 cores."""
+                 version="2", formula="3", omit_formula=False, omit_readings=()):
+    """A version 2, formula 3 receipt as apply writes it for 64 GiB desktop, 8 GiB disk swap, 16 cores."""
     lines = ["version\t" + version, "agent\tagent-01"]
     if not omit_formula:
         lines.append("formula\t" + formula)
@@ -287,8 +287,8 @@ def receipt_text(inputs=None, readings=None, values=None, complete=True, states=
     for key in omit_readings:
         base_readings.pop(key, None)
     lines += ["reading\t%s\t%s" % item for item in base_readings.items()]
-    base_values = {"reserve_kib": "9730785", "memory_max_kib": "57378079", "memory_high_kib": "51640272", "swap_max_kib": "2097152",
-                   "cpu_weight": "50", "cpu_quota_percent": "1400", "tasks_max": "8192", "oomd_pressure_percent": "60",
+    base_values = {"reserve_kib": "18119393", "memory_max_kib": "48989471", "memory_high_kib": "44090524", "swap_max_kib": "838860",
+                   "cpu_weight": "50", "cpu_quota_percent": "1400", "tasks_max": "8192", "oomd_pressure_percent": "50",
                    "swappiness": "10", "zram_percent": "0"}
     base_values.update(values or {})
     lines += ["value\t%s\t%s" % item for item in base_values.items()]
@@ -319,6 +319,18 @@ class ResourcePolicyTests(unittest.TestCase):
         self.assertNotIn("[Unit]", parent)
         self.assertNotIn("Description=", parent)
         self.assertTrue(parent.endswith("[Slice]\nCPUWeight=75\n"))
+
+    def test_oomd_kill_is_confined_to_user_workload_slices(self):
+        values = pv.resource_values({"resources": {}}, 64 * GIB, COMMAND, swap_total_kib=8 * GIB, cpu_cores=16, desktop=True)
+        user_dropin = pv.user_slice_text("agent-01", values)
+        for required in ("MemoryLow=2G\n", "MemoryHigh=" + values["MemoryHigh"] + "\n",
+                         "MemoryMax=" + values["MemoryMax"] + "\n", "MemorySwapMax=" + values["MemorySwapMax"] + "\n"):
+            self.assertIn(required, user_dropin)
+        for forbidden in ("ManagedOOMMemoryPressure", "ManagedOOMMemoryPressureLimit", "ManagedOOMSwap"):
+            self.assertNotIn(forbidden, user_dropin)
+        for workload_text in (pv.agent_work_dropin_text(values, True), pv.orca_slice_text(values, True)):
+            for required in ("ManagedOOMMemoryPressure=kill\n", "ManagedOOMMemoryPressureLimit=50%\n", "ManagedOOMSwap=kill\n"):
+                self.assertIn(required, workload_text)
 
     def test_old_receipts_and_unknown_states_are_refused(self):
         earlier = "applied by an earlier version"
@@ -413,7 +425,7 @@ class ResourcePolicyTests(unittest.TestCase):
                 mock.patch.object(pv, "host_cpu_cores", side_effect=AssertionError("re-read cores")), \
                 mock.patch.object(pv, "host_desktop_present", side_effect=AssertionError("re-read role")):
             values = pv.receipt_resource_values(self.receipt(), {"resources": {}}, COMMAND, "agent-01")
-        self.assertEqual(("57378079K", "2097152K", "1400%"), (values["MemoryMax"], values["MemorySwapMax"], values["CPUQuota"]))
+        self.assertEqual(("48989471K", "838860K", "1400%"), (values["MemoryMax"], values["MemorySwapMax"], values["CPUQuota"]))
 
     def test_receipt_that_does_not_match_the_plan_fails(self):
         cases = (
@@ -448,9 +460,16 @@ class ResourcePolicyTests(unittest.TestCase):
 
     def test_effective_values_and_cpu_delegation_are_checked(self):
         values = pv.resource_values({"resources": {}}, 64 * GIB, COMMAND, swap_total_kib=8 * GIB, cpu_cores=16, desktop=True)
+        work_high = int(values["WorkMemoryHigh"][:-1]) * 1024
+        work_max = int(values["WorkMemoryMax"][:-1]) * 1024
+        orca_high = int(values["OrcaMemoryHigh"][:-1]) * 1024
+        orca_max = int(values["OrcaMemoryMax"][:-1]) * 1024
+        work_swap = int(values["MemorySwapMax"][:-1]) * 1024
         live = {
             "agent-work.slice": "MemoryHigh=%d\nMemoryMax=%d\nMemorySwapMax=%d\nTasksMax=8192\nCPUQuotaPerSecUSec=14s\n"
-                                % (51640272 * 1024, 57378079 * 1024, 2097152 * 1024),
+                                % (work_high, work_max, work_swap),
+            "orca_agents.slice": "CPUWeight=50\nTasksMax=4096\nMemoryHigh=%d\nMemoryMax=%d\nMemorySwapMax=%d\n"
+                                 % (orca_high, orca_max, work_swap),
             "agent.slice": "CPUWeight=50\n",
         }
 
@@ -471,7 +490,7 @@ class ResourcePolicyTests(unittest.TestCase):
                     case_values = {**values, "CPUQuota": quota}
                     live["agent-work.slice"] = (
                         "MemoryHigh=%d\nMemoryMax=%d\nMemorySwapMax=%d\nTasksMax=8192\nCPUQuotaPerSecUSec=%s\n"
-                        % (51640272 * 1024, 57378079 * 1024, 2097152 * 1024, formatted)
+                        % (work_high, work_max, work_swap, formatted)
                     )
                     self.assertEqual([], pv.effective_resource_problems("agent-01", 1001, case_values, run("cpu memory pids"), controllers))
             # infinity means no quota; malformed values fail closed.
@@ -479,16 +498,28 @@ class ResourcePolicyTests(unittest.TestCase):
                 with self.subTest(bad_quota=bad_quota):
                     live["agent-work.slice"] = (
                         "MemoryHigh=%d\nMemoryMax=%d\nMemorySwapMax=%d\nTasksMax=8192\nCPUQuotaPerSecUSec=%s\n"
-                        % (51640272 * 1024, 57378079 * 1024, 2097152 * 1024, bad_quota)
+                        % (work_high, work_max, work_swap, bad_quota)
                     )
                     problems = pv.effective_resource_problems("agent-01", 1001, values, run("cpu memory pids"), controllers)
                     self.assertTrue(any("CPUQuotaPerSecUSec" in problem for problem in problems), problems)
             live["agent-work.slice"] = (
                 "MemoryHigh=%d\nMemoryMax=%d\nMemorySwapMax=%d\nTasksMax=8192\nCPUQuotaPerSecUSec=14s\n"
-                % (51640272 * 1024, 57378079 * 1024, 2097152 * 1024)
+                % (work_high, work_max, work_swap)
             )
             self.assertIn("user@1001.service does not delegate the cpu controller",
                           pv.effective_resource_problems("agent-01", 1001, values, run("memory pids"), controllers))
+            live["orca_agents.slice"] = (
+                "CPUWeight=50\nTasksMax=4096\nMemoryHigh=%d\nMemoryMax=infinity\nMemorySwapMax=%d\n"
+                % (orca_high, work_swap)
+            )
+            self.assertIn(
+                "orca_agents.slice effective MemoryMax is infinity, expected %d" % orca_max,
+                pv.effective_resource_problems("agent-01", 1001, values, run("cpu memory pids"), controllers),
+            )
+            live["orca_agents.slice"] = (
+                "CPUWeight=50\nTasksMax=4096\nMemoryHigh=%d\nMemoryMax=%d\nMemorySwapMax=%d\n"
+                % (orca_high, orca_max, work_swap)
+            )
             live["agent.slice"] = "CPUWeight=100\n"
             self.assertIn("agent.slice effective CPUWeight is 100, expected 50",
                           pv.effective_resource_problems("agent-01", 1001, values, run("cpu memory pids"), controllers))

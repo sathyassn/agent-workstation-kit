@@ -1,0 +1,9 @@
+[Unit]
+Description=Read-only Linux OS and snap update check (zero sudo)
+
+[Service]
+Type=oneshot
+Nice=15
+MemoryMax=256M
+TimeoutStartSec=120
+ExecStart=/usr/bin/python3 -I /usr/local/lib/agent-workstation-kit/os-update-check.py --out %h/.local/state/agent-workstation-kit/os-updates/status.json --state-file %h/.local/state/agent-workstation-kit/os-updates/state.json

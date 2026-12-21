@@ -1,0 +1,1167 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/agent-runaway-watchdog.py and its user service templates."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import plistlib
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT_PATH = REPO_ROOT / "scripts" / "agent-runaway-watchdog.py"
+SYSTEMD_UNIT_PATH = REPO_ROOT / "config" / "systemd" / "user" / "agent-runaway-watchdog.service"
+LAUNCHD_TMPL_PATH = REPO_ROOT / "config" / "launchd" / "agent-runaway-watchdog.plist.tmpl"
+
+
+def _load_watchdog_module():
+    spec = importlib.util.spec_from_file_location("agent_runaway_watchdog", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+wd = _load_watchdog_module()
+GIB = wd.GIB
+MIB = wd.MIB
+
+
+def _linux_config(**overrides) -> wd.WatchdogConfig:
+    defaults = dict(
+        platform="linux",
+        target_uid=1004,
+        own_pid=99999,
+        own_ppid=99998,
+        role="worker",
+        enforce=False,
+        interval_sec=3.0,
+        grace_sec=0.05,
+        disk_free_floor_gib=20.0,
+    )
+    defaults.update(overrides)
+    return wd.WatchdogConfig(**defaults)
+
+
+def _darwin_config(**overrides) -> wd.WatchdogConfig:
+    defaults = dict(
+        platform="darwin",
+        target_uid=501,
+        own_pid=99999,
+        own_ppid=99998,
+        role="worker",
+        enforce=False,
+        interval_sec=3.0,
+        grace_sec=0.05,
+        rss_cap_gib=6.0,
+        disk_free_floor_gib=25.0,
+    )
+    defaults.update(overrides)
+    return wd.WatchdogConfig(**defaults)
+
+
+class TestProtectedAllowlistAndUidBoundary(unittest.TestCase):
+    def test_linux_protected_processes_never_signaled_under_extreme_breach(self) -> None:
+        cfg = _linux_config()
+        engine = wd.WatchdogEngine(cfg)
+        protected_comms = [
+            "systemd",
+            "systemd-journald",
+            "orca-ide",
+            "orca-agent",
+            "orca-daemon",
+            "claude",
+            "codex",
+            "grok",
+            "agy",
+            "tmux",
+            "tmux: server",
+            "sshd",
+            "Xorg",
+            "gnome-shell",
+            "mutter",
+            "gnome-session-binary",
+            "dbus-daemon",
+            "pipewire",
+            "pipewire-pulse",
+            "wireplumber",
+            "dockerd",
+            "containerd",
+            "bitwarden-desktop",
+            "ssh-agent",
+            "gpg-agent",
+            "agent-runaway-watchdog",
+        ]
+        procs = [
+            wd.ProcessInfo(
+                pid=100 + idx,
+                ppid=1,
+                pgid=100 + idx,
+                uid=1004,
+                comm=name,
+                cmdline=name,
+                rss_bytes=48 * GIB,
+                swap_bytes=8 * GIB,
+                cpu_pct=800.0,
+                threads=400,
+                write_bytes=0,
+            )
+            for idx, name in enumerate(protected_comms)
+        ]
+        # Also include python3 running agent-runaway-watchdog.py
+        procs.append(
+            wd.ProcessInfo(
+                pid=900,
+                ppid=1,
+                pgid=900,
+                uid=1004,
+                comm="python3",
+                cmdline="/usr/bin/python3 -I /usr/local/lib/agent-workstation-kit/agent-runaway-watchdog.py",
+                rss_bytes=48 * GIB,
+                swap_bytes=8 * GIB,
+                cpu_pct=800.0,
+                threads=400,
+                write_bytes=0,
+            )
+        )
+        # Non-matching UID running an eligible worker name must also NEVER be signaled
+        procs.append(
+            wd.ProcessInfo(
+                pid=901,
+                ppid=10,
+                pgid=901,
+                uid=1002,
+                comm="node",
+                cmdline="node --test runaway.test.mjs",
+                rss_bytes=48 * GIB,
+                swap_bytes=8 * GIB,
+                cpu_pct=800.0,
+                threads=400,
+                write_bytes=0,
+            )
+        )
+        # Non-eligible user app must also NEVER be signaled
+        procs.append(
+            wd.ProcessInfo(
+                pid=902,
+                ppid=10,
+                pgid=902,
+                uid=1004,
+                comm="firefox",
+                cmdline="firefox",
+                rss_bytes=48 * GIB,
+                swap_bytes=8 * GIB,
+                cpu_pct=800.0,
+                threads=400,
+                write_bytes=0,
+            )
+        )
+
+        # Simulate 3 ticks of extreme pressure across all 4 dimensions
+        for tick in range(3):
+            ts = 1000.0 + tick * 20.0
+            tick_procs = [
+                wd.ProcessInfo(
+                    pid=p.pid,
+                    ppid=p.ppid,
+                    pgid=p.pgid,
+                    uid=p.uid,
+                    comm=p.comm,
+                    cmdline=p.cmdline,
+                    rss_bytes=p.rss_bytes,
+                    swap_bytes=p.swap_bytes,
+                    cpu_pct=p.cpu_pct,
+                    threads=p.threads,
+                    write_bytes=tick * 20 * GIB,
+                )
+                for p in procs
+            ]
+            host = wd.HostMetrics(
+                platform="linux",
+                timestamp=ts,
+                mem_total_bytes=60 * GIB,
+                mem_available_bytes=2 * GIB,
+                slice_mem_current_bytes=40 * GIB,
+                slice_mem_max_bytes=42 * GIB,
+                psi_mem_full_avg10=45.0,
+                swap_out_pages=tick * 50000,
+                disk_free_bytes={"/": 5 * GIB},
+            )
+            actions = engine.evaluate(wd.Snapshot(host=host, processes=tick_procs))
+            self.assertEqual(actions, [], f"Protected/other-UID process signaled on tick {tick}: {actions}")
+
+    def test_darwin_protected_processes_never_signaled_under_extreme_breach(self) -> None:
+        cfg = _darwin_config()
+        engine = wd.WatchdogEngine(cfg)
+        protected_comms = [
+            "launchd",
+            "WindowServer",
+            "kernel_task",
+            "Finder",
+            "Dock",
+            "loginwindow",
+            "mds_stores",
+            "cfprefsd",
+            "Orca Helper",
+            "orca-daemon",
+            "ssh-agent",
+            "agent-runaway-watchdog",
+        ]
+        for tick in range(3):
+            ts = 2000.0 + tick * 10.0
+            procs = [
+                wd.ProcessInfo(
+                    pid=200 + idx,
+                    ppid=1,
+                    pgid=200 + idx,
+                    uid=501,
+                    comm=name,
+                    cmdline=name,
+                    rss_bytes=32 * GIB,
+                    cpu_pct=900.0,
+                    threads=400,
+                    write_bytes=tick * 15 * GIB,
+                )
+                for idx, name in enumerate(protected_comms)
+            ]
+            # Other UID worker
+            procs.append(
+                wd.ProcessInfo(
+                    pid=888,
+                    ppid=1,
+                    pgid=888,
+                    uid=0,
+                    comm="node",
+                    cmdline="node --test foo.test.js",
+                    rss_bytes=32 * GIB,
+                    cpu_pct=900.0,
+                    threads=400,
+                    write_bytes=tick * 15 * GIB,
+                )
+            )
+            host = wd.HostMetrics(
+                platform="darwin",
+                timestamp=ts,
+                mem_total_bytes=32 * GIB,
+                mem_available_bytes=1 * GIB,
+                swap_used_bytes=(2 + tick * 4) * GIB,
+                macos_memory_pressure="CRITICAL",
+                disk_free_bytes={"/": 5 * GIB},
+            )
+            actions = engine.evaluate(wd.Snapshot(host=host, processes=procs))
+            self.assertEqual(actions, [], f"macOS protected process signaled: {actions}")
+
+    def test_shared_pgid_with_protected_or_non_eligible_falls_back_to_pid_scope(self) -> None:
+        cfg = _linux_config()
+        orca = wd.ProcessInfo(pid=500, ppid=1, pgid=500, uid=1004, comm="orca-agent")
+        worker = wd.ProcessInfo(
+            pid=501,
+            ppid=500,
+            pgid=500,
+            uid=1004,
+            comm="node",
+            cmdline="node --test runaway.test.mjs",
+            rss_bytes=5 * GIB,
+        )
+        self.assertEqual(wd.resolve_target_scope(worker, [orca, worker], cfg), "pid")
+
+        # Non-eligible user app (firefox) or agent CLI (claude) sharing PGID must also fall back to pid scope
+        firefox = wd.ProcessInfo(pid=600, ppid=1, pgid=600, uid=1004, comm="firefox")
+        worker2 = wd.ProcessInfo(pid=601, ppid=600, pgid=600, uid=1004, comm="node", rss_bytes=5 * GIB)
+        self.assertEqual(wd.resolve_target_scope(worker2, [firefox, worker2], cfg), "pid")
+
+        claude = wd.ProcessInfo(pid=700, ppid=1, pgid=700, uid=1004, comm="claude")
+        worker3 = wd.ProcessInfo(pid=701, ppid=700, pgid=700, uid=1004, comm="git", rss_bytes=5 * GIB)
+        self.assertEqual(wd.resolve_target_scope(worker3, [claude, worker3], cfg), "pid")
+
+        isolated = wd.ProcessInfo(
+            pid=502,
+            ppid=500,
+            pgid=502,
+            uid=1004,
+            comm="node",
+            cmdline="node --test runaway.test.mjs",
+            rss_bytes=5 * GIB,
+        )
+        self.assertEqual(wd.resolve_target_scope(isolated, [orca, isolated], cfg), "pgid")
+
+
+class TestLinuxFourDimensions(unittest.TestCase):
+    def test_memory_node_test_runner_4gib_sustained_2_ticks(self) -> None:
+        cfg = _linux_config()
+        engine = wd.WatchdogEngine(cfg)
+        node_proc = wd.ProcessInfo(
+            pid=2001,
+            ppid=100,
+            pgid=2001,
+            uid=1004,
+            comm="node",
+            cmdline="node --test shell-copy.test.ts",
+            rss_bytes=int(4.5 * GIB),
+        )
+        cargo_proc = wd.ProcessInfo(
+            pid=2002,
+            ppid=100,
+            pgid=2002,
+            uid=1004,
+            comm="cargo",
+            cmdline="cargo test",
+            rss_bytes=int(5.0 * GIB),  # Below 6 GiB general cap
+        )
+        host1 = wd.HostMetrics(platform="linux", timestamp=100.0, mem_total_bytes=60 * GIB, mem_available_bytes=30 * GIB)
+        self.assertEqual(engine.evaluate(wd.Snapshot(host=host1, processes=[node_proc, cargo_proc])), [])
+
+        host2 = wd.HostMetrics(platform="linux", timestamp=103.0, mem_total_bytes=60 * GIB, mem_available_bytes=30 * GIB)
+        actions = engine.evaluate(wd.Snapshot(host=host2, processes=[node_proc, cargo_proc]))
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0].dimension, "memory")
+        self.assertEqual(actions[0].pid, 2001)
+        self.assertEqual(actions[0].target_scope, "pgid")
+
+    def test_memory_host_pressure_sustained_cooldown_and_min_rss(self) -> None:
+        cfg = _linux_config()
+        engine = wd.WatchdogEngine(cfg)
+        small = wd.ProcessInfo(pid=2101, ppid=100, pgid=2101, uid=1004, comm="pytest", rss_bytes=512 * MIB)
+        big = wd.ProcessInfo(pid=2102, ppid=100, pgid=2102, uid=1004, comm="rustc", rss_bytes=3 * GIB)
+        host_t1 = wd.HostMetrics(
+            platform="linux",
+            timestamp=100.0,
+            mem_total_bytes=60 * GIB,
+            mem_available_bytes=20 * GIB,
+            slice_mem_current_bytes=int(37 * GIB),
+            slice_mem_max_bytes=int(42 * GIB),  # 88.1% >= 85%
+        )
+        # Tick 1 does not trigger immediately (requires rss_sustained_ticks=2)
+        self.assertEqual(engine.evaluate(wd.Snapshot(host=host_t1, processes=[small, big])), [])
+
+        # Tick 2 triggers on big (>= 1 GiB)
+        host_t2 = wd.HostMetrics(
+            platform="linux",
+            timestamp=103.0,
+            mem_total_bytes=60 * GIB,
+            mem_available_bytes=20 * GIB,
+            slice_mem_current_bytes=int(37 * GIB),
+            slice_mem_max_bytes=int(42 * GIB),
+        )
+        actions = engine.evaluate(wd.Snapshot(host=host_t2, processes=[small, big]))
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0].dimension, "memory")
+        self.assertEqual(actions[0].pid, 2102)
+
+        # Tick 3 inside 30s cooldown is suppressed
+        host_t3 = wd.HostMetrics(
+            platform="linux",
+            timestamp=106.0,
+            mem_total_bytes=60 * GIB,
+            mem_available_bytes=20 * GIB,
+            slice_mem_current_bytes=int(37 * GIB),
+            slice_mem_max_bytes=int(42 * GIB),
+        )
+        self.assertEqual(engine.evaluate(wd.Snapshot(host=host_t3, processes=[small, big])), [])
+
+        # After cooldown elapses, process below 1 GiB min RSS is NOT killed
+        host_t4 = wd.HostMetrics(
+            platform="linux",
+            timestamp=140.0,
+            mem_total_bytes=60 * GIB,
+            mem_available_bytes=8 * GIB,
+        )
+        self.assertEqual(engine.evaluate(wd.Snapshot(host=host_t4, processes=[small])), [])
+
+        # With a >= 1 GiB process after cooldown, it triggers
+        actions_after_cd = engine.evaluate(wd.Snapshot(host=host_t4, processes=[small, big]))
+        self.assertEqual(len(actions_after_cd), 1)
+        self.assertEqual(actions_after_cd[0].pid, 2102)
+
+    def test_swap_pressure_kills_top_vmswap_offender(self) -> None:
+        cfg = _linux_config()
+        engine = wd.WatchdogEngine(cfg)
+        p1 = wd.ProcessInfo(pid=2201, ppid=100, pgid=2201, uid=1004, comm="python3", rss_bytes=1 * GIB, swap_bytes=200 * MIB)
+        p2 = wd.ProcessInfo(pid=2202, ppid=100, pgid=2202, uid=1004, comm="node", rss_bytes=2 * GIB, swap_bytes=900 * MIB)
+
+        # Baseline tick
+        engine.evaluate(
+            wd.Snapshot(
+                host=wd.HostMetrics(platform="linux", timestamp=100.0, mem_total_bytes=60 * GIB, mem_available_bytes=25 * GIB, swap_out_pages=1000),
+                processes=[p1, p2],
+            )
+        )
+        # Breach tick 1 (swapout > 500 pages/s -> 3000 pages / 3s = 1000/s)
+        a1 = engine.evaluate(
+            wd.Snapshot(
+                host=wd.HostMetrics(platform="linux", timestamp=103.0, mem_total_bytes=60 * GIB, mem_available_bytes=25 * GIB, swap_out_pages=4000),
+                processes=[p1, p2],
+            )
+        )
+        self.assertEqual(a1, [])
+        # Breach tick 2 -> triggers
+        a2 = engine.evaluate(
+            wd.Snapshot(
+                host=wd.HostMetrics(platform="linux", timestamp=106.0, mem_total_bytes=60 * GIB, mem_available_bytes=25 * GIB, swap_out_pages=7000),
+                processes=[p1, p2],
+            )
+        )
+        self.assertEqual(len(a2), 1)
+        self.assertEqual(a2[0].dimension, "swap")
+        self.assertEqual(a2[0].pid, 2202)
+
+    def test_cpu_fork_storm_counts_processes_and_respects_scope(self) -> None:
+        cfg = _linux_config(cpu_runaway_seconds=60.0)
+        engine = wd.WatchdogEngine(cfg)
+        # Multi-threaded processes (2 processes with 261 threads total, like Chromium/Playwright)
+        # must NOT trigger a fork storm.
+        threaded = [
+            wd.ProcessInfo(pid=3000, ppid=100, pgid=3000, uid=1004, comm="chromium", threads=130),
+            wd.ProcessInfo(pid=3001, ppid=3000, pgid=3000, uid=1004, comm="chromium", threads=131),
+        ]
+        self.assertEqual(
+            engine.evaluate(
+                wd.Snapshot(
+                    host=wd.HostMetrics(platform="linux", timestamp=100.0, mem_total_bytes=60 * GIB, mem_available_bytes=30 * GIB),
+                    processes=threaded,
+                )
+            ),
+            [],
+        )
+
+        # True fork storm: 257 distinct eligible processes in pgid 3050 -> triggers pgid scope
+        storm = [
+            wd.ProcessInfo(pid=3050 + i, ppid=3050 if i > 0 else 100, pgid=3050, uid=1004, comm="bash", threads=1)
+            for i in range(257)
+        ]
+        actions = engine.evaluate(
+            wd.Snapshot(
+                host=wd.HostMetrics(platform="linux", timestamp=103.0, mem_total_bytes=60 * GIB, mem_available_bytes=30 * GIB),
+                processes=storm,
+            )
+        )
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0].dimension, "cpu_fork")
+        self.assertEqual(actions[0].pgid, 3050)
+        self.assertEqual(actions[0].target_scope, "pgid")
+
+        # Fork storm sharing PGID with a protected/non-eligible process (claude) falls back to pid scope
+        mixed_storm = [
+            wd.ProcessInfo(pid=3500, ppid=1, pgid=3500, uid=1004, comm="claude", threads=4),
+            *[
+                wd.ProcessInfo(pid=3501 + i, ppid=3500, pgid=3500, uid=1004, comm="node", threads=1)
+                for i in range(257)
+            ],
+        ]
+        mixed_actions = engine.evaluate(
+            wd.Snapshot(
+                host=wd.HostMetrics(platform="linux", timestamp=106.0, mem_total_bytes=60 * GIB, mem_available_bytes=30 * GIB),
+                processes=mixed_storm,
+            )
+        )
+        self.assertEqual(len(mixed_actions), 1)
+        self.assertEqual(mixed_actions[0].target_scope, "pid")
+        self.assertEqual(mixed_actions[0].pid, 3501)
+
+        # Runaway CPU loop suppressed during active full gate, triggered otherwise
+        spinner = wd.ProcessInfo(pid=3100, ppid=100, pgid=3100, uid=1004, comm="rustc", cpu_pct=420.0, threads=4)
+        engine2 = wd.WatchdogEngine(cfg)
+        for ts in (100.0, 170.0):
+            act = engine2.evaluate(
+                wd.Snapshot(
+                    host=wd.HostMetrics(platform="linux", timestamp=ts, mem_total_bytes=60 * GIB, mem_available_bytes=30 * GIB, active_full_gate=True),
+                    processes=[spinner],
+                )
+            )
+            self.assertEqual(act, [])
+
+        engine2.evaluate(
+            wd.Snapshot(
+                host=wd.HostMetrics(platform="linux", timestamp=200.0, mem_total_bytes=60 * GIB, mem_available_bytes=30 * GIB, active_full_gate=False),
+                processes=[spinner],
+            )
+        )
+        act_final = engine2.evaluate(
+            wd.Snapshot(
+                host=wd.HostMetrics(platform="linux", timestamp=265.0, mem_total_bytes=60 * GIB, mem_available_bytes=30 * GIB, active_full_gate=False),
+                processes=[spinner],
+            )
+        )
+        self.assertEqual(len(act_final), 1)
+        self.assertEqual(act_final[0].dimension, "cpu_fork")
+        self.assertEqual(act_final[0].pid, 3100)
+
+    def test_disk_runaway_writer_60s_and_emergency_requires_active_delta_and_cooldown(self) -> None:
+        cfg = _linux_config()
+        engine = wd.WatchdogEngine(cfg)
+        writer_t0 = wd.ProcessInfo(pid=4001, ppid=100, pgid=4001, uid=1004, comm="python3", write_bytes=1 * GIB)
+        writer_t1 = wd.ProcessInfo(pid=4001, ppid=100, pgid=4001, uid=1004, comm="python3", write_bytes=12 * GIB)
+        engine.evaluate(
+            wd.Snapshot(
+                host=wd.HostMetrics(platform="linux", timestamp=100.0, mem_total_bytes=60 * GIB, mem_available_bytes=30 * GIB, disk_free_bytes={"/": 100 * GIB}),
+                processes=[writer_t0],
+            )
+        )
+        actions = engine.evaluate(
+            wd.Snapshot(
+                host=wd.HostMetrics(platform="linux", timestamp=130.0, mem_total_bytes=60 * GIB, mem_available_bytes=30 * GIB, disk_free_bytes={"/": 89 * GIB}),
+                processes=[writer_t1],
+            )
+        )
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0].dimension, "disk")
+        self.assertTrue(actions[0].use_sigstop)
+        self.assertEqual(actions[0].pid, 4001)
+
+        # Low-disk emergency must NOT kill an idle process with high lifetime write_bytes
+        engine_low = wd.WatchdogEngine(cfg)
+        idle_proc = wd.ProcessInfo(pid=4100, ppid=100, pgid=4100, uid=1004, comm="python3", write_bytes=50 * GIB)
+        for ts in (100.0, 103.0, 106.0):
+            acts = engine_low.evaluate(
+                wd.Snapshot(
+                    host=wd.HostMetrics(platform="linux", timestamp=ts, mem_total_bytes=60 * GIB, mem_available_bytes=30 * GIB, disk_free_bytes={"/": 10 * GIB}),
+                    processes=[idle_proc],
+                )
+            )
+            self.assertEqual(acts, [], f"Idle process killed under low disk on ts={ts}")
+
+        # Active writer exceeding 256 MiB 60s delta under low disk IS killed, then cooldown suppresses repeat
+        active_t1 = wd.ProcessInfo(pid=4101, ppid=100, pgid=4101, uid=1004, comm="python3", write_bytes=100 * MIB)
+        active_t2 = wd.ProcessInfo(pid=4101, ppid=100, pgid=4101, uid=1004, comm="python3", write_bytes=400 * MIB)
+        active_t3 = wd.ProcessInfo(pid=4101, ppid=100, pgid=4101, uid=1004, comm="python3", write_bytes=700 * MIB)
+        self.assertEqual(
+            engine_low.evaluate(
+                wd.Snapshot(
+                    host=wd.HostMetrics(platform="linux", timestamp=110.0, mem_total_bytes=60 * GIB, mem_available_bytes=30 * GIB, disk_free_bytes={"/": 10 * GIB}),
+                    processes=[idle_proc, active_t1],
+                )
+            ),
+            [],
+        )
+        acts_em = engine_low.evaluate(
+            wd.Snapshot(
+                host=wd.HostMetrics(platform="linux", timestamp=113.0, mem_total_bytes=60 * GIB, mem_available_bytes=30 * GIB, disk_free_bytes={"/": 10 * GIB}),
+                processes=[idle_proc, active_t2],
+            )
+        )
+        self.assertEqual(len(acts_em), 1)
+        self.assertEqual(acts_em[0].pid, 4101)
+        # Cooldown suppresses immediate repeat kill
+        acts_cd = engine_low.evaluate(
+            wd.Snapshot(
+                host=wd.HostMetrics(platform="linux", timestamp=116.0, mem_total_bytes=60 * GIB, mem_available_bytes=30 * GIB, disk_free_bytes={"/": 10 * GIB}),
+                processes=[idle_proc, active_t3],
+            )
+        )
+        self.assertEqual(acts_cd, [])
+
+
+class TestDarwinFourDimensionsAndParsers(unittest.TestCase):
+    def test_darwin_desktop_rss_cap_and_critical_pressure(self) -> None:
+        cfg = _darwin_config(role="desktop", rss_cap_gib=4.0)
+        engine = wd.WatchdogEngine(cfg)
+        proc = wd.ProcessInfo(pid=5001, ppid=10, pgid=5001, uid=501, comm="node", rss_bytes=int(4.5 * GIB))
+        h1 = wd.HostMetrics(platform="darwin", timestamp=10.0, mem_total_bytes=32 * GIB, mem_available_bytes=10 * GIB)
+        self.assertEqual(engine.evaluate(wd.Snapshot(host=h1, processes=[proc])), [])
+        h2 = wd.HostMetrics(platform="darwin", timestamp=13.0, mem_total_bytes=32 * GIB, mem_available_bytes=10 * GIB)
+        acts = engine.evaluate(wd.Snapshot(host=h2, processes=[proc]))
+        self.assertEqual(len(acts), 1)
+        self.assertEqual(acts[0].dimension, "memory")
+
+        # Critical memory pressure requires rss_sustained_ticks (2 ticks) and >= 1 GiB RSS
+        engine2 = wd.WatchdogEngine(_darwin_config())
+        small = wd.ProcessInfo(pid=5002, ppid=10, pgid=5002, uid=501, comm="vitest", rss_bytes=2 * GIB)
+        h_crit1 = wd.HostMetrics(
+            platform="darwin",
+            timestamp=20.0,
+            mem_total_bytes=32 * GIB,
+            mem_available_bytes=2 * GIB,
+            macos_memory_pressure="CRITICAL",
+        )
+        self.assertEqual(engine2.evaluate(wd.Snapshot(host=h_crit1, processes=[small])), [])
+        h_crit2 = wd.HostMetrics(
+            platform="darwin",
+            timestamp=23.0,
+            mem_total_bytes=32 * GIB,
+            mem_available_bytes=2 * GIB,
+            macos_memory_pressure="CRITICAL",
+        )
+        acts_crit = engine2.evaluate(wd.Snapshot(host=h_crit2, processes=[small]))
+        self.assertEqual(len(acts_crit), 1)
+        self.assertEqual(acts_crit[0].pid, 5002)
+
+    def test_darwin_swap_rise_and_total_breach(self) -> None:
+        cfg = _darwin_config()
+        engine = wd.WatchdogEngine(cfg)
+        p = wd.ProcessInfo(pid=5101, ppid=10, pgid=5101, uid=501, comm="cargo", rss_bytes=2 * GIB)
+        engine.evaluate(
+            wd.Snapshot(
+                host=wd.HostMetrics(platform="darwin", timestamp=10.0, mem_total_bytes=32 * GIB, mem_available_bytes=10 * GIB, swap_used_bytes=1 * GIB),
+                processes=[p],
+            )
+        )
+        # Rise of 1.5 GiB in 15s (> 1 GiB in 30s)
+        acts = engine.evaluate(
+            wd.Snapshot(
+                host=wd.HostMetrics(platform="darwin", timestamp=25.0, mem_total_bytes=32 * GIB, mem_available_bytes=10 * GIB, swap_used_bytes=int(2.5 * GIB)),
+                processes=[p],
+            )
+        )
+        self.assertEqual(len(acts), 1)
+        self.assertEqual(acts[0].dimension, "swap")
+
+        # Total > 8 GiB under WARN triggers, under NORMAL does not
+        engine2 = wd.WatchdogEngine(cfg)
+        self.assertEqual(
+            engine2.evaluate(
+                wd.Snapshot(
+                    host=wd.HostMetrics(platform="darwin", timestamp=10.0, mem_total_bytes=32 * GIB, mem_available_bytes=10 * GIB, swap_used_bytes=9 * GIB, macos_memory_pressure="NORMAL"),
+                    processes=[p],
+                )
+            ),
+            [],
+        )
+        acts2 = engine2.evaluate(
+            wd.Snapshot(
+                host=wd.HostMetrics(platform="darwin", timestamp=13.0, mem_total_bytes=32 * GIB, mem_available_bytes=10 * GIB, swap_used_bytes=9 * GIB, macos_memory_pressure="WARN"),
+                processes=[p],
+            )
+        )
+        self.assertEqual(len(acts2), 1)
+        self.assertEqual(acts2[0].dimension, "swap")
+
+    def test_darwin_disk_floor_25gib_requires_active_writer(self) -> None:
+        cfg = _darwin_config(disk_free_floor_gib=25.0)
+        engine = wd.WatchdogEngine(cfg)
+        writer_t1 = wd.ProcessInfo(pid=5201, ppid=10, pgid=5201, uid=501, comm="gradle", write_bytes=500 * MIB)
+        writer_t2 = wd.ProcessInfo(pid=5201, ppid=10, pgid=5201, uid=501, comm="gradle", write_bytes=800 * MIB)
+        # Tick 1 (0 delta) must not kill
+        self.assertEqual(
+            engine.evaluate(
+                wd.Snapshot(
+                    host=wd.HostMetrics(
+                        platform="darwin",
+                        timestamp=10.0,
+                        mem_total_bytes=32 * GIB,
+                        mem_available_bytes=12 * GIB,
+                        disk_free_bytes={"/System/Volumes/Data": 20 * GIB},
+                    ),
+                    processes=[writer_t1],
+                )
+            ),
+            [],
+        )
+        # Tick 2 (+300 MiB delta >= 256 MiB) kills active writer
+        acts = engine.evaluate(
+            wd.Snapshot(
+                host=wd.HostMetrics(
+                    platform="darwin",
+                    timestamp=13.0,
+                    mem_total_bytes=32 * GIB,
+                    mem_available_bytes=12 * GIB,
+                    disk_free_bytes={"/System/Volumes/Data": 19 * GIB},
+                ),
+                processes=[writer_t2],
+            )
+        )
+        self.assertEqual(len(acts), 1)
+        self.assertEqual(acts[0].dimension, "disk")
+        self.assertTrue(acts[0].use_sigstop)
+
+    def test_darwin_ps_argv_joining_and_full_path_comm(self) -> None:
+        cfg = _darwin_config()
+        ps_comm = (
+            "  500     1   500   501  102400  1.0 /Applications/Orca.app/Contents/MacOS/Orca Helper\n"
+            "  501     1   501   501   51200  0.2 /usr/bin/python3\n"
+            "  502   500   502   501  204800 10.0 /opt/homebrew/bin/node\n"
+        )
+        ps_args = (
+            "  500 /Applications/Orca.app/Contents/MacOS/Orca Helper --type=renderer\n"
+            "  501 /usr/bin/python3 -I /usr/local/lib/agent-workstation-kit/agent-runaway-watchdog.py --enforce\n"
+            "  502 /opt/homebrew/bin/node --test app.test.ts\n"
+        )
+        procs = wd.parse_darwin_ps_output(ps_comm, ps_args, target_uid=501)
+        self.assertEqual(len(procs), 3)
+        by_pid = {p.pid: p for p in procs}
+        self.assertTrue(wd.is_protected_process(by_pid[500], cfg))
+        self.assertTrue(wd.is_protected_process(by_pid[501], cfg))
+        self.assertFalse(wd.is_protected_process(by_pid[502], cfg))
+        self.assertTrue(wd.is_node_test_runner(by_pid[502]))
+
+    def test_darwin_parsers(self) -> None:
+        self.assertEqual(wd.parse_macos_memory_pressure("The system has 8% free.\nSystem-wide memory free percentage: 8%"), "CRITICAL")
+        self.assertEqual(wd.parse_macos_memory_pressure("System-wide memory free percentage: 65%"), "NORMAL")
+        self.assertEqual(wd.parse_macos_swapusage("total = 4096.00M  used = 2048.00M  free = 2048.00M"), 2048 * MIB)
+        avail, pin, pout = wd.parse_macos_vm_stat(
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+            "Pages free:                               1000.\n"
+            "Pages inactive:                           2000.\n"
+            "Pageins:                                  55.\n"
+            "Pageouts:                                 99.\n"
+        )
+        self.assertEqual(avail, 3000 * 16384)
+        self.assertEqual(pin, 55)
+        self.assertEqual(pout, 99)
+        df_map = wd.parse_macos_df_k(
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+            "/dev/disk3s1 1000000 500000 400000 50% /\n",
+            ["/"],
+        )
+        self.assertEqual(df_map["/"], 400000 * 1024)
+
+
+class TestEscalationDryRunAndRedactedLogging(unittest.TestCase):
+    def test_dry_run_sends_zero_signals_and_logs_planned_action(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "kills.jsonl"
+            cfg = _linux_config(enforce=False, log_file=log_path)
+            sent: list[tuple[int, int, str]] = []
+            action = wd.PlannedAction(
+                dimension="memory",
+                pid=6001,
+                pgid=6001,
+                comm="node",
+                target_scope="pgid",
+                use_sigstop=False,
+                reason="single_pid_rss_cap_exceeded",
+                metrics={"rss_mib": 4608.0},
+            )
+            rec = wd.execute_action(
+                action,
+                cfg,
+                send_signal=lambda tid, sig, sc: sent.append((tid, sig, sc)),
+            )
+            self.assertEqual(sent, [])
+            self.assertEqual(rec["mode"], "dry_run")
+            self.assertEqual(rec["signals"], ["SIGTERM", "SIGKILL"])
+            lines = log_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            parsed = json.loads(lines[0])
+            self.assertEqual(parsed["schema"], "agent-runaway-watchdog/1")
+
+    def test_enforce_disk_breach_sigstop_fd_capture_sigterm_sigkill_and_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "kills.jsonl"
+            scratch_file = Path(tmp) / "runaway.log"
+            scratch_file.write_text("do-not-delete", encoding="utf-8")
+
+            cfg = _linux_config(enforce=True, grace_sec=0.01, log_file=log_path)
+            sent: list[tuple[int, int, str]] = []
+            fake_gh = "ghp_" + "1234567890abcdef"
+            fake_gl = "glpat-" + "secret123456"
+            action = wd.PlannedAction(
+                dimension="disk",
+                pid=7001,
+                pgid=7001,
+                comm="python3",
+                target_scope="pgid",
+                use_sigstop=True,
+                reason=f"disk_write_60s_exceeded token={fake_gh}",
+                metrics={"write_gib_60s": 11.2},
+            )
+            linux_root = "/" + "home"
+            mac_root = "/" + "Users"
+            raw_fds = [
+                f"{linux_root}/alice/work/runaway.log?token={fake_gl}",
+                f"{mac_root}/bob/Library/Caches/dump.bin",
+                str(scratch_file),
+            ]
+            rec = wd.execute_action(
+                action,
+                cfg,
+                send_signal=lambda tid, sig, sc: sent.append((tid, sig, sc)),
+                pid_alive=lambda _pid: True,
+                inspect_write_fds=lambda _pid: raw_fds,
+                sleep_fn=lambda _s: None,
+                verify_identity=lambda _act: True,
+            )
+            # Order: SIGSTOP -> SIGTERM -> SIGCONT -> SIGKILL
+            sigs = [s for _, s, _ in sent]
+            self.assertEqual(sigs, [signal.SIGSTOP, signal.SIGTERM, signal.SIGCONT, signal.SIGKILL])
+            # Never deletes files
+            self.assertTrue(scratch_file.exists())
+
+            # Verify SF7/SF8 redaction in kills.jsonl
+            content = log_path.read_text(encoding="utf-8")
+            self.assertNotIn("alice", content)
+            self.assertNotIn("bob", content)
+            self.assertNotIn(fake_gh, content)
+            self.assertNotIn(fake_gl, content)
+            self.assertIn(f"{linux_root}/<redacted>/work/runaway.log", content)
+            self.assertIn(f"{mac_root}/<redacted>/Library/Caches/dump.bin", content)
+            self.assertEqual(rec["signals"], ["SIGSTOP", "SIGTERM", "SIGKILL"])
+
+    def test_enforce_skips_sigkill_when_process_exits_after_sigterm(self) -> None:
+        cfg = _linux_config(enforce=True, grace_sec=0.05)
+        sent: list[int] = []
+        alive_state = {"alive": True}
+
+        def fake_send(_tid: int, sig: int, _scope: str) -> None:
+            sent.append(sig)
+            if sig == signal.SIGTERM:
+                alive_state["alive"] = False
+
+        action = wd.PlannedAction(
+            dimension="memory",
+            pid=7100,
+            pgid=7100,
+            comm="node",
+            target_scope="pid",
+            use_sigstop=False,
+            reason="single_pid_rss_cap_exceeded",
+            metrics={"rss_mib": 5000.0},
+        )
+        rec = wd.execute_action(
+            action,
+            cfg,
+            send_signal=fake_send,
+            pid_alive=lambda _pid: alive_state["alive"],
+            sleep_fn=lambda _s: None,
+            verify_identity=lambda _act: True,
+        )
+        self.assertEqual(sent, [signal.SIGTERM])
+        self.assertEqual(rec["signals"], ["SIGTERM"])
+
+    def test_toctou_pid_reuse_zombie_and_permission_error_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = Path(tmp) / "proc"
+            (proc_root / "8001").mkdir(parents=True)
+            stat_tmpl = "8001 ({comm}) {state} 100 {pgid} 100 0 -1 4194304 0 0 0 0 10 5 0 0 20 0 1 0 {start} 0 0\n"
+            cfg = _linux_config(enforce=True, grace_sec=0.01)
+            action = wd.PlannedAction(
+                dimension="memory",
+                pid=8001,
+                pgid=8001,
+                comm="node",
+                target_scope="pid",
+                use_sigstop=False,
+                reason="single_pid_rss_cap_exceeded",
+                metrics={"rss_mib": 5000.0},
+                start_time=123456,
+                expected_comm="node",
+            )
+
+            # 1. Zombie state is treated as dead -> zero signals sent
+            (proc_root / "8001" / "stat").write_text(
+                stat_tmpl.format(comm="node", state="Z", pgid=8001, start=123456), encoding="utf-8"
+            )
+            sent: list[int] = []
+            rec_z = wd.execute_action(
+                action, cfg, send_signal=lambda _t, sig, _s: sent.append(sig), proc_root=proc_root, sleep_fn=lambda _s: None
+            )
+            self.assertEqual(sent, [])
+            self.assertEqual(rec_z["signals"], [])
+            self.assertEqual(rec_z["identity_check"], "skipped_changed_or_dead")
+
+            # 2. PID reused (start_time changed) before SIGTERM -> zero signals sent
+            (proc_root / "8001" / "stat").write_text(
+                stat_tmpl.format(comm="node", state="S", pgid=8001, start=999999), encoding="utf-8"
+            )
+            rec_reuse = wd.execute_action(
+                action, cfg, send_signal=lambda _t, sig, _s: sent.append(sig), proc_root=proc_root, sleep_fn=lambda _s: None
+            )
+            self.assertEqual(sent, [])
+            self.assertEqual(rec_reuse["signals"], [])
+
+            # 3. Comm or PGID changed -> zero signals sent
+            (proc_root / "8001" / "stat").write_text(
+                stat_tmpl.format(comm="claude", state="S", pgid=8001, start=123456), encoding="utf-8"
+            )
+            self.assertFalse(wd.verify_target_identity(action, proc_root=proc_root))
+            (proc_root / "8001" / "stat").write_text(
+                stat_tmpl.format(comm="node", state="S", pgid=9999, start=123456), encoding="utf-8"
+            )
+            self.assertFalse(wd.verify_target_identity(action, proc_root=proc_root))
+
+            # 4. PID reused mid-grace-window (between SIGTERM and SIGKILL) -> SIGKILL skipped
+            (proc_root / "8001" / "stat").write_text(
+                stat_tmpl.format(comm="node", state="S", pgid=8001, start=123456), encoding="utf-8"
+            )
+            mid_sent: list[int] = []
+
+            def reuse_on_sigterm(_t: int, sig: int, _s: str) -> None:
+                mid_sent.append(sig)
+                if sig == signal.SIGTERM:
+                    (proc_root / "8001" / "stat").write_text(
+                        stat_tmpl.format(comm="node", state="S", pgid=8001, start=777777), encoding="utf-8"
+                    )
+
+            rec_mid = wd.execute_action(
+                action, cfg, send_signal=reuse_on_sigterm, proc_root=proc_root, sleep_fn=lambda _s: None
+            )
+            self.assertEqual(mid_sent, [signal.SIGTERM])
+            self.assertEqual(rec_mid["signals"], ["SIGTERM"])
+
+            # 5. PermissionError during signaling never crashes the loop
+            (proc_root / "8001" / "stat").write_text(
+                stat_tmpl.format(comm="node", state="S", pgid=8001, start=123456), encoding="utf-8"
+            )
+
+            def raise_perm(_t: int, _sig: int, _s: str) -> None:
+                raise PermissionError("operation not permitted")
+
+            rec_perm = wd.execute_action(
+                action, cfg, send_signal=raise_perm, proc_root=proc_root, sleep_fn=lambda _s: None
+            )
+            self.assertEqual(rec_perm["signals"], [])
+
+    def test_darwin_ps_extended_lstart_and_identity_verification_fail_closed(self) -> None:
+        cfg = _darwin_config(enforce=True, grace_sec=0.01)
+
+        # 1. Extended `state=,lstart=,comm=` parsing captures state and normalized start_lstart
+        ps_comm = (
+            "  500     1   500   501  102400  1.0 S    Tue Dec  1 12:13:55 2026 /Applications/Orca.app/Contents/MacOS/Orca Helper\n"
+            "  502   500   502   501 6500000 10.0 R    Fri Dec 18 21:51:54 2026 /opt/homebrew/bin/node\n"
+            "  503   500   503   501  204800  0.0 ZN   Fri Dec 18 21:51:54 2026 /opt/homebrew/bin/node\n"
+        )
+        ps_args = (
+            "  500 /Applications/Orca.app/Contents/MacOS/Orca Helper --type=renderer\n"
+            "  502 /opt/homebrew/bin/node --test app.test.ts\n"
+            "  503 /opt/homebrew/bin/node --test zombie.test.ts\n"
+        )
+        procs = wd.parse_darwin_ps_output(ps_comm, ps_args, target_uid=501)
+        by_pid = {p.pid: p for p in procs}
+        self.assertEqual(by_pid[500].start_lstart, "Tue Dec 1 12:13:55 2026")
+        self.assertEqual(by_pid[502].start_lstart, "Fri Dec 18 21:51:54 2026")
+        self.assertEqual(by_pid[502].state, "R")
+        # Multi-character BSD zombie state (`ZN`) is never eligible
+        self.assertFalse(wd.is_eligible_worker(by_pid[503], cfg, by_pid))
+
+        # Engine propagates start_lstart into PlannedAction
+        engine = wd.WatchdogEngine(cfg)
+        h1 = wd.HostMetrics(platform="darwin", timestamp=10.0, mem_total_bytes=32 * GIB, mem_available_bytes=12 * GIB)
+        h2 = wd.HostMetrics(platform="darwin", timestamp=13.0, mem_total_bytes=32 * GIB, mem_available_bytes=12 * GIB)
+        self.assertEqual(engine.evaluate(wd.Snapshot(host=h1, processes=[by_pid[502]])), [])
+        acts = engine.evaluate(wd.Snapshot(host=h2, processes=[by_pid[502]]))
+        self.assertEqual(len(acts), 1)
+        self.assertEqual(acts[0].start_lstart, "Fri Dec 18 21:51:54 2026")
+
+        action = wd.PlannedAction(
+            dimension="disk",
+            pid=9001,
+            pgid=9001,
+            comm="node",
+            target_scope="pgid",
+            use_sigstop=True,
+            reason="disk_write_60s_exceeded",
+            metrics={"write_gib_60s": 11.0},
+            expected_comm="/opt/homebrew/bin/node",
+            start_lstart="Fri Dec 18 21:51:54 2026",
+        )
+        valid_ps_line = "  9001  9001   501 S    Fri Dec 18 21:51:54 2026 /opt/homebrew/bin/node\n"
+
+        # 2. Matching identity -> SIGSTOP, SIGTERM, SIGCONT, SIGKILL proceed
+        sent_ok: list[int] = []
+        rec_ok = wd.execute_action(
+            action,
+            cfg,
+            send_signal=lambda _t, sig, _s: sent_ok.append(sig),
+            inspect_write_fds=lambda _pid: [],
+            sleep_fn=lambda _s: None,
+            ps_runner=lambda _argv: valid_ps_line,
+        )
+        self.assertEqual(sent_ok, [signal.SIGSTOP, signal.SIGTERM, signal.SIGCONT, signal.SIGKILL])
+        self.assertEqual(rec_ok["signals"], ["SIGSTOP", "SIGTERM", "SIGKILL"])
+        self.assertNotIn("identity_check", rec_ok)
+
+        # 3. Missing start_lstart on PlannedAction -> fails closed, zero signals
+        action_no_lstart = wd.PlannedAction(
+            dimension="memory",
+            pid=9001,
+            pgid=9001,
+            comm="node",
+            target_scope="pid",
+            use_sigstop=False,
+            reason="single_pid_rss_cap_exceeded",
+            metrics={"rss_mib": 5000.0},
+            expected_comm="/opt/homebrew/bin/node",
+            start_lstart="",
+        )
+        sent_empty: list[int] = []
+        rec_no_lstart = wd.execute_action(
+            action_no_lstart,
+            cfg,
+            send_signal=lambda _t, sig, _s: sent_empty.append(sig),
+            sleep_fn=lambda _s: None,
+            ps_runner=lambda _argv: valid_ps_line,
+        )
+        self.assertEqual(sent_empty, [])
+        self.assertEqual(rec_no_lstart["signals"], [])
+        self.assertEqual(rec_no_lstart["identity_check"], "skipped_changed_or_dead")
+
+        # 4. ps unavailable / empty output, zombie state, lstart/pgid/comm/uid mismatch -> all fail closed
+        mismatch_cases = [
+            ("ps_empty", ""),
+            ("ps_malformed", "not a valid ps line\n"),
+            ("zombie_state", "  9001  9001   501 ZN   Fri Dec 18 21:51:54 2026 /opt/homebrew/bin/node\n"),
+            ("lstart_changed", "  9001  9001   501 S    Fri Dec 18 21:51:59 2026 /opt/homebrew/bin/node\n"),
+            ("pgid_changed", "  9001  9999   501 S    Fri Dec 18 21:51:54 2026 /opt/homebrew/bin/node\n"),
+            ("comm_changed", "  9001  9001   501 S    Fri Dec 18 21:51:54 2026 /usr/local/bin/claude\n"),
+            ("uid_changed", "  9001  9001   502 S    Fri Dec 18 21:51:54 2026 /opt/homebrew/bin/node\n"),
+        ]
+        for label, ps_out in mismatch_cases:
+            with self.subTest(case=label):
+                sent_case: list[int] = []
+                rec_case = wd.execute_action(
+                    action,
+                    cfg,
+                    send_signal=lambda _t, sig, _s, buf=sent_case: buf.append(sig),
+                    inspect_write_fds=lambda _pid: [],
+                    sleep_fn=lambda _s: None,
+                    ps_runner=lambda _argv, out=ps_out: out,
+                )
+                self.assertEqual(sent_case, [], f"expected zero signals for {label}")
+                self.assertEqual(rec_case["signals"], [])
+                self.assertEqual(rec_case["identity_check"], "skipped_changed_or_dead")
+
+        # 5. PID reused mid-grace-window (between SIGTERM and SIGKILL) -> SIGKILL skipped and logged
+        state = {"ps_out": valid_ps_line}
+        mid_sent: list[int] = []
+
+        def reuse_after_sigterm(_t: int, sig: int, _s: str) -> None:
+            mid_sent.append(sig)
+            if sig == signal.SIGTERM:
+                state["ps_out"] = "  9001  9001   501 S    Fri Dec 18 21:52:01 2026 /opt/homebrew/bin/node\n"
+
+        mem_action = wd.PlannedAction(
+            dimension="memory",
+            pid=9001,
+            pgid=9001,
+            comm="node",
+            target_scope="pid",
+            use_sigstop=False,
+            reason="single_pid_rss_cap_exceeded",
+            metrics={"rss_mib": 5000.0},
+            expected_comm="/opt/homebrew/bin/node",
+            start_lstart="Fri Dec 18 21:51:54 2026",
+        )
+        rec_mid = wd.execute_action(
+            mem_action,
+            cfg,
+            send_signal=reuse_after_sigterm,
+            sleep_fn=lambda _s: None,
+            ps_runner=lambda _argv: state["ps_out"],
+        )
+        self.assertEqual(mid_sent, [signal.SIGTERM])
+        self.assertEqual(rec_mid["signals"], ["SIGTERM"])
+        self.assertEqual(rec_mid["identity_check"], "skipped_changed_or_dead")
+
+        # 6. Default execute_action on darwin without ps_runner/verify_identity never fails open
+        sent_default: list[int] = []
+        rec_default = wd.execute_action(
+            action_no_lstart,
+            cfg,
+            send_signal=lambda _t, sig, _s: sent_default.append(sig),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(sent_default, [])
+        self.assertEqual(rec_default["signals"], [])
+        self.assertEqual(rec_default["identity_check"], "skipped_changed_or_dead")
+
+
+class TestLinuxProcFixtureAndTemplates(unittest.TestCase):
+    def test_collect_linux_snapshot_from_fixture_proc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = Path(tmp) / "proc"
+            cg_root = Path(tmp) / "cgroup"
+            (proc_root / "pressure").mkdir(parents=True)
+            (proc_root / "1234").mkdir(parents=True)
+            (cg_root / "user.slice" / "user-1004.slice").mkdir(parents=True)
+
+            (proc_root / "meminfo").write_text(
+                "MemTotal:       62914560 kB\n"
+                "MemAvailable:   31457280 kB\n"
+                "SwapTotal:       8388608 kB\n"
+                "SwapFree:        8000000 kB\n",
+                encoding="utf-8",
+            )
+            (proc_root / "vmstat").write_text("pswpin 10\npswpout 42\n", encoding="utf-8")
+            (proc_root / "pressure" / "memory").write_text(
+                "some avg10=1.20 avg60=0.50 avg300=0.10 total=100\n"
+                "full avg10=18.50 avg60=5.00 avg300=1.00 total=200\n",
+                encoding="utf-8",
+            )
+            (cg_root / "user.slice" / "user-1004.slice" / "memory.current").write_text(str(20 * GIB), encoding="utf-8")
+            (cg_root / "user.slice" / "user-1004.slice" / "memory.max").write_text(str(42 * GIB), encoding="utf-8")
+            (proc_root / "1234" / "status").write_text(
+                "Name:\tnode\nPPid:\t100\nUid:\t1004\t1004\t1004\t1004\n"
+                "VmRSS:\t2097152 kB\nVmSwap:\t131072 kB\nThreads:\t6\n",
+                encoding="utf-8",
+            )
+            (proc_root / "1234" / "stat").write_text(
+                "1234 (node) S 100 1234 100 0 -1 4194304 0 0 0 0 250 50 0 0 20 0 6 0 0 0 0\n",
+                encoding="utf-8",
+            )
+            (proc_root / "1234" / "cmdline").write_text("node\x00--test\x00app.test.js\x00", encoding="utf-8")
+            (proc_root / "1234" / "io").write_text("read_bytes: 1024\nwrite_bytes: 4096\n", encoding="utf-8")
+
+            cfg = _linux_config(watch_paths=(tmp,))
+            snap = wd.collect_linux_snapshot(cfg, proc_root=proc_root, cgroup_root=cg_root)
+            self.assertEqual(snap.host.swap_out_pages, 42)
+            self.assertAlmostEqual(snap.host.psi_mem_full_avg10, 18.5)
+            self.assertEqual(snap.host.slice_mem_current_bytes, 20 * GIB)
+            self.assertEqual(len(snap.processes), 1)
+            p = snap.processes[0]
+            self.assertEqual(p.pid, 1234)
+            self.assertEqual(p.pgid, 1234)
+            self.assertEqual(p.rss_bytes, 2 * GIB)
+            self.assertEqual(p.swap_bytes, 128 * MIB)
+            self.assertEqual(p.write_bytes, 4096)
+
+    def test_cli_isolated_mode_once_dry_run_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "kills.jsonl"
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(SCRIPT_PATH),
+                    "--once",
+                    "--dry-run",
+                    "--json",
+                    "--log-file",
+                    str(log_path),
+                ],
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            payload = json.loads(res.stdout.strip())
+            self.assertEqual(payload["schema"], "agent-runaway-watchdog/1")
+            self.assertEqual(payload["mode"], "dry_run")
+            self.assertGreaterEqual(payload["processes_scanned"], 1)
+
+    def test_service_templates_valid_and_public_safe(self) -> None:
+        self.assertTrue(SYSTEMD_UNIT_PATH.is_file())
+        unit_text = SYSTEMD_UNIT_PATH.read_text(encoding="utf-8")
+        self.assertIn("python3 -I", unit_text)
+        self.assertIn("agent-runaway-watchdog.py", unit_text)
+        self.assertIn("--uid %U", unit_text)
+        self.assertIn("--role worker", unit_text)
+        self.assertIn("--enforce", unit_text)
+        self.assertIn("MemoryMax=128M", unit_text)
+        self.assertIn("TasksMax=32", unit_text)
+        self.assertIn("Restart=on-failure", unit_text)
+        self.assertIn("NoNewPrivileges=yes", unit_text)
+
+        self.assertTrue(LAUNCHD_TMPL_PATH.is_file())
+        plist_bytes = LAUNCHD_TMPL_PATH.read_bytes()
+        parsed = plistlib.loads(plist_bytes)
+        self.assertEqual(parsed["Label"], "__LAUNCHD_LABEL__")
+        self.assertTrue(parsed["RunAtLoad"])
+        self.assertTrue(parsed["KeepAlive"])
+        self.assertIn("-I", parsed["ProgramArguments"])
+        self.assertIn("--uid", parsed["ProgramArguments"])
+        self.assertIn("__TARGET_UID__", parsed["ProgramArguments"])
+        self.assertIn("--enforce", parsed["ProgramArguments"])
+        self.assertIn("darwin", parsed["ProgramArguments"])
+        self.assertEqual(parsed["Nice"], 5)
+        self.assertTrue(parsed["LowPriorityIO"])
+
+
+if __name__ == "__main__":
+    unittest.main()
