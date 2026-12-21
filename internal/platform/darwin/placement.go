@@ -169,29 +169,47 @@ func DefaultWrapperPaths() WrapperPaths {
 
 // RenderShellWrapper renders agent-work-shell for macOS: a POSIX sh script
 // that runs its arguments (by default the account's login shell) at the
-// utility QoS and nice 5. With --inside it reports whether the caller
-// already runs at nice 5 or more AND Mach priority 20 or lower (utility or
-// background QoS).
+// utility QoS and at least nice 5. It computes the nice increment relative
+// to the caller's current nice value so processes inherited at negative nice
+// still reach nice 5 and processes already at nice > 5 keep their nice level.
+// With --inside it reports whether the caller already runs at nice 5 or more
+// AND Mach priority 20 or lower (utility or background QoS).
 func RenderShellWrapper(p WrapperPaths) []byte {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
 	b.WriteString("# agent-work-shell: starts a shell at the agent QoS (utility) and nice 5.\n")
 	b.WriteString("# Written by wskit agent-placement; revert removes it. Do not edit.\n")
-	b.WriteString("inside() {\n")
+	b.WriteString("cur_nice=''\n")
+	b.WriteString("cur_pri=''\n")
+	b.WriteString("read_proc() {\n")
+	b.WriteString("  cur_nice=''\n")
+	b.WriteString("  cur_pri=''\n")
 	b.WriteString("  out=$(" + shellQuote(p.PS) + " -o nice=,pri= -p $$) || return 1\n")
 	b.WriteString("  set -- $out\n")
 	b.WriteString("  [ \"$#\" -eq 2 ] || return 1\n")
-	b.WriteString("  case $1 in ''|*[!0-9-]*) return 1 ;; esac\n")
-	b.WriteString("  case $2 in ''|*[!0-9-]*) return 1 ;; esac\n")
-	b.WriteString("  [ \"$1\" -ge " + strconv.Itoa(AgentNice) + " ] && [ \"$2\" -le " + strconv.Itoa(AgentMaxPriority) + " ]\n")
+	b.WriteString("  case $1 in -*) n=${1#-} ;; *) n=$1 ;; esac\n")
+	b.WriteString("  case $n in ''|*[!0-9]*) return 1 ;; esac\n")
+	b.WriteString("  case $2 in -*) p=${2#-} ;; *) p=$2 ;; esac\n")
+	b.WriteString("  case $p in ''|*[!0-9]*) return 1 ;; esac\n")
+	b.WriteString("  cur_nice=$1\n")
+	b.WriteString("  cur_pri=$2\n")
+	b.WriteString("} 2>/dev/null\n")
+	b.WriteString("inside() {\n")
+	b.WriteString("  read_proc || return 1\n")
+	b.WriteString("  [ \"$cur_nice\" -ge " + strconv.Itoa(AgentNice) + " ] && [ \"$cur_pri\" -le " + strconv.Itoa(AgentMaxPriority) + " ]\n")
 	b.WriteString("} 2>/dev/null\n")
 	b.WriteString("if [ \"${1:-}\" = --inside ]; then inside; exit; fi\n")
 	b.WriteString("if [ \"$#\" -eq 0 ]; then set -- \"${SHELL:-/bin/zsh}\" -l; fi\n")
 	b.WriteString("WSKIT_AGENT_PLACED=1; export WSKIT_AGENT_PLACED\n")
 	b.WriteString("if inside; then exec \"$@\"; fi\n")
 	b.WriteString("if [ -x " + shellQuote(p.Taskpolicy) + " ]; then\n")
+	b.WriteString("  delta=" + strconv.Itoa(AgentNice) + "\n")
+	b.WriteString("  if [ -n \"$cur_nice\" ]; then\n")
+	b.WriteString("    delta=$((" + strconv.Itoa(AgentNice) + " - (cur_nice)))\n")
+	b.WriteString("    if [ \"$delta\" -lt 0 ]; then delta=0; fi\n")
+	b.WriteString("  fi\n")
 	b.WriteString("  exec " + shellQuote(p.Taskpolicy) + " -c " + agentQoS + " " + shellQuote(p.Nice) +
-		" -n " + strconv.Itoa(AgentNice) + " \"$@\"\n")
+		" -n \"$delta\" \"$@\"\n")
 	b.WriteString("fi\n")
 	b.WriteString("echo 'agent-work-shell: taskpolicy is missing, so this shell runs at the default priority.' >&2\n")
 	b.WriteString("exec \"$@\"\n")

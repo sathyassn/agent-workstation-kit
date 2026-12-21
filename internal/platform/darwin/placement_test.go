@@ -188,11 +188,25 @@ func TestShellWrapperUnit(t *testing.T) {
 	if _, code := run("--inside"); code == 0 {
 		t.Fatal("--inside reported nice 0, pri 31 as inside")
 	}
-	// Nice 5 alone without QoS clamping (pri 31) must NOT count as inside.
+	// Nice 5 alone without QoS clamping (pri 31) must NOT count as inside,
+	// and launching through the wrapper keeps nice 5 (delta 0) while clamping QoS.
 	writeFile(t, psOut, "  5  31\n")
 	if _, code := run("--inside"); code == 0 {
 		t.Fatal("--inside accepted unclamped nice 5, pri 31 as inside")
 	}
+	if out, _ := run(shell, "-il"); out != "taskpolicy -c utility "+filepath.Join(dir, "nice")+" -n 0 "+shell+" -il\n" {
+		t.Fatalf("already-niced unclamped placement: %q", out)
+	}
+	// Negative parent nice (e.g. -10 on a CI runner or elevated launchd job)
+	// computes a relative increment of 15 so the child reaches nice 5.
+	writeFile(t, psOut, " -10  20\n")
+	if _, code := run("--inside"); code == 0 {
+		t.Fatal("--inside accepted nice -10, pri 20 as inside")
+	}
+	if out, _ := run(shell, "-il"); out != "taskpolicy -c utility "+filepath.Join(dir, "nice")+" -n 15 "+shell+" -il\n" {
+		t.Fatalf("negative-nice placement: %q", out)
+	}
+	writeFile(t, psOut, "  0  31\n")
 	if out, _ := run(shell, "-il"); out != "taskpolicy -c utility "+filepath.Join(dir, "nice")+" -n 5 "+shell+" -il\n" {
 		t.Fatalf("placement: %q", out)
 	}
@@ -215,6 +229,13 @@ func TestShellWrapperUnit(t *testing.T) {
 	writeFile(t, psOut, "garbage\n")
 	if _, code := run("--inside"); code == 0 {
 		t.Fatal("--inside accepted unreadable ps output")
+	}
+	writeFile(t, psOut, " -  31\n")
+	if _, code := run("--inside"); code == 0 {
+		t.Fatal("--inside accepted bare dash as nice")
+	}
+	if out, _ := run(shell, "-i"); out != "taskpolicy -c utility "+filepath.Join(dir, "nice")+" -n 5 "+shell+" -i\n" {
+		t.Fatalf("fallback delta on unreadable ps: %q", out)
 	}
 }
 
