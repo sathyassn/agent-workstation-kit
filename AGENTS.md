@@ -70,8 +70,8 @@ otherwise. Placeholders:
 - `JOURNAL`: one private journal file per executing account, in a folder that
   account owns with mode `0700`.
 
-Work marked "planned: issue #5, step N" is not built yet. Step N is the order
-in the plan on issue #5; it is not a pull request number.
+Work marked "planned: EPC-NNN" is not built yet; EPC-NNN is the epic in the
+[roadmap](docs/plan/roadmap.md) that builds it.
 
 ### Set up a new Ubuntu machine
 
@@ -140,8 +140,7 @@ in the plan on issue #5; it is not a pull request number.
    folder. They add `--confirm-recovery-tested` only once console recovery has
    actually been tested. See [resumable setup](docs/runbooks/resumable-setup.md).
 
-Planned: issue #5, step 2. These steps become `setup-workstation.sh admin`,
-`user` and `doctor`.
+Planned: EPC-023. `wskit setup` stages replace these steps.
 
 ### Set up a new Mac
 
@@ -161,27 +160,53 @@ Planned: issue #5, step 2. These steps become `setup-workstation.sh admin`,
 - Verify: `status` for each scope, as in Ubuntu step 4.3.
 - Stop: at every human step above, and on exit 3, 2 or 1.
 
-### Preview a Go setup plan and read the next action
+### Conduct setup with wskit next (recipe v1)
 
-Run `wskit plan` to see the selected units, dependencies, settings, and
-skipped gates. Use `--purpose`, `--tier`, `--topology`, `--unit`, or
-`--stage` to explore a smaller plan. `--platform` and `--form-factor`
-are preview selectors and are refused on apply paths.
+Build `wskit` with `go build -o PRIVATE/wskit ./cmd/wskit` and put `PRIVATE`
+on `PATH`. Set `WSKIT_PLAIN=1`, so no command opens the terminal UI or asks.
 
-Export a plan with `wskit plan --export-plan PRIVATE/workflow-plan.json`.
-Use `wskit plan --plan-file PRIVATE/workflow-plan.json` to inspect it or
-`wskit next --json --plan-file PRIVATE/workflow-plan.json` to read its
-first pending action. Exit 3 accompanies a hand-over. With neither
-`--plan-file` nor `--config`, `wskit next` uses the last exported plan.
-`--export-plan` records its path privately in
-`$XDG_STATE_HOME/agent-workstation-kit/last-plan.json`, with
-`$HOME/.local/state` as the default state directory. If there is no saved
-path or the export is missing, `wskit next` builds a fresh plan. Live gate
-and receipt tracking comes with stage execution.
+1. Preview the plan, then export it:
 
-For planning inputs, `--config FILE` reads TOML with `purpose`, `tier`,
-`topology`, `add` and `remove` keys. `wskit plan` does not read the
-layered configuration that `wskit config` manages yet; EPC-025 joins them.
+   ```bash
+   wskit plan
+   wskit plan --export-plan PRIVATE/workflow-plan.json
+   ```
+
+   `--purpose`, `--tier`, `--topology`, `--unit`, `--stage` and
+   `--config FILE` (TOML keys `purpose`, `tier`, `topology`, `add`,
+   `remove`) narrow the plan; without them it uses the default preset.
+   `--platform` and `--form-factor` only preview another machine; `next`
+   and apply paths refuse them (exit 2).
+
+   `wskit plan` reads neither a machine profile nor the layered
+   `wskit config` yet, and `--config` refuses a profile (exit 2); EPC-025
+   joins them. Until then, set up a fleet machine with the Ubuntu or Mac
+   recipe above.
+2. Read the next action:
+
+   ```bash
+   wskit next --json --plan-file PRIVATE/workflow-plan.json
+   ```
+
+   With neither `--plan-file` nor `--config`, `next` uses the last export,
+   recorded in `$XDG_STATE_HOME/agent-workstation-kit/last-plan.json`
+   (default `$HOME/.local/state`), or a fresh plan when none is saved.
+3. Act on the one JSON object it prints:
+   - Exit 3 with a `handover`: print it as in section 6 and stop. With
+     `root: true` the person runs it.
+   - `blocked_by` not empty: report each line and stop.
+   - A `unit`: run `preview_argv` exactly, show the output and stop. Run
+     `apply_argv` only after the person approves that preview.
+   - `outcome` is `verified` and `unit` and `gate` are null: setup is done.
+   - Exit 2 or 1: report the error's `message` and stop.
+4. Repeat from step 2. Planned: EPC-005 and EPC-023. Until then `next`
+   records no cleared gate or receipt and returns the same first action,
+   and `wskit setup` exits 2 (not implemented); report and stop there.
+
+Never run a root step, type a secret or pass `--approve-plan` yourself.
+Stop on the second identical failure. Never edit receipts, journals or
+exported plans, and never approve or revert. Each update says what was
+done, what is next and what the person must do.
 
 ### Run the doctor and act on its report
 
@@ -205,8 +230,8 @@ layered configuration that `wskit config` manages yet; EPC-025 joins them.
 
 Run as the agent account (in `agentctl shell`), the doctor also fails when
 `gh` or `glab` keeps a token in a plain config file, and warns 14 days before
-a GitHub or GitLab token expires. `doctor --fix` and the update checks are
-planned: issue #5, step 3.
+a GitHub or GitLab token expires. `doctor --fix` is planned: EPC-022; the
+update checks are planned: EPC-027.
 
 ### Add or remove an optional tool for one machine
 
@@ -228,8 +253,7 @@ planned: issue #5, step 3.
 - Stop: on any `ERROR` line, or if the preview changes anything other than the
   tool you edited.
 
-One `[components]` table in the profile replaces these switches (planned:
-issue #5, step 4).
+One config with `[tools]` choices replaces these switches (planned: EPC-025).
 
 ### Add a new component to the kit
 
@@ -263,7 +287,7 @@ issue #5, step 4).
 - Stop: if the vendor publishes no strong checksum or signature, or if the
   change alters a default or a security setting. Ask first.
 
-The update-watch register and `doctor --updates` are planned: issue #5, step 3.
+The update-watch register and `doctor --updates` are planned: EPC-027.
 
 ### Cut a release
 
@@ -304,8 +328,8 @@ See [guided fleet setup](docs/runbooks/guided-fleet-setup.md).
 
 ## 5. Reading the output
 
-There is no `--json` output yet (planned: issue #5, step 2). Today, parse these
-lines:
+Only `wskit` has `--json` output (section 4). For the Python and shell
+scripts, parse these lines:
 
 | Source | Line format |
 |---|---|
@@ -325,6 +349,8 @@ Exit codes of `setup-workstation.sh`:
 | 3 | A person must act (a human gate in the plan, or a hand-over in the guided walkthrough) |
 | 5 | Refused as root: not the staged copy, or not the system bash |
 | 130 | Cancelled |
+
+`wskit` uses the same codes, plus 4 (blocked by recovery) and 6 (drift found).
 
 For Go root steps, run only the staged `wskit` binary at
 `/opt/agent-workstation-kit/bin/wskit`. A root apply takes
@@ -347,9 +373,10 @@ HAND-OVER
 Never collect the secret yourself. Do not continue past the step until the
 verify command passes.
 
-For a JSON hand-over from `wskit next`, an empty `verify.argv` means the
-hand-over supplies no automated verification command. Keep the hand-over
-open until the operator provides evidence that the required step is complete.
+A `wskit next` hand-over fills the block from `machine`, `account`, `step`,
+`command.display` and `verify.argv`; show `why` too. An empty `verify.argv`
+means no command confirms the step: keep it open until the operator gives
+evidence that it is complete.
 
 ## 7. Contributing changes
 
@@ -366,7 +393,20 @@ open until the operator provides evidence that the required step is complete.
   every path named here exists, and that each `setup-workstation.sh` action and
   `fleetctl.py` subcommand exists and defines the flags used with it (against
   its own `--help`). It does not check other scripts' flags, prose, or lines
-  marked "planned: issue #5".
+  marked "planned: EPC-NNN". `go test ./internal/cli` checks each `wskit`
+  command and flag written in a code span that starts with `wskit`, or in a
+  fenced command line, here and in the fleet template's `AGENTS.md`. Flags
+  written alone are not checked.
+- **Review and merge rules** learned in the pilots:
+  - Before deleting a branch at merge, retarget every open pull request that
+    uses it as its base; deleting the base closes them.
+  - A reviewer agent keeps scratch under one fixed path unique to its review
+    and deletes only that path, never with a wildcard in a shared temp folder.
+  - A pull request whose early commits carried text that must not reach
+    `main` is squash-merged. History is rewritten only on the owner's
+    explicit approval.
+  - Agents message each other through the agent manager's messaging, never
+    by typing into another agent's input.
 - Run `make check` while working and `make ci-check` plus `make public-check`
   before review. List live-machine gaps in the pull request.
 - Run `go generate ./internal/cli` after changing CLI help. See the

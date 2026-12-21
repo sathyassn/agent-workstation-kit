@@ -144,12 +144,15 @@ class AgentsManualTests(unittest.TestCase):
         self.assertNotIn("AGENTS.md uses --ready with fleetctl.py validate, which does not define it", issues)
 
     def test_planned_lines_skip_commands_but_not_paths(self):
-        issues = self.manual("Planned: issue #5, step 2 adds `scripts/setup-workstation.sh user --dry-run`.\n"
-                             "Planned: issue #5, step 3 reads `scripts/not-yet.sh`.\n"
-                             "See PR 20: `scripts/setup-workstation.sh run --aply`.\n")
+        issues = self.manual("Planned: EPC-023 adds `scripts/setup-workstation.sh user --dry-run`.\n"
+                             "Planned: EPC-027 reads `scripts/not-yet.sh`.\n"
+                             "See PR 20: `scripts/setup-workstation.sh run --aply`.\n"
+                             "Planned: issue #5, step 2 adds `scripts/setup-workstation.sh admin`.\n")
         self.assertIn("AGENTS.md names a path that does not exist: scripts/not-yet.sh", issues)
         self.assertIn("AGENTS.md uses --aply with setup-workstation.sh run, which does not define it", issues)
         self.assertFalse([issue for issue in issues if "user" in issue], issues)
+        # The old issue #5 numbering is retired, so it no longer marks a line as planned.
+        self.assertIn("AGENTS.md names an unknown setup-workstation.sh action: admin", issues)
 
 
 if __name__ == "__main__":

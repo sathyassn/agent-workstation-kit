@@ -161,8 +161,9 @@ def changelog_entry_issue(root: Path, base: str | None) -> str | None:
 
 AGENTS_PATH = re.compile(r"(?<![\w/.-])((?:scripts|config|templates|docs|skills|tests)/[\w./-]*[\w/])")
 AGENTS_FLAG = re.compile(r"(?<![\w-])(--[a-z][a-z-]*)")
-# A line about work not built yet; its commands are checked once they exist.
-PLANNED = re.compile(r"[Pp]lanned: issue #5")
+# A line about work not built yet, named by the roadmap epic that builds it;
+# its commands are checked once they exist.
+PLANNED = re.compile(r"[Pp]lanned: EPC-\d{3}")
 
 
 def _help(root: Path, command: list[str], cache: dict) -> str:
@@ -188,7 +189,7 @@ def _manual_lines(text: str) -> list[str]:
 def agents_manual_issues(root: Path) -> list[str]:
     """Paths, setup-workstation.sh actions, fleetctl.py subcommands and their flags named
     in AGENTS.md must exist. Flags are checked against that exact subcommand's --help.
-    Lines marked `planned: issue #5` have their paths checked but not their commands."""
+    Lines marked `planned: EPC-NNN` have their paths checked but not their commands."""
     manual = root / "AGENTS.md"
     if not manual.is_file():
         return ["AGENTS.md is missing"]
