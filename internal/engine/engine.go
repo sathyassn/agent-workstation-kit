@@ -149,6 +149,10 @@ type Options struct {
 	// isRoot, set only by tests in this package, overrides the effective-root
 	// check (default os.Geteuid() == 0) during startup package-DB scanning.
 	isRoot func() bool
+	// hostPackageDBPrefixes, set only by tests in this package, replaces the
+	// host package-DB roots walked when Root is empty, so a test never scans
+	// the real /var/lib/apt or /var/lib/dpkg. A non-nil empty slice walks none.
+	hostPackageDBPrefixes []string
 	// afterLstat, set only by tests in this package, runs between lstat and
 	// open in backupOne to exercise the TOCTOU window deterministically.
 	afterLstat func(path string)
@@ -338,7 +342,11 @@ func New(opts Options) (*Engine, error) {
 	}
 	var walkRoots, statOnlyRoots []string
 	if opts.Root == "" {
-		walkRoots = append(packageDBPrefixes(), opts.extraPackageDBPaths...)
+		hostPrefixes := packageDBPrefixes()
+		if opts.hostPackageDBPrefixes != nil {
+			hostPrefixes = opts.hostPackageDBPrefixes
+		}
+		walkRoots = append(hostPrefixes, opts.extraPackageDBPaths...)
 	} else {
 		for _, pref := range packageDBPrefixes() {
 			walkRoots = append(walkRoots, filepath.Join(opts.Root, pref))
@@ -721,6 +729,9 @@ func (e *Engine) apply(ctx context.Context, u contract.Unit, desc contract.Descr
 			return err
 		}
 		if err := e.CheckBaselineGate(u.ID(), desc.Scope); err != nil {
+			return err
+		}
+		if err := e.checkUnmanagedApplyLocked(desc.Unit); err != nil {
 			return err
 		}
 		if err := e.checkStaleBlockersLocked(desc.Unit, desc.DependsOn); err != nil {

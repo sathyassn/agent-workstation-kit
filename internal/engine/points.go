@@ -1132,6 +1132,16 @@ func (e *Engine) retentionSetsLocked(rec *Record, currentRelease string) (map[co
 		}
 	}
 
+	tombstones, err := e.readTombstonesLocked()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for _, tb := range tombstones {
+		for _, r := range tb.Receipts {
+			runs[r] = true
+		}
+	}
+
 	points, err := e.readPointsLocked()
 	if err != nil {
 		return nil, nil, nil, err

@@ -84,7 +84,11 @@ type Options struct {
 	// ResolveRevert loads the engine, resolver and options for `wskit revert --to`.
 	ResolveRevert func(context.Context, RevertSelection) (*RevertTarget, error)
 	// ResolveResume loads the engine, resolver and options for `wskit resume`.
-	ResolveResume   func(context.Context, ResumeSelection) (*ResumeTarget, error)
+	ResolveResume func(context.Context, ResumeSelection) (*ResumeTarget, error)
+	// ResolveUnmanage loads the engine, resolver and options for `wskit unmanage UNIT`.
+	ResolveUnmanage func(context.Context, UnmanageSelection) (*UnmanageTarget, error)
+	// ResolveAdopt loads the engine, resolver and options for `wskit adopt UNIT`.
+	ResolveAdopt    func(context.Context, AdoptSelection) (*AdoptTarget, error)
 	checkExecutable func() error
 }
 
@@ -387,8 +391,8 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 		resume,
 		revert,
 		disarm,
-		newStubCommand(contract.VerbAdopt.String(), "Adopt existing machine state into a unit"),
-		newStubCommand(contract.VerbUnmanage.String(), "Stop managing a unit and keep its files"),
+		newAdoptCommand(opts, flags),
+		newUnmanageCommand(opts, flags),
 		config,
 		interview,
 		migrate,

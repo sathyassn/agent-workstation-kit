@@ -105,10 +105,22 @@ status the accounts unit
 verify the accounts unit
 
 .SS wskit adopt
-\fBwskit adopt\fR
+\fBwskit adopt UNIT [flags]\fR
 
 .PP
 Adopt existing machine state into a unit
+
+.PP
+\fB--fleet-config string\fR
+
+.PP
+fleet configuration file (triggers draft-and-stop)
+
+.PP
+\fB--journal string\fR
+
+.PP
+use this journal directory
 
 .SS wskit agent-settings
 \fBwskit agent-settings\fR
@@ -1261,10 +1273,22 @@ status the tools unit
 verify the tools unit
 
 .SS wskit unmanage
-\fBwskit unmanage\fR
+\fBwskit unmanage UNIT [flags]\fR
 
 .PP
 Stop managing a unit and keep its files
+
+.PP
+\fB--journal string\fR
+
+.PP
+use this journal directory
+
+.PP
+\fB--reason string\fR
+
+.PP
+reason for removing active management of this unit
 
 .SS wskit version
 \fBwskit version\fR
