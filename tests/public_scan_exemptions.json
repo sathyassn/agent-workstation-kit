@@ -424,6 +424,14 @@
       "reason": "Python extended-slice syntax on line 68 of a test file removed in 1ddcf65, still in the TSK-042 push range; approved via Orca Chief on the owner's instruction, 27 Nov",
       "approved_by": "@sathyassn",
       "expires": "2027-01-31"
+    },
+    {
+      "path": "commit:a9c4087abc9b:message",
+      "rule": "email",
+      "digest": "7c46ffc0874672da8c7a5ca1f921cea4ffe655d44f122840fe1b16d1b40761e5",
+      "reason": "GitHub squash Co-authored-by noreply email trailer on commit-message line 49 of immutable main commit a9c4087abc9b66a0cc5ca6850d29ff85dc6c3713 (PR #91); pushed main history is not rewritten",
+      "approved_by": "@sathyassn",
+      "expires": "2027-03-31"
     }
   ]
 }
