@@ -77,9 +77,11 @@ restating changing product choices, field definitions, or operating rules.
 | Local users, privileges, and `agentctl` | [Accounts and access](04-accounts-and-access.md) |
 | Installed developer tools | [Development tooling](05-tooling.md) |
 | Pinned language runtimes (`mise`) | [Runtimes unit](runtimes.md) |
+| Exact-pinned OS packages and S5 masks | [Packages unit](packages.md) |
 | Shell baseline, managed `.zshrc` block, and `CLAUDECODE` guard | [Shell unit](shell.md) |
 | GitHub, GitLab, Atlassian, and model identities | [Agent and provider identities](06-agent-and-source-control-identities.md) |
 | Host security and resource controls | [Security and resource controls](07-security-and-resources.md) |
+| Hardened SSH drop-in and S5 release | [SSH unit](ssh.md) |
 | Network, remote desktop, KVM, and file movement | [Network, remote access, and files](08-network-remote-access-and-files.md) |
 | Acceptance, burn-in, and maintenance | [Validation and operations](09-validation-and-operations.md) |
 | Human/script/setup-agent boundaries | [Responsibility matrix](10-human-script-agent-matrix.md) |
