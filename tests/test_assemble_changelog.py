@@ -53,18 +53,18 @@ Introduction.
 
 - Old entry
   on two lines.
-- Ninth task.
-- Tenth task (TSK-1000)
-  wraps here.
+- Ninth task (TSK-999).
+- Tenth task
+  wraps here (TSK-1000).
 
 ### Fixed
 
 - Old fix.
-- Fix without a task.
+- Fix without a task (https://example.com/pull/7).
 
 ### Security
 
-- Tenth task closes a gap.
+- Tenth task closes a gap (TSK-1000).
 
 ## [0.1.0] - 2026-01-01
 
@@ -94,10 +94,15 @@ class AssembleTests(unittest.TestCase):
         return path
 
     def three_fragments(self):
-        self.fragment("bump-action.md", "### Fixed\n\n- Fix without a task.\n")
-        self.fragment("TSK-1000.md", "### Security\n\n- Tenth task closes a gap.\n\n"
-                                     "### Added\n\n- Tenth task (TSK-1000)\n  wraps here.\n")
-        self.fragment("TSK-999.md", "### Added\n- Ninth task.\n")
+        self.fragment("bump-action.md", "### Fixed\n\n- Fix without a task (https://example.com/pull/7).\n")
+        self.fragment("TSK-1000.md", "### Security\n\n- Tenth task closes a gap (TSK-1000).\n\n"
+                                     "### Added\n\n- Tenth task\n  wraps here (TSK-1000).\n")
+        self.fragment("TSK-999.md", "### Added\n- Ninth task (TSK-999).\n")
+
+    def restore_sources(self):
+        """Put back what main holds, as the release guide says to do before a second assembly."""
+        self.log.write_text(LOG, encoding="utf-8")
+        self.three_fragments()
 
     def run_tool(self, *arguments):
         out, err = io.StringIO(), io.StringIO()
@@ -120,7 +125,7 @@ class AssembleTests(unittest.TestCase):
         before = self.snapshot()
         code, out, err = self.run_tool(*RELEASE)
         self.assertEqual((0, ""), (code, err))
-        self.assertIn("## [0.2.0] - 2026-02-03\n\n### Added\n\n- Old entry\n  on two lines.\n- Ninth task.\n", out)
+        self.assertIn("## [0.2.0] - 2026-02-03\n\n### Added\n\n- Old entry\n  on two lines.\n- Ninth task (TSK-999).\n", out)
         self.assertIn("PREVIEW only, nothing written", out)
         self.assertEqual(before, self.snapshot())
 
@@ -137,39 +142,75 @@ class AssembleTests(unittest.TestCase):
     def test_a_repeat_apply_changes_nothing(self):
         self.three_fragments()
         self.run_tool(*RELEASE, "--apply")
-        code, _, err = self.run_tool(*RELEASE, "--apply")
+        code, out, err = self.run_tool(*RELEASE, "--apply")
         self.assertEqual((0, ""), (code, err))
+        self.assertIn("- Tenth task closes a gap (TSK-1000).", out)
+        self.assertNotIn("- First release.", out)
         self.assertEqual(RELEASED, self.log.read_text(encoding="utf-8"))
 
-    def test_a_run_stopped_before_the_deletes_does_not_repeat_entries(self):
+    def test_equal_entries_are_all_kept(self):
+        self.log.write_text(LOG.replace("- Old fix.\n", "- Same text (TSK-100).\n- Same text (TSK-100).\n"),
+                            encoding="utf-8")
+        self.fragment("TSK-100.md", "### Fixed\n\n- Same text (TSK-100).\n- Same text (TSK-100).\n")
+        self.fragment("TSK-100-again.md", "### Fixed\n\n- Same text (TSK-100).\n")
+        self.assertEqual(0, self.run_tool(*RELEASE, "--apply")[0])
+        self.assertEqual(5, self.log.read_text(encoding="utf-8").count("- Same text (TSK-100).\n"))
+
+    def test_a_run_stopped_before_the_deletes_is_refused_until_the_sources_are_restored(self):
         self.three_fragments()
         with mock.patch.object(Path, "unlink", side_effect=OSError("stopped")):
             code, _, err = self.run_tool(*RELEASE, "--apply")
         self.assertEqual(1, code)
         self.assertIn("stopped", err)
-        self.assertIn("TSK-1000.md", self.pending())
+        before = self.snapshot()
+        code, _, err = self.run_tool(*RELEASE, "--apply")
+        self.assertEqual(1, code)
+        self.assertIn("first restore CHANGELOG.md and changelog.d/ from main", err)
+        self.assertEqual(before, self.snapshot())
+        self.restore_sources()
         self.assertEqual(0, self.run_tool(*RELEASE, "--apply")[0])
         self.assertEqual(RELEASED, self.log.read_text(encoding="utf-8"))
         self.assertEqual(["README.md"], self.pending())
 
-    def test_a_fragment_merged_later_joins_the_same_release(self):
+    def test_a_late_lower_numbered_task_keeps_the_task_order(self):
         self.three_fragments()
         self.run_tool(*RELEASE, "--apply")
-        self.fragment("TSK-1001.md", "### Added\n\n- Late entry.\n")
+        late = "### Added\n\n- Late entry (TSK-998).\n"
+        self.fragment("TSK-998.md", late)
+        before = self.snapshot()
+        code, _, err = self.run_tool(*RELEASE, "--apply")
+        self.assertEqual(1, code)
+        self.assertIn("already has release 0.2.0", err)
+        self.assertEqual(before, self.snapshot())
+        self.restore_sources()
+        self.fragment("TSK-998.md", late)
         self.assertEqual(0, self.run_tool(*RELEASE, "--apply")[0])
-        self.assertEqual(RELEASED.replace("  wraps here.\n", "  wraps here.\n- Late entry.\n"),
+        self.assertEqual(RELEASED.replace("- Ninth", "- Late entry (TSK-998).\n- Ninth"),
                          self.log.read_text(encoding="utf-8"))
 
-    def test_an_existing_version_with_another_date_or_position_is_refused(self):
-        self.fragment("TSK-100.md", "### Added\n\n- Entry.\n")
-        code, _, err = self.run_tool("--version", "0.1.0", "--date", "2026-02-03", "--apply")
-        self.assertEqual(1, code)
-        self.assertIn("already has release 0.1.0 dated 2026-01-01", err)
+    def test_an_existing_version_is_refused_at_any_date_or_position(self):
+        self.three_fragments()
         self.run_tool(*RELEASE, "--apply")
         before = self.snapshot()
-        code, _, err = self.run_tool("--version", "0.1.0", "--date", "2026-01-01", "--apply")
-        self.assertEqual(1, code)
-        self.assertIn("already has an older release 0.1.0", err)
+        for version, date in (("0.2.0", "2026-02-04"), ("0.1.0", "2026-01-01"), ("0.1.0", "2026-02-03")):
+            with self.subTest(version=version, date=date):
+                code, _, err = self.run_tool("--version", version, "--date", date, "--apply")
+                self.assertEqual(1, code)
+                self.assertIn(f"already has release {version} dated", err)
+                self.assertEqual(before, self.snapshot())
+
+    def test_a_symlinked_changelog_is_refused(self):
+        self.three_fragments()
+        target = self.root / "elsewhere.md"
+        self.log.rename(target)
+        self.log.symlink_to(target)
+        before = self.snapshot()
+        for arguments in (RELEASE, (*RELEASE, "--apply")):
+            with self.subTest(arguments=arguments):
+                code, out, err = self.run_tool(*arguments)
+                self.assertEqual((1, ""), (code, out))
+                self.assertIn("CHANGELOG.md is a symbolic link", err)
+        self.assertTrue(self.log.is_symlink())
         self.assertEqual(before, self.snapshot())
 
     def test_a_release_without_entries_is_refused(self):
@@ -179,7 +220,7 @@ class AssembleTests(unittest.TestCase):
         self.assertIn("there is no entry to release", err)
 
     def test_the_changelog_must_start_with_unreleased_and_known_groups(self):
-        self.fragment("TSK-100.md", "### Added\n\n- Entry.\n")
+        self.fragment("TSK-100.md", "### Added\n\n- Entry (TSK-100).\n")
         for text, reason in ((LOG.replace("## [Unreleased]\n", ""), "first version heading"),
                              (LOG.replace("### Fixed", "### Fixes"), "unknown group 'Fixes'")):
             with self.subTest(reason=reason):
@@ -198,13 +239,58 @@ class AssembleTests(unittest.TestCase):
 
     def test_check_accepts_valid_fragments_and_writes_nothing(self):
         self.three_fragments()
-        self.fragment("TSK-1000-second-part.md", "### Upgrade notes\n\n- See [the guide](https://example.com/guide) "
-                                                 "and `[a](b.md)`.\n")
+        self.fragment("TSK-1000-second-part.md",
+                      "### Upgrade notes\n\n"
+                      "- See [the guide](https://example.com/guide) and `[a](b.md)` (TSK-1000).\n"
+                      "- Code may wrap: `http://localhost\n  [label]` and ``a ` [b]`` (TSK-998, TSK-1000)\n"
+                      "- Linked. ([#12](https://example.com/pull/12))\n"
+                      "- Autolinked <https://example.com/pull/12>.\n")
         before = self.snapshot()
         code, out, err = self.run_tool("--check")
         self.assertEqual((0, ""), (code, err))
         self.assertIn("passed (4 pending)", out)
         self.assertEqual(before, self.snapshot())
+
+    def test_check_refuses_undefined_labels_insecure_addresses_and_missing_references(self):
+        label, address, reference = "has no definition here", "use a full https:// address, not", "must end with"
+        cases = {
+            "Entry. ([#12])": label,
+            "See [the guide][guide] (TSK-100).": label,
+            "See [guide][] (TSK-100).": label,
+            "See [guide] (TSK-100).": label,
+            "See <http://example.com/a> (TSK-100).": address,
+            "See http://example.com/a (TSK-100).": address,
+            "See HTTP://example.com/a (TSK-100).": address,
+            "See www.example.com (TSK-100).": address,
+            "See <mailto:someone> (TSK-100).": address,
+            "See [the guide](http://example.com/a) (TSK-100).": address,
+            "No reference.": reference,
+            "TSK-100 is named at the start only.": reference,
+            "In code only `TSK-100`": reference,
+            "Another page (https://example.com/guide).": reference,
+        }
+        for text, reason in cases.items():
+            with self.subTest(text=text):
+                self.fragment("TSK-100.md", f"### Added\n\n- {text}\n")
+                code, _, err = self.run_tool("--check")
+                self.assertEqual(1, code)
+                self.assertIn(f"changelog.d/TSK-100.md: entry '- {text}': ", err)
+                self.assertIn(reason, err)
+
+    def test_read_errors_are_reported_without_a_traceback(self):
+        with mock.patch.object(Path, "iterdir", side_effect=PermissionError(13, "Permission denied")):
+            code, _, err = self.run_tool("--check")
+        self.assertEqual(1, code)
+        self.assertIn("- changelog.d/ cannot be read: Permission denied", err)
+        self.fragment("TSK-100.md", "### Added\n\n- Entry (TSK-100).\n")
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError(13, "Permission denied")):
+            code, _, err = self.run_tool("--check")
+        self.assertEqual(1, code)
+        self.assertIn("- changelog.d/TSK-100.md: cannot be read: Permission denied", err)
+        (self.root / "changelog.d/TSK-100.md").write_bytes(b"### Added\n\n- \xff (TSK-100).\n")
+        code, _, err = self.run_tool("--check")
+        self.assertEqual(1, code)
+        self.assertIn("- changelog.d/TSK-100.md: is not UTF-8 text", err)
 
     def test_check_refuses_a_malformed_fragment(self):
         cases = {
@@ -218,7 +304,6 @@ class AssembleTests(unittest.TestCase):
             "### Added\n\n- One.\n\n  Second paragraph.\n": "line 5: expected",
             "## [0.2.0] - 2026-02-03\n": "line 1: expected",
             "### Added\n\n- See [guide](docs/README.md).\n": "would break when the entry moves",
-            "### Added\n\n- Entry ([#12]).\n": "not a bare [#N] reference",
         }
         for text, reason in cases.items():
             with self.subTest(reason=reason, text=text):

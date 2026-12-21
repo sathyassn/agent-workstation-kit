@@ -27,8 +27,11 @@ private fleets set kit.lock to the version (without the v)
 - `make changelog-check` validates the fragments. `make repo-check` runs it too,
   and fails when a branch:
   - changes `scripts/`, `config/` or `templates/` without a new fragment entry;
-  - adds an entry under `[Unreleased]` in `CHANGELOG.md`; or
+  - adds an entry to any section of `CHANGELOG.md` other than the one a release
+    creates; or
   - is a release that leaves fragments behind.
+- A pull request may correct the text of an entry in a past release. Correct an
+  entry still under `[Unreleased]` in the release pull request.
 - Docs-only changes may add a fragment but do not have to.
 - An open branch that already added an entry to `CHANGELOG.md` moves it to its
   own fragment and restores `CHANGELOG.md` from `main`.
@@ -63,10 +66,19 @@ On a branch such as `chore/release-0.3.0-rc.1`:
      order, and leaves `## [Unreleased]` empty;
    - drops the "Planned as release" line and deletes the fragments.
 
-   Edit the wording of the new section afterwards if it needs it. If `main`
-   gains fragments before the release merges, merge `main` into the release
-   branch and run the same command with the same version and date; it adds only
-   the new entries.
+   Edit the wording of the new section afterwards if it needs it.
+
+   A release section is always assembled from all of its sources, so the script
+   refuses a version that `CHANGELOG.md` already has. To assemble it again, for
+   example because `main` gained fragments before the release merged or a run
+   stopped halfway, restore the sources from `main` first. Then redo any wording
+   edits:
+
+   ```bash
+   git merge origin/main
+   git restore --source=origin/main -- CHANGELOG.md changelog.d
+   make changelog-assemble VERSION=0.3.0-rc.1 DATE=YYYY-MM-DD APPLY=1
+   ```
 2. Write `0.3.0-rc.1` to `VERSION` and to `templates/private-fleet/kit.lock`.
 3. Update the version mentioned in `README.md`.
 4. Run `make ci-check` and `make public-check`; both must pass.

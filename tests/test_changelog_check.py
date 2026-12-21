@@ -1,6 +1,8 @@
 """The changelog-entry check, run against temporary Git repositories."""
 from __future__ import annotations
+import contextlib
 import importlib.util
+import io
 import os
 import subprocess
 import sys
@@ -13,6 +15,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("check_repository", ROOT / "tests/check_repository.py")
 check = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(check)
+TOOL_SPEC = importlib.util.spec_from_file_location("assemble_changelog", ROOT / "scripts/assemble_changelog.py")
+tool = importlib.util.module_from_spec(TOOL_SPEC)
+sys.modules[TOOL_SPEC.name] = tool
+TOOL_SPEC.loader.exec_module(tool)
 
 BASE_LOG = "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- Earlier entry. ([#1])\n\n## [0.1.0] - 2026-01-01\n"
 
@@ -85,10 +91,38 @@ class ChangelogEntryTests(unittest.TestCase):
         (self.root / "CHANGELOG.md").write_text(BASE_LOG.replace("# Changelog\n", "# Changelog\n\nNew introduction.\n"))
         self.assertIsNone(self.issue())
 
-    def test_bullet_outside_unreleased_does_not_count(self):
+    def test_an_entry_added_to_a_past_section_fails(self):
+        self.fragment("TSK-101.md", "### Changed\n\n- Tool prints two (TSK-101).\n")
+        cases = {
+            BASE_LOG + "\n- Misplaced entry.\n": "'0.1.0' section",
+            BASE_LOG + "\n* Misplaced entry.\n": "'0.1.0' section",
+            BASE_LOG + "\n- Earlier entry. ([#1])\n": "'0.1.0' section",
+            BASE_LOG + "\n## [0.0.9] - 2000-01-01\n\n- Misplaced entry.\n": "'0.0.9' section",
+            BASE_LOG.replace("# Changelog\n", "# Changelog\n\n- Misplaced entry.\n"): "the introduction",
+        }
+        for text, place in cases.items():
+            with self.subTest(place=place, text=text):
+                (self.root / "CHANGELOG.md").write_text(text)
+                self.assertIn(f"adds an entry to {'the ' if 'section' in place else ''}{place}", self.issue())
+
+    def test_a_past_entry_can_be_corrected(self):
+        (self.root / "CHANGELOG.md").write_text(BASE_LOG + "\n- Relased fix.\n")
+        self.commit("released section")
+        (self.root / "CHANGELOG.md").write_text(BASE_LOG + "\n- Released fix.\n")
+        self.assertIsNone(self.issue())
+
+    def test_a_changed_heading_is_not_a_release(self):
+        (self.root / "changelog.d/TSK-100.md").unlink()
+        released = BASE_LOG.replace("- Earlier entry. ([#1])", "").replace("### Added\n", "") + "\n- Released fix.\n"
+        (self.root / "CHANGELOG.md").write_text(released)
+        self.commit("released section")
         (self.root / "scripts/tool.sh").write_text("echo two\n")
-        (self.root / "CHANGELOG.md").write_text(BASE_LOG + "\n- Misplaced entry.\n")
-        self.assertIsNotNone(self.issue())
+        (self.root / "CHANGELOG.md").write_text(released.replace("2026-01-01", "2026-01-02"))
+        self.assertIn("adds no changelog entry", self.issue())
+        (self.root / "CHANGELOG.md").write_text(released.replace("2026-01-01", "2026-01-02") + "- New entry.\n")
+        self.assertIn("adds an entry to the '0.1.0' section", self.issue())
+        (self.root / "CHANGELOG.md").write_text(released.replace("[0.1.0] - 2026-01-01", "[0.2.0] - 2026-02-01"))
+        self.assertIn("adds an entry to the '0.2.0' section", self.issue())
 
     def test_docs_only_change_needs_no_entry(self):
         (self.root / "docs/guide.md").write_text("better guide\n")
@@ -102,6 +136,31 @@ class ChangelogEntryTests(unittest.TestCase):
         self.assertIn("leaves fragments in changelog.d/: TSK-100.md", self.issue())
         (self.root / "changelog.d/TSK-100.md").unlink()
         self.assertIsNone(self.issue())
+        (self.root / "CHANGELOG.md").write_text(released + "\n- Entry added to an old release.\n")
+        self.assertIn("adds an entry to the '0.1.0' section", self.issue())
+
+    def test_a_release_is_assembled_again_after_main_moves(self):
+        def assemble():
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(0, tool.main(["--version", "0.2.0", "--date", "2026-02-01", "--apply"], root=self.root))
+
+        self.git("switch", "-qc", "release")
+        assemble()
+        self.assertIsNone(self.issue())
+        self.commit("release")
+        self.git("switch", "-q", "main")
+        self.fragment("TSK-099.md", "### Added\n\n- Late entry (TSK-099).\n")
+        self.commit("late change")
+        self.git("switch", "-q", "release")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "merge", "-q", "--no-edit", "main")
+        self.assertIn("leaves fragments in changelog.d/: TSK-099.md", self.issue())
+        # The steps in docs/maintenance/releasing.md.
+        self.git("restore", "--source=main", "--", "CHANGELOG.md", "changelog.d")
+        assemble()
+        self.assertIsNone(self.issue())
+        self.assertIn("## [Unreleased]\n\n## [0.2.0] - 2026-02-01\n\n### Added\n\n- Earlier entry. ([#1])\n"
+                      "- Late entry (TSK-099).\n- Pending entry (TSK-100).\n\n## [0.1.0]",
+                      (self.root / "CHANGELOG.md").read_text())
 
     def test_moved_or_respaced_bullets_do_not_count(self):
         (self.root / "scripts/tool.sh").write_text("echo two\n")

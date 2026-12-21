@@ -38,9 +38,18 @@ ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 DATED_HEADING = re.compile(r"## \[([^\]]+)\] - ([0-9]{4}-[0-9]{2}-[0-9]{2})")
 PLANNED_LINE = re.compile(r"Planned as release \S+\.")
 LINK_DEFINITION = re.compile(r"\[[^\]]+\]:\s+\S+")
-INLINE_CODE = re.compile(r"`[^`]*`")
+INLINE_CODE = re.compile(r"(?<![`\\])(`+)(?!`).*?(?<!`)\1(?!`)")
 INLINE_LINK_TARGET = re.compile(r"\]\(\s*([^)\s]*)")
-NUMBER_REFERENCE = re.compile(r"\[#[0-9]+\](?!\()")
+# A plain http:// address, a www. name (GitHub links it over http), or an
+# autolink with another scheme, such as <mailto:...>.
+INSECURE_ADDRESS = re.compile(
+    r"\bhttp://|(?<![\w/.-])www\.|<(?!https://)[a-z][a-z0-9+.-]*:[^\s<>]*>", re.IGNORECASE
+)
+# [#12], [text][label] or [label]: fragments cannot define labels.
+BARE_LABEL = re.compile(r"\[[^\[\]]*\](?!\()")
+# How an entry ends: a task ID or a pull request address, then closing
+# brackets and a full stop at most.
+ENTRY_REFERENCE = re.compile(r"(?:\bTSK-[0-9]{3,}|https://[^\s()<>\[\]]+/pull/[0-9]+)[)>]*\.?$")
 
 
 class ChangelogError(Exception):
@@ -107,48 +116,71 @@ def parse_fragment(text: str) -> tuple[dict[str, list[str]], list[str]]:
                 "line indented by two spaces directly below its entry"
             )
             continue
-        visible = INLINE_CODE.sub("", line)
-        for target in INLINE_LINK_TARGET.findall(visible):
-            if not target.startswith("https://"):
-                problems.append(
-                    f"line {number}: link target {target!r} would break when the entry moves to "
-                    "CHANGELOG.md; use a full https:// address or name the path in backticks"
-                )
-        if NUMBER_REFERENCE.search(visible):
-            problems.append(f"line {number}: write the task ID or a full https:// link, not a bare [#N] reference")
     for name, items in entries.items():
         if not items:
             problems.append(f"group {name!r} has no entry")
+        for entry in items:
+            problems.extend(f"entry {entry.splitlines()[0]!r}: {problem}" for problem in entry_problems(entry))
     if not entries and not problems:
         problems.append("the fragment has no entry")
     return entries, problems
 
 
+def entry_problems(entry: str) -> list[str]:
+    """Check the links and the closing reference of one entry, outside inline code."""
+    # An entry is one paragraph, so a code span or a link may wrap across lines.
+    visible = INLINE_CODE.sub("", " ".join(entry.split()))
+    problems = [
+        f"link target {target!r} would break when the entry moves to CHANGELOG.md; "
+        "use a full https:// address or name the path in backticks"
+        for target in INLINE_LINK_TARGET.findall(visible) if not target.startswith("https://")
+    ]
+    if INSECURE_ADDRESS.search(visible):
+        problems.append("use a full https:// address, not http://, www. or another scheme")
+    if BARE_LABEL.search(visible):
+        problems.append(
+            "a label such as [#12] or [text][label] has no definition here; write the task ID or a full "
+            "https:// link, and put literal square brackets in backticks"
+        )
+    if not ENTRY_REFERENCE.search(visible):
+        problems.append(
+            "the entry must end with its task ID, such as (TSK-123), or with a full https:// link to its pull request"
+        )
+    return problems
+
+
 def load_fragments(root: Path) -> tuple[list[Fragment], list[str]]:
     """Read every fragment in release order, with the problems found."""
     folder = root / FRAGMENT_FOLDER
-    if folder.is_symlink() or not folder.is_dir():
-        return [], [f"{FRAGMENT_FOLDER}/ is missing or is not a folder"]
+    try:
+        if folder.is_symlink() or not folder.is_dir():
+            return [], [f"{FRAGMENT_FOLDER}/ is missing or is not a folder"]
+        names = {entry.name for entry in folder.iterdir()}
+    except OSError as exc:
+        return [], [f"{FRAGMENT_FOLDER}/ cannot be read: {exc.strerror or exc}"]
     fragments: list[Fragment] = []
     issues: list[str] = []
-    names = {entry.name for entry in folder.iterdir()}
     if README_NAME not in names:
         issues.append(f"{FRAGMENT_FOLDER}/{README_NAME} is missing")
     # Finder writes .DS_Store files; Git ignores them here.
     for name in sorted(names - {README_NAME, ".DS_Store"}, key=fragment_order):
         path = folder / name
         label = f"{FRAGMENT_FOLDER}/{name}"
-        if path.is_symlink() or not path.is_file():
-            issues.append(f"{label}: a fragment must be a regular file")
-            continue
-        if not (TASK_FRAGMENT.fullmatch(name) or OTHER_FRAGMENT.fullmatch(name)):
-            issues.append(f"{label}: name it TSK-NNN.md, TSK-NNN-suffix.md, or lowercase-words.md without a task")
-            continue
         try:
-            entries, problems = parse_fragment(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError) as exc:
-            issues.append(f"{label}: cannot be read as UTF-8 text: {exc}")
+            if path.is_symlink() or not path.is_file():
+                issues.append(f"{label}: a fragment must be a regular file")
+                continue
+            if not (TASK_FRAGMENT.fullmatch(name) or OTHER_FRAGMENT.fullmatch(name)):
+                issues.append(f"{label}: name it TSK-NNN.md, TSK-NNN-suffix.md, or lowercase-words.md without a task")
+                continue
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            issues.append(f"{label}: cannot be read: {exc.strerror or exc}")
             continue
+        except UnicodeDecodeError:
+            issues.append(f"{label}: is not UTF-8 text")
+            continue
+        entries, problems = parse_fragment(text)
         issues.extend(f"{label}: {problem}" for problem in problems)
         if not problems:
             fragments.append(Fragment(path, entries))
@@ -199,20 +231,6 @@ def split_entries(lines: list[str]) -> list[str]:
     return ["\n".join(entry) for entry in entries]
 
 
-def merge_into(target: Section, groups: dict[str, list[str]]) -> int:
-    """Append the entries TARGET does not hold yet and return how many were added."""
-    added = 0
-    for group, entries in groups.items():
-        present = target.groups.setdefault(group, [])
-        for entry in entries:
-            # A run stopped after writing CHANGELOG.md leaves its fragments
-            # behind; the next run must not add their entries twice.
-            if entry not in present:
-                present.append(entry)
-                added += 1
-    return added
-
-
 def render_section(heading: str, section: Section) -> str:
     """Render one version section with its groups in the fixed order."""
     blocks = [heading]
@@ -227,40 +245,40 @@ def render_section(heading: str, section: Section) -> str:
 
 
 def assemble(changelog: str, fragments: list[Fragment], version: str, date: str) -> tuple[str, str]:
-    """Return the new CHANGELOG.md text and the release section on its own."""
+    """Return the new CHANGELOG.md text and the release section on its own.
+
+    A release is always assembled from all of its sources at once. An entry
+    already in a release section no longer names its fragment, so adding to that
+    section could neither keep the task order nor tell a repeated entry from an
+    equal one.
+    """
     lines = changelog.splitlines()
     headings = [index for index, line in enumerate(lines) if line.startswith("## ")]
     if not headings or lines[headings[0]].rstrip() != UNRELEASED:
         raise ChangelogError(f"the first version heading of CHANGELOG.md must be {UNRELEASED}")
     start = headings[0]
     after = headings[1] if len(headings) > 1 else len(lines)
-    unreleased = parse_section(lines[start + 1:after])
+    release = parse_section(lines[start + 1:after])
 
     heading = f"## [{version}] - {date}"
-    release = Section()
-    exists = False
-    for position, index in enumerate(headings[1:], start=1):
+    for index in headings[1:]:
         match = DATED_HEADING.fullmatch(lines[index].rstrip())
         if not match or match.group(1) != version:
             continue
-        if position != 1:
-            raise ChangelogError(f"CHANGELOG.md already has an older release {version}")
-        if match.group(2) != date:
-            raise ChangelogError(f"CHANGELOG.md already has release {version} dated {match.group(2)}; use that date")
-        exists = True
-        after = headings[2] if len(headings) > 2 else len(lines)
-        release = parse_section(lines[index + 1:after])
+        if index == after and match.group(2) == date and release.is_empty() and not fragments:
+            end = headings[2] if len(headings) > 2 else len(lines)
+            return changelog, "\n".join(_trim(lines[index:end])) + "\n"
+        raise ChangelogError(
+            f"CHANGELOG.md already has release {version} dated {match.group(2)}; to assemble it again, first "
+            f"restore CHANGELOG.md and {FRAGMENT_FOLDER}/ from main (see docs/maintenance/releasing.md)"
+        )
 
-    added = merge_into(release, unreleased.groups)
     for fragment in fragments:
-        added += merge_into(release, fragment.entries)
-    release.prelude.extend(unreleased.prelude)
-    release.definitions.extend(unreleased.definitions)
-    section = render_section(heading, release)
-    if exists and not added and unreleased.is_empty():
-        return changelog, section
+        for group, entries in fragment.entries.items():
+            release.groups.setdefault(group, []).extend(entries)
     if not any(release.groups.values()):
         raise ChangelogError("there is no entry to release, in [Unreleased] or in " + FRAGMENT_FOLDER + "/")
+    section = render_section(heading, release)
 
     before = "\n".join(lines[:start])
     rest = "\n".join(lines[after:])
@@ -325,6 +343,8 @@ def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
 
     changelog = root / "CHANGELOG.md"
     try:
+        if changelog.is_symlink():
+            raise ChangelogError("CHANGELOG.md is a symbolic link; it must be a regular file")
         current = changelog.read_text(encoding="utf-8")
         updated, section = assemble(current, fragments, args.version, args.date)
         if args.apply:

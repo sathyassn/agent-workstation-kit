@@ -92,6 +92,7 @@ def fleetctl_run_apply_issues(root: Path) -> list[str]:
 CHANGELOG_GUARDED = ("scripts/", "config/", "templates/")
 CHANGELOG_FRAGMENTS = "changelog.d/"
 RELEASE_HEADING = re.compile(r"^## \[[^\]]+\] - \d{4}-\d{2}-\d{2}$", re.MULTILINE)
+VERSION_HEADING = re.compile(r"## \[([^\]]+)\]")
 
 
 def _git(root: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
@@ -103,23 +104,32 @@ def _normal(line: str) -> str:
     return " ".join(line.split())
 
 
-def unreleased_bullets(text: str) -> set[str]:
-    """Return the bullet lines of the [Unreleased] section, whitespace-normalised."""
-    section = text.split("\n## [Unreleased]", 1)
-    if len(section) < 2:
-        return set()
-    body = section[1].split("\n## ", 1)[0]
-    return {_normal(line) for line in body.splitlines() if line.lstrip().startswith("- ")}
+def changelog_sections(text: str) -> dict[str, list[str]]:
+    """The bullets of each `## ` section, whitespace-normalised.
+
+    A version section is keyed by its version without the date, so a changed
+    date is not a new section. Bullets above the first section have the key "".
+    """
+    sections: dict[str, list[str]] = {"": []}
+    key = ""
+    for line in text.splitlines():
+        if line.startswith("## "):
+            version = VERSION_HEADING.match(line)
+            key = version.group(1) if version else _normal(line)
+            sections.setdefault(key, [])
+        elif line.lstrip().startswith(("- ", "* ", "+ ")):
+            sections[key].append(_normal(line))
+    return sections
 
 
-def first_release_heading(text: str) -> str | None:
-    """The first version heading after [Unreleased], if it is a dated release."""
+def first_release_version(text: str) -> str | None:
+    """The version directly below [Unreleased], if its heading is a dated release."""
     section = text.split("\n## [Unreleased]", 1)
     if len(section) < 2:
         return None
     following = re.search(r"^## .*$", section[1], re.MULTILINE)
     if following and RELEASE_HEADING.fullmatch(following.group(0)):
-        return following.group(0)
+        return VERSION_HEADING.match(following.group(0)).group(1)
     return None
 
 
@@ -151,27 +161,37 @@ def changelog_entry_issue(root: Path, base: str | None) -> str | None:
     changed = _git(root, "diff", "--name-only", "--no-renames", base)
     untracked = _git(root, "ls-files", "--others", "--exclude-standard")
     base_files = _git(root, "ls-tree", "-r", "-z", "--name-only", base, "--", CHANGELOG_FRAGMENTS)
-    if changed.returncode or untracked.returncode or base_files.returncode:
+    previous = _git(root, "show", base + ":CHANGELOG.md")
+    if changed.returncode or untracked.returncode or base_files.returncode or previous.returncode:
         return unreadable
     current = (root / "CHANGELOG.md").read_text(encoding="utf-8")
-    previous = _git(root, "show", base + ":CHANGELOG.md")
-    before = previous.stdout if previous.returncode == 0 else ""
+    before, after = changelog_sections(previous.stdout), changelog_sections(current)
     fragments = [path for path in sorted((root / CHANGELOG_FRAGMENTS).glob("*.md"))
                  if is_changelog_fragment(CHANGELOG_FRAGMENTS + path.name)]
-    # A release moves every entry under a new dated heading directly below
-    # [Unreleased]. A fragment left behind would miss the release notes.
-    release = first_release_heading(current)
-    if release and release not in before.splitlines():
+    # A release adds one new version directly below [Unreleased] and keeps every
+    # earlier one. Changing the date or version of an existing heading is no release.
+    release = first_release_version(current)
+    if release in before or not before.keys() <= after.keys():
+        release = None
+    # Only the new release section may gain entries. An existing entry may be
+    # corrected in a past section, but [Unreleased] takes no new text at all.
+    known = {_normal(line) for line in previous.stdout.splitlines()}
+    for section, bullets in after.items():
+        if section == release:
+            continue
+        grown = len(bullets) > len(before.get(section, []))
+        if grown or (section == "Unreleased" and any(bullet not in known for bullet in bullets)):
+            place = f"the {section!r} section" if section else "the introduction"
+            return (f"this change adds an entry to {place} of CHANGELOG.md; move it to its own file, "
+                    "changelog.d/TSK-NNN.md (see changelog.d/README.md)")
+    if release:
+        # A fragment left behind would miss the release notes.
         if fragments:
             return ("this release leaves fragments in changelog.d/: " + ", ".join(path.name for path in fragments)
-                    + "; run make changelog-assemble again with the same VERSION and DATE")
+                    + "; restore CHANGELOG.md and changelog.d/ from main and run make changelog-assemble again")
         return None
     # A new entry is a bullet whose text appears nowhere in the base changelog
     # or fragments, so moving an old bullet or re-spacing one does not count.
-    known = {_normal(line) for line in before.splitlines()}
-    if any(bullet not in known for bullet in unreleased_bullets(current)):
-        return ("this change adds an entry under ## [Unreleased] in CHANGELOG.md; move it to its own file, "
-                "changelog.d/TSK-NNN.md (see changelog.d/README.md)")
     paths = set(changed.stdout.split()) | set(untracked.stdout.split())
     if not any(path.startswith(CHANGELOG_GUARDED) for path in paths):
         return None
