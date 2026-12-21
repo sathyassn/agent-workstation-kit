@@ -14,8 +14,8 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 )
 
-// Regression tests for the cross-family review of the first vpn commit.
-// Each names the finding it pins.
+// Regression tests for vpn route state, table parsing, plan notes,
+// config validation and status checks.
 
 // Finding 1: live routes with no salt (no resolved record) must still read,
 // snapshot, restore, apply, verify and report status.

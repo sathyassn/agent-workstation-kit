@@ -18,8 +18,8 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/contract/contracttest"
 )
 
-// Regression tests for the second cross-family review (Grok, round 1).
-// Each names the finding it pins.
+// Regression tests for vpn revert, status freshness, macOS foreign routes,
+// re-planning and record validation.
 
 // run is one apply as the engine records it: the plan and a receipt that
 // holds only that run's changes.

@@ -177,3 +177,75 @@ func TestRouteProviderRestorePreservesSaltWhenResolvedAbsent(t *testing.T) {
 		t.Fatalf("Read after Write kept restored salt: %q", got.Value)
 	}
 }
+
+func TestRouteProviderRestoreOverridesFileSalt(t *testing.T) {
+	const otherSalt = "ffeeddccbbaa99887766554433221100"
+	cases := []struct {
+		name         string
+		initialSalt  string
+		onDiskSalt   string
+		wantSnapSalt string
+	}{
+		{
+			name:         "unsalted snapshot with new file salt",
+			initialSalt:  "",
+			onDiskSalt:   otherSalt,
+			wantSnapSalt: unsaltedMarker,
+		},
+		{
+			name:         "salted snapshot with different file salt",
+			initialSalt:  testSalt,
+			onDiskSalt:   otherSalt,
+			wantSnapSalt: testSalt,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			table := newFakeTable(&opLog{})
+			table.routes[host(pub4(7))] = true
+			salt := tc.initialSalt
+			p := &RouteProvider{Table: table, Salt: func(context.Context) (string, error) { return salt, nil }}
+
+			snap, err := p.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("Snapshot: %v", err)
+			}
+			if !strings.Contains(string(snap.Data), tc.wantSnapSalt) {
+				t.Fatalf("initial snapshot = %s, want salt %q", snap.Data, tc.wantSnapSalt)
+			}
+
+			// Simulate an apply that changed routes and wrote a resolved record
+			// with onDiskSalt, then failed before the engine restores files.
+			wantAfterApply := RouteState{Salt: tc.onDiskSalt, Prefixes: []netip.Prefix{host(pub4(8))}}.Encode()
+			if err := p.Write(ctx, StateKeyRoutes, contract.State{Value: wantAfterApply}); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			salt = tc.onDiskSalt
+
+			// Rollback restores state before files, so onDiskSalt is still on disk.
+			if err := p.Restore(ctx, snap); err != nil {
+				t.Fatalf("Restore: %v", err)
+			}
+			after, err := p.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("post-Restore Snapshot: %v", err)
+			}
+			if string(after.Data) != string(snap.Data) {
+				t.Fatalf("post-Restore snapshot mismatch:\ngot:  %s\nwant: %s", after.Data, snap.Data)
+			}
+
+			// A subsequent Write clears the restored salt override so Read uses the file salt again.
+			if err := p.Write(ctx, StateKeyRoutes, contract.State{Value: wantAfterApply}); err != nil {
+				t.Fatalf("Write after Restore: %v", err)
+			}
+			got, err := p.Read(ctx, StateKeyRoutes)
+			if err != nil {
+				t.Fatalf("Read after Write: %v", err)
+			}
+			if got.Value != wantAfterApply {
+				t.Fatalf("Read after Write = %q, want %q", got.Value, wantAfterApply)
+			}
+		})
+	}
+}

@@ -133,10 +133,13 @@ type RouteProvider struct {
 	Table RouteTable
 	Salt  SaltReader
 
-	// restoredSalt holds the salt from the last successful Restore so the
-	// engine's immediate post-restore Snapshot check matches when a crashed
-	// revert removed the resolved file before the engine restores files.
+	// hasRestored and restoredSalt record the salt from the last successful
+	// Restore (including "" for an unsalted snapshot) so the engine's
+	// immediate post-restore Snapshot check matches before files are
+	// restored, whether the resolved file is absent or carries another salt.
+	// The next successful Write clears it.
 	mu           sync.Mutex
+	hasRestored  bool
 	restoredSalt string
 }
 
@@ -161,16 +164,13 @@ func (p *RouteProvider) Read(ctx context.Context, key contract.StateKey) (contra
 	if err != nil {
 		return contract.State{}, fmt.Errorf("read %s: %w", key, err)
 	}
-	salt := ""
-	if p.Salt != nil {
+	p.mu.Lock()
+	salt, useRestored := p.restoredSalt, p.hasRestored
+	p.mu.Unlock()
+	if !useRestored && p.Salt != nil {
 		if salt, err = p.Salt(ctx); err != nil {
 			return contract.State{}, fmt.Errorf("read %s salt: %w", key, err)
 		}
-	}
-	if salt == "" {
-		p.mu.Lock()
-		salt = p.restoredSalt
-		p.mu.Unlock()
 	}
 	return contract.State{Value: RouteState{Salt: salt, Prefixes: live}.Encode()}, nil
 }
@@ -182,6 +182,7 @@ func (p *RouteProvider) Write(ctx context.Context, key contract.StateKey, want c
 		return err
 	}
 	p.mu.Lock()
+	p.hasRestored = false
 	p.restoredSalt = ""
 	p.mu.Unlock()
 	return nil
@@ -247,6 +248,7 @@ func (p *RouteProvider) Restore(ctx context.Context, s contract.Snapshot) error 
 		return err
 	}
 	p.mu.Lock()
+	p.hasRestored = true
 	p.restoredSalt = ws.Salt
 	p.mu.Unlock()
 	return nil
