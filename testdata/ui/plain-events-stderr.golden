@@ -1,0 +1,7 @@
+[ssh/apply] step-start: starting apply for ssh
+[ssh/apply] command: running sshd -t
+[ssh/apply] change: replaced /etc/ssh/sshd_config.d/50-agent-workstation-kit.conf
+[ssh/apply] progress: reloading sshd
+[ssh/apply] coalesced: 4 progress updates skipped
+[ssh/apply] warning: dead-man timer remains armed until verified
+[ssh/apply] step-end: finished apply for ssh

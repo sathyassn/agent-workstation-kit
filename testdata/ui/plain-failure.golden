@@ -1,0 +1,6 @@
+FAILURE ssh (verify)
+  Class:      verify
+  Message:    sshd -t rejected the generated drop-in file
+  Suggested:  Inspect the log, fix the profile setting and re-run wskit ssh apply.
+  Log:        /var/log/agent-workstation-kit/run-acme-ws-001-ssh.jsonl
+  Backup:     backup-acme-ws-001-ssh-001

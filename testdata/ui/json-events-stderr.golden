@@ -1,0 +1,7 @@
+{"schema_version":1,"seq":1,"time":"2026-11-23T12:20:00Z","run_id":"run-acme-ws-001-20261123T122000Z","unit":"ssh","step":"apply","kind":"step-start","text":"starting apply for ssh","data":{}}
+{"schema_version":1,"seq":2,"time":"2026-11-23T12:20:01Z","run_id":"run-acme-ws-001-20261123T122000Z","unit":"ssh","step":"apply","kind":"command","text":"running sshd -t","data":{"argv0":"sshd"}}
+{"schema_version":1,"seq":4,"time":"2026-11-23T12:20:03Z","run_id":"run-acme-ws-001-20261123T122000Z","unit":"ssh","step":"apply","kind":"change","text":"replaced /etc/ssh/sshd_config.d/50-agent-workstation-kit.conf","data":{"action":"replace","digest":"4444444444444444444444444444444444444444444444444444444444444444","path":"/etc/ssh/sshd_config.d/50-agent-workstation-kit.conf"}}
+{"schema_version":1,"seq":5,"time":"2026-11-23T12:20:04Z","run_id":"run-acme-ws-001-20261123T122000Z","unit":"ssh","step":"apply","kind":"progress","text":"reloading sshd","data":{"count":"1"}}
+{"schema_version":1,"seq":6,"time":"2026-11-23T12:20:05Z","run_id":"run-acme-ws-001-20261123T122000Z","unit":"ssh","step":"apply","kind":"coalesced","text":"4 progress updates skipped","data":{"count":"4"}}
+{"schema_version":1,"seq":7,"time":"2026-11-23T12:20:06Z","run_id":"run-acme-ws-001-20261123T122000Z","unit":"ssh","step":"apply","kind":"warning","text":"dead-man timer remains armed until verified","data":{}}
+{"schema_version":1,"seq":8,"time":"2026-11-23T12:20:07Z","run_id":"run-acme-ws-001-20261123T122000Z","unit":"ssh","step":"apply","kind":"step-end","text":"finished apply for ssh","data":{}}

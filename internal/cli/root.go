@@ -192,20 +192,20 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 	root.SetArgs(args)
 	root.Long += exitStatusHelp()
 
-	flags := outputFlagsFor(opts, args)
-	mode := ui.SelectMode(flags.json, flags.plain, opts.Getenv, isTerminal(opts.Stdout), isTerminal(opts.Stderr))
+	profile := resolveOutputProfile(outputFlagsFor(opts, args), opts.Getenv, isTerminal(opts.Stdout), isTerminal(opts.Stderr))
 	if err := opts.checkExecutable(); err != nil {
 		refusal := NewError(ClassNotStagedRoot, err)
-		if mode == ui.ModeTUI {
-			mode = ui.ModePlain
+		refusalProfile := profile
+		if refusalProfile.Mode == ModeTUI {
+			refusalProfile.Mode = ModePlain
 		}
-		out := ui.NewRenderer(mode, opts.Stdout, opts.Stderr)
-		if werr := out.WriteError(ToCLIError(refusal), programName+": "+refusal.Error()); werr != nil {
+		if werr := writeError(refusalProfile, opts, refusal); werr != nil {
 			return errors.Join(refusal, werr)
 		}
 		return refusal
 	}
-	if mode == ui.ModeTUI {
+	useFang := profile.Mode == ModeTUI && profile.Accessibility.Colour
+	if useFang {
 		// fang styles help and errors and prints the error itself. Signals
 		// stay with the caller, so they reach the engine's one cancel path.
 		return classify(fang.Execute(ctx, root,
@@ -218,7 +218,7 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 	}
 
 	var helpErr error
-	if mode == ui.ModeJSON {
+	if profile.Mode == ModeJSON {
 		// Cobra's help callback cannot return an error. Capture the refusal
 		// here so help follows the same result path as command errors.
 		root.SetHelpFunc(func(cmd *cobra.Command, _ []string) {
@@ -248,12 +248,29 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 	if err == nil || errors.Is(err, errNextReported) {
 		return err
 	}
-
-	out := ui.NewRenderer(mode, opts.Stdout, opts.Stderr)
-	if werr := out.WriteError(ToCLIError(err), programName+": "+err.Error()); werr != nil {
+	if werr := writeError(profile, opts, err); werr != nil {
 		return errors.Join(err, werr)
 	}
 	return err
+}
+
+// writeError reports err through internal/ui: versioned JSON on standard
+// output in JSON mode, or one plain line on standard error otherwise.
+func writeError(profile ui.Profile, opts Options, err error) error {
+	feOpts := ui.Options{
+		Profile:     profile,
+		Stdout:      opts.Stdout,
+		Stderr:      opts.Stderr,
+		ProgramName: programName,
+	}
+	fe, ferr := ui.New(feOpts)
+	if ferr != nil {
+		return fmt.Errorf("create ui frontend: %w", ferr)
+	}
+	if werr := fe.RenderError(ToCLIError(err)); werr != nil {
+		return fmt.Errorf("write error: %w", werr)
+	}
+	return nil
 }
 
 func exitStatusHelp() string {

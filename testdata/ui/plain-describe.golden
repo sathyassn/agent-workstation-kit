@@ -1,0 +1,8 @@
+DESCRIBE ssh
+  Scope:            root
+  Depends on:       accounts, firewall, mesh-vpn
+  Capabilities:     systemd, sshd
+  Owned paths:      /etc/ssh/sshd_config.d/50-agent-workstation-kit.conf
+  Owned state keys: sshd.allow_users, sshd.password_auth
+  Irreversible:     none
+  Declared env:     WSKIT_SSH_MODE
