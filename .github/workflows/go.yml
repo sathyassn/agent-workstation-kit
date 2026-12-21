@@ -48,8 +48,8 @@ jobs:
             if git diff --quiet HEAD^1 HEAD -- "$@"; then echo false; else echo true; fi
           }
           shared=(.github/workflows/go.yml go.mod go.sum internal/contract internal/engine internal/platform)
-          fault_injection="$(changed "${shared[@]}" .golangci.yml)"
-          root_staging="$(changed "${shared[@]}" cmd/wskit internal/cli)"
+          fault_injection="$(changed "${shared[@]}" .golangci.yml schema/json)"
+          root_staging="$(changed "${shared[@]}" cmd/wskit internal/cli internal/version)"
           printf 'fault_injection=%s\nroot_staging=%s\n' "$fault_injection" "$root_staging" | tee -a "$GITHUB_OUTPUT"
 
   go-check:

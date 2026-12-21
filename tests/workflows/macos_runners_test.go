@@ -140,6 +140,8 @@ func TestMacOSScopeScript(t *testing.T) {
 		"this workflow":       {changed: ".github/workflows/go.yml", want: both},
 		"lint configuration":  {changed: ".golangci.yml", want: "fault_injection=true\nroot_staging=false\n"},
 		"root admission":      {changed: "internal/cli/root_admission.go", want: "fault_injection=false\nroot_staging=true\n"},
+		"event schema":        {changed: "schema/json/event.schema.json", want: "fault_injection=true\nroot_staging=false\n"},
+		"version":             {changed: "internal/version/version.go", want: "fault_injection=false\nroot_staging=true\n"},
 		"git error keeps all": {changed: "docs/guide.md", noBase: true, want: both},
 	} {
 		t.Run(name, func(t *testing.T) {
