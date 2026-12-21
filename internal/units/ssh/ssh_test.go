@@ -18,10 +18,43 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/ssh"
 )
+
+var _ engine.RootUnit = (*ssh.Unit)(nil)
+
+const testRootFleetCommit = "test-fleet-commit"
+
+// rootedHost adapts *ssh.OSHost to an engine.Options.Root test root: DropInPath
+// returns the virtual target path (e.g. /etc/ssh/sshd_config.d/...) that the
+// engine resolves under root, while ReadFile and ValidateSSHDConfig resolve
+// virtual paths against root on disk. CheckRevertListenerPreserved delegates
+// directly to the embedded OSHost configured with the real on-disk paths.
+type rootedHost struct {
+	*ssh.OSHost
+	root        string
+	virtualPath string
+}
+
+func (h *rootedHost) DropInPath() string { return h.virtualPath }
+
+func (h *rootedHost) realPath(p string) string {
+	if h.root == "" {
+		return p
+	}
+	return filepath.Join(h.root, p)
+}
+
+func (h *rootedHost) ReadFile(ctx context.Context, path string) (ssh.FileState, error) {
+	return h.OSHost.ReadFile(ctx, h.realPath(path))
+}
+
+func (h *rootedHost) ValidateSSHDConfig(ctx context.Context, dropInPath string) error {
+	return h.OSHost.ValidateSSHDConfig(ctx, h.realPath(dropInPath))
+}
 
 type fakeInspector struct {
 	id       platform.ProcessIdentity
@@ -149,6 +182,7 @@ func (s *fakeService) SocketState(context.Context) (bool, bool, bool, error) {
 }
 
 type revertTx struct {
+	root     string
 	declared map[string]bool
 	backups  map[contract.BackupRef][]byte
 	events   []contract.Event
@@ -180,7 +214,11 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 	if !r.declared[path] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
 	}
-	if err := os.WriteFile(path, data, perm); err != nil {
+	target := path
+	if r.root != "" {
+		target = filepath.Join(r.root, path)
+	}
+	if err := os.WriteFile(target, data, perm); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
 	return nil
@@ -190,7 +228,11 @@ func (r *revertTx) Remove(_ context.Context, path string) error {
 	if !r.declared[path] {
 		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	target := path
+	if r.root != "" {
+		target = filepath.Join(r.root, path)
+	}
+	if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
 	return nil
@@ -348,7 +390,8 @@ func TestConfigValidationIPv6ZoneAndMacOSCanonicalPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	privateDir := filepath.Join(realTmp, "private", "etc", "ssh", "sshd_config.d")
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	privateDir := filepath.Join(fsRoot, "private", "etc", "ssh", "sshd_config.d")
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
 	for _, d := range []string{privateDir, journalDir} {
@@ -356,8 +399,8 @@ func TestConfigValidationIPv6ZoneAndMacOSCanonicalPath(t *testing.T) {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
-	symlinkEtc := filepath.Join(realTmp, "etc")
-	if err := os.Symlink(filepath.Join(realTmp, "private", "etc"), symlinkEtc); err != nil {
+	symlinkEtc := filepath.Join(fsRoot, "etc")
+	if err := os.Symlink(filepath.Join(fsRoot, "private", "etc"), symlinkEtc); err != nil {
 		t.Fatalf("symlink etc: %v", err)
 	}
 
@@ -372,58 +415,71 @@ func TestConfigValidationIPv6ZoneAndMacOSCanonicalPath(t *testing.T) {
 		ssh.ConfigKeyAllowUsers:   "lab_admin",
 		ssh.ConfigKeyRemoteAccess: "off",
 	}}
-	eng, err := engine.New(engine.Options{
+	eng, err := enginetest.NewRootEngine(t, engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
+		Root:        fsRoot,
 		Scope:       contract.ScopeRoot,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-mac")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-mac"}},
 		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderLaunchd: svcProv},
 	})
 	if err != nil {
-		t.Fatalf("engine.New: %v", err)
+		t.Fatalf("enginetest.NewRootEngine: %v", err)
 	}
 
-	// Symlinked /etc/... path fails inside real engine.
-	symHost := ssh.NewOSHost(ssh.OSMacOS,
-		ssh.WithDropInPath(filepath.Join(symlinkEtc, "ssh", "sshd_config.d", "00-agent-workstation-kit.conf")),
-		ssh.WithMainConfigPath(""),
-		ssh.WithDeadManStatus(dm),
-		ssh.WithServiceController(svc),
-		ssh.WithServiceStateProvider(svcProv),
-		ssh.WithConfigValidator(func(context.Context, string) error { return nil }),
-		ssh.WithEffectivePolicyRunner(func(context.Context, string, string) (string, error) {
-			return goodEffectiveOutput(22, []string{"lab_admin"}, ""), nil
-		}),
-	)
+	// Symlinked /etc/... path fails inside real engine even with valid root approval.
+	symVirtual := "/etc/ssh/sshd_config.d/00-agent-workstation-kit.conf"
+	symHost := &rootedHost{
+		OSHost: ssh.NewOSHost(ssh.OSMacOS,
+			ssh.WithDropInPath(filepath.Join(symlinkEtc, "ssh", "sshd_config.d", "00-agent-workstation-kit.conf")),
+			ssh.WithMainConfigPath(""),
+			ssh.WithDeadManStatus(dm),
+			ssh.WithServiceController(svc),
+			ssh.WithServiceStateProvider(svcProv),
+			ssh.WithConfigValidator(func(context.Context, string) error { return nil }),
+			ssh.WithEffectivePolicyRunner(func(context.Context, string, string) (string, error) {
+				return goodEffectiveOutput(22, []string{"lab_admin"}, ""), nil
+			}),
+		),
+		root:        fsRoot,
+		virtualPath: symVirtual,
+	}
 	symUnit := ssh.New(symHost)
-	symPlan, err := symUnit.Plan(ctx, in)
+	symPlan, err := eng.StageRootPlan(ctx, symUnit, in, testRootFleetCommit)
 	if err != nil {
-		t.Fatalf("symUnit.Plan: %v", err)
+		t.Fatalf("StageRootPlan(symUnit): %v", err)
 	}
-	if err := eng.Apply(ctx, symUnit, symPlan); err == nil {
-		t.Fatal("expected engine.Apply to refuse symlinked /etc parent path")
+	if err := eng.ApplyRoot(ctx, symUnit, symPlan, engine.ApprovalPhrase(symPlan.Digest)); err == nil {
+		t.Fatal("expected engine.ApplyRoot to refuse symlinked /etc parent path")
+	} else if errors.Is(err, engine.ErrRootApprovalRequired) {
+		t.Fatalf("expected symlink refusal, got root approval error: %v", err)
 	}
 
-	// Canonical /private/etc/... path succeeds through real engine.
-	canonHost := ssh.NewOSHost(ssh.OSMacOS,
-		ssh.WithDropInPath(filepath.Join(privateDir, "00-agent-workstation-kit.conf")),
-		ssh.WithMainConfigPath(""),
-		ssh.WithDeadManStatus(dm),
-		ssh.WithServiceController(svc),
-		ssh.WithServiceStateProvider(svcProv),
-		ssh.WithConfigValidator(func(context.Context, string) error { return nil }),
-		ssh.WithEffectivePolicyRunner(func(context.Context, string, string) (string, error) {
-			return goodEffectiveOutput(22, []string{"lab_admin"}, ""), nil
-		}),
-	)
-	canonUnit := ssh.New(canonHost)
-	canonPlan, err := canonUnit.Plan(ctx, in)
-	if err != nil {
-		t.Fatalf("canonUnit.Plan: %v", err)
+	// Canonical /private/etc/... path succeeds through real engine with root approval.
+	canonVirtual := ssh.DefaultMacOSDropInPath
+	canonHost := &rootedHost{
+		OSHost: ssh.NewOSHost(ssh.OSMacOS,
+			ssh.WithDropInPath(filepath.Join(privateDir, "00-agent-workstation-kit.conf")),
+			ssh.WithMainConfigPath(""),
+			ssh.WithDeadManStatus(dm),
+			ssh.WithServiceController(svc),
+			ssh.WithServiceStateProvider(svcProv),
+			ssh.WithConfigValidator(func(context.Context, string) error { return nil }),
+			ssh.WithEffectivePolicyRunner(func(context.Context, string, string) (string, error) {
+				return goodEffectiveOutput(22, []string{"lab_admin"}, ""), nil
+			}),
+		),
+		root:        fsRoot,
+		virtualPath: canonVirtual,
 	}
-	if err := eng.Apply(ctx, canonUnit, canonPlan); err != nil {
-		t.Fatalf("canonUnit Apply through engine: %v", err)
+	canonUnit := ssh.New(canonHost)
+	canonPlan, err := eng.StageRootPlan(ctx, canonUnit, in, testRootFleetCommit)
+	if err != nil {
+		t.Fatalf("StageRootPlan(canonUnit): %v", err)
+	}
+	if err := eng.ApplyRoot(ctx, canonUnit, canonPlan, engine.ApprovalPhrase(canonPlan.Digest)); err != nil {
+		t.Fatalf("canonUnit ApplyRoot through engine: %v", err)
 	}
 }
 
@@ -625,37 +681,50 @@ func TestDeadManRunBootBindingAndRecoveryClaim(t *testing.T) {
 
 	// 1c. Blocking 2: Engine-level refusal for Rev 6 (c) "another run, same boot"
 	// leaves drop-in unchanged, service unchanged, and zero reloads!
+	fsRootDM := filepath.Join(realTmp, "fsroot-dm")
+	dmVirtualDropIn := ssh.DefaultDropInPath
+	dmRealDropIn := filepath.Join(fsRootDM, dmVirtualDropIn)
 	journalDir := filepath.Join(realTmp, "journal-dm")
 	lockPath := filepath.Join(realTmp, "host-dm.lock")
-	if err := os.MkdirAll(journalDir, 0o700); err != nil {
-		t.Fatalf("mkdir journalDir: %v", err)
+	for _, d := range []string{filepath.Dir(dmRealDropIn), journalDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
 	}
 	origBytes := []byte("# untouched drop-in\nPort 22\n")
-	if err := os.WriteFile(dropInPath, origBytes, 0o600); err != nil {
+	if err := os.WriteFile(dmRealDropIn, origBytes, 0o600); err != nil {
 		t.Fatalf("write orig drop-in: %v", err)
 	}
-	svcEng := &fakeService{masked: false, enabled: true, active: true, dropInPath: dropInPath, loadedConfig: bytes.Clone(origBytes)}
+	if err := os.WriteFile(dropInPath, origBytes, 0o600); err != nil {
+		t.Fatalf("write orig drop-in (local): %v", err)
+	}
+	svcEng := &fakeService{masked: false, enabled: true, active: true, dropInPath: dmRealDropIn, loadedConfig: bytes.Clone(origBytes)}
 	svcEngProv := ssh.NewServiceStateProvider(ssh.OSLinux, svcEng)
 	dmOtherRun := &fakeDeadMan{
 		proof:         ssh.DeadManArmProof{RunID: "run-other-same-boot", BootID: "boot-same", Acknowledged: true},
 		bootID:        "boot-same",
 		expectedRunID: "run-other-same-boot",
 	}
-	hostEng := ssh.NewOSHost(ssh.OSLinux,
-		ssh.WithDropInPath(dropInPath),
-		ssh.WithMainConfigPath(""),
-		ssh.WithDeadManStatus(dmOtherRun),
-		ssh.WithServiceController(svcEng),
-		ssh.WithServiceStateProvider(svcEngProv),
-		ssh.WithConfigValidator(func(context.Context, string) error { return nil }),
-		ssh.WithEffectivePolicyRunner(func(context.Context, string, string) (string, error) {
-			return goodEffectiveOutput(22, []string{"lab_admin"}, ""), nil
-		}),
-	)
+	hostEng := &rootedHost{
+		OSHost: ssh.NewOSHost(ssh.OSLinux,
+			ssh.WithDropInPath(dmRealDropIn),
+			ssh.WithMainConfigPath(""),
+			ssh.WithDeadManStatus(dmOtherRun),
+			ssh.WithServiceController(svcEng),
+			ssh.WithServiceStateProvider(svcEngProv),
+			ssh.WithConfigValidator(func(context.Context, string) error { return nil }),
+			ssh.WithEffectivePolicyRunner(func(context.Context, string, string) (string, error) {
+				return goodEffectiveOutput(22, []string{"lab_admin"}, ""), nil
+			}),
+		),
+		root:        fsRootDM,
+		virtualPath: dmVirtualDropIn,
+	}
 	uEng := ssh.New(hostEng)
-	engDM, err := engine.New(engine.Options{
+	engDM, err := enginetest.NewRootEngine(t, engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
+		Root:        fsRootDM,
 		Scope:       contract.ScopeRoot,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-same")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-same"}},
@@ -663,20 +732,20 @@ func TestDeadManRunBootBindingAndRecoveryClaim(t *testing.T) {
 		Validators:  []engine.RestoreValidator{ssh.NewRollbackReloadValidator(hostEng)},
 	})
 	if err != nil {
-		t.Fatalf("engine.New(dm): %v", err)
+		t.Fatalf("enginetest.NewRootEngine(dm): %v", err)
 	}
-	planDM, err := engDM.Plan(ctx, uEng, in)
+	planDM, err := engDM.StageRootPlan(ctx, uEng, in, testRootFleetCommit)
 	if err != nil {
-		t.Fatalf("engDM.Plan: %v", err)
+		t.Fatalf("engDM.StageRootPlan: %v", err)
 	}
-	if err := engDM.Apply(ctx, uEng, planDM); !errors.Is(err, ssh.ErrDeadManRequired) {
-		t.Fatalf("engDM.Apply(another run, same boot) = %v, want ErrDeadManRequired", err)
+	if err := engDM.ApplyRoot(ctx, uEng, planDM, engine.ApprovalPhrase(planDM.Digest)); !errors.Is(err, ssh.ErrDeadManRequired) {
+		t.Fatalf("engDM.ApplyRoot(another run, same boot) = %v, want ErrDeadManRequired", err)
 	}
-	if gotBytes, _ := os.ReadFile(dropInPath); !bytes.Equal(gotBytes, origBytes) { //nolint:gosec // temp file
-		t.Fatalf("drop-in modified on refused Apply: %q", gotBytes)
+	if gotBytes, _ := os.ReadFile(dmRealDropIn); !bytes.Equal(gotBytes, origBytes) { //nolint:gosec // temp file
+		t.Fatalf("drop-in modified on refused ApplyRoot: %q", gotBytes)
 	}
 	if svcEng.released != 0 || svcEng.reloaded != 0 || svcEng.started != 0 || !svcEng.active || svcEng.masked {
-		t.Fatalf("service mutated or reloaded on refused Apply: %+v", svcEng)
+		t.Fatalf("service mutated or reloaded on refused ApplyRoot: %+v", svcEng)
 	}
 
 	// 1d. Blocking 3: remote_access=off requires DeadManConsoleOnly() in Plan & Apply!
@@ -756,7 +825,10 @@ func TestApplyRollbackAfterReleaseAndReloadAndInterruptedRevertThroughRealEngine
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	dropInDir := filepath.Join(realTmp, "sshd_config.d")
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	virtualDropIn := ssh.DefaultDropInPath
+	dropInPath := filepath.Join(fsRoot, virtualDropIn)
+	dropInDir := filepath.Dir(dropInPath)
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
 	for _, d := range []string{dropInDir, journalDir} {
@@ -765,7 +837,6 @@ func TestApplyRollbackAfterReleaseAndReloadAndInterruptedRevertThroughRealEngine
 		}
 	}
 
-	dropInPath := filepath.Join(dropInDir, "00-agent-workstation-kit.conf")
 	origDropIn := []byte("# prior sshd drop-in\nPort 22\n")
 	if err := os.WriteFile(dropInPath, origDropIn, 0o600); err != nil {
 		t.Fatalf("write orig drop-in: %v", err)
@@ -781,22 +852,26 @@ func TestApplyRollbackAfterReleaseAndReloadAndInterruptedRevertThroughRealEngine
 	svc := &fakeService{masked: true, active: false}
 	svcProv := ssh.NewServiceStateProvider(ssh.OSLinux, svc)
 
-	host := ssh.NewOSHost(ssh.OSLinux,
-		ssh.WithDropInPath(dropInPath),
-		ssh.WithMainConfigPath(""),
-		ssh.WithDeadManStatus(dm),
-		ssh.WithServiceController(svc),
-		ssh.WithServiceStateProvider(svcProv),
-		ssh.WithConfigValidator(func(context.Context, string) error {
-			if failValidate.Load() {
-				return errors.New("syntax error on line 1")
-			}
-			return nil
-		}),
-		ssh.WithEffectivePolicyRunner(func(context.Context, string, string) (string, error) {
-			return goodEffectiveOutput(22, []string{"lab_admin", "lab_agent"}, ""), nil
-		}),
-	)
+	host := &rootedHost{
+		OSHost: ssh.NewOSHost(ssh.OSLinux,
+			ssh.WithDropInPath(dropInPath),
+			ssh.WithMainConfigPath(""),
+			ssh.WithDeadManStatus(dm),
+			ssh.WithServiceController(svc),
+			ssh.WithServiceStateProvider(svcProv),
+			ssh.WithConfigValidator(func(context.Context, string) error {
+				if failValidate.Load() {
+					return errors.New("syntax error on line 1")
+				}
+				return nil
+			}),
+			ssh.WithEffectivePolicyRunner(func(context.Context, string, string) (string, error) {
+				return goodEffectiveOutput(22, []string{"lab_admin", "lab_agent"}, ""), nil
+			}),
+		),
+		root:        fsRoot,
+		virtualPath: virtualDropIn,
+	}
 	u := ssh.New(host)
 	in := contract.Inputs{Config: map[contract.ConfigKey]string{
 		ssh.ConfigKeyAllowUsers:   "lab_admin,lab_agent",
@@ -804,9 +879,10 @@ func TestApplyRollbackAfterReleaseAndReloadAndInterruptedRevertThroughRealEngine
 	}}
 
 	table := platformtest.NewProcessTable("boot-epc015-ssh")
-	eng, err := engine.New(engine.Options{
+	eng, err := enginetest.NewRootEngine(t, engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
+		Root:        fsRoot,
 		Scope:       contract.ScopeRoot,
 		Containment: platformtest.NewContainment(table),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc015-ssh"}},
@@ -814,19 +890,20 @@ func TestApplyRollbackAfterReleaseAndReloadAndInterruptedRevertThroughRealEngine
 		Validators:  []engine.RestoreValidator{ssh.NewRollbackReloadValidator(host)},
 	})
 	if err != nil {
-		t.Fatalf("engine.New: %v", err)
+		t.Fatalf("enginetest.NewRootEngine: %v", err)
 	}
 
-	// Use real eng.Plan (which replaces Plan.Digest with canonical engine digest)
-	// followed by real eng.Apply!
-	plan, err := eng.Plan(ctx, u, in)
+	// Stage through real eng.StageRootPlan (which replaces Plan.Digest with
+	// canonical engine digest and snapshots inputs) followed by real eng.ApplyRoot.
+	plan, err := eng.StageRootPlan(ctx, u, in, testRootFleetCommit)
 	if err != nil {
-		t.Fatalf("engine.Plan: %v", err)
+		t.Fatalf("engine.StageRootPlan: %v", err)
 	}
+	phrase := engine.ApprovalPhrase(plan.Digest)
 
 	// 1. Failing sshd -t rolls back drop-in without releasing or reloading SSH.
-	if err := eng.Apply(ctx, u, plan); !errors.Is(err, ssh.ErrValidationFailed) {
-		t.Fatalf("engine.Apply(bad sshd -t) = %v, want ErrValidationFailed", err)
+	if err := eng.ApplyRoot(ctx, u, plan, phrase); !errors.Is(err, ssh.ErrValidationFailed) {
+		t.Fatalf("engine.ApplyRoot(bad sshd -t) = %v, want ErrValidationFailed", err)
 	}
 	if svc.released != 0 || !svc.masked || svc.active {
 		t.Fatalf("service mutated on validation failure: %+v", svc)
@@ -835,7 +912,7 @@ func TestApplyRollbackAfterReleaseAndReloadAndInterruptedRevertThroughRealEngine
 	// 2. Failing ReleaseSSH rolls back BOTH drop-in AND service mask/running state!
 	failValidate.Store(false)
 	svc.failReleaseOnce = true
-	if err := eng.Apply(ctx, u, plan); err == nil {
+	if err := eng.ApplyRoot(ctx, u, plan, phrase); err == nil {
 		t.Fatal("expected ReleaseSSH failure")
 	}
 	if !svc.masked || svc.active {
@@ -847,7 +924,7 @@ func TestApplyRollbackAfterReleaseAndReloadAndInterruptedRevertThroughRealEngine
 
 	// 3. Failing ReloadSSH AFTER ReleaseSSH succeeded rolls back BOTH drop-in AND service state!
 	svc.failReloadOnce = true
-	if err := eng.Apply(ctx, u, plan); err == nil {
+	if err := eng.ApplyRoot(ctx, u, plan, phrase); err == nil {
 		t.Fatal("expected ReloadSSH failure")
 	}
 	if !svc.masked || svc.active {
@@ -857,12 +934,12 @@ func TestApplyRollbackAfterReleaseAndReloadAndInterruptedRevertThroughRealEngine
 		t.Fatalf("drop-in not rolled back after ReloadSSH failure: %q", b)
 	}
 
-	// 4. Clean Apply succeeds, releases & reloads SSH, and Verify passes all 4 checks.
-	if err := eng.Apply(ctx, u, plan); err != nil {
-		t.Fatalf("engine.Apply valid: %v", err)
+	// 4. Clean ApplyRoot succeeds, releases & reloads SSH, and Verify passes all 4 checks.
+	if err := eng.ApplyRoot(ctx, u, plan, phrase); err != nil {
+		t.Fatalf("engine.ApplyRoot valid: %v", err)
 	}
 	if svc.masked || !svc.active || svc.reloaded != 1 {
-		t.Fatalf("unexpected service state after valid Apply: %+v", svc)
+		t.Fatalf("unexpected service state after valid ApplyRoot: %+v", svc)
 	}
 	res, err := u.Verify(ctx, plan)
 	if err != nil || res.Outcome != contract.OutcomeVerified {
@@ -872,6 +949,7 @@ func TestApplyRollbackAfterReleaseAndReloadAndInterruptedRevertThroughRealEngine
 	// 5. AC-4 Interrupted Revert AFTER file restore succeeds and BEFORE reload completes!
 	desc, _ := u.Describe(ctx)
 	receipt, rtx := loadVerifiedReceiptAndBackups(t, journalDir, desc)
+	rtx.root = fsRoot
 	// Bind arm proof RunID to the receipt's RunID for Revert.
 	dm.proof.RunID = receipt.RunID
 	dm.expectedRunID = receipt.RunID
@@ -920,30 +998,34 @@ func TestApplyRollbackAfterReleaseAndReloadAndInterruptedRevertThroughRealEngine
 	dm.expectedRunID = "run-verify-fail"
 	var failVerifyOnce atomic.Bool
 	failVerifyOnce.Store(false)
-	hostVerifyFail := ssh.NewOSHost(ssh.OSLinux,
-		ssh.WithDropInPath(dropInPath),
-		ssh.WithMainConfigPath(""),
-		ssh.WithDeadManStatus(dm),
-		ssh.WithServiceController(svc),
-		ssh.WithServiceStateProvider(svcProv),
-		ssh.WithConfigValidator(func(context.Context, string) error {
-			// Pass during Apply, fail during Verify (2nd call) to trigger engine rollback after Reload!
-			if failVerifyOnce.Swap(true) {
-				return errors.New("injected verify failure after reload")
-			}
-			return nil
-		}),
-		ssh.WithEffectivePolicyRunner(func(context.Context, string, string) (string, error) {
-			return goodEffectiveOutput(22, []string{"lab_admin", "lab_agent"}, ""), nil
-		}),
-	)
-	uVerifyFail := ssh.New(hostVerifyFail)
-	planVF, err := eng.Plan(ctx, uVerifyFail, in)
-	if err != nil {
-		t.Fatalf("Plan(verify-fail): %v", err)
+	hostVerifyFail := &rootedHost{
+		OSHost: ssh.NewOSHost(ssh.OSLinux,
+			ssh.WithDropInPath(dropInPath),
+			ssh.WithMainConfigPath(""),
+			ssh.WithDeadManStatus(dm),
+			ssh.WithServiceController(svc),
+			ssh.WithServiceStateProvider(svcProv),
+			ssh.WithConfigValidator(func(context.Context, string) error {
+				// Pass during Apply, fail during Verify (2nd call) to trigger engine rollback after Reload!
+				if failVerifyOnce.Swap(true) {
+					return errors.New("injected verify failure after reload")
+				}
+				return nil
+			}),
+			ssh.WithEffectivePolicyRunner(func(context.Context, string, string) (string, error) {
+				return goodEffectiveOutput(22, []string{"lab_admin", "lab_agent"}, ""), nil
+			}),
+		),
+		root:        fsRoot,
+		virtualPath: virtualDropIn,
 	}
-	if err := eng.Apply(ctx, uVerifyFail, planVF); err == nil {
-		t.Fatal("expected engine.Apply to fail on post-reload Verify and roll back")
+	uVerifyFail := ssh.New(hostVerifyFail)
+	planVF, err := eng.StageRootPlan(ctx, uVerifyFail, in, testRootFleetCommit)
+	if err != nil {
+		t.Fatalf("StageRootPlan(verify-fail): %v", err)
+	}
+	if err := eng.ApplyRoot(ctx, uVerifyFail, planVF, engine.ApprovalPhrase(planVF.Digest)); err == nil {
+		t.Fatal("expected engine.ApplyRoot to fail on post-reload Verify and roll back")
 	}
 	if b, _ := os.ReadFile(dropInPath); !bytes.Equal(b, origDropIn) { //nolint:gosec // temp file
 		t.Fatalf("drop-in not restored on verify-failure rollback: %q", b)
@@ -961,8 +1043,11 @@ func TestRevertRefusesSeveringProvenMeshVPNListener(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	sshDir := filepath.Join(realTmp, "ssh")
-	dropInDir := filepath.Join(sshDir, "sshd_config.d")
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	virtualDropIn := ssh.DefaultDropInPath
+	dropInPath := filepath.Join(fsRoot, virtualDropIn)
+	dropInDir := filepath.Dir(dropInPath)
+	sshDir := filepath.Dir(dropInDir)
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
 	for _, d := range []string{dropInDir, journalDir} {
@@ -971,7 +1056,6 @@ func TestRevertRefusesSeveringProvenMeshVPNListener(t *testing.T) {
 		}
 	}
 	mainCfg := filepath.Join(sshDir, "sshd_config")
-	dropInPath := filepath.Join(dropInDir, "00-agent-workstation-kit.conf")
 	includeLine := "Include " + filepath.Join(dropInDir, "*.conf") + "\n"
 	if err := os.WriteFile(mainCfg, []byte(includeLine+"Port 2222\nListenAddress 127.0.0.1\n"), 0o600); err != nil {
 		t.Fatalf("write mainCfg: %v", err)
@@ -987,58 +1071,64 @@ func TestRevertRefusesSeveringProvenMeshVPNListener(t *testing.T) {
 
 	// Exercise the DEFAULT CheckRevertListenerPreserved path (no custom revertChecker)
 	// against mainCfg + dropInPath for BOTH removal and replacement!
-	host := ssh.NewOSHost(ssh.OSLinux,
-		ssh.WithDropInPath(dropInPath),
-		ssh.WithMainConfigPath(mainCfg),
-		ssh.WithDeadManStatus(dm),
-		ssh.WithServiceController(svc),
-		ssh.WithServiceStateProvider(svcProv),
-		ssh.WithMeshVPNProof(ssh.MeshVPNListenerProof{
-			Proven:            true,
-			Address:           "198.51.100.10",
-			Port:              2222,
-			Account:           "lab_admin",
-			ClientAddr:        "198.51.100.50",
-			RequirePubkey:     true,
-			KeyAlgorithm:      "ssh-ed25519",
-			CompletedMethods:  []string{"publickey"},
-			AuthorizedKeyFile: ".ssh/authorized_keys",
-		}),
-		ssh.WithGroupLookup(func(context.Context, string) ([]string, error) {
-			return []string{"lab_admin", "wheel"}, nil
-		}),
-		ssh.WithConfigValidator(func(context.Context, string) error { return nil }),
-		ssh.WithEffectivePolicyRunner(func(context.Context, string, string) (string, error) {
-			return goodEffectiveOutput(2222, []string{"lab_admin"}, "198.51.100.10"), nil
-		}),
-	)
+	host := &rootedHost{
+		OSHost: ssh.NewOSHost(ssh.OSLinux,
+			ssh.WithDropInPath(dropInPath),
+			ssh.WithMainConfigPath(mainCfg),
+			ssh.WithDeadManStatus(dm),
+			ssh.WithServiceController(svc),
+			ssh.WithServiceStateProvider(svcProv),
+			ssh.WithMeshVPNProof(ssh.MeshVPNListenerProof{
+				Proven:            true,
+				Address:           "198.51.100.10",
+				Port:              2222,
+				Account:           "lab_admin",
+				ClientAddr:        "198.51.100.50",
+				RequirePubkey:     true,
+				KeyAlgorithm:      "ssh-ed25519",
+				CompletedMethods:  []string{"publickey"},
+				AuthorizedKeyFile: ".ssh/authorized_keys",
+			}),
+			ssh.WithGroupLookup(func(context.Context, string) ([]string, error) {
+				return []string{"lab_admin", "wheel"}, nil
+			}),
+			ssh.WithConfigValidator(func(context.Context, string) error { return nil }),
+			ssh.WithEffectivePolicyRunner(func(context.Context, string, string) (string, error) {
+				return goodEffectiveOutput(2222, []string{"lab_admin"}, "198.51.100.10"), nil
+			}),
+		),
+		root:        fsRoot,
+		virtualPath: virtualDropIn,
+	}
 	u := ssh.New(host)
-	eng, err := engine.New(engine.Options{
+	eng, err := enginetest.NewRootEngine(t, engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
+		Root:        fsRoot,
 		Scope:       contract.ScopeRoot,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-mesh")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-mesh"}},
 		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
 	})
 	if err != nil {
-		t.Fatalf("engine.New: %v", err)
+		t.Fatalf("enginetest.NewRootEngine: %v", err)
 	}
-	plan, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
+	plan, err := eng.StageRootPlan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
 		ssh.ConfigKeyAllowUsers:    "lab_admin",
 		ssh.ConfigKeyPort:          "2222",
 		ssh.ConfigKeyListenAddress: "198.51.100.10",
 		ssh.ConfigKeyRemoteAccess:  "off",
-	}})
+	}}, testRootFleetCommit)
 	if err != nil {
-		t.Fatalf("engine.Plan: %v", err)
+		t.Fatalf("engine.StageRootPlan: %v", err)
 	}
-	if err := eng.Apply(ctx, u, plan); err != nil {
-		t.Fatalf("engine.Apply: %v", err)
+	if err := eng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); err != nil {
+		t.Fatalf("engine.ApplyRoot: %v", err)
 	}
 
 	desc, _ := u.Describe(ctx)
 	receipt, rtx := loadVerifiedReceiptAndBackups(t, journalDir, desc)
+	rtx.root = fsRoot
 	dm.consoleOnly = false
 	dm.proof.RunID = receipt.RunID
 	dm.expectedRunID = receipt.RunID
@@ -1818,7 +1908,10 @@ func TestRev6ServiceStateThreeStatesAndResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	dropInDir := filepath.Join(realTmp, "sshd_config.d")
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	virtualDropIn := ssh.DefaultDropInPath
+	dropInPath := filepath.Join(fsRoot, virtualDropIn)
+	dropInDir := filepath.Dir(dropInPath)
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
 	for _, d := range []string{dropInDir, journalDir} {
@@ -1826,7 +1919,6 @@ func TestRev6ServiceStateThreeStatesAndResume(t *testing.T) {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
-	dropInPath := filepath.Join(dropInDir, "00-agent-workstation-kit.conf")
 	origDropIn := []byte("# pre-crash sshd drop-in\nPort 22\n")
 	if err := os.WriteFile(dropInPath, origDropIn, 0o600); err != nil {
 		t.Fatalf("write dropIn: %v", err)
@@ -1844,22 +1936,27 @@ func TestRev6ServiceStateThreeStatesAndResume(t *testing.T) {
 	}
 	svcProv := ssh.NewServiceStateProvider(ssh.OSLinux, svc)
 	dm := &fakeDeadMan{bootID: "boot-resume", consoleOnly: true}
-	host := ssh.NewOSHost(ssh.OSLinux,
-		ssh.WithDropInPath(dropInPath),
-		ssh.WithMainConfigPath(""),
-		ssh.WithDeadManStatus(dm),
-		ssh.WithServiceController(svc),
-		ssh.WithServiceStateProvider(svcProv),
-		ssh.WithConfigValidator(func(context.Context, string) error { return nil }),
-		ssh.WithEffectivePolicyRunner(func(context.Context, string, string) (string, error) {
-			return goodEffectiveOutput(22, []string{"lab_admin"}, ""), nil
-		}),
-	)
+	host := &rootedHost{
+		OSHost: ssh.NewOSHost(ssh.OSLinux,
+			ssh.WithDropInPath(dropInPath),
+			ssh.WithMainConfigPath(""),
+			ssh.WithDeadManStatus(dm),
+			ssh.WithServiceController(svc),
+			ssh.WithServiceStateProvider(svcProv),
+			ssh.WithConfigValidator(func(context.Context, string) error { return nil }),
+			ssh.WithEffectivePolicyRunner(func(context.Context, string, string) (string, error) {
+				return goodEffectiveOutput(22, []string{"lab_admin"}, ""), nil
+			}),
+		),
+		root:        fsRoot,
+		virtualPath: virtualDropIn,
+	}
 	u := ssh.New(host)
 	deadPID := 999991
-	eng1, err := engine.New(engine.Options{
+	eng1, err := enginetest.NewRootEngine(t, engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
+		Root:        fsRoot,
 		Scope:       contract.ScopeRoot,
 		Grace:       15 * time.Millisecond,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-resume")),
@@ -1868,26 +1965,27 @@ func TestRev6ServiceStateThreeStatesAndResume(t *testing.T) {
 		Validators:  []engine.RestoreValidator{ssh.NewRollbackReloadValidator(host)},
 	})
 	if err != nil {
-		t.Fatalf("engine.New(1): %v", err)
+		t.Fatalf("enginetest.NewRootEngine(1): %v", err)
 	}
-	plan, err := eng1.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
+	plan, err := eng1.StageRootPlan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
 		ssh.ConfigKeyAllowUsers:   "lab_admin",
 		ssh.ConfigKeyRemoteAccess: "off",
-	}})
+	}}, testRootFleetCommit)
 	if err != nil {
-		t.Fatalf("eng1.Plan: %v", err)
+		t.Fatalf("eng1.StageRootPlan: %v", err)
 	}
-	if err := eng1.Apply(applyCtx, u, plan); !errors.Is(err, engine.ErrCancelled) {
-		t.Fatalf("eng1.Apply(cancelled) = %v, want engine.ErrCancelled", err)
+	if err := eng1.ApplyRoot(applyCtx, u, plan, engine.ApprovalPhrase(plan.Digest)); !errors.Is(err, engine.ErrCancelled) {
+		t.Fatalf("eng1.ApplyRoot(cancelled) = %v, want engine.ErrCancelled", err)
 	}
 	if svc.active {
 		t.Fatal("expected daemon stopped after simulated crash before Resume")
 	}
 
 	// Second engine instance recovers the unfinished intent via real eng.Resume!
-	eng2, err := engine.New(engine.Options{
+	eng2, err := enginetest.NewRootEngine(t, engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
+		Root:        fsRoot,
 		Scope:       contract.ScopeRoot,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-resume")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-resume"}, deadPIDs: map[int]bool{deadPID: true}},
@@ -1895,7 +1993,7 @@ func TestRev6ServiceStateThreeStatesAndResume(t *testing.T) {
 		Validators:  []engine.RestoreValidator{ssh.NewRollbackReloadValidator(host)},
 	})
 	if err != nil {
-		t.Fatalf("engine.New(2): %v", err)
+		t.Fatalf("enginetest.NewRootEngine(2): %v", err)
 	}
 	res, err := eng2.Resume(ctx, nil, engine.ResumeOptions{RestoreOnly: true})
 	if err != nil {
@@ -1951,5 +2049,148 @@ func TestRev6ServiceStateThreeStatesAndResume(t *testing.T) {
 	}
 	if svc3.active || svc3.started != 0 || svc3.reloaded != 0 {
 		t.Fatalf("State 3 validator must be no-op: active=%v started=%d reloaded=%d", svc3.active, svc3.started, svc3.reloaded)
+	}
+}
+
+func TestRootSSHRequiresApprovalAndRejectsUnapprovedApply(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	realTmp, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	virtualDropIn := ssh.DefaultDropInPath
+	realDropIn := filepath.Join(fsRoot, virtualDropIn)
+	journalDir := filepath.Join(realTmp, "journal")
+	lockPath := filepath.Join(realTmp, "host.lock")
+	for _, d := range []string{filepath.Dir(realDropIn), journalDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	origDropIn := []byte("# prior sshd drop-in\nPort 22\n")
+	if err := os.WriteFile(realDropIn, origDropIn, 0o600); err != nil {
+		t.Fatalf("write orig drop-in: %v", err)
+	}
+
+	dm := &fakeDeadMan{bootID: "boot-approval-gate", consoleOnly: true}
+	svc := &fakeService{masked: true, active: false, dropInPath: realDropIn}
+	svcProv := ssh.NewServiceStateProvider(ssh.OSLinux, svc)
+	host := &rootedHost{
+		OSHost: ssh.NewOSHost(ssh.OSLinux,
+			ssh.WithDropInPath(realDropIn),
+			ssh.WithMainConfigPath(""),
+			ssh.WithDeadManStatus(dm),
+			ssh.WithServiceController(svc),
+			ssh.WithServiceStateProvider(svcProv),
+			ssh.WithConfigValidator(func(context.Context, string) error { return nil }),
+			ssh.WithEffectivePolicyRunner(func(context.Context, string, string) (string, error) {
+				return goodEffectiveOutput(22, []string{"lab_admin"}, ""), nil
+			}),
+		),
+		root:        fsRoot,
+		virtualPath: virtualDropIn,
+	}
+	u := ssh.New(host)
+	in := contract.Inputs{Config: map[contract.ConfigKey]string{
+		ssh.ConfigKeyAllowUsers:   "lab_admin",
+		ssh.ConfigKeyRemoteAccess: "off",
+	}}
+
+	eng, err := enginetest.NewRootEngine(t, engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Root:        fsRoot,
+		Scope:       contract.ScopeRoot,
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-approval-gate")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-approval-gate"}},
+		Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
+	})
+	if err != nil {
+		t.Fatalf("enginetest.NewRootEngine: %v", err)
+	}
+	plan, err := eng.StageRootPlan(ctx, u, in, testRootFleetCommit)
+	if err != nil {
+		t.Fatalf("StageRootPlan: %v", err)
+	}
+
+	// 1. Direct Apply without root approval must fail with ErrRootApprovalRequired
+	// and mutate neither the drop-in nor the SSH service.
+	if err := eng.Apply(ctx, u, plan); !errors.Is(err, engine.ErrRootApprovalRequired) {
+		t.Fatalf("eng.Apply(root ssh without approval) = %v, want ErrRootApprovalRequired", err)
+	}
+	if got, _ := os.ReadFile(realDropIn); !bytes.Equal(got, origDropIn) { //nolint:gosec // temp file
+		t.Fatalf("drop-in modified on unapproved Apply: %q", got)
+	}
+	if svc.released != 0 || svc.reloaded != 0 || !svc.masked || svc.active {
+		t.Fatalf("service mutated on unapproved Apply: %+v", svc)
+	}
+
+	// 2. ApplyRoot with a wrong approval phrase must fail closed with ExitPersonMustAct.
+	if err := eng.ApplyRoot(ctx, u, plan, "wrong-phrase"); !errors.Is(err, engine.ErrRootApprovalRequired) || engine.ExitCode(err) != contract.ExitPersonMustAct {
+		t.Fatalf("eng.ApplyRoot(wrong phrase) = %v (exit %d), want ErrRootApprovalRequired (exit %d)", err, engine.ExitCode(err), contract.ExitPersonMustAct)
+	}
+	if got, _ := os.ReadFile(realDropIn); !bytes.Equal(got, origDropIn) { //nolint:gosec // temp file
+		t.Fatalf("drop-in modified on declined ApplyRoot: %q", got)
+	}
+	if svc.released != 0 || svc.reloaded != 0 || !svc.masked || svc.active {
+		t.Fatalf("service mutated on declined ApplyRoot: %+v", svc)
+	}
+
+	// 3. Real non-root engine (os.Geteuid() != 0) refuses StageRootPlan, Apply, and ApplyRoot.
+	if os.Geteuid() != 0 {
+		nonRootJournal := filepath.Join(realTmp, "journal-nonroot")
+		if err := os.MkdirAll(nonRootJournal, 0o700); err != nil {
+			t.Fatalf("mkdir nonRootJournal: %v", err)
+		}
+		nonRootEng, err := engine.New(engine.Options{
+			JournalDir:  nonRootJournal,
+			HostLock:    filepath.Join(realTmp, "host-nonroot.lock"),
+			Root:        fsRoot,
+			Scope:       contract.ScopeRoot,
+			Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-approval-gate")),
+			Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-approval-gate"}},
+			Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderUnitMasks: svcProv},
+		})
+		if err != nil {
+			t.Fatalf("engine.New(non-root): %v", err)
+		}
+		if _, err := nonRootEng.StageRootPlan(ctx, u, in, testRootFleetCommit); !errors.Is(err, engine.ErrRootApprovalRequired) {
+			t.Fatalf("nonRootEng.StageRootPlan = %v, want ErrRootApprovalRequired", err)
+		}
+		if err := nonRootEng.Apply(ctx, u, plan); !errors.Is(err, engine.ErrRootApprovalRequired) {
+			t.Fatalf("nonRootEng.Apply = %v, want ErrRootApprovalRequired", err)
+		}
+		if err := nonRootEng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); !errors.Is(err, engine.ErrRootApprovalRequired) {
+			t.Fatalf("nonRootEng.ApplyRoot = %v, want ErrRootApprovalRequired", err)
+		}
+	}
+
+	// 4. Live drift between StageRootPlan and ApplyRoot is caught by
+	// CheckPreconditions under both locks and refused with ErrRootInputsChanged.
+	driftedDropIn := []byte("# drifted after staging\nPort 2222\n")
+	if err := os.WriteFile(realDropIn, driftedDropIn, 0o600); err != nil {
+		t.Fatalf("write drifted drop-in: %v", err)
+	}
+	if err := eng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); !errors.Is(err, engine.ErrRootInputsChanged) || !errors.Is(err, ssh.ErrPlanDrifted) {
+		t.Fatalf("eng.ApplyRoot(drifted target) = %v, want ErrRootInputsChanged wrapping ErrPlanDrifted", err)
+	}
+	if svc.released != 0 || svc.reloaded != 0 || !svc.masked || svc.active {
+		t.Fatalf("service mutated on drifted precondition refusal: %+v", svc)
+	}
+	if err := os.WriteFile(realDropIn, origDropIn, 0o600); err != nil {
+		t.Fatalf("restore orig drop-in: %v", err)
+	}
+
+	// 5. Control: the exact same staged plan succeeds when supplied with the valid
+	// approval phrase through ApplyRoot, proving step 1 failed solely because of
+	// the root-approval gate.
+	if err := eng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); err != nil {
+		t.Fatalf("eng.ApplyRoot(valid phrase) = %v, want nil", err)
+	}
+	if svc.masked || !svc.active || svc.reloaded != 1 {
+		t.Fatalf("unexpected service state after approved ApplyRoot: %+v", svc)
 	}
 }
