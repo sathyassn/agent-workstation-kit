@@ -1,0 +1,31 @@
+schema_version = 1
+
+# Standard security maintenance, as published by Canonical.
+# https://ubuntu.com/security/esm
+[[platform]]
+id = "ubuntu-24.04"
+os = "linux"
+architectures = ["amd64", "arm64"]
+support_ends = "2029-05"
+evidence = "CI or a recorded machine run for each architecture"
+
+[[platform]]
+id = "ubuntu-26.04"
+os = "linux"
+architectures = ["amd64", "arm64"]
+support_ends = "2031-05"
+evidence = "CI or a recorded machine run for each architecture"
+
+# Apple does not commit to an end-of-support date for each major release.
+# Keep the current and previous major releases as specified by ADR 0005.
+[[platform]]
+id = "macos-26"
+os = "darwin"
+architectures = ["arm64"]
+evidence = "CI or a recorded Apple silicon machine run"
+
+[[platform]]
+id = "macos-27"
+os = "darwin"
+architectures = ["arm64"]
+evidence = "CI or a recorded Apple silicon machine run"
