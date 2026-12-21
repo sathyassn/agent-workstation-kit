@@ -1,0 +1,11 @@
+id = "TSK-1053"
+uid = "9c808f0c-98d8-4361-afb1-b6cd0624191a"
+kind = "TSK"
+title = "feat(dotfiles): set default CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=40"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-21T07:24:26Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
