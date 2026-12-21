@@ -35,6 +35,7 @@ func lookupLiveProc(t *testing.T, pid int) darwin.NiceProcess {
 // also handles a process that was only reniced without QoS clamping.
 func TestLiveQoSMoverAppliesDarwinPolicy(t *testing.T) {
 	mover := darwin.QoSMover{Runner: platform.OSCommandRunner{}}
+	self := lookupLiveProc(t, os.Getpid())
 
 	t.Run("default priority child", func(t *testing.T) {
 		cmd := exec.CommandContext(t.Context(), "/bin/sleep", "30")
@@ -47,8 +48,8 @@ func TestLiveQoSMoverAppliesDarwinPolicy(t *testing.T) {
 		})
 		pid := cmd.Process.Pid
 		before := lookupLiveProc(t, pid)
-		if darwin.Placed(before.Nice, before.Priority) {
-			t.Fatalf("fresh child already looks placed: %+v", before)
+		if !darwin.Placed(self.Nice, self.Priority) && darwin.Placed(before.Nice, before.Priority) {
+			t.Fatalf("fresh child already looks placed: self=%+v before=%+v", self, before)
 		}
 		if err := mover.Move(t.Context(), pid); err != nil {
 			t.Fatalf("Move(%d): %v", pid, err)
@@ -85,8 +86,11 @@ func TestLiveQoSMoverAppliesDarwinPolicy(t *testing.T) {
 			t.Fatalf("Move(%d) on already-niced child: %v", pid, err)
 		}
 		after := lookupLiveProc(t, pid)
-		if after.Nice < 10 || after.Priority > darwin.AgentMaxPriority || after.Priority >= before.Priority || !darwin.Placed(after.Nice, after.Priority) {
+		if after.Nice < 10 || after.Priority > darwin.AgentMaxPriority || !darwin.Placed(after.Nice, after.Priority) {
 			t.Fatalf("child after Move not placed: before=%+v after=%+v", before, after)
+		}
+		if before.Priority > darwin.AgentMaxPriority && after.Priority >= before.Priority {
+			t.Fatalf("child priority did not decrease after Move: before=%+v after=%+v", before, after)
 		}
 	})
 }
