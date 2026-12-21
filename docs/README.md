@@ -79,6 +79,7 @@ restating changing product choices, field definitions, or operating rules.
 | Pinned language runtimes (`mise`) | [Runtimes unit](runtimes.md) |
 | GitHub, GitLab, Atlassian, and model identities | [Agent and provider identities](06-agent-and-source-control-identities.md) |
 | Host security and resource controls | [Security and resource controls](07-security-and-resources.md) |
+| Hardened SSH drop-in and S5 release | [SSH unit](ssh.md) |
 | Firewall unit (UFW, Avahi mDNS, macOS Application Firewall) | [Firewall unit](firewall.md) |
 | Network, remote desktop, KVM, and file movement | [Network, remote access, and files](08-network-remote-access-and-files.md) |
 | Acceptance, burn-in, and maintenance | [Validation and operations](09-validation-and-operations.md) |
