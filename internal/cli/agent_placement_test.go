@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/planner"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
@@ -86,8 +87,9 @@ func TestAgentPlacementCLILifecycleAndExplicitMove(t *testing.T) {
 		t.Fatal(err)
 	}
 	home := filepath.Join(root, "home")
+	// No seeded baseline: the first apply records the account baseline, as
+	// on a fresh production account.
 	stateDir := filepath.Join(root, "state")
-	enginetest.SeedAccountBaseline(t, filepath.Join(stateDir, apJournalDirName))
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -202,6 +204,10 @@ func TestAgentPlacementCLILifecycleAndExplicitMove(t *testing.T) {
 	info, err := os.Stat(wrapper)
 	if err != nil || info.Mode().Perm() != 0o755 {
 		t.Fatalf("wrapper after apply: err=%v mode=%v", err, info)
+	}
+	acct, err := engine.ReadBaselineRecord(filepath.Join(stateDir, apJournalDirName, engine.BaselineRecordFile))
+	if err != nil || acct.Label != contract.BaselineLabelPreKit || acct.Scope != contract.ScopeUser {
+		t.Fatalf("account baseline after first apply = %+v, %v; want a pre-kit user record", acct, err)
 	}
 
 	// 4. Status (plain + JSON conforming to status.schema.json).

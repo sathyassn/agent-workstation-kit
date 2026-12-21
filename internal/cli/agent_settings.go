@@ -252,6 +252,9 @@ func runAgentSettingsApply(cmd *cobra.Command, opts Options, f *sharedFlags) err
 	if err != nil {
 		return err
 	}
+	if err := eng.RecordAccountBaseline(cmd.Context(), u); err != nil {
+		return rootStepError(err)
+	}
 	if err := eng.Apply(cmd.Context(), u, p); err != nil {
 		if engine.ExitCode(err) == contract.ExitRecoveryBlocks {
 			return rootStepError(err)

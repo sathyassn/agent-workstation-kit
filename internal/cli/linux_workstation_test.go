@@ -158,6 +158,7 @@ func TestAgentSettingsCLILifecycle(t *testing.T) {
 		t.Fatalf("mkdir stateHome: %v", err)
 	}
 
+	journalDir := filepath.Join(stateHome, "agent-workstation-kit", "journal", "agent-settings")
 	makeEngine := func(p agentsettings.NotificationProvider) (*engine.Engine, error) {
 		table := platformtest.NewProcessTable("boot-1")
 		self := table.Spawn()
@@ -172,15 +173,16 @@ func TestAgentSettingsCLILifecycle(t *testing.T) {
 			}
 			return contract.CommandResult{ExitCode: res.ExitCode, Duration: res.Duration}, err
 		})
+		// No public receipt and no account baseline: the account is fresh, as
+		// on a first production run.
 		return engine.New(engine.Options{
-			JournalDir:      filepath.Join(stateHome, "agent-workstation-kit", "journal", "agent-settings"),
-			HostLock:        filepath.Join(stateHome, "agent-workstation-kit", "host.lock"),
-			PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, stateHome),
-			Scope:           contract.ScopeUser,
-			Containment:     cont,
-			Inspector:       table.Inspector(self),
-			Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderGSettings: p},
-			Sink:            contracttest.NewFakeSink(64),
+			JournalDir:  journalDir,
+			HostLock:    filepath.Join(stateHome, "agent-workstation-kit", "host.lock"),
+			Scope:       contract.ScopeUser,
+			Containment: cont,
+			Inspector:   table.Inspector(self),
+			Providers:   map[contract.StateProviderName]contract.StateProvider{contract.ProviderGSettings: p},
+			Sink:        contracttest.NewFakeSink(64),
 		})
 	}
 
@@ -240,6 +242,11 @@ func TestAgentSettingsCLILifecycle(t *testing.T) {
 	}
 	if st := runner.State(); st.ShowInLockScreen != "false" || st.SettingsDaemonEnable != "false" {
 		t.Fatalf("state after apply --apply = %+v, want both false", st)
+	}
+	// The first apply recorded the account-local baseline the gate needs.
+	acct, err := engine.ReadBaselineRecord(filepath.Join(journalDir, engine.BaselineRecordFile))
+	if err != nil || acct.Label != contract.BaselineLabelPreKit || acct.Scope != contract.ScopeUser {
+		t.Fatalf("account baseline after first apply = %+v, %v; want a pre-kit user record", acct, err)
 	}
 
 	// 6. Verify after apply passes (exit 0).

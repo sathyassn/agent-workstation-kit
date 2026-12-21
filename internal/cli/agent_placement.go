@@ -578,6 +578,9 @@ func runAgentPlacementApply(cmd *cobra.Command, opts Options, flags *sharedFlags
 	if err != nil {
 		return mapAgentPlacementError(err)
 	}
+	if err := eng.RecordAccountBaseline(cmd.Context(), r.unit); err != nil {
+		return rootStepError(err)
+	}
 	if err := eng.Apply(cmd.Context(), r.unit, ep); err != nil {
 		return rootStepError(err)
 	}
@@ -892,6 +895,9 @@ func runAgentPlacementRevert(cmd *cobra.Command, opts Options, flags *sharedFlag
 		return err
 	}
 	step := agentPlacementRevertStep{Unit: r.unit, receipts: active}
+	if err := eng.RecordAccountBaseline(cmd.Context(), step); err != nil {
+		return rootStepError(err)
+	}
 	if err := eng.Apply(cmd.Context(), step, contract.Plan{Unit: r.unit.ID()}); err != nil {
 		return rootStepError(err)
 	}
