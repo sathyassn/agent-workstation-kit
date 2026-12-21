@@ -49,7 +49,12 @@ func TestNewRootEngineRejectsMissingScopeOrRoot(t *testing.T) {
 	validOpts := base
 	validOpts.Scope = contract.ScopeRoot
 	validOpts.Root = fsRoot
-	if _, err := enginetest.NewRootEngine(t, validOpts); err != nil {
+	validOpts.PublicExportDir = enginetest.SeedPublicBaselineReceipt(t, dir)
+	eng, err := enginetest.NewRootEngine(t, validOpts)
+	if err != nil {
 		t.Fatalf("valid ScopeRoot with Root failed: %v", err)
+	}
+	if err := eng.CheckBaselineGate(contract.UnitSSH, contract.ScopeRoot); err != nil {
+		t.Fatalf("CheckBaselineGate after SeedPublicBaselineReceipt: %v", err)
 	}
 }
