@@ -29,17 +29,6 @@ type outputFlags struct {
 	plain bool
 }
 
-// resolveOutputMode applies SPC-001's precedence via internal/ui.
-func resolveOutputMode(f outputFlags, getenv func(string) string, outTTY, errTTY bool) OutputMode {
-	return ui.ResolveMode(ui.ModeInput{
-		JSON:      f.json,
-		Plain:     f.plain,
-		StdoutTTY: outTTY,
-		StderrTTY: errTTY,
-		Getenv:    getenv,
-	})
-}
-
 // resolveOutputProfile resolves both the output mode and accessibility rules
 // via internal/ui.
 func resolveOutputProfile(f outputFlags, getenv func(string) string, outTTY, errTTY bool) ui.Profile {

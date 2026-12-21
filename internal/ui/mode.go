@@ -120,6 +120,7 @@ func ResolveMode(in ModeInput) Mode {
 		return ModePlain
 	}
 }
+
 // ResolveProfile resolves the output Mode and its Accessibility constraints
 // from in. EnvNoColour follows no-color.org for empty vs non-empty values:
 // any non-empty value disables colour, animation and prompts; an empty string
