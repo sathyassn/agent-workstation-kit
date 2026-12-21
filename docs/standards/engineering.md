@@ -112,6 +112,13 @@ practice, relayed by the supervisor and approved as a process change.
 - `ci.yml` and `go.yml` run on pull requests targeting `main`, pushes to
   `main`, and manual dispatches. CodeFlow and the public-safety scan also
   run for pull requests targeting integration branches.
+- Hosted macOS runners are shared, so a workflow with a macOS job cancels
+  superseded pull request runs and gives every push to `main` its own
+  concurrency group. `Go fault injection (macos-latest)` and
+  `Go root staging (macos-latest)` run on `main`, on manual dispatches, and on
+  pull requests that change the paths listed in the `macos-scope` job of
+  `go.yml`. Do not make those two checks required: a pull request that skips
+  them would wait for them.
 - CodeFlow 3.1.1's workflows use no secret: its policy workflow runs on
   `pull_request_target` and checks out only the base commit, so a pull
   request cannot change the job that judges it. When a later CodeFlow

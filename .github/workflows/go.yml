@@ -11,11 +11,47 @@ on:
 permissions:
   contents: read
 
+# A newer pull request run cancels the one it supersedes. Every other run gets a
+# group of its own: in a shared group GitHub also drops an older queued run, so
+# turning cancel-in-progress off would not keep every push to main.
 concurrency:
-  group: go-ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-run-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
+  # Decides which optional macOS jobs a pull request needs, so pull requests
+  # leave hosted macOS runners free for main. It is skipped outside pull
+  # requests. The jobs below drop macOS only on an explicit 'false', so a push, a
+  # manual run or a failure here keeps the full matrix.
+  macos-scope:
+    name: Go macOS scope
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      fault_injection: ${{ steps.scope.outputs.fault_injection }}
+      root_staging: ${{ steps.scope.outputs.root_staging }}
+    steps:
+      - name: Check out the merge commit and its parents
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Compare the pull request with its base
+        id: scope
+        shell: bash
+        run: |
+          # HEAD is the pull request's merge commit and HEAD^1 its base. A git
+          # error counts as a change, so it keeps the macOS job.
+          changed() {
+            if git diff --quiet HEAD^1 HEAD -- "$@"; then echo false; else echo true; fi
+          }
+          shared=(.github/workflows/go.yml go.mod go.sum internal/contract internal/engine internal/platform)
+          fault_injection="$(changed "${shared[@]}" .golangci.yml)"
+          root_staging="$(changed "${shared[@]}" cmd/wskit internal/cli)"
+          printf 'fault_injection=%s\nroot_staging=%s\n' "$fault_injection" "$root_staging" | tee -a "$GITHUB_OUTPUT"
+
   go-check:
     name: Go (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -114,14 +150,14 @@ jobs:
 
   fault-injection:
     name: Go fault injection (${{ matrix.os }})
+    needs: macos-scope
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-24.04
-          - macos-latest
+        os: ${{ fromJSON(needs.macos-scope.outputs.fault_injection == 'false' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "macos-latest"]') }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -151,14 +187,14 @@ jobs:
 
   root-staging:
     name: Go root staging (${{ matrix.os }})
+    needs: macos-scope
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-24.04
-          - macos-latest
+        os: ${{ fromJSON(needs.macos-scope.outputs.root_staging == 'false' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "macos-latest"]') }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
