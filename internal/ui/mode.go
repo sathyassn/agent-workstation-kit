@@ -86,6 +86,22 @@ type Profile struct {
 	Accessibility Accessibility
 }
 
+// SelectMode applies the output precedence from SPC-001 and falls back to
+// plain when the environment requests colour-free terminal output.
+func SelectMode(jsonRequested, plainRequested bool, getenv func(string) string, stdoutTTY, stderrTTY bool) Mode {
+	env := safeGetenv(getenv)
+	switch {
+	case jsonRequested:
+		return ModeJSON
+	case plainRequested || env(EnvPlain) == EnvPlainEnabled:
+		return ModePlain
+	case stdoutTTY && stderrTTY && env(EnvTerm) != TermDumb && env(EnvNoColour) == "":
+		return ModeTUI
+	default:
+		return ModePlain
+	}
+}
+
 // ResolveMode applies SPC-001's precedence:
 //  1. --json (wins over --plain and WSKIT_PLAIN=1);
 //  2. --plain or WSKIT_PLAIN=1;
@@ -104,7 +120,6 @@ func ResolveMode(in ModeInput) Mode {
 		return ModePlain
 	}
 }
-
 // ResolveProfile resolves the output Mode and its Accessibility constraints
 // from in. EnvNoColour follows no-color.org for empty vs non-empty values:
 // any non-empty value disables colour, animation and prompts; an empty string
