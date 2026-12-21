@@ -46,6 +46,9 @@ The GL.iNet remote-KVM product names and guides used in release candidate
 ## Host tooling
 
 - [Homebrew installation](https://docs.brew.sh/Installation)
+- [gcloud container clusters list](https://docs.cloud.google.com/sdk/gcloud/reference/container/clusters/list) (checked 2026-12-11: lists every location by default; `--project` and `--format` are global flags)
+- [gcloud formats](https://docs.cloud.google.com/sdk/gcloud/reference/topic/formats) and [gcloud projections](https://docs.cloud.google.com/sdk/gcloud/reference/topic/projections) (checked 2026-12-11: a format is `NAME(PROJECTIONS)`, and a projection is a list of keys that selects resource values, as in `--format="yaml(name, status, zone)"`; the pages give no `json(...)` example, so `json(name,endpoint)` follows the general rule and still needs a live run)
+- [GKE Cluster resource](https://docs.cloud.google.com/kubernetes-engine/docs/reference/rest/v1/projects.locations.clusters) (checked 2026-12-11: `name` is lowercase letters, digits and hyphens, at most 40 characters; `endpoint` is the IP address of the control plane endpoint)
 - [Tailscale installation](https://tailscale.com/docs/install)
 - [Tailscale on Windows](https://tailscale.com/docs/install/windows)
 - [Tailscale on Linux](https://tailscale.com/docs/install/linux)

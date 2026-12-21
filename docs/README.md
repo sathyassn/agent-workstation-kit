@@ -82,6 +82,7 @@ restating changing product choices, field definitions, or operating rules.
 | Host security and resource controls | [Security and resource controls](07-security-and-resources.md) |
 | Hardened SSH drop-in and S5 release | [SSH unit](ssh.md) |
 | Network, remote desktop, KVM, and file movement | [Network, remote access, and files](08-network-remote-access-and-files.md) |
+| Split-tunnel VPN unit: destinations, safety rules and published status | [VPN unit](vpn.md) |
 | Acceptance, burn-in, and maintenance | [Validation and operations](09-validation-and-operations.md) |
 | Human/script/setup-agent boundaries | [Responsibility matrix](10-human-script-agent-matrix.md) |
 | Vendor claims and research dates | [Primary-source register](11-primary-sources.md) |
