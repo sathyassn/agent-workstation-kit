@@ -1,0 +1,2 @@
+{"schema_version":1,"seq":1,"time":"2026-11-24T12:00:00Z","run_id":"run-sample","unit":"shell","step":"plan","kind":"step-start","text":"Checking shell","data":{}}
+{"schema_version":1,"seq":3,"time":"2026-11-24T12:00:00Z","run_id":"run-sample","unit":"shell","step":"plan","kind":"step-end","text":"Shell checked","data":{}}
