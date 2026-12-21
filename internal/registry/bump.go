@@ -185,9 +185,10 @@ func ValidatePinSum(sum string) error {
 }
 
 // EvaluateBump runs the lookup -> compatibility -> vetting -> permission stages
-// of ADR 0005 section 9. Checksum/signature verification runs and fails closed
-// BEFORE RunSmoke so an unverified artefact is never executed. If any check
-// fails, KeptCurrentPin is true and exact refusal reasons are returned.
+// of ADR 0005 section 9. Preflight compatibility checks (platform support,
+// constraints, and checksum/signature verification) run and fail closed BEFORE
+// RunSmoke so an unverified or incompatible artefact is never executed. If any
+// check fails, KeptCurrentPin is true and exact refusal reasons are returned.
 func EvaluateBump(ctx context.Context, req BumpRequest) (BumpResult, error) {
 	res := BumpResult{
 		ToolID:           req.Entry.ID,
@@ -218,7 +219,8 @@ func EvaluateBump(ctx context.Context, req BumpRequest) (BumpResult, error) {
 	}
 
 	// Stage 2: Compatibility.
-	// Checksum/signature MUST succeed BEFORE RunSmoke is ever invoked.
+	// Preflight checks (platform support, constraints, and checksum/signature)
+	// MUST all succeed BEFORE RunSmoke is ever invoked.
 	res.StageReached = StageCompatibility
 	var compatErrs []string
 	for _, wantPlat := range req.RequiredPlatforms {
@@ -233,24 +235,19 @@ func EvaluateBump(ctx context.Context, req BumpRequest) (BumpResult, error) {
 		}
 		compatErrs = append(compatErrs, note)
 	}
-	checksumOK := true
 	if err := ValidatePinSum(cand.Sum); err != nil {
 		compatErrs = append(compatErrs, err.Error())
-		checksumOK = false
 	} else if err := req.Verifier.VerifyChecksum(ctx, cand); err != nil {
 		compatErrs = append(compatErrs, fmt.Sprintf("checksum/signature verification failed: %v", err))
-		checksumOK = false
-	}
-	if !checksumOK {
-		res.Reasons = append(res.Reasons, compatErrs...)
-		return res, fmt.Errorf("%w: %s", ErrCompatibilityFailed, strings.Join(compatErrs, "; "))
-	}
-	if err := req.Smoke.RunSmoke(ctx, cand); err != nil {
-		compatErrs = append(compatErrs, fmt.Sprintf("fixture smoke test failed: %v", err))
 	}
 	if len(compatErrs) > 0 {
 		res.Reasons = append(res.Reasons, compatErrs...)
 		return res, fmt.Errorf("%w: %s", ErrCompatibilityFailed, strings.Join(compatErrs, "; "))
+	}
+	if err := req.Smoke.RunSmoke(ctx, cand); err != nil {
+		msg := fmt.Sprintf("fixture smoke test failed: %v", err)
+		res.Reasons = append(res.Reasons, msg)
+		return res, fmt.Errorf("%w: %s", ErrCompatibilityFailed, msg)
 	}
 
 	// Stage 3: Vetting.

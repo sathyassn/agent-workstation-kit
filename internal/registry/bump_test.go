@@ -127,7 +127,89 @@ func TestEvaluateBumpFailClosedBeforeSmokeAndToolIDMatch(t *testing.T) {
 		t.Fatalf("RunSmoke was called %d time(s) after checksum failure; must be 0", smoke2.calls)
 	}
 
-	// 3. Known vulnerability keeps current pin at StageVetting.
+	// 3. Missing required platform MUST fail closed BEFORE calling RunSmoke.
+	missingPlat := goodCand
+	missingPlat.Platforms = []string{"linux/amd64"}
+	smokePlat := &countingSmoke{}
+	res, err = registry.EvaluateBump(ctx, registry.BumpRequest{
+		Entry:             entry,
+		RequiredPlatforms: []string{"linux/amd64", "darwin/arm64"},
+		Lookup:            fakeLookup{cand: missingPlat},
+		Verifier:          fakeVerifier{},
+		Smoke:             smokePlat,
+		Vetter:            fakeVetter{rep: registry.VettingReport{MaintainerActive: true}},
+	})
+	if !errors.Is(err, registry.ErrCompatibilityFailed) || !res.KeptCurrentPin || res.StageReached != registry.StageCompatibility {
+		t.Fatalf("platform fail: err=%v stage=%s kept=%t", err, res.StageReached, res.KeptCurrentPin)
+	}
+	if smokePlat.calls != 0 {
+		t.Fatalf("RunSmoke was called %d time(s) after platform failure; must be 0", smokePlat.calls)
+	}
+
+	// 4. Unmet entry constraints MUST fail closed BEFORE calling RunSmoke.
+	unmetConstraint := goodCand
+	unmetConstraint.ConstraintsMet = false
+	unmetConstraint.ConstraintNote = "requires Go 1.26"
+	smokeConstraint := &countingSmoke{}
+	res, err = registry.EvaluateBump(ctx, registry.BumpRequest{
+		Entry:             entry,
+		RequiredPlatforms: []string{"linux/amd64", "darwin/arm64"},
+		Lookup:            fakeLookup{cand: unmetConstraint},
+		Verifier:          fakeVerifier{},
+		Smoke:             smokeConstraint,
+		Vetter:            fakeVetter{rep: registry.VettingReport{MaintainerActive: true}},
+	})
+	if !errors.Is(err, registry.ErrCompatibilityFailed) || !res.KeptCurrentPin || res.StageReached != registry.StageCompatibility {
+		t.Fatalf("constraint fail: err=%v stage=%s kept=%t", err, res.StageReached, res.KeptCurrentPin)
+	}
+	if smokeConstraint.calls != 0 {
+		t.Fatalf("RunSmoke was called %d time(s) after constraint failure; must be 0", smokeConstraint.calls)
+	}
+	if len(res.Reasons) != 1 || res.Reasons[0] != "requires Go 1.26" {
+		t.Fatalf("constraint fail reasons = %v, want [requires Go 1.26]", res.Reasons)
+	}
+
+	// 5. Combined platform and constraint preflight failures record all reasons and skip RunSmoke.
+	bothBad := missingPlat
+	bothBad.ConstraintsMet = false
+	bothBad.ConstraintNote = "requires Go 1.26"
+	smokeBoth := &countingSmoke{}
+	res, err = registry.EvaluateBump(ctx, registry.BumpRequest{
+		Entry:             entry,
+		RequiredPlatforms: []string{"linux/amd64", "darwin/arm64"},
+		Lookup:            fakeLookup{cand: bothBad},
+		Verifier:          fakeVerifier{},
+		Smoke:             smokeBoth,
+		Vetter:            fakeVetter{rep: registry.VettingReport{MaintainerActive: true}},
+	})
+	if !errors.Is(err, registry.ErrCompatibilityFailed) || !res.KeptCurrentPin || res.StageReached != registry.StageCompatibility {
+		t.Fatalf("combined preflight fail: err=%v stage=%s kept=%t", err, res.StageReached, res.KeptCurrentPin)
+	}
+	if smokeBoth.calls != 0 {
+		t.Fatalf("RunSmoke was called %d time(s) after combined preflight failure; must be 0", smokeBoth.calls)
+	}
+	if len(res.Reasons) != 2 {
+		t.Fatalf("combined preflight reasons = %v, want 2 reasons", res.Reasons)
+	}
+
+	// 6. Smoke failure after preflight checks pass keeps current pin at StageCompatibility.
+	smokeFail := &countingSmoke{err: errors.New("fixture exited 1")}
+	res, err = registry.EvaluateBump(ctx, registry.BumpRequest{
+		Entry:             entry,
+		RequiredPlatforms: []string{"linux/amd64", "darwin/arm64"},
+		Lookup:            fakeLookup{cand: goodCand},
+		Verifier:          fakeVerifier{},
+		Smoke:             smokeFail,
+		Vetter:            fakeVetter{rep: registry.VettingReport{MaintainerActive: true}},
+	})
+	if !errors.Is(err, registry.ErrCompatibilityFailed) || !res.KeptCurrentPin || res.StageReached != registry.StageCompatibility {
+		t.Fatalf("smoke fail: err=%v stage=%s kept=%t", err, res.StageReached, res.KeptCurrentPin)
+	}
+	if smokeFail.calls != 1 {
+		t.Fatalf("expected RunSmoke called once when preflight passed, got %d", smokeFail.calls)
+	}
+
+	// 7. Known vulnerability keeps current pin at StageVetting.
 	smoke3 := &countingSmoke{}
 	res, err = registry.EvaluateBump(ctx, registry.BumpRequest{
 		Entry:             entry,
