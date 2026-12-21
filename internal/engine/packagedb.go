@@ -14,6 +14,7 @@ import (
 )
 
 const (
+	aptCachePrefix         = "/var/cache/apt"
 	darwinDataVolumePrefix = "/System/Volumes/Data"
 	// maxPackageDBWalkDirs bounds the startup subdirectory walk under existing
 	// package-DB roots so an adversarial directory tree cannot hang startup.
@@ -31,7 +32,7 @@ func packageDBPrefixes() []string {
 	return []string{
 		"/var/lib/dpkg",
 		"/var/lib/apt",
-		"/var/cache/apt",
+		aptCachePrefix,
 		"/var/cache/debconf",
 		"/var/lib/ucf",
 		"/var/log/apt",

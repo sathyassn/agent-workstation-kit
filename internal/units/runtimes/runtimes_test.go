@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
@@ -358,6 +359,7 @@ func TestFreshHomeWithoutMiseDirAndPlanIDReflectsNeedsInstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
 	}
+	seedRuntimesAccountBaseline(t, journalDir)
 	if err := eng.Apply(ctx, unit, plan); err != nil {
 		t.Fatalf("engine.Apply on fresh home: %v", err)
 	}
@@ -460,6 +462,7 @@ func TestApplyVerifyInterruptedRevertAndBackupDigestCheckThroughRealEngine(t *te
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
 	}
+	seedRuntimesAccountBaseline(t, journalDir)
 	// Pre-existing config.toml without mise.lock is reported as drift by Status;
 	// Apply refuses until the caller explicitly authorises re-apply (TSK-021).
 	if err := eng.Apply(ctx, unit, plan); !errors.Is(err, engine.ErrDriftFound) {
@@ -626,6 +629,7 @@ func TestManualEditBeforePlanWithBothMiseFilesRefusesOverwrite(t *testing.T) {
 		if err != nil {
 			t.Fatalf("engine.New: %v", err)
 		}
+		seedRuntimesAccountBaseline(t, journalDir)
 		return homeDir, journalDir, host, eng, &installed, &planWarnings
 	}
 
@@ -816,6 +820,7 @@ func TestManualEditBeforePlanWithBothMiseFilesRefusesOverwrite(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		seedRuntimesAccountBaseline(t, filepath.Join(realTmp, "journal"))
 		u1 := runtimes.New(host)
 		p1, err := eng.Plan(ctx, u1, contract.Inputs{Platform: contract.PlatformFacts{OS: osName}})
 		if err != nil {
@@ -846,4 +851,29 @@ func TestManualEditBeforePlanWithBothMiseFilesRefusesOverwrite(t *testing.T) {
 			t.Fatalf("clean pin upgrade returned error = %v, want nil", err)
 		}
 	})
+}
+
+func seedRuntimesAccountBaseline(t *testing.T, journalDir string) {
+	t.Helper()
+	view := contract.StateView{}
+	dig, err := engine.StateDigest(view)
+	if err != nil {
+		t.Fatalf("StateDigest: %v", err)
+	}
+	rec := contract.BaselineRecord{
+		Version:     engine.BaselineRecordVersion,
+		Label:       contract.BaselineLabelPreKit,
+		Scope:       contract.ScopeUser,
+		CapturedAt:  time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC),
+		Coverage:    contract.BaselineCoverage(),
+		StateDigest: dig,
+		State:       view,
+	}
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal baseline: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(journalDir, engine.BaselineRecordFile), append(data, '\n'), 0o600); err != nil {
+		t.Fatalf("write baseline: %v", err)
+	}
 }

@@ -513,6 +513,7 @@ func TestEnginePlanBackupApplySeqMonotonicInRealSink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
+	seedInternalAccountBaseline(t, e.opts.JournalDir)
 	if err := e.Apply(context.Background(), unit, plan); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
@@ -572,6 +573,7 @@ func TestResumeMatchesEnginePlanDigest(t *testing.T) {
 					panic(r)
 				}
 			}()
+			seedInternalAccountBaseline(t, e.opts.JournalDir)
 			_ = e.Apply(context.Background(), u, p)
 		}()
 		if !panicked {
@@ -900,6 +902,7 @@ func TestDeliverProgressNotBlockedBySlowNonProgressWrite(t *testing.T) {
 				return nil
 			},
 		}
+		seedInternalAccountBaseline(t, e.opts.JournalDir)
 		if err := e.Apply(context.Background(), unit, contract.Plan{ID: "p", Unit: contract.UnitShell, Digest: "d"}); err != nil {
 			t.Fatalf("Apply: %v", err)
 		}
@@ -1006,6 +1009,7 @@ func TestDeliverProgressNotBlockedBySlowNonProgressWrite(t *testing.T) {
 				return nil
 			},
 		}
+		seedInternalAccountBaseline(t, e.opts.JournalDir)
 		if err := e.Apply(context.Background(), unit, contract.Plan{ID: "p", Unit: contract.UnitShell, Digest: "d"}); err != nil {
 			t.Fatalf("Apply: %v", err)
 		}
@@ -1091,6 +1095,7 @@ func TestResumeSucceedsWhenDroppedXattrVanishesAfterRestore(t *testing.T) {
 					panic(r)
 				}
 			}()
+			seedInternalAccountBaseline(t, e.opts.JournalDir)
 			_ = e.Apply(context.Background(), u, p)
 		}()
 		if !panicked {
@@ -1315,6 +1320,7 @@ func TestResumeMatchesVerbatim64HexUnitPlanDigest(t *testing.T) {
 					panic(r)
 				}
 			}()
+			seedInternalAccountBaseline(t, e.opts.JournalDir)
 			_ = e.Apply(context.Background(), u, p)
 		}()
 		if !panicked {
@@ -1544,6 +1550,7 @@ func TestDeliverPlainSinkConcurrentProgressMonotonicSeq(t *testing.T) {
 				return nil
 			},
 		}
+		seedInternalAccountBaseline(t, e.opts.JournalDir)
 		if err := e.Apply(context.Background(), unit, contract.Plan{ID: "p", Unit: contract.UnitShell, Digest: "d"}); err != nil {
 			t.Fatalf("Apply: %v", err)
 		}
@@ -1607,6 +1614,7 @@ func TestDeliverPlainSinkConcurrentProgressMonotonicSeq(t *testing.T) {
 				return nil
 			},
 		}
+		seedInternalAccountBaseline(t, e.opts.JournalDir)
 		if err := e.Apply(context.Background(), unit, contract.Plan{ID: "p", Unit: contract.UnitShell, Digest: "d"}); err != nil {
 			t.Fatalf("Apply: %v", err)
 		}
@@ -1689,6 +1697,7 @@ func TestResumeVerbatimRefusesNewDroppedXattrAfterCrash(t *testing.T) {
 				panic(r)
 			}
 		}()
+		seedInternalAccountBaseline(t, firstEng.opts.JournalDir)
 		_ = firstEng.Apply(context.Background(), unit, plan)
 	}()
 	if !panicked {
@@ -1763,6 +1772,7 @@ func TestIntentRecordVersions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		seedInternalAccountBaseline(t, journalDir)
 		if err := e.Apply(context.Background(), unit, plan); err != nil {
 			t.Fatalf("Apply: %v", err)
 		}
@@ -1831,6 +1841,7 @@ func TestIntentRecordVersions(t *testing.T) {
 					panic(r)
 				}
 			}()
+			seedInternalAccountBaseline(t, firstEng.opts.JournalDir)
 			_ = firstEng.Apply(context.Background(), unit, plan)
 		}()
 		if !panicked {

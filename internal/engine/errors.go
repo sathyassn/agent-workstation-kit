@@ -111,6 +111,22 @@ var (
 	ErrClientScope = errors.New("operation outside client scope")
 	// ErrUnitMismatch reports a plan or description for another unit.
 	ErrUnitMismatch = errors.New("plan or description names another unit")
+	// ErrBaselineRequired reports a machine-changing unit or scope (root scopes
+	// other than baseline and doctor, plus macOS packages-user) attempted before
+	// the root baseline receipt is present in the public export (ADR 0005 s.5).
+	ErrBaselineRequired = errors.New("root baseline receipt required in public export before changing machine state")
+	// ErrBaselineExists reports an attempt to overwrite an existing baseline.
+	ErrBaselineExists = errors.New("baseline already exists and cannot be overwritten")
+	// ErrBaselineImmutable reports an attempt to revert or delete the baseline
+	// outside the documented uninstall.
+	ErrBaselineImmutable = errors.New("baseline is immutable and cannot be reverted")
+	// ErrInvalidStateView reports a malformed or inconsistent StateView.
+	ErrInvalidStateView = errors.New("invalid state view")
+	// ErrInvalidClosure reports a malformed protected-access closure.
+	ErrInvalidClosure = errors.New("invalid protected-access closure")
+	// ErrMatchFailed reports a match-digest verification with unexplained
+	// differences.
+	ErrMatchFailed = errors.New("match digest check failed")
 )
 
 // ExitCode maps an engine error to the process exit code (SPC-001 "Exit
@@ -147,6 +163,11 @@ func ExitCode(err error) contract.ExitCode {
 		errors.Is(err, ErrHardLinkTarget),
 		errors.Is(err, ErrProtectedMetadata),
 		errors.Is(err, ErrUnregisteredProvider),
+		errors.Is(err, ErrBaselineRequired),
+		errors.Is(err, ErrBaselineExists),
+		errors.Is(err, ErrBaselineImmutable),
+		errors.Is(err, ErrInvalidStateView),
+		errors.Is(err, ErrInvalidClosure),
 		errors.Is(err, platform.ErrForbiddenEnv):
 		return contract.ExitRefused
 	default:

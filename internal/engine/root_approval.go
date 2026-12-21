@@ -232,6 +232,9 @@ func (e *Engine) ApplyRootWithDrift(ctx context.Context, u RootUnit, p contract.
 	if !e.opts.isRoot() {
 		return e.recordBlockedRootStep(u.ID(), p.Digest, "root privileges required")
 	}
+	if err := e.CheckBaselineGate(u.ID(), desc.Scope); err != nil {
+		return err
+	}
 	p = cloneRootPlan(p)
 	digest, err := planDigest(p)
 	if err != nil {

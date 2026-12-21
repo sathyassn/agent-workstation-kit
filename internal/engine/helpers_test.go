@@ -58,9 +58,9 @@ func appliedState() map[string]*string {
 // world is one test machine: a test root, a journal, a host lock, a fake
 // process table and a fake containment.
 type world struct {
-	dir, root, journal, hostLock string
-	table                        *platformtest.ProcessTable
-	cont                         *platformtest.Containment
+	dir, root, journal, hostLock, pubDir string
+	table                                *platformtest.ProcessTable
+	cont                                 *platformtest.Containment
 }
 
 func newWorld(t *testing.T) *world {
@@ -83,7 +83,8 @@ func worldAt(dir string) *world {
 	table := platformtest.NewProcessTable(bootA)
 	return &world{
 		dir: dir, root: filepath.Join(dir, "root"), journal: filepath.Join(dir, "journal"),
-		hostLock: filepath.Join(dir, "host.lock"), table: table, cont: platformtest.NewContainment(table),
+		hostLock: filepath.Join(dir, "host.lock"), pubDir: filepath.Join(dir, "public"),
+		table: table, cont: platformtest.NewContainment(table),
 	}
 }
 
@@ -119,7 +120,7 @@ func (w *world) engine(t testing.TB, mod ...func(*engine.Options)) (*engine.Engi
 	t.Helper()
 	self := w.table.Spawn()
 	o := engine.Options{
-		JournalDir: w.journal, HostLock: w.hostLock, Root: w.root, Scope: contract.ScopeUser,
+		JournalDir: w.journal, HostLock: w.hostLock, Root: w.root, PublicExportDir: w.pubDir, Scope: contract.ScopeUser,
 		Containment: w.cont, Inspector: w.table.Inspector(self),
 		Grace: 50 * time.Millisecond, KillWait: 50 * time.Millisecond, LockPoll: time.Millisecond,
 		LookupEnv: func(string) (string, bool) { return "", false },
@@ -127,11 +128,85 @@ func (w *world) engine(t testing.TB, mod ...func(*engine.Options)) (*engine.Engi
 	for _, m := range mod {
 		m(&o)
 	}
+	if o.PublicExportDir == w.pubDir {
+		seedPublicBaselineReceipt(t, w.dir)
+	}
 	e, err := engine.New(o)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if o.Scope == contract.ScopeUser && o.JournalDir == w.journal {
+		seedAccountBaseline(t, o.JournalDir)
+	}
 	return e, self
+}
+
+func seedPublicBaselineReceipt(t testing.TB, baseDir string) {
+	t.Helper()
+	root, err := os.OpenRoot(baseDir)
+	if err != nil {
+		t.Fatalf("open root %s: %v", baseDir, err)
+	}
+	defer func() { _ = root.Close() }()
+	if err := root.MkdirAll("public", 0o750); err != nil {
+		t.Fatalf("mkdir public under %s: %v", baseDir, err)
+	}
+	relPath := filepath.Join("public", engine.BaselineReceiptFile)
+	if _, err := root.Stat(relPath); err == nil {
+		return
+	}
+	dig, err := engine.StateDigest(contract.StateView{})
+	if err != nil {
+		t.Fatalf("StateDigest: %v", err)
+	}
+	rec := contract.BaselineReceiptExport{
+		Version:     engine.BaselineRecordVersion,
+		Unit:        contract.UnitBaseline,
+		Label:       contract.BaselineLabelPreKit,
+		StateDigest: dig,
+		CapturedAt:  time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC),
+		Outcome:     contract.OutcomeVerified,
+	}
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal public receipt: %v", err)
+	}
+	if err := root.WriteFile(relPath, append(data, '\n'), 0o600); err != nil {
+		t.Fatalf("write public receipt %s: %v", filepath.Join(baseDir, relPath), err)
+	}
+}
+
+func seedAccountBaseline(t testing.TB, journalDir string) {
+	t.Helper()
+	root, err := os.OpenRoot(journalDir)
+	if err != nil {
+		t.Fatalf("open root %s: %v", journalDir, err)
+	}
+	defer func() { _ = root.Close() }()
+	if _, err := root.Stat(engine.BaselineRecordFile); err == nil {
+		return
+	}
+	view := contract.StateView{}
+	dig, err := engine.StateDigest(view)
+	if err != nil {
+		t.Fatalf("StateDigest: %v", err)
+	}
+	rec := contract.BaselineRecord{
+		Version:     engine.BaselineRecordVersion,
+		Label:       contract.BaselineLabelPreKit,
+		Scope:       contract.ScopeUser,
+		CapturedAt:  time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC),
+		Coverage:    contract.BaselineCoverage(),
+		StateDigest: dig,
+		State:       view,
+	}
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal baseline: %v", err)
+	}
+	if err := root.WriteFile(engine.BaselineRecordFile, append(data, '\n'), 0o600); err != nil {
+		t.Fatalf("write baseline %s: %v", filepath.Join(journalDir, engine.BaselineRecordFile), err)
+	}
 }
 
 func (w *world) record(t testing.TB) *engine.Record {
