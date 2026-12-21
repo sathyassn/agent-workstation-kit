@@ -1,5 +1,3 @@
-// Package browsertunnel manages the SSH client entries and the Linux
-// workstation's browser hook setting.
 package browsertunnel
 
 import (
