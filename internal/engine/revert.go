@@ -1568,6 +1568,9 @@ func (e *Engine) executeUndoStep(
 		}
 	}
 	e.fault(PointRevertStepStart)
+	// Each undo step starts from its backup, so progress that an earlier step
+	// or an interrupted attempt recorded does not apply to it.
+	rec.CompletedSteps = nil
 
 	closure := rec.Revert.ProtectedAccess
 	keepPaths := make(map[string]bool, len(rec.Revert.KeepPaths))

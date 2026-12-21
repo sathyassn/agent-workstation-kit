@@ -60,7 +60,8 @@ const (
 	StatusRestoring Status = "restoring"
 	// StatusRestored: an interrupted run is restored and a reapply is due.
 	StatusRestored Status = "restored"
-	// StatusReverting: a revert to a restore point is in progress.
+	// StatusReverting: a revert is in progress and resumes toward its target
+	// without reapplying.
 	StatusReverting Status = "reverting"
 	// StatusIdle: nothing is in progress.
 	StatusIdle Status = "idle"
@@ -140,8 +141,14 @@ type Record struct {
 	Claim            *Claim                   `json:"claim,omitempty"`
 	RestoreOnly      bool                     `json:"restore_only,omitempty"`
 	RootApproval     *rootApproval            `json:"root_approval,omitempty"`
-	Revert           *RevertState             `json:"revert,omitempty"`
+	// Revert is the state of a revert to a restore point or of one unit. It is
+	// nil for an approved root unit revert, which its staged bundle describes.
+	Revert         *RevertState `json:"revert,omitempty"`
+	CompletedSteps []string     `json:"completed_steps,omitempty"`
 }
+
+// rootUnitRevert reports a revert staged by StageRootRevert.
+func (r *Record) rootUnitRevert() bool { return r.Op == OpRevert && r.Revert == nil }
 
 func (r *Record) unfinished() bool { return r != nil && r.Status != StatusIdle }
 
@@ -177,10 +184,11 @@ func (e *Engine) readRecord() (*Record, error) {
 		if r.Status != StatusReverting && r.Status != StatusIdle {
 			return nil, fmt.Errorf("%w: %q: revert record has invalid status %q", ErrCorruptRecord, e.recordPath(), r.Status)
 		}
-		if r.Revert == nil {
-			return nil, fmt.Errorf("%w: %q: revert record missing revert state", ErrCorruptRecord, e.recordPath())
-		}
-		if err := r.Revert.validate(); err != nil {
+		if r.rootUnitRevert() {
+			if r.Unit == "" || r.RootApproval == nil {
+				return nil, fmt.Errorf("%w: %q: revert record missing revert state", ErrCorruptRecord, e.recordPath())
+			}
+		} else if err := r.Revert.validate(); err != nil {
 			return nil, fmt.Errorf("%w: %q: %w", ErrCorruptRecord, e.recordPath(), err)
 		}
 	}
@@ -217,6 +225,26 @@ func (e *Engine) readReceipt(id contract.RunID) (*contract.Receipt, error) {
 
 func (e *Engine) writeReceipt(r contract.Receipt) error {
 	return e.writeJSON(e.receiptPath(r.RunID), r)
+}
+
+// LatestVerifiedReceipt returns the most recent active (unreverted) verified
+// or deferred-handover apply receipt recorded for unit in this journal,
+// skipping failed runs, revert receipts, and already-reverted apply receipts.
+// Causal write-chain edges take precedence over wall-clock timestamps when
+// clocks step backward (H14).
+func (e *Engine) LatestVerifiedReceipt(unit contract.UnitID) (contract.Receipt, bool, error) {
+	infos, err := e.readUnitReceiptsChronological(unit)
+	if err != nil {
+		return contract.Receipt{}, false, err
+	}
+	reverted := markRevertedReceipts(infos)
+	for i := len(infos) - 1; i >= 0; i-- {
+		if infos[i].isRevert || reverted[i] {
+			continue
+		}
+		return infos[i].receipt, true, nil
+	}
+	return contract.Receipt{}, false, nil
 }
 
 func (e *Engine) writeJSON(path string, v any) error {

@@ -686,7 +686,7 @@ func (e *Engine) RecordPoint(ctx context.Context, spec PointSpec) (RestorePoint,
 				if err != nil {
 					return err
 				}
-				if rcpt == nil || rcpt.Outcome != contract.OutcomeVerified {
+				if rcpt == nil || (rcpt.Outcome != contract.OutcomeVerified && rcpt.Outcome != contract.OutcomeDeferred) {
 					return fmt.Errorf("%w: receipt %s for unit %s missing or unverified", ErrCorruptRecord, r, en.Unit)
 				}
 				runSet[r] = true
@@ -1142,6 +1142,25 @@ func (e *Engine) retentionSetsLocked(rec *Record, currentRelease string) (map[co
 		}
 	}
 
+	// A root unit revert is checked against the runs it undid, so neither may
+	// go without the other.
+	ids, err := e.listRunIDsLocked()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for _, id := range ids {
+		r, err := e.readReceipt(id)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if r == nil {
+			continue
+		}
+		for _, run := range e.rootRevertRuns(*r) {
+			runs[run] = true
+		}
+	}
+
 	points, err := e.readPointsLocked()
 	if err != nil {
 		return nil, nil, nil, err
@@ -1163,6 +1182,17 @@ func (e *Engine) retentionSetsLocked(rec *Record, currentRelease string) (map[co
 		}
 		if p.ReleaseBinary != "" {
 			releases[filepath.Clean(p.ReleaseBinary)] = true
+		}
+	}
+
+	// Without its undo receipt, a retained run would look applied again.
+	undone, err := e.undoneRuns()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for run, undo := range undone {
+		if runs[run] {
+			runs[undo] = true
 		}
 	}
 

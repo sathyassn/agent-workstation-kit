@@ -31,6 +31,35 @@ func SetEngineIsRootForTest(e *Engine, root bool) {
 	e.opts.isRoot = func() bool { return root }
 }
 
+// seedInternalRootBaseline writes a verified root baseline receipt under
+// baseDir and returns its folder for Options.PublicExportDir.
+func seedInternalRootBaseline(t testing.TB, baseDir string) string {
+	t.Helper()
+	dig, err := StateDigest(contract.StateView{})
+	if err != nil {
+		t.Fatalf("StateDigest: %v", err)
+	}
+	data, err := json.MarshalIndent(contract.BaselineReceiptExport{
+		Version:     BaselineRecordVersion,
+		Unit:        contract.UnitBaseline,
+		Label:       contract.BaselineLabelPreKit,
+		StateDigest: dig,
+		CapturedAt:  time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC),
+		Outcome:     contract.OutcomeVerified,
+	}, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal root baseline receipt: %v", err)
+	}
+	dir := filepath.Join(baseDir, "public")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, BaselineReceiptFile), append(data, '\n'), 0o600); err != nil {
+		t.Fatalf("write root baseline receipt: %v", err)
+	}
+	return dir
+}
+
 func seedInternalAccountBaseline(t testing.TB, journalDir string) {
 	t.Helper()
 	path := filepath.Join(journalDir, BaselineRecordFile)

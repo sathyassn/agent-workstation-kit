@@ -477,7 +477,7 @@ status the doctor unit
 verify the doctor unit
 
 .SS wskit explain
-\fBwskit explain\fR
+\fBwskit explain [subject]\fR
 
 .PP
 Explain a unit or a configuration field
@@ -613,10 +613,22 @@ revert the indexing unit
 status the indexing unit
 
 .SS wskit indexing verify
-\fBwskit indexing verify\fR
+\fBwskit indexing verify [flags]\fR
 
 .PP
 verify the indexing unit
+
+.PP
+\fB--control-dir string\fR
+
+.PP
+indexed control directory for Spotlight probe readiness
+
+.PP
+\fB--workspace string\fR
+
+.PP
+verify Spotlight exclusion on a workspace directory (AC-6 hand-over probe)
 
 .SS wskit interview
 \fBwskit interview\fR

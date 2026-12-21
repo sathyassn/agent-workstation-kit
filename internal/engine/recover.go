@@ -53,8 +53,8 @@ const (
 	ResumeRestored ResumeAction = "restored"
 	// ResumeReapplied: the run was restored, then applied again.
 	ResumeReapplied ResumeAction = "reapplied"
-	// ResumeReverted: an interrupted revert resumed toward its target point
-	// and completed without reapplying.
+	// ResumeReverted: an interrupted revert resumed toward its target and
+	// completed without reapplying.
 	ResumeReverted ResumeAction = "reverted"
 )
 
@@ -280,7 +280,7 @@ func (e *Engine) dropClaim(ctx context.Context, l *locks, runID contract.RunID, 
 // recoverLocked restores and reapplies, or resumes an interrupted revert.
 // The caller holds the host lock and the claim on rec.
 func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.ProcessIdentity, rec *Record, resolve Resolver, o ResumeOptions, k *claimKeeper) (_ ResumeResult, err error) {
-	if rec.Op == OpRevert {
+	if rec.Op == OpRevert && !rec.rootUnitRevert() {
 		return e.resumeRevert(ctx, l, rec, resolve, o, k)
 	}
 	bk := context.WithoutCancel(ctx)
@@ -290,7 +290,7 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 		return res, err
 	}
 	// Receipts are the authority for what is done.
-	if receipt != nil && receipt.Outcome == contract.OutcomeVerified {
+	if receipt != nil && (receipt.Outcome == contract.OutcomeVerified || receipt.Outcome == contract.OutcomeDeferred) {
 		if err := k.stopRenewing(); err != nil {
 			return res, err
 		}
@@ -304,11 +304,30 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 		}
 		res.Action = ResumeCompleted
 		if err := l.withJournal(bk, func() error {
-			return e.recordAppliedUnitLocked(contract.Description{Unit: rec.Unit, DependsOn: descDeps}, rec.RunID)
+			if rec.rootUnitRevert() {
+				return e.recordRootUnitRevertedLocked(rec)
+			}
+			if err := e.recordAppliedUnitLocked(contract.Description{Unit: rec.Unit, DependsOn: descDeps}, rec.RunID); err != nil {
+				return err
+			}
+			if receipt.Outcome == contract.OutcomeDeferred {
+				return e.recordRunHandover(rec.RunID, contract.HandoverOpen, rec.Unit, receipt.PlanDigest, reasonHandoverPending)
+			}
+			return nil
 		}); err != nil {
 			return res, err
 		}
 		return res, e.closeRecovery(bk, l, rec)
+	}
+	if rec.rootUnitRevert() {
+		if err := k.stopRenewing(); err != nil {
+			return res, err
+		}
+		if err := e.resumeRootRevert(ctx, l, self, rec, o); err != nil {
+			return res, err
+		}
+		res.Action = ResumeReverted
+		return res, nil
 	}
 	if receipt == nil || rec.Status != StatusRestored {
 		m, err := e.readManifest(rec.RunID)
@@ -511,10 +530,78 @@ func (e *Engine) reapplyRoot(ctx context.Context, l *locks, self platform.Proces
 			return ErrRootInputsChanged
 		}
 		p, err = e.checkRootInputs(ctx, u, desc, p, staged, rec.RootApproval)
-		return err
+		if err != nil {
+			return err
+		}
+		desc, err = u.Describe(ctx)
+		if err != nil {
+			return fmt.Errorf("describe %s after preconditions: %w", u.ID(), err)
+		}
+		if desc.Unit != rec.Unit || desc.Scope != contract.ScopeRoot {
+			return ErrRootInputsChanged
+		}
+		return nil
 	})
 	if err != nil {
 		return errors.Join(err, e.dropClaim(context.WithoutCancel(ctx), l, rec.RunID, self))
 	}
 	return e.runApply(ctx, l, self, u, desc, p, rec.RootApproval)
+}
+
+// resumeRootRevert resumes an interrupted root revert toward its target without
+// ever restoring or reapplying the reverted apply (SPC-001 lines 192-199).
+func (e *Engine) resumeRootRevert(ctx context.Context, l *locks, self platform.ProcessIdentity, rec *Record, o ResumeOptions) error {
+	var ru RootRevertUnit
+	var p contract.Plan
+	var desc contract.Description
+	var targetReceipt contract.Receipt
+	err := l.withJournal(ctx, func() error {
+		if rec.RootApproval == nil {
+			return ErrRootApprovalRequired
+		}
+		if o.ResolveRootUnit == nil {
+			return fmt.Errorf("%w: no root unit resolver for %s", ErrRecoveryPending, rec.Unit)
+		}
+		u, err := o.ResolveRootUnit(ctx, rec.Unit)
+		if err != nil {
+			return fmt.Errorf("resolve %s for revert resume: %w", rec.Unit, err)
+		}
+		var ok bool
+		ru, ok = u.(RootRevertUnit)
+		if !ok {
+			return fmt.Errorf("%w: %s does not support root revert resume", ErrRecoveryPending, rec.Unit)
+		}
+		desc, err = ru.Describe(ctx)
+		if err != nil {
+			return fmt.Errorf("describe %s: %w", ru.ID(), err)
+		}
+		if ru.ID() != rec.Unit || desc.Unit != rec.Unit {
+			return ErrUnitMismatch
+		}
+		staged, err := e.readRootBundle(rec.PlanDigest)
+		if err != nil {
+			return err
+		}
+		p = staged.Plan
+		digest, err := planDigest(p)
+		if err != nil || digest != rec.PlanDigest || p.Digest != rec.PlanDigest || p.Unit != rec.Unit {
+			return ErrRootInputsChanged
+		}
+		p, targetReceipt, err = e.checkRootRevertInputs(ctx, ru, desc, p, staged, rec.RootApproval, true, rec.CompletedSteps)
+		if err != nil {
+			return err
+		}
+		desc, err = ru.Describe(ctx)
+		if err != nil {
+			return fmt.Errorf("describe %s after revert resume preconditions: %w", ru.ID(), err)
+		}
+		if desc.Unit != rec.Unit || desc.Scope != contract.ScopeRoot {
+			return ErrRootInputsChanged
+		}
+		return nil
+	})
+	if err != nil {
+		return errors.Join(err, e.dropClaim(context.WithoutCancel(ctx), l, rec.RunID, self))
+	}
+	return e.executeRevert(ctx, l, self, rec, ru, desc, p, targetReceipt, rec.RootApproval, false)
 }

@@ -12,7 +12,11 @@ import (
 var (
 	// ErrRootApprovalRequired reports a root step waiting for the operator.
 	ErrRootApprovalRequired = errors.New("root approval required")
-	errRootUserScope        = errors.New("root cannot run user-scope units. Run as the target user")
+	// ErrHandoverPending reports a deferred unit step whose kit-side work
+	// completed and whose human hand-over awaits operator action and
+	// verification (exit 3, without rolling back kit-side changes).
+	ErrHandoverPending = errors.New("human hand-over pending verification")
+	errRootUserScope   = errors.New("root cannot run user-scope units. Run as the target user")
 	// ErrRootInputsChanged reports a staged input or precondition that no longer matches.
 	ErrRootInputsChanged = errors.New("root plan inputs or preconditions changed")
 	// ErrActiveExecutor reports that the journal's record belongs to an
@@ -193,7 +197,8 @@ func ExitCode(err error) contract.ExitCode {
 	case errors.Is(err, ErrCancelled):
 		return contract.ExitCancelled
 	case errors.Is(err, ErrRootApprovalRequired),
-		errors.Is(err, ErrAdoptDrafted):
+		errors.Is(err, ErrAdoptDrafted),
+		errors.Is(err, ErrHandoverPending):
 		return contract.ExitPersonMustAct
 	case errors.Is(err, ErrActiveExecutor),
 		errors.Is(err, ErrRecoveryClaimed),

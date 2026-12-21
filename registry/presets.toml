@@ -12,11 +12,11 @@ default_purpose = "developer"
 default_tier = "standard"
 
 [tier.minimal]
-units = ["shell", "git-identity", "runtimes", "doctor"]
+units = ["shell", "git-identity", "runtimes", "indexing", "doctor"]
 
 [tier.standard]
 extends = "minimal"
-units = ["tools", "agent-settings", "mcp", "resource-limits", "browser-tunnel", "indexing", "audit-agent"]
+units = ["tools", "agent-settings", "mcp", "resource-limits", "browser-tunnel", "audit-agent"]
 
 [tier.full]
 extends = "standard"

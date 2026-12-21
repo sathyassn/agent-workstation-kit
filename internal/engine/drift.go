@@ -151,7 +151,7 @@ func (e *Engine) lastVerifiedReceipt(unit contract.UnitID) (*contract.Receipt, e
 			continue
 		}
 		id := contract.RunID(base)
-		if platform.ValidateRunID(id) != nil || undone[id] {
+		if platform.ValidateRunID(id) != nil || undone[id] != "" {
 			continue
 		}
 		r, err := e.readReceipt(id)
@@ -163,6 +163,13 @@ func (e *Engine) lastVerifiedReceipt(unit contract.UnitID) (*contract.Receipt, e
 		}
 		verified = append(verified, *r)
 	}
+	rootReverted := map[contract.RunID]bool{}
+	for _, r := range verified {
+		for _, id := range e.rootRevertRuns(r) {
+			rootReverted[id] = true
+		}
+	}
+	verified = slices.DeleteFunc(verified, func(r contract.Receipt) bool { return rootReverted[r.RunID] })
 	if len(verified) == 0 {
 		return nil, nil
 	}
@@ -199,9 +206,9 @@ func (e *Engine) lastVerifiedReceipt(unit contract.UnitID) (*contract.Receipt, e
 	return &effective, nil
 }
 
-// undoneRuns returns the runs that a revert undid, read from the undo
-// receipts (TSK-020).
-func (e *Engine) undoneRuns() (map[contract.RunID]bool, error) {
+// undoneRuns maps each run that a revert undid to the run that undid it, read
+// from the undo receipts (TSK-020).
+func (e *Engine) undoneRuns() (map[contract.RunID]contract.RunID, error) {
 	dir, err := openDir(filepath.Join(e.opts.JournalDir, undoDir))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -214,7 +221,7 @@ func (e *Engine) undoneRuns() (map[contract.RunID]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	undone := map[contract.RunID]bool{}
+	undone := map[contract.RunID]contract.RunID{}
 	for _, n := range names {
 		base, ok := strings.CutSuffix(n, jsonExt)
 		if !ok || platform.ValidateRunID(contract.RunID(base)) != nil {
@@ -225,7 +232,7 @@ func (e *Engine) undoneRuns() (map[contract.RunID]bool, error) {
 			return nil, err
 		}
 		if r != nil {
-			undone[r.Undoes] = true
+			undone[r.Undoes] = r.RunID
 		}
 	}
 	return undone, nil

@@ -153,6 +153,10 @@ type Options struct {
 	// host package-DB roots walked when Root is empty, so a test never scans
 	// the real /var/lib/apt or /var/lib/dpkg. A non-nil empty slice walks none.
 	hostPackageDBPrefixes []string
+	// EffectiveUID overrides os.Geteuid() strictly when Root != "" (test-root
+	// harnesses in cross-package CLI tests). Setting EffectiveUID with an empty
+	// Root is refused with ErrInvalidOptions.
+	EffectiveUID func() int
 	// afterLstat, set only by tests in this package, runs between lstat and
 	// open in backupOne to exercise the TOCTOU window deterministically.
 	afterLstat func(path string)
@@ -337,8 +341,16 @@ func New(opts Options) (*Engine, error) {
 		opts.metaOps = osMetadataOps{}
 	}
 	configureFault(&opts)
+	if opts.EffectiveUID != nil && opts.Root == "" {
+		return nil, fmt.Errorf("%w: EffectiveUID is only allowed with a non-empty test Root", ErrInvalidOptions)
+	}
 	if opts.isRoot == nil {
-		opts.isRoot = func() bool { return os.Geteuid() == 0 }
+		if opts.EffectiveUID != nil {
+			euidFn := opts.EffectiveUID
+			opts.isRoot = func() bool { return euidFn() == 0 }
+		} else {
+			opts.isRoot = func() bool { return os.Geteuid() == 0 }
+		}
 	}
 	var walkRoots, statOnlyRoots []string
 	if opts.Root == "" {
@@ -746,6 +758,13 @@ func (e *Engine) apply(ctx context.Context, u contract.Unit, desc contract.Descr
 			if err != nil {
 				return err
 			}
+			desc, err = u.Describe(ctx)
+			if err != nil {
+				return fmt.Errorf("describe %s after preconditions: %w", u.ID(), err)
+			}
+			if desc.Unit != u.ID() || desc.Scope != contract.ScopeRoot {
+				return ErrRootInputsChanged
+			}
 		}
 		if err := e.prepareJournal(); err != nil {
 			return err
@@ -757,11 +776,191 @@ func (e *Engine) apply(ctx context.Context, u contract.Unit, desc contract.Descr
 	if rec.unfinished() {
 		return e.blockedBy(ctx, rec)
 	}
+	if p.Outcome != nil && *p.Outcome == contract.OutcomeSkipped && len(p.Changes) == 0 {
+		return nil
+	}
 	apply, err := e.driftDecision(ctx, u, choice)
 	if err != nil || !apply {
 		return err
 	}
 	return e.runApply(ctx, l, self, u, desc, p, approval)
+}
+
+func (e *Engine) revertRoot(ctx context.Context, u RootRevertUnit, desc contract.Description, p contract.Plan, approval *rootApproval) error {
+	self, err := e.opts.Inspector.Self(ctx)
+	if err != nil {
+		return fmt.Errorf("own identity: %w", err)
+	}
+	l := &locks{e: e}
+	if err := l.takeHost(ctx); err != nil {
+		return err
+	}
+	defer l.releaseHost()
+	var rec *Record
+	var targetReceipt contract.Receipt
+	if err := l.withJournal(ctx, func() error {
+		if rec, err = e.readRecord(); err != nil || rec.unfinished() {
+			return err
+		}
+		staged, err := e.readRootBundle(p.Digest)
+		if err != nil {
+			return err
+		}
+		p, targetReceipt, err = e.checkRootRevertInputs(ctx, u, desc, p, staged, approval, false, nil)
+		if err != nil {
+			return err
+		}
+		desc, err = u.Describe(ctx)
+		if err != nil {
+			return fmt.Errorf("describe %s after revert preconditions: %w", u.ID(), err)
+		}
+		if desc.Unit != u.ID() || desc.Scope != contract.ScopeRoot {
+			return ErrRootInputsChanged
+		}
+		if err := e.prepareJournal(); err != nil {
+			return err
+		}
+		return e.removeOrphanBackups(rec)
+	}); err != nil {
+		return err
+	}
+	if rec.unfinished() {
+		return e.blockedBy(ctx, rec)
+	}
+	if p.Outcome != nil && *p.Outcome == contract.OutcomeSkipped && len(p.Changes) == 0 {
+		return nil
+	}
+	return e.runRevert(ctx, l, self, u, desc, p, targetReceipt, approval)
+}
+
+// runRevert executes an approved root revert as a resumable journaled
+// transaction. The caller holds the host lock. An interrupted revert stays in
+// StatusReverting and resumes toward its target; it never reapplies.
+func (e *Engine) runRevert(
+	ctx context.Context,
+	l *locks,
+	self platform.ProcessIdentity,
+	u contract.Unit,
+	desc contract.Description,
+	p contract.Plan,
+	targetReceipt contract.Receipt,
+	approval *rootApproval,
+) error {
+	runID, err := newRunID()
+	if err != nil {
+		return err
+	}
+	rec := &Record{
+		Op: OpRevert, Status: StatusReverting, RunID: runID, Unit: desc.Unit,
+		PlanID: p.ID, PlanDigest: p.Digest, PlanDigestKind: PlanDigestCanonical,
+		Scope: e.opts.Scope, Executor: self,
+		RootApproval: approval,
+	}
+	return e.executeRevert(ctx, l, self, rec, u, desc, p, targetReceipt, approval, true)
+}
+
+func (e *Engine) executeRevert(
+	ctx context.Context,
+	l *locks,
+	self platform.ProcessIdentity,
+	rec *Record,
+	u contract.Unit,
+	desc contract.Description,
+	p contract.Plan,
+	targetReceipt contract.Receipt,
+	approval *rootApproval,
+	writeApproval bool,
+) error {
+	bk := context.WithoutCancel(ctx)
+	var stagedFiles map[string][]byte
+	if p.StagedInputs != nil {
+		stagedFiles = p.StagedInputs.Files
+	}
+	m, err := e.prepareRevertManifest(rec.RunID, desc, stagedFiles)
+	if err != nil {
+		return err
+	}
+	rec.Op = OpRevert
+	rec.Status = StatusReverting
+	rec.Executor = self
+	rec.Command = nil
+	if err := l.withJournal(bk, func() error {
+		if writeApproval && approval != nil {
+			if err := e.writeRootApproval(rec.RunID, approval); err != nil {
+				return err
+			}
+		}
+		return e.writeRecord(rec)
+	}); err != nil {
+		return err
+	}
+	e.fault(PointIntent)
+
+	t := newTx(e, l, rec, desc, m)
+	step, stop := e.withGrace(ctx)
+	defer stop()
+	stepErr := e.withRetriedStepLog(rec.RunID, contract.StepRevert, func(log io.Writer) error {
+		t.log = log
+		revertCtx := platform.WithCommandRunner(step, t.containedRunner(false))
+		err := u.Revert(revertCtx, t, targetReceipt)
+		e.fault(PointApplied)
+		return err
+	})
+	if errors.Is(stepErr, ErrEmptinessUnknown) {
+		return fmt.Errorf("revert %s: %w", u.ID(), stepErr)
+	}
+	if stepErr != nil && errors.Is(context.Cause(step), ErrCancelled) {
+		return fmt.Errorf("%w: revert run %s stopped after the grace period: %w", ErrCancelled, rec.RunID, stepErr)
+	}
+	if err := errors.Join(stepErr, t.sinkErr()); err != nil {
+		// Leave the journal in StatusReverting so Resume finishes the revert
+		// without ever reapplying (SPC-001 lines 192-199).
+		return fmt.Errorf("revert %s: %w", u.ID(), err)
+	}
+	if err := e.writeReceipt(contract.Receipt{
+		RunID: rec.RunID, Unit: desc.Unit, PlanDigest: p.Digest, Changes: t.Changes(),
+		Time: e.opts.Now().UTC(), Outcome: contract.OutcomeVerified,
+	}); err != nil {
+		return err
+	}
+	e.fault(PointReceipt)
+	if err := l.withJournal(bk, func() error {
+		if err := e.recordRootUnitRevertedLocked(rec); err != nil {
+			return err
+		}
+		rec.Status = StatusIdle
+		rec.Claim = nil
+		return e.writeRecord(rec)
+	}); err != nil {
+		return err
+	}
+	e.fault(PointIdle)
+	return nil
+}
+
+func (e *Engine) prepareRevertManifest(runID contract.RunID, desc contract.Description, stagedFiles map[string][]byte) (*Manifest, error) {
+	dir := e.backupDir(runID)
+	if err := e.mkdirDurable(dir); err != nil {
+		return nil, err
+	}
+	m := &Manifest{Version: manifestVersion, RunID: runID, Unit: desc.Unit}
+	seen := make(map[string]bool, len(desc.OwnedPaths))
+	for _, raw := range desc.OwnedPaths {
+		norm := filepath.Clean(raw)
+		if seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		en := ManifestEntry{Path: norm, Kind: KindFile}
+		if data, ok := stagedFiles[norm]; ok {
+			en.Digest = digest(data)
+		}
+		m.Entries = append(m.Entries, en)
+	}
+	if err := e.writeJSON(filepath.Join(dir, manifestFile), m); err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 // blockedBy says why an unfinished record blocks a new apply.
@@ -819,7 +1018,7 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 	t := newTx(e, l, rec, desc, m)
 	step, stop := e.withGrace(ctx)
 	defer stop()
-	preflight, stepErr := e.step(step, t, u, p)
+	preflight, receiptOutcome, stepErr := e.step(step, t, u, p)
 	if stepErr != nil {
 		if errors.Is(context.Cause(step), ErrCancelled) && !errors.Is(stepErr, ErrEmptinessUnknown) {
 			stepErr = fmt.Errorf("%w: run %s stopped after the grace period: %w", ErrCancelled, runID, stepErr)
@@ -842,28 +1041,44 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 	}
 	if err := e.writeReceipt(contract.Receipt{
 		RunID: runID, Unit: desc.Unit, PlanDigest: rec.PlanDigest, Changes: t.Changes(),
-		Time: e.opts.Now().UTC(), Outcome: contract.OutcomeVerified,
+		Time: e.opts.Now().UTC(), Outcome: receiptOutcome,
 	}); err != nil {
 		// The receipt rename may already have happened. Resume checks it
 		// before deciding whether to restore.
 		return e.failStep(rec, contract.StepReceipt, err, true)
 	}
 	e.fault(PointReceipt)
-	rec.Status = StatusIdle
 	if err := l.withJournal(bk, func() error {
+		// A deferred run made its kit-side changes too, so the index lists it
+		// and a revert to a restore point can undo it.
 		if err := e.recordAppliedUnitLocked(desc, runID); err != nil {
 			return err
 		}
+		if receiptOutcome == contract.OutcomeDeferred {
+			if err := e.recordRunHandover(runID, contract.HandoverOpen, desc.Unit, rec.PlanDigest, reasonHandoverPending); err != nil {
+				return err
+			}
+		}
+		rec.Status = StatusIdle
 		return e.writeRecord(rec)
 	}); err != nil {
+		if receiptOutcome == contract.OutcomeDeferred {
+			err = fmt.Errorf("%w: %s (cannot record hand-over: %w)", ErrHandoverPending, u.ID(), err)
+		}
 		return e.failStep(rec, contract.StepReceipt, err, true)
 	}
 	e.fault(PointIdle)
+	if receiptOutcome == contract.OutcomeDeferred {
+		return fmt.Errorf("%w: %s hand-over awaits operator action and verification", ErrHandoverPending, u.ID())
+	}
 	return nil
 }
 
-// step runs the unit's Apply and Verify under their own private logs.
-func (e *Engine) step(ctx context.Context, t *tx, u contract.Unit, p contract.Plan) (preflight bool, err error) {
+// step runs the unit's Apply and Verify under their own private logs. The
+// outcome is deferred only when the plan itself was: the kit-side work is done
+// and a person's hand-over is still open.
+func (e *Engine) step(ctx context.Context, t *tx, u contract.Unit, p contract.Plan) (preflight bool, outcome contract.Outcome, err error) {
+	outcome = contract.OutcomeVerified
 	if err := e.withStepLog(t.rec.RunID, contract.StepApply, func(log io.Writer) error {
 		t.log = log
 		err := u.Apply(ctx, t, p)
@@ -872,10 +1087,10 @@ func (e *Engine) step(ctx context.Context, t *tx, u contract.Unit, p contract.Pl
 		// A unit error must never hide a containment or a log failure.
 		return errors.Join(err, t.sinkErr())
 	}); err != nil {
-		return preflight, fmt.Errorf("apply %s: %w", u.ID(), err)
+		return preflight, "", fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
 	if err := e.advanceStep(context.WithoutCancel(ctx), t.l, t.rec, contract.StepVerify); err != nil {
-		return false, err
+		return false, "", err
 	}
 	err = e.withStepLog(t.rec.RunID, contract.StepVerify, func(log io.Writer) error {
 		t.log = log
@@ -883,7 +1098,11 @@ func (e *Engine) step(ctx context.Context, t *tx, u contract.Unit, p contract.Pl
 		runner.lock = &t.opMu
 		res, err := u.Verify(platform.WithCommandRunner(ctx, runner), p)
 		e.fault(PointVerified)
-		if err == nil && res.Outcome != contract.OutcomeVerified {
+		switch {
+		case err != nil || res.Outcome == contract.OutcomeVerified:
+		case res.Outcome == contract.OutcomeDeferred && p.Outcome != nil && *p.Outcome == contract.OutcomeDeferred:
+			outcome = contract.OutcomeDeferred
+		default:
 			err = fmt.Errorf("%w: %s reported %q", ErrVerifyFailed, u.ID(), res.Outcome)
 		}
 		if err = errors.Join(err, t.sinkErr()); err != nil {
@@ -891,7 +1110,10 @@ func (e *Engine) step(ctx context.Context, t *tx, u contract.Unit, p contract.Pl
 		}
 		return nil
 	})
-	return false, err
+	if err != nil {
+		return false, "", err
+	}
+	return false, outcome, nil
 }
 
 func (e *Engine) advanceStep(ctx context.Context, l *locks, rec *Record, step contract.StepID) error {

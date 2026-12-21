@@ -18,6 +18,7 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
 	"github.com/sathyassn/agent-workstation-kit/internal/ui"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/catalog"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/indexing"
 	"github.com/sathyassn/agent-workstation-kit/internal/version"
 )
 
@@ -88,7 +89,15 @@ type Options struct {
 	// ResolveUnmanage loads the engine, resolver and options for `wskit unmanage UNIT`.
 	ResolveUnmanage func(context.Context, UnmanageSelection) (*UnmanageTarget, error)
 	// ResolveAdopt loads the engine, resolver and options for `wskit adopt UNIT`.
-	ResolveAdopt    func(context.Context, AdoptSelection) (*AdoptTarget, error)
+	ResolveAdopt func(context.Context, AdoptSelection) (*AdoptTarget, error)
+	// ResolveRootRevertStep loads the staged revert preview and unit for an
+	// approved root revert (SPC-001 lines 177-198, 326-340, 520).
+	ResolveRootRevertStep func(context.Context, RootSelection) (*RootRevertStep, error)
+	// OpenRootEngine opens the root-scope engine used to stage and execute
+	// approved root indexing reverts from the CLI (H15).
+	OpenRootEngine func(context.Context, *indexing.Unit) (*engine.Engine, error)
+	// IndexingOptions configures the indexing unit used by `wskit indexing` commands.
+	IndexingOptions indexing.Options
 	checkExecutable func() error
 }
 
@@ -382,7 +391,7 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 
 	return []*cobra.Command{
 		plan,
-		newStubCommand(contract.VerbExplain.String(), "Explain a unit or a configuration field"),
+		newExplainCommand(flags),
 		newStubCommand(contract.VerbStatus.String(), "Show the recorded status of every unit"),
 		newNextCommand(opts, flags),
 		newStubCommand(contract.VerbDoctor.String(), "Check the machine's health"),
@@ -425,7 +434,15 @@ func addUnitCommands(root *cobra.Command, opts Options, flags *sharedFlags) {
 					return RootSelection{Units: []contract.UnitID{entry.ID}, Config: flags.config}
 				})
 			}
+			if v == contract.VerbRevert {
+				wireRootRevert(cmd, opts, flags, func() RootSelection {
+					return RootSelection{Units: []contract.UnitID{entry.ID}, Config: flags.config, ApprovePlan: flags.approvePlan}
+				})
+			}
 			unit.AddCommand(cmd)
+		}
+		if entry.ID == contract.UnitIndexing {
+			wireIndexingUnitCommands(unit, opts, flags)
 		}
 	}
 }
