@@ -596,6 +596,36 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	}, nil
 }
 
+// CheckPreconditions verifies live host facts for an approved root plan under
+// the engine's host and journal locks before Apply mutates the target.
+func (u *Unit) CheckPreconditions(ctx context.Context, p contract.Plan) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	b, err := u.lookup(p.ID)
+	if err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if p.Unit != u.ID() || !slices.Equal(p.Changes, b.changes) {
+		return fmt.Errorf("preconditions %s: %w: plan does not match approved change set", u.ID(), ErrPlanDrifted)
+	}
+	if len(b.blockers) > 0 {
+		return fmt.Errorf("preconditions %s: %w: %s", u.ID(), ErrPlanBlocked, strings.Join(b.blockers, "; "))
+	}
+	if err := verifyPreApplyFile(ctx, u.host, b.configPath, b.configBefore); err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if err := checkLinuxSecurityInvariants(ctx, u.host, b.cfg); err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if b.cfg.Runtime != RuntimeNone {
+		if _, err := u.host.VerifyRuntimeBinary(ctx, b.cfg.Runtime, b.resolvedBinary); err != nil {
+			return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+		}
+	}
+	return nil
+}
+
 // Apply re-verifies Linux security invariants and binary trust, writes
 // workloads.toml atomically via tx.WriteFile, and emits an operator hand-over
 // if the rootless runtime is not yet ready.

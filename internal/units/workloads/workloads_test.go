@@ -14,10 +14,15 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/workloads"
 )
+
+var _ engine.RootUnit = (*workloads.Unit)(nil)
+
+const testRootFleetCommit = "test-fleet-commit"
 
 type fakeInspector struct{ id platform.ProcessIdentity }
 
@@ -34,12 +39,24 @@ func (s *recordingSink) Deliver(e contract.Event) { s.events = append(s.events, 
 
 type fakeHost struct {
 	*workloads.OSHost
+	root          string
 	groups        []string
 	hasSubIDs     bool
 	subIDErr      error
 	runtimeReady  bool
 	readyCalls    int
 	lastReadyPath string
+}
+
+func (f *fakeHost) realPath(p string) string {
+	if f.root == "" {
+		return p
+	}
+	return filepath.Join(f.root, p)
+}
+
+func (f *fakeHost) ReadFile(ctx context.Context, path string) (workloads.FileState, error) {
+	return f.OSHost.ReadFile(ctx, f.realPath(path))
 }
 
 func (f *fakeHost) Owner(context.Context) (contract.Owner, error) {
@@ -76,6 +93,7 @@ type backupMetaEntry struct {
 // revertTx is a unit-local revert harness exercising Unit.Revert directly until
 // EPC-005 wires full engine-driven revert transactions.
 type revertTx struct {
+	root       string
 	declared   map[string]bool
 	backups    map[contract.BackupRef][]byte
 	backupMeta map[contract.BackupRef]backupMetaEntry
@@ -124,7 +142,11 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 	if r.shouldFail(path) {
 		return errors.New("injected mid-revert write interruption")
 	}
-	tmp := path + ".revert-tmp"
+	target := path
+	if r.root != "" {
+		target = filepath.Join(r.root, path)
+	}
+	tmp := target + ".revert-tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
@@ -132,7 +154,7 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 		_ = os.Remove(tmp)
 		return fmt.Errorf("chmod %s: %w", path, err)
 	}
-	return os.Rename(tmp, path)
+	return os.Rename(tmp, target)
 }
 
 func (r *revertTx) Remove(_ context.Context, path string) error {
@@ -142,7 +164,11 @@ func (r *revertTx) Remove(_ context.Context, path string) error {
 	if r.shouldFail(path) {
 		return errors.New("injected mid-revert remove interruption")
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	target := path
+	if r.root != "" {
+		target = filepath.Join(r.root, path)
+	}
+	if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
 	return nil
@@ -370,21 +396,29 @@ func TestLinuxRootAndMacOSUserPlanSideEffectFreeHandoverVerifyAndInterruptedReve
 			if err != nil {
 				t.Fatalf("EvalSymlinks: %v", err)
 			}
-			cfgDir := filepath.Join(realTmp, "cfg")
 			journalDir := filepath.Join(realTmp, "journal")
 			lockPath := filepath.Join(realTmp, "host.lock")
-			for _, d := range []string{cfgDir, journalDir} {
+			var fsRoot, configPath, realConfigPath string
+			if tc.wantScope == contract.ScopeRoot {
+				fsRoot = filepath.Join(realTmp, "fsroot")
+				configPath = "/etc/agent-workstation-kit/workloads.toml"
+				realConfigPath = filepath.Join(fsRoot, configPath)
+			} else {
+				configPath = filepath.Join(realTmp, "cfg", "workloads.toml")
+				realConfigPath = configPath
+			}
+			for _, d := range []string{filepath.Dir(realConfigPath), journalDir} {
 				if err := os.MkdirAll(d, 0o700); err != nil {
 					t.Fatalf("mkdir %s: %v", d, err)
 				}
 			}
-			configPath := filepath.Join(cfgDir, "workloads.toml")
 			osHost, err := workloads.NewOSHost(workloads.WithOS(tc.goos), workloads.WithConfigPath(configPath))
 			if err != nil {
 				t.Fatalf("NewOSHost: %v", err)
 			}
 			fh := &fakeHost{
 				OSHost:       osHost,
+				root:         fsRoot,
 				groups:       []string{"agent-01"},
 				hasSubIDs:    true,
 				runtimeReady: true,
@@ -396,25 +430,44 @@ func TestLinuxRootAndMacOSUserPlanSideEffectFreeHandoverVerifyAndInterruptedReve
 			}
 
 			sink := &recordingSink{}
-			eng, err := engine.New(engine.Options{
+			opts := engine.Options{
 				JournalDir:  journalDir,
 				HostLock:    lockPath,
+				Root:        fsRoot,
 				Scope:       tc.wantScope,
 				Sink:        sink,
 				Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc019-" + tc.name)),
 				Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc019-" + tc.name}},
-			})
-			if err != nil {
-				t.Fatalf("engine.New: %v", err)
+			}
+			var eng *engine.Engine
+			if tc.wantScope == contract.ScopeRoot {
+				eng, err = enginetest.NewRootEngine(t, opts)
+				if err != nil {
+					t.Fatalf("enginetest.NewRootEngine: %v", err)
+				}
+			} else {
+				eng, err = engine.New(opts)
+				if err != nil {
+					t.Fatalf("engine.New: %v", err)
+				}
 			}
 
-			plan, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
+			in := contract.Inputs{Config: map[contract.ConfigKey]string{
 				workloads.ConfigKeyAgentAccount: "agent-01",
 				workloads.ConfigKeyRuntime:      tc.runtime,
 				workloads.ConfigKeyBinaryPath:   tc.binPath,
-			}})
-			if err != nil {
-				t.Fatalf("engine.Plan: %v", err)
+			}}
+			var plan contract.Plan
+			if tc.wantScope == contract.ScopeRoot {
+				plan, err = eng.StageRootPlan(ctx, u, in, testRootFleetCommit)
+				if err != nil {
+					t.Fatalf("engine.StageRootPlan: %v", err)
+				}
+			} else {
+				plan, err = eng.Plan(ctx, u, in)
+				if err != nil {
+					t.Fatalf("engine.Plan: %v", err)
+				}
 			}
 			// Plan MUST be side-effect-free (never calls RuntimeReady).
 			if fh.readyCalls != 0 {
@@ -425,8 +478,8 @@ func TestLinuxRootAndMacOSUserPlanSideEffectFreeHandoverVerifyAndInterruptedReve
 				// Linux ScopeRoot MUST NOT call RuntimeReady as root during Plan, Apply, or Verify!
 				// Apply emits EventHandover and Verify reports readiness as not-checked from root scope.
 				fh.runtimeReady = false
-				if err := eng.Apply(ctx, u, plan); err != nil {
-					t.Fatalf("Linux engine.Apply: %v", err)
+				if err := eng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); err != nil {
+					t.Fatalf("Linux engine.ApplyRoot: %v", err)
 				}
 				if fh.readyCalls != 0 {
 					t.Fatalf("Linux Apply/Verify called RuntimeReady %d times, want 0", fh.readyCalls)
@@ -495,7 +548,7 @@ func TestLinuxRootAndMacOSUserPlanSideEffectFreeHandoverVerifyAndInterruptedReve
 			if receipt.RunID == "" {
 				t.Fatalf("did not find verified receipt")
 			}
-			rtx := &revertTx{declared: map[string]bool{configPath: true}, failPath: configPath}
+			rtx := &revertTx{root: fsRoot, declared: map[string]bool{configPath: true}, failPath: configPath}
 			if err := workloads.New(fh).Revert(ctx, rtx, receipt); err == nil {
 				t.Fatalf("expected injected revert interruption")
 			}
@@ -503,12 +556,138 @@ func TestLinuxRootAndMacOSUserPlanSideEffectFreeHandoverVerifyAndInterruptedReve
 			if err := workloads.New(fh).Revert(ctx, rtx, receipt); err != nil {
 				t.Fatalf("resumed Revert: %v", err)
 			}
-			if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Stat(realConfigPath); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("expected configPath removed on Revert, got err=%v", err)
 			}
 			if err := workloads.New(fh).Revert(ctx, rtx, receipt); err != nil {
 				t.Fatalf("idempotent repeat Revert: %v", err)
 			}
 		})
+	}
+}
+
+func TestLinuxRootApprovalGateRefusesUnapprovedApplyAndDriftedPreconditions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	configPath := "/etc/agent-workstation-kit/workloads.toml"
+	realConfigPath := filepath.Join(fsRoot, configPath)
+	journalDir := filepath.Join(realTmp, "journal")
+	lockPath := filepath.Join(realTmp, "host.lock")
+	for _, d := range []string{filepath.Dir(realConfigPath), journalDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	origCfg := []byte("# prior workloads config\nschema_version = 1\n")
+	if err := os.WriteFile(realConfigPath, origCfg, 0o600); err != nil {
+		t.Fatalf("write origCfg: %v", err)
+	}
+
+	osHost, err := workloads.NewOSHost(workloads.WithOS("linux"), workloads.WithConfigPath(configPath))
+	if err != nil {
+		t.Fatalf("NewOSHost: %v", err)
+	}
+	fh := &fakeHost{
+		OSHost:       osHost,
+		root:         fsRoot,
+		groups:       []string{"agent-01"},
+		hasSubIDs:    true,
+		runtimeReady: true,
+	}
+	u := workloads.New(fh)
+	in := contract.Inputs{Config: map[contract.ConfigKey]string{
+		workloads.ConfigKeyAgentAccount: "agent-01",
+		workloads.ConfigKeyRuntime:      "podman",
+		workloads.ConfigKeyBinaryPath:   "/usr/bin/podman",
+	}}
+	eng, err := enginetest.NewRootEngine(t, engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Root:        fsRoot,
+		Scope:       contract.ScopeRoot,
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-approval-gate")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-approval-gate"}},
+	})
+	if err != nil {
+		t.Fatalf("enginetest.NewRootEngine: %v", err)
+	}
+	plan, err := eng.StageRootPlan(ctx, u, in, testRootFleetCommit)
+	if err != nil {
+		t.Fatalf("StageRootPlan: %v", err)
+	}
+
+	// 1. Direct Apply without root approval must fail with ErrRootApprovalRequired
+	// and not mutate workloads.toml.
+	if err := eng.Apply(ctx, u, plan); !errors.Is(err, engine.ErrRootApprovalRequired) {
+		t.Fatalf("eng.Apply(root workloads without approval) = %v, want ErrRootApprovalRequired", err)
+	}
+	if got, _ := os.ReadFile(realConfigPath); !bytes.Equal(got, origCfg) { //nolint:gosec // temp file
+		t.Fatalf("config modified on unapproved Apply: %q", got)
+	}
+
+	// 2. ApplyRoot with a wrong approval phrase must fail closed with ExitPersonMustAct.
+	if err := eng.ApplyRoot(ctx, u, plan, "wrong-phrase"); !errors.Is(err, engine.ErrRootApprovalRequired) || engine.ExitCode(err) != contract.ExitPersonMustAct {
+		t.Fatalf("eng.ApplyRoot(wrong phrase) = %v (exit %d), want ErrRootApprovalRequired (exit %d)", err, engine.ExitCode(err), contract.ExitPersonMustAct)
+	}
+	if got, _ := os.ReadFile(realConfigPath); !bytes.Equal(got, origCfg) { //nolint:gosec // temp file
+		t.Fatalf("config modified on declined ApplyRoot: %q", got)
+	}
+
+	// 3. Real non-root engine (os.Geteuid() != 0) refuses StageRootPlan, Apply, and ApplyRoot.
+	if os.Geteuid() != 0 {
+		nonRootJournal := filepath.Join(realTmp, "journal-nonroot")
+		if err := os.MkdirAll(nonRootJournal, 0o700); err != nil {
+			t.Fatalf("mkdir nonRootJournal: %v", err)
+		}
+		nonRootEng, err := engine.New(engine.Options{
+			JournalDir:  nonRootJournal,
+			HostLock:    filepath.Join(realTmp, "host-nonroot.lock"),
+			Root:        fsRoot,
+			Scope:       contract.ScopeRoot,
+			Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-approval-gate")),
+			Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-approval-gate"}},
+		})
+		if err != nil {
+			t.Fatalf("engine.New(non-root): %v", err)
+		}
+		if _, err := nonRootEng.StageRootPlan(ctx, u, in, testRootFleetCommit); !errors.Is(err, engine.ErrRootApprovalRequired) {
+			t.Fatalf("nonRootEng.StageRootPlan = %v, want ErrRootApprovalRequired", err)
+		}
+		if err := nonRootEng.Apply(ctx, u, plan); !errors.Is(err, engine.ErrRootApprovalRequired) {
+			t.Fatalf("nonRootEng.Apply = %v, want ErrRootApprovalRequired", err)
+		}
+		if err := nonRootEng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); !errors.Is(err, engine.ErrRootApprovalRequired) {
+			t.Fatalf("nonRootEng.ApplyRoot = %v, want ErrRootApprovalRequired", err)
+		}
+	}
+
+	// 4. Live drift between StageRootPlan and ApplyRoot is caught by
+	// CheckPreconditions under both locks and refused with ErrRootInputsChanged.
+	driftedCfg := []byte("# drifted after staging\nschema_version = 2\n")
+	if err := os.WriteFile(realConfigPath, driftedCfg, 0o600); err != nil {
+		t.Fatalf("write drifted config: %v", err)
+	}
+	if err := eng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); !errors.Is(err, engine.ErrRootInputsChanged) || !errors.Is(err, workloads.ErrPlanDrifted) {
+		t.Fatalf("eng.ApplyRoot(drifted target) = %v, want ErrRootInputsChanged wrapping ErrPlanDrifted", err)
+	}
+	if err := os.WriteFile(realConfigPath, origCfg, 0o600); err != nil {
+		t.Fatalf("restore orig config: %v", err)
+	}
+
+	// 5. Control: the exact same staged plan succeeds when supplied with the valid
+	// approval phrase through ApplyRoot, proving step 1 failed solely because of
+	// the root-approval gate.
+	if err := eng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); err != nil {
+		t.Fatalf("eng.ApplyRoot(valid phrase) = %v, want nil", err)
+	}
+	res, err := u.Verify(ctx, plan)
+	if err != nil || res.Outcome != contract.OutcomeVerified {
+		t.Fatalf("Verify after approved ApplyRoot: outcome=%q err=%v checks=%+v", res.Outcome, err, res.Checks)
 	}
 }
