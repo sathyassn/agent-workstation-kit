@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import AbstractContextManager, redirect_stderr
 from pathlib import Path
 from unittest import mock
 
@@ -43,6 +43,15 @@ class MachineIdentityTests(unittest.TestCase):
             "--connection-context", "local-console",
             "--apply",
         ]
+
+    def session_evidence_accepted(self) -> AbstractContextManager[object]:
+        """Accept the session check so apply-path tests do not read the live process chain.
+
+        The real check inspects ancestors through /proc or /bin/ps and fails
+        closed when it cannot, so an unstubbed apply test passes or fails with
+        the host and any sandbox around it.
+        """
+        return mock.patch.object(machine_identity, "connection_context_is_valid", return_value=True)
 
     def test_preview_renders_non_secret_identity_without_mutation(self) -> None:
         result = subprocess.run(self.command("Atlas"), check=True, capture_output=True, text=True)
@@ -152,13 +161,16 @@ class MachineIdentityTests(unittest.TestCase):
 
     def test_missing_platform_command_fails_before_install(self) -> None:
         argv = self.apply_command()
+        stderr = io.StringIO()
         with mock.patch.object(sys, "argv", argv), \
              mock.patch.object(machine_identity.os, "geteuid", return_value=0), \
              mock.patch.object(machine_identity, "actual_platform", return_value="linux"), \
+             self.session_evidence_accepted(), \
              mock.patch.object(machine_identity.shutil, "which", return_value=None), \
-             mock.patch.object(machine_identity, "atomic_install") as install:
+             mock.patch.object(machine_identity, "atomic_install") as install, redirect_stderr(stderr):
             self.assertEqual(2, machine_identity.main())
             install.assert_not_called()
+        self.assertIn("required command is unavailable", stderr.getvalue())
 
     def test_manifest_survives_os_naming_failure(self) -> None:
         argv = self.apply_command()
@@ -169,6 +181,7 @@ class MachineIdentityTests(unittest.TestCase):
                  mock.patch.object(machine_identity.os, "geteuid", return_value=0), \
                  mock.patch.object(machine_identity.os, "chown"), \
                  mock.patch.object(machine_identity, "actual_platform", return_value="linux"), \
+                 self.session_evidence_accepted(), \
                  mock.patch.object(machine_identity.shutil, "which", return_value="/usr/bin/hostnamectl"), \
                  mock.patch.object(machine_identity, "linux_hosts_conflicts", return_value=None), \
                  mock.patch.object(machine_identity, "set_os_names", side_effect=subprocess.CalledProcessError(1, ["hostnamectl"])):
@@ -182,6 +195,7 @@ class MachineIdentityTests(unittest.TestCase):
         with mock.patch.object(sys, "argv", argv), \
              mock.patch.object(machine_identity.os, "geteuid", return_value=0), \
              mock.patch.object(machine_identity, "actual_platform", return_value="linux"), \
+             self.session_evidence_accepted(), \
              mock.patch.object(machine_identity.shutil, "which", return_value="/usr/bin/hostnamectl"), \
              mock.patch.object(machine_identity, "linux_hosts_conflicts", return_value=None), \
              mock.patch.object(machine_identity, "atomic_install", side_effect=OSError("read-only filesystem")), \
@@ -204,6 +218,7 @@ class MachineIdentityTests(unittest.TestCase):
         with mock.patch.object(sys, "argv", argv), \
              mock.patch.object(machine_identity.os, "geteuid", return_value=0), \
              mock.patch.object(machine_identity, "actual_platform", return_value="linux"), \
+             self.session_evidence_accepted(), \
              mock.patch.object(machine_identity.shutil, "which", return_value="/usr/bin/hostnamectl"), \
              mock.patch.object(machine_identity, "linux_hosts_conflicts", return_value="old-host"), \
              mock.patch.object(machine_identity, "atomic_install") as install, redirect_stderr(stderr):
@@ -244,6 +259,7 @@ class MachineIdentityTests(unittest.TestCase):
                  mock.patch.object(machine_identity.os, "geteuid", return_value=0), \
                  mock.patch.object(machine_identity.os, "chown"), \
                  mock.patch.object(machine_identity, "actual_platform", return_value="linux"), \
+                 self.session_evidence_accepted(), \
                  mock.patch.object(machine_identity.shutil, "which", return_value="/usr/bin/tool"), \
                  mock.patch.object(machine_identity, "linux_hosts_conflicts", return_value=None), \
                  mock.patch.object(machine_identity, "set_os_names"), \
