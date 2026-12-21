@@ -14,10 +14,15 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/agentctl"
 )
+
+var _ engine.RootUnit = (*agentctl.Unit)(nil)
+
+const testRootFleetCommit = "test-fleet-commit"
 
 type fakeInspector struct{ id platform.ProcessIdentity }
 
@@ -28,11 +33,23 @@ func (f fakeInspector) Alive(context.Context, platform.ProcessIdentity) (bool, e
 
 type fakeHost struct {
 	*agentctl.OSHost
+	root           string
 	verifyErr      error
 	dirErr         error
 	visudoErr      error
 	visudoCalls    int
 	lastVisudoData []byte
+}
+
+func (f *fakeHost) realPath(p string) string {
+	if f.root == "" {
+		return p
+	}
+	return filepath.Join(f.root, p)
+}
+
+func (f *fakeHost) ReadFile(ctx context.Context, path string) (agentctl.FileState, error) {
+	return f.OSHost.ReadFile(ctx, f.realPath(path))
 }
 
 func (f *fakeHost) Owner(context.Context) (contract.Owner, error) {
@@ -65,6 +82,7 @@ type backupMetaEntry struct {
 }
 
 type revertTx struct {
+	root       string
 	declared   map[string]bool
 	backups    map[contract.BackupRef][]byte
 	backupMeta map[contract.BackupRef]backupMetaEntry
@@ -113,7 +131,11 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 	if r.shouldFail(path) {
 		return errors.New("injected mid-revert write interruption")
 	}
-	tmp := path + ".revert-tmp"
+	target := path
+	if r.root != "" {
+		target = filepath.Join(r.root, path)
+	}
+	tmp := target + ".revert-tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
@@ -121,7 +143,7 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 		_ = os.Remove(tmp)
 		return fmt.Errorf("chmod %s: %w", path, err)
 	}
-	return os.Rename(tmp, path)
+	return os.Rename(tmp, target)
 }
 
 func (r *revertTx) Remove(_ context.Context, path string) error {
@@ -131,7 +153,11 @@ func (r *revertTx) Remove(_ context.Context, path string) error {
 	if r.shouldFail(path) {
 		return errors.New("injected mid-revert remove interruption")
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	target := path
+	if r.root != "" {
+		target = filepath.Join(r.root, path)
+	}
+	if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
 	return nil
@@ -269,17 +295,18 @@ func TestApplyVisudoRollbackVerifyAndEveryBoundaryInterruptedRevertThroughRealEn
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	cfgDir := filepath.Join(realTmp, "etc-agentctl")
-	sudDir := filepath.Join(realTmp, "etc-sudoers-d")
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	configPath := "/etc/agentctl/config.toml"
+	sudoersPath := "/etc/sudoers.d/agentctl"
+	realConfigPath := filepath.Join(fsRoot, configPath)
+	realSudoersPath := filepath.Join(fsRoot, sudoersPath)
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
-	for _, d := range []string{cfgDir, sudDir, journalDir} {
+	for _, d := range []string{filepath.Dir(realConfigPath), filepath.Dir(realSudoersPath), journalDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
-	configPath := filepath.Join(cfgDir, "config.toml")
-	sudoersPath := filepath.Join(sudDir, "agentctl")
 
 	fh := &fakeHost{
 		OSHost: agentctl.NewOSHost(
@@ -287,44 +314,46 @@ func TestApplyVisudoRollbackVerifyAndEveryBoundaryInterruptedRevertThroughRealEn
 			agentctl.WithConfigPath(configPath),
 			agentctl.WithSudoersPath(sudoersPath),
 		),
+		root: fsRoot,
 	}
 	u := agentctl.New(fh)
-	eng, err := engine.New(engine.Options{
+	eng, err := enginetest.NewRootEngine(t, engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
+		Root:        fsRoot,
 		Scope:       contract.ScopeRoot,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc019-ac")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc019-ac"}},
 	})
 	if err != nil {
-		t.Fatalf("engine.New: %v", err)
+		t.Fatalf("enginetest.NewRootEngine: %v", err)
 	}
 
-	plan, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
+	plan, err := eng.StageRootPlan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
 		agentctl.ConfigKeyAgentAccount: "agent-01",
 		agentctl.ConfigKeySubcommands:  "version,status",
-	}})
+	}}, testRootFleetCommit)
 	if err != nil {
-		t.Fatalf("engine.Plan: %v", err)
+		t.Fatalf("StageRootPlan: %v", err)
 	}
 
 	// 1. visudo failure MUST abort Apply BEFORE writing either file!
 	fh.visudoErr = fmt.Errorf("%w: syntax error", agentctl.ErrInvalidSudoers)
-	if err := eng.Apply(ctx, u, plan); !errors.Is(err, agentctl.ErrInvalidSudoers) {
-		t.Fatalf("Apply(visudo fail) = %v, want ErrInvalidSudoers", err)
+	if err := eng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); !errors.Is(err, agentctl.ErrInvalidSudoers) {
+		t.Fatalf("ApplyRoot(visudo fail) = %v, want ErrInvalidSudoers", err)
 	}
-	for _, absent := range []string{configPath, sudoersPath} {
+	for _, absent := range []string{realConfigPath, realSudoersPath} {
 		if _, err := os.Stat(absent); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("file %s must not exist when visudo rejects rule: %v", absent, err)
 		}
 	}
 
-	// 2. Clean Apply writes config (0600) and sudoers (0440) and passes Verify!
+	// 2. Clean ApplyRoot writes config (0600) and sudoers (0440) and passes Verify!
 	fh.visudoErr = nil
-	if err := eng.Apply(ctx, u, plan); err != nil {
-		t.Fatalf("engine.Apply: %v", err)
+	if err := eng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); err != nil {
+		t.Fatalf("engine.ApplyRoot: %v", err)
 	}
-	if info, err := os.Stat(sudoersPath); err != nil || info.Mode().Perm() != 0o440 {
+	if info, err := os.Stat(realSudoersPath); err != nil || info.Mode().Perm() != 0o440 {
 		t.Fatalf("sudoers mode = %o (err=%v), want 0440", info.Mode().Perm(), err)
 	}
 	res, err := u.Verify(ctx, plan)
@@ -355,7 +384,7 @@ func TestApplyVisudoRollbackVerifyAndEveryBoundaryInterruptedRevertThroughRealEn
 		t.Fatalf("did not find verified receipt")
 	}
 	desc, _ := u.Describe(ctx)
-	rtx := &revertTx{declared: map[string]bool{}}
+	rtx := &revertTx{root: fsRoot, declared: map[string]bool{}}
 	for _, p := range desc.OwnedPaths {
 		rtx.declared[p] = true
 	}
@@ -370,7 +399,7 @@ func TestApplyVisudoRollbackVerifyAndEveryBoundaryInterruptedRevertThroughRealEn
 	if err := agentctl.New(fh).Revert(ctx, rtx, receipt); err != nil {
 		t.Fatalf("final resumed Revert: %v", err)
 	}
-	for _, gone := range []string{sudoersPath, configPath} {
+	for _, gone := range []string{realSudoersPath, realConfigPath} {
 		if _, err := os.Stat(gone); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected %s removed on Revert, got err=%v", gone, err)
 		}
@@ -388,27 +417,28 @@ func TestReplaceRevertValidatesBackupSudoersAndRestoresMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	cfgDir := filepath.Join(realTmp, "etc-agentctl")
-	sudDir := filepath.Join(realTmp, "etc-sudoers-d")
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	configPath := "/etc/agentctl/config.toml"
+	sudoersPath := "/etc/sudoers.d/agentctl"
+	realConfigPath := filepath.Join(fsRoot, configPath)
+	realSudoersPath := filepath.Join(fsRoot, sudoersPath)
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
-	for _, d := range []string{cfgDir, sudDir, journalDir} {
+	for _, d := range []string{filepath.Dir(realConfigPath), filepath.Dir(realSudoersPath), journalDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
-	configPath := filepath.Join(cfgDir, "config.toml")
-	sudoersPath := filepath.Join(sudDir, "agentctl")
 
 	origCfg := []byte("# prior config\nschema_version = 1\n")
 	origSud := []byte("# prior sudoers\nagent-01 ALL=(root) NOPASSWD: /opt/agent-workstation-kit/bin/agentctl version\n")
-	if err := os.WriteFile(configPath, origCfg, 0o600); err != nil {
+	if err := os.WriteFile(realConfigPath, origCfg, 0o600); err != nil {
 		t.Fatalf("write origCfg: %v", err)
 	}
-	if err := os.WriteFile(sudoersPath, origSud, 0o600); err != nil {
+	if err := os.WriteFile(realSudoersPath, origSud, 0o600); err != nil {
 		t.Fatalf("write origSud: %v", err)
 	}
-	if err := os.Chmod(sudoersPath, 0o440); err != nil { //nolint:gosec // standard 0440 sudoers file mode
+	if err := os.Chmod(realSudoersPath, 0o440); err != nil { //nolint:gosec // standard 0440 sudoers file mode
 		t.Fatalf("chmod origSud: %v", err)
 	}
 
@@ -418,28 +448,30 @@ func TestReplaceRevertValidatesBackupSudoersAndRestoresMode(t *testing.T) {
 			agentctl.WithConfigPath(configPath),
 			agentctl.WithSudoersPath(sudoersPath),
 		),
+		root: fsRoot,
 	}
 	u := agentctl.New(fh)
-	eng, err := engine.New(engine.Options{
+	eng, err := enginetest.NewRootEngine(t, engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
+		Root:        fsRoot,
 		Scope:       contract.ScopeRoot,
 		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc019-rep")),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc019-rep"}},
 	})
 	if err != nil {
-		t.Fatalf("engine.New: %v", err)
+		t.Fatalf("enginetest.NewRootEngine: %v", err)
 	}
 
-	plan, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
+	plan, err := eng.StageRootPlan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
 		agentctl.ConfigKeyAgentAccount: "agent-01",
 		agentctl.ConfigKeySubcommands:  "version,status",
-	}})
+	}}, testRootFleetCommit)
 	if err != nil {
-		t.Fatalf("Plan: %v", err)
+		t.Fatalf("StageRootPlan: %v", err)
 	}
-	if err := eng.Apply(ctx, u, plan); err != nil {
-		t.Fatalf("Apply: %v", err)
+	if err := eng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); err != nil {
+		t.Fatalf("ApplyRoot: %v", err)
 	}
 
 	entries, _ := os.ReadDir(filepath.Join(journalDir, "receipts"))
@@ -454,6 +486,7 @@ func TestReplaceRevertValidatesBackupSudoersAndRestoresMode(t *testing.T) {
 	_ = json.Unmarshal(rawMan, &engMan)
 
 	rtx := &revertTx{
+		root:       fsRoot,
 		declared:   map[string]bool{configPath: true, sudoersPath: true},
 		backups:    map[contract.BackupRef][]byte{},
 		backupMeta: map[contract.BackupRef]backupMetaEntry{},
@@ -484,13 +517,150 @@ func TestReplaceRevertValidatesBackupSudoersAndRestoresMode(t *testing.T) {
 	if err := agentctl.New(fh).Revert(ctx, rtx, receipt); err != nil {
 		t.Fatalf("Revert(replace): %v", err)
 	}
-	if got, _ := os.ReadFile(configPath); !bytes.Equal(got, origCfg) { //nolint:gosec // temp file
+	if got, _ := os.ReadFile(realConfigPath); !bytes.Equal(got, origCfg) { //nolint:gosec // temp file
 		t.Fatalf("configPath not restored byte-for-byte")
 	}
-	if got, _ := os.ReadFile(sudoersPath); !bytes.Equal(got, origSud) { //nolint:gosec // temp file
+	if got, _ := os.ReadFile(realSudoersPath); !bytes.Equal(got, origSud) { //nolint:gosec // temp file
 		t.Fatalf("sudoersPath not restored byte-for-byte")
 	}
-	if info, err := os.Stat(sudoersPath); err != nil || info.Mode().Perm() != 0o440 {
+	if info, err := os.Stat(realSudoersPath); err != nil || info.Mode().Perm() != 0o440 {
 		t.Fatalf("restored sudoers mode = %o (err=%v), want 0440", info.Mode().Perm(), err)
+	}
+}
+
+func TestRootApprovalGateRefusesUnapprovedApplyAndDriftedPreconditions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	realTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	configPath := "/etc/agentctl/config.toml"
+	sudoersPath := "/etc/sudoers.d/agentctl"
+	realConfigPath := filepath.Join(fsRoot, configPath)
+	realSudoersPath := filepath.Join(fsRoot, sudoersPath)
+	journalDir := filepath.Join(realTmp, "journal")
+	lockPath := filepath.Join(realTmp, "host.lock")
+	for _, d := range []string{filepath.Dir(realConfigPath), filepath.Dir(realSudoersPath), journalDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	origCfg := []byte("# prior config\nschema_version = 1\n")
+	origSud := []byte("# prior sudoers\nagent-01 ALL=(root) NOPASSWD: /opt/agent-workstation-kit/bin/agentctl version\n")
+	if err := os.WriteFile(realConfigPath, origCfg, 0o600); err != nil {
+		t.Fatalf("write origCfg: %v", err)
+	}
+	if err := os.WriteFile(realSudoersPath, origSud, 0o600); err != nil {
+		t.Fatalf("write origSud: %v", err)
+	}
+	if err := os.Chmod(realSudoersPath, 0o440); err != nil { //nolint:gosec // standard 0440 sudoers file mode
+		t.Fatalf("chmod origSud: %v", err)
+	}
+
+	fh := &fakeHost{
+		OSHost: agentctl.NewOSHost(
+			agentctl.WithOS("linux"),
+			agentctl.WithConfigPath(configPath),
+			agentctl.WithSudoersPath(sudoersPath),
+		),
+		root: fsRoot,
+	}
+	u := agentctl.New(fh)
+	in := contract.Inputs{Config: map[contract.ConfigKey]string{
+		agentctl.ConfigKeyAgentAccount: "agent-01",
+		agentctl.ConfigKeySubcommands:  "version,status",
+	}}
+	eng, err := enginetest.NewRootEngine(t, engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Root:        fsRoot,
+		Scope:       contract.ScopeRoot,
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-approval-gate")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-approval-gate"}},
+	})
+	if err != nil {
+		t.Fatalf("enginetest.NewRootEngine: %v", err)
+	}
+	plan, err := eng.StageRootPlan(ctx, u, in, testRootFleetCommit)
+	if err != nil {
+		t.Fatalf("StageRootPlan: %v", err)
+	}
+
+	// 1. Direct Apply without root approval must fail with ErrRootApprovalRequired
+	// and mutate neither config nor sudoers.
+	if err := eng.Apply(ctx, u, plan); !errors.Is(err, engine.ErrRootApprovalRequired) {
+		t.Fatalf("eng.Apply(root agentctl without approval) = %v, want ErrRootApprovalRequired", err)
+	}
+	if got, _ := os.ReadFile(realConfigPath); !bytes.Equal(got, origCfg) { //nolint:gosec // temp file
+		t.Fatalf("config modified on unapproved Apply: %q", got)
+	}
+	if got, _ := os.ReadFile(realSudoersPath); !bytes.Equal(got, origSud) { //nolint:gosec // temp file
+		t.Fatalf("sudoers modified on unapproved Apply: %q", got)
+	}
+
+	// 2. ApplyRoot with a wrong approval phrase must fail closed with ExitPersonMustAct.
+	if err := eng.ApplyRoot(ctx, u, plan, "wrong-phrase"); !errors.Is(err, engine.ErrRootApprovalRequired) || engine.ExitCode(err) != contract.ExitPersonMustAct {
+		t.Fatalf("eng.ApplyRoot(wrong phrase) = %v (exit %d), want ErrRootApprovalRequired (exit %d)", err, engine.ExitCode(err), contract.ExitPersonMustAct)
+	}
+	if got, _ := os.ReadFile(realConfigPath); !bytes.Equal(got, origCfg) { //nolint:gosec // temp file
+		t.Fatalf("config modified on declined ApplyRoot: %q", got)
+	}
+	if got, _ := os.ReadFile(realSudoersPath); !bytes.Equal(got, origSud) { //nolint:gosec // temp file
+		t.Fatalf("sudoers modified on declined ApplyRoot: %q", got)
+	}
+
+	// 3. Real non-root engine (os.Geteuid() != 0) refuses StageRootPlan, Apply, and ApplyRoot.
+	if os.Geteuid() != 0 {
+		nonRootJournal := filepath.Join(realTmp, "journal-nonroot")
+		if err := os.MkdirAll(nonRootJournal, 0o700); err != nil {
+			t.Fatalf("mkdir nonRootJournal: %v", err)
+		}
+		nonRootEng, err := engine.New(engine.Options{
+			JournalDir:  nonRootJournal,
+			HostLock:    filepath.Join(realTmp, "host-nonroot.lock"),
+			Root:        fsRoot,
+			Scope:       contract.ScopeRoot,
+			Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-approval-gate")),
+			Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-approval-gate"}},
+		})
+		if err != nil {
+			t.Fatalf("engine.New(non-root): %v", err)
+		}
+		if _, err := nonRootEng.StageRootPlan(ctx, u, in, testRootFleetCommit); !errors.Is(err, engine.ErrRootApprovalRequired) {
+			t.Fatalf("nonRootEng.StageRootPlan = %v, want ErrRootApprovalRequired", err)
+		}
+		if err := nonRootEng.Apply(ctx, u, plan); !errors.Is(err, engine.ErrRootApprovalRequired) {
+			t.Fatalf("nonRootEng.Apply = %v, want ErrRootApprovalRequired", err)
+		}
+		if err := nonRootEng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); !errors.Is(err, engine.ErrRootApprovalRequired) {
+			t.Fatalf("nonRootEng.ApplyRoot = %v, want ErrRootApprovalRequired", err)
+		}
+	}
+
+	// 4. Live drift between StageRootPlan and ApplyRoot is caught by
+	// CheckPreconditions under both locks and refused with ErrRootInputsChanged.
+	driftedCfg := []byte("# drifted after staging\nschema_version = 2\n")
+	if err := os.WriteFile(realConfigPath, driftedCfg, 0o600); err != nil {
+		t.Fatalf("write drifted config: %v", err)
+	}
+	if err := eng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); !errors.Is(err, engine.ErrRootInputsChanged) || !errors.Is(err, agentctl.ErrPlanDrifted) {
+		t.Fatalf("eng.ApplyRoot(drifted target) = %v, want ErrRootInputsChanged wrapping ErrPlanDrifted", err)
+	}
+	if err := os.WriteFile(realConfigPath, origCfg, 0o600); err != nil {
+		t.Fatalf("restore orig config: %v", err)
+	}
+
+	// 5. Control: the exact same staged plan succeeds when supplied with the valid
+	// approval phrase through ApplyRoot, proving step 1 failed solely because of
+	// the root-approval gate.
+	if err := eng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); err != nil {
+		t.Fatalf("eng.ApplyRoot(valid phrase) = %v, want nil", err)
+	}
+	res, err := u.Verify(ctx, plan)
+	if err != nil || res.Outcome != contract.OutcomeVerified {
+		t.Fatalf("Verify after approved ApplyRoot: outcome=%q err=%v checks=%+v", res.Outcome, err, res.Checks)
 	}
 }

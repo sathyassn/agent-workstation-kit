@@ -469,6 +469,40 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	}, nil
 }
 
+// CheckPreconditions verifies live host facts for an approved root plan under
+// the engine's host and journal locks before Apply mutates the target.
+func (u *Unit) CheckPreconditions(ctx context.Context, p contract.Plan) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	b, err := u.lookup(p.ID)
+	if err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if p.Unit != u.ID() || !slices.Equal(p.Changes, b.changes) {
+		return fmt.Errorf("preconditions %s: %w: plan does not match approved change set", u.ID(), ErrPlanDrifted)
+	}
+	if len(b.blockers) > 0 {
+		return fmt.Errorf("preconditions %s: %w: %s", u.ID(), ErrPlanBlocked, strings.Join(b.blockers, "; "))
+	}
+	if err := verifyPreApplyFile(ctx, u.host, b.configPath, b.configBefore); err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if err := verifyPreApplyFile(ctx, u.host, b.sudoersPath, b.sudoersBefore); err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if err := u.host.VerifyTargetDir(ctx, filepath.Dir(b.configPath)); err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if err := u.host.VerifyTargetDir(ctx, filepath.Dir(b.sudoersPath)); err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if _, err := u.host.VerifyBinary(ctx, b.cfg.BinaryPath); err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	return nil
+}
+
 // Apply re-verifies binary trust and validates the sudoers rule via visudo
 // BEFORE mutating any file, then writes /etc/agentctl/config.toml (0600) and
 // /etc/sudoers.d/agentctl (0440) atomically via tx.WriteFile.
