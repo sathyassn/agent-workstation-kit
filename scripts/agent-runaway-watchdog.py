@@ -11,7 +11,8 @@ Safety invariants:
 - Only eligible non-protected build/test/tool worker processes may be signaled.
 - Never signals a process group (`killpg`) that contains any protected process.
 - Never auto-deletes files on disk-writer breaches; logs redacted paths only.
-- Writes append-only SF7/SF8-redacted incident records to `kills.jsonl`.
+- Writes append-only incident records to `kills.jsonl`, with home paths,
+  secrets, emails and tailnet hostnames redacted.
 """
 from __future__ import annotations
 
@@ -134,7 +135,8 @@ NODE_TEST_RUNNER_TOKENS: tuple[str, ...] = (
     ".spec.",
 )
 
-# Redaction patterns for SF7/SF8 hygiene in kills.jsonl.
+# Redaction patterns for home paths, secrets, emails and tailnet hostnames in
+# kills.jsonl.
 # Home roots are assembled from parts so static repository path checks do not
 # match the redaction patterns themselves.
 _HOME_LINUX_ROOT = "/" + "home"

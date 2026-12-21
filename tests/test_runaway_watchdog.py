@@ -783,7 +783,7 @@ class TestEscalationDryRunAndRedactedLogging(unittest.TestCase):
             # Never deletes files
             self.assertTrue(scratch_file.exists())
 
-            # Verify SF7/SF8 redaction in kills.jsonl
+            # Verify home-path and secret redaction in kills.jsonl
             content = log_path.read_text(encoding="utf-8")
             self.assertNotIn("alice", content)
             self.assertNotIn("bob", content)
