@@ -41,6 +41,7 @@ step is in [docs/maintenance/releasing.md](docs/maintenance/releasing.md).
 
 ### Changed
 
+- Keep hosted macOS runners free for `main`: every push to `main` gets its own `CI` and `Go CI` concurrency group, so a later push or manual run no longer cancels it, and `Go fault injection (macos-latest)` and `Go root staging (macos-latest)` run on a pull request only when it changes the paths they test (TSK-1059).
 - Run the repository and Go CI workflows only for pull requests targeting `main`, pushes to `main`, and manual dispatches; a Go test (`tests/workflows/`) checks those triggers and the reported job names.
 - Versions: the Python `0.2.0-rc` line is frozen and never released as a final 0.2.0; the Go `wskit` releases as `1.0.0-alpha.N`, `-beta.N`, `-rc.N`, then `1.0.0` (`docs/maintenance/releasing.md`).
 - `.codeflow/policy.json` sets `git.security_review` and `git.dep_audit` to `warn`, as CodeFlow 3.1.1 writes them for the full tier, so the CI security review stops failing closed on a missing key.
