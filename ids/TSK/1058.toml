@@ -1,0 +1,11 @@
+id = "TSK-1058"
+uid = "73fd009d-be58-451b-ae7d-1614f81a27e3"
+kind = "TSK"
+title = "Add split-tunnel VPN unit with route resolution and restore-salt preservation"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-21T14:04:01Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
