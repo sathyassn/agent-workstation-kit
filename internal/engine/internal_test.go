@@ -81,7 +81,7 @@ func TestLockOrderHostThenJournal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &Engine{opts: Options{JournalDir: dir, HostLock: filepath.Join(dir, "host.lock"), LockPoll: time.Millisecond}}
+	e := &Engine{opts: Options{JournalDir: dir, LockPoll: time.Millisecond}, executionLock: filepath.Join(dir, "host.lock")}
 	l := &locks{e: e}
 	err = l.withJournal(context.Background(), func() error { return l.takeHost(context.Background()) })
 	if !errors.Is(err, ErrLockOrder) {

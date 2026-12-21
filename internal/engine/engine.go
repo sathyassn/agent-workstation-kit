@@ -71,14 +71,18 @@ const (
 	DefaultStateRestoreTimeout = 30 * time.Second
 )
 
-// Options configure an Engine. JournalDir, HostLock, Containment and
-// Inspector are required.
+// Options configure an Engine. JournalDir, an execution lock location,
+// Containment and Inspector are required.
 type Options struct {
 	// JournalDir is this journal's private folder: the record, receipts and
 	// backups.
 	JournalDir string
-	// HostLock is the host lock file, shared by every journal on the host.
+	// HostLock is the explicit execution lock file. For a root journal it
+	// is the shared host lock.
 	HostLock string
+	// AccountRunDir selects account-setup.lock for user-scoped transactions.
+	// Use the same run directory for client and planned work on the account.
+	AccountRunDir string
 	// Root is the test root: every declared path is resolved under it. Empty
 	// means the real filesystem root.
 	Root string
@@ -140,19 +144,24 @@ type Options struct {
 	// afterLstat, set only by tests in this package, runs between lstat and
 	// open in backupOne to exercise the TOCTOU window deterministically.
 	afterLstat func(path string)
-	// Fault is called at every Point. Nil uses the build's default, which
-	// is no hook unless the binary is built with the faultinject tag.
+	// Fault is a test callback in faultinject builds. Nil selects the
+	// environment-driven hook in those builds.
 	Fault FaultFunc
+	// clientHome is set by NewClient and resolved under Root, when present.
+	clientHome string
 }
 
 // Engine runs unit transactions against one journal.
 type Engine struct {
-	opts     Options
-	provMu   sync.RWMutex
-	pkgDBIDs map[platform.FileID]string
-	emitMu   sync.Mutex
-	seqMu    sync.Mutex
-	seq      uint64
+	opts            Options
+	executionLock   string
+	provMu          sync.RWMutex
+	pkgDBIDs        map[platform.FileID]string
+	clientJournalID platform.FileID
+	clientRunDirID  platform.FileID
+	emitMu          sync.Mutex
+	seqMu           sync.Mutex
+	seq             uint64
 }
 
 // sequencedSink is an optional interface implemented by events.Sink so Seq
@@ -207,8 +216,10 @@ func New(opts Options) (*Engine, error) {
 	switch {
 	case opts.JournalDir == "" || !filepath.IsAbs(opts.JournalDir):
 		return nil, fmt.Errorf("%w: JournalDir must be absolute", ErrInvalidOptions)
-	case opts.HostLock == "" || !filepath.IsAbs(opts.HostLock):
+	case opts.AccountRunDir == "" && !filepath.IsAbs(opts.HostLock):
 		return nil, fmt.Errorf("%w: HostLock must be absolute", ErrInvalidOptions)
+	case opts.AccountRunDir != "" && (opts.HostLock != "" || opts.Scope != contract.ScopeUser || !filepath.IsAbs(opts.AccountRunDir)):
+		return nil, fmt.Errorf("%w: AccountRunDir must be absolute and selects the lock for user scope", ErrInvalidOptions)
 	case opts.Root != "" && !filepath.IsAbs(opts.Root):
 		return nil, fmt.Errorf("%w: Root must be absolute", ErrInvalidOptions)
 	case opts.Containment == nil || opts.Inspector == nil:
@@ -236,6 +247,18 @@ func New(opts Options) (*Engine, error) {
 		}
 		opts.Validators = copied
 	}
+	var err error
+	if opts.Root != "" {
+		if opts.Root, err = canonical(opts.Root); err != nil {
+			return nil, err
+		}
+	}
+	if opts.clientHome != "" {
+		opts.clientHome = (&Engine{opts: opts}).real(opts.clientHome)
+		if err := checkClientHome(opts.clientHome); err != nil {
+			return nil, err
+		}
+	}
 	if err := checkExistingAncestors(opts.JournalDir); err != nil {
 		return nil, fmt.Errorf("journal folder: %w", err)
 	}
@@ -247,20 +270,34 @@ func New(opts Options) (*Engine, error) {
 	}
 	// Resolve the configured paths once; every later operation walks these
 	// canonical paths without following links.
-	var err error
 	if opts.JournalDir, err = canonical(opts.JournalDir); err != nil {
 		return nil, err
 	}
-	lockDir, err := canonical(filepath.Dir(opts.HostLock))
-	if err != nil {
-		return nil, err
+	var journalID, runDirID platform.FileID
+	var executionLock string
+	if opts.AccountRunDir != "" {
+		runDir, err := prepareAccountRunDir(opts)
+		if err != nil {
+			return nil, err
+		}
+		executionLock = filepath.Join(runDir, accountSetupLock)
+		if opts.clientHome != "" {
+			if runDirID, err = clientPrivateDirID(runDir, opts.clientHome); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		lockDir, err := canonical(filepath.Dir(opts.HostLock))
+		if err != nil {
+			return nil, err
+		}
+		executionLock = filepath.Join(lockDir, filepath.Base(opts.HostLock))
+		if err := platform.CheckTrustedAncestors(lockDir); err != nil {
+			return nil, fmt.Errorf("host lock folder: %w", err)
+		}
 	}
-	opts.HostLock = filepath.Join(lockDir, filepath.Base(opts.HostLock))
-	if err := platform.CheckTrustedAncestors(lockDir); err != nil {
-		return nil, fmt.Errorf("host lock folder: %w", err)
-	}
-	if opts.Root != "" {
-		if opts.Root, err = canonical(opts.Root); err != nil {
+	if opts.clientHome != "" {
+		if journalID, err = clientPrivateDirID(opts.JournalDir, opts.clientHome); err != nil {
 			return nil, err
 		}
 	}
@@ -280,9 +317,7 @@ func New(opts Options) (*Engine, error) {
 	if opts.metaOps == nil {
 		opts.metaOps = osMetadataOps{}
 	}
-	if opts.Fault == nil {
-		opts.Fault = defaultFault()
-	}
+	configureFault(&opts)
 	if opts.isRoot == nil {
 		opts.isRoot = func() bool { return os.Geteuid() == 0 }
 	}
@@ -300,7 +335,10 @@ func New(opts Options) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Engine{opts: opts, pkgDBIDs: pkgIDs}, nil
+	return &Engine{
+		opts: opts, executionLock: executionLock, pkgDBIDs: pkgIDs,
+		clientJournalID: journalID, clientRunDirID: runDirID,
+	}, nil
 }
 
 func (e *Engine) meta() metadataOps {
@@ -313,12 +351,6 @@ func (e *Engine) meta() metadataOps {
 func setDefault(d *time.Duration, v time.Duration) {
 	if *d <= 0 {
 		*d = v
-	}
-}
-
-func (e *Engine) fault(p Point) {
-	if e.opts.Fault != nil {
-		e.opts.Fault(p)
 	}
 }
 
@@ -371,6 +403,9 @@ func (e *Engine) Plan(ctx context.Context, u contract.Unit, in contract.Inputs) 
 	}
 	if desc.Unit != u.ID() {
 		return contract.Plan{}, fmt.Errorf("%w: unit %q, description %q", ErrUnitMismatch, u.ID(), desc.Unit)
+	}
+	if err := e.checkClientDescription(desc); err != nil {
+		return contract.Plan{}, err
 	}
 	p, err := u.Plan(ctx, in)
 	if err != nil {
@@ -636,8 +671,12 @@ func (e *Engine) ApplyWithDrift(ctx context.Context, u contract.Unit, p contract
 	if err != nil {
 		return fmt.Errorf("describe %s: %w", u.ID(), err)
 	}
+	p = e.clientPlan(u.ID(), p)
 	if desc.Unit != u.ID() || p.Unit != u.ID() {
 		return fmt.Errorf("%w: unit %q, description %q, plan %q", ErrUnitMismatch, u.ID(), desc.Unit, p.Unit)
+	}
+	if err := e.checkClientDescription(desc); err != nil {
+		return err
 	}
 	if err := e.rootAdmissionError(desc.Scope); err != nil {
 		return err
@@ -712,22 +751,24 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 		return err
 	}
 	rec := &Record{
-		Status: StatusApplying, RunID: runID, Unit: desc.Unit, PlanID: p.ID,
-		PlanDigest: p.Digest, Scope: e.opts.Scope, Executor: self, Step: contract.StepApply,
+		Status: StatusApplying, RunID: runID, Unit: desc.Unit, Scope: e.opts.Scope,
+		Executor: self, Client: e.isClient(), Step: contract.StepApply,
+		PlanDroppedNotes: extractDroppedXattrNotes(p.CannotUndo), RootApproval: approval,
+	}
+	if !rec.Client {
+		rec.PlanID, rec.PlanDigest = p.ID, p.Digest
+		rec.PlanDigestKind = PlanDigestVerbatim
+		if approval != nil {
+			rec.PlanDigestKind = PlanDigestCanonical
+		} else if canon, derr := planDigest(p); derr == nil && p.Digest == canon {
+			rec.PlanDigestKind = PlanDigestCanonical
+		}
 	}
 	m, err := e.backup(bk, runID, desc)
 	if err != nil {
 		return e.failStep(rec, contract.StepBackup, err, false)
 	}
 	e.emitBackupWarnings(runID, desc.Unit, m)
-	digestKind := PlanDigestVerbatim
-	droppedNotes := extractDroppedXattrNotes(p.CannotUndo)
-	if approval != nil {
-		digestKind = PlanDigestCanonical
-	} else if canon, derr := planDigest(p); derr == nil && p.Digest == canon {
-		digestKind = PlanDigestCanonical
-	}
-	rec.PlanDigestKind, rec.PlanDroppedNotes, rec.RootApproval = digestKind, droppedNotes, approval
 	if err := l.withJournal(bk, func() error {
 		if approval != nil {
 			if err := e.writeRootApproval(runID, approval); err != nil {
@@ -765,7 +806,7 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 		return e.failRun(bk, l, rec, m, err)
 	}
 	if err := e.writeReceipt(contract.Receipt{
-		RunID: runID, Unit: desc.Unit, PlanDigest: p.Digest, Changes: t.Changes(),
+		RunID: runID, Unit: desc.Unit, PlanDigest: rec.PlanDigest, Changes: t.Changes(),
 		Time: e.opts.Now().UTC(), Outcome: contract.OutcomeVerified,
 	}); err != nil {
 		// The receipt rename may already have happened. Resume checks it

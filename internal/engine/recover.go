@@ -52,11 +52,11 @@ type ResumeResult struct {
 //  1. Under the journal lock, it reads the record. A live executor, told by
 //     boot ID, PID and start time, or a live claim by another starter
 //     returns exit 4. Otherwise it writes its own recovery claim.
-//  2. Under the claim and before taking the host lock, it empties the run's
+//  2. It takes the execution lock (host or account), then empties the run's
 //     containment within its bound. If it cannot, it withdraws the claim
-//     and returns exit 4 without taking the host lock.
-//  3. It takes the host lock, then the journal lock, and re-reads the
-//     record and receipts: another starter may have finished meanwhile.
+//     and returns exit 4.
+//  3. It re-reads the record and receipts under the execution lock. Another
+//     starter may have finished meanwhile.
 //  4. It restores from the manifest, closes the run with a failed receipt,
 //     and reapplies the unit unless RestoreOnly is set.
 func (e *Engine) Resume(ctx context.Context, resolve Resolver, o ResumeOptions) (_ ResumeResult, err error) {
@@ -70,7 +70,7 @@ func (e *Engine) Resume(ctx context.Context, resolve Resolver, o ResumeOptions) 
 		return ResumeResult{}, fmt.Errorf("own identity: %w", err)
 	}
 	l := &locks{e: e}
-	rec, err := e.claim(ctx, l, self)
+	rec, err := e.claim(ctx, l, self, o.RestoreOnly)
 	if err != nil || rec == nil {
 		return ResumeResult{Action: ResumeNothing}, err
 	}
@@ -123,7 +123,7 @@ func (e *Engine) Resume(ctx context.Context, resolve Resolver, o ResumeOptions) 
 
 // claim reads the record and, if it is unfinished and abandoned, writes this
 // starter's claim. It returns nil when there is nothing to recover.
-func (e *Engine) claim(ctx context.Context, l *locks, self platform.ProcessIdentity) (*Record, error) {
+func (e *Engine) claim(ctx context.Context, l *locks, self platform.ProcessIdentity, restoreOnly bool) (*Record, error) {
 	var rec *Record
 	err := l.withJournal(ctx, func() error {
 		if err := e.prepareJournal(); err != nil {
@@ -141,6 +141,9 @@ func (e *Engine) claim(ctx context.Context, l *locks, self platform.ProcessIdent
 				return err
 			}
 		}
+		if r.Client != e.isClient() {
+			return fmt.Errorf("%w: run %s requires its original transaction mode", ErrRecoveryPending, r.RunID)
+		}
 		if r.Claim != nil && r.Claim.Claimant != self {
 			live, err := e.claimLive(ctx, r.Claim)
 			if err != nil {
@@ -151,6 +154,7 @@ func (e *Engine) claim(ctx context.Context, l *locks, self platform.ProcessIdent
 			}
 		}
 		r.Claim = &Claim{RunID: r.RunID, Claimant: self, Expires: e.opts.Now().Add(e.opts.ClaimTTL).UTC()}
+		r.RestoreOnly = r.RestoreOnly || restoreOnly
 		if err := e.writeRecord(r); err != nil {
 			return err
 		}
@@ -251,7 +255,7 @@ func (e *Engine) dropClaim(ctx context.Context, l *locks, runID contract.RunID, 
 
 // recoverLocked restores and reapplies. The caller holds the host lock and
 // the claim on rec.
-func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.ProcessIdentity, rec *Record, resolve Resolver, o ResumeOptions, k *claimKeeper) (ResumeResult, error) {
+func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.ProcessIdentity, rec *Record, resolve Resolver, o ResumeOptions, k *claimKeeper) (_ ResumeResult, err error) {
 	bk := context.WithoutCancel(ctx)
 	res := ResumeResult{RunID: rec.RunID}
 	receipt, err := e.readReceipt(rec.RunID)
@@ -265,11 +269,7 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 		}
 		rec.Status, rec.Claim = StatusIdle, nil
 		res.Action = ResumeCompleted
-		return res, l.withJournal(bk, func() error { return e.writeRecord(rec) })
-	}
-	next := StatusRestored
-	if o.RestoreOnly || rec.RestoreOnly {
-		next = StatusIdle
+		return res, e.closeRecovery(bk, l, rec)
 	}
 	if receipt == nil || rec.Status != StatusRestored {
 		m, err := e.readManifest(rec.RunID)
@@ -278,22 +278,28 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 			cause := e.failStep(rec, contract.StepRevert, fmt.Errorf("%w: %w", ErrRestoreFailed, err), false)
 			return res, errors.Join(cause, e.dropClaim(bk, l, rec.RunID, self))
 		}
-		rec.RestoreOnly = rec.RestoreOnly || o.RestoreOnly
 		if err := k.err(); err != nil {
 			return res, err
 		}
 		// The durable intent and backup are the recovery authority.
 		// Supplemental diagnostics must not prevent the next start restoring.
 		reportErr := e.recordInterrupted(rec)
-		restoreLogErr, restoreErr := e.restoreRun(bk, l, rec, m, next)
+		restoreLogErr, restoreErr := e.restoreRun(bk, l, rec, m, StatusRestored)
 		reportErr = errors.Join(reportErr, restoreLogErr)
 		if restoreErr != nil {
 			_ = k.stopRenewing()
 			return res, errors.Join(reportErr, e.failStep(rec, contract.StepRevert, restoreErr, true), e.dropClaim(bk, l, rec.RunID, self))
 		}
 		if reportErr != nil {
-			_ = k.stopRenewing()
-			return ResumeResult{Action: ResumeRestored, RunID: rec.RunID}, errors.Join(reportErr, e.dropClaim(bk, l, rec.RunID, self))
+			res.Action = ResumeRestored
+			if err := k.stopRenewing(); err != nil {
+				return res, errors.Join(reportErr, err, e.dropClaim(bk, l, rec.RunID, self))
+			}
+			if rec.RestoreOnly {
+				// The restore is complete; only its diagnostics failed.
+				return res, errors.Join(reportErr, e.closeRecovery(bk, l, rec))
+			}
+			return res, errors.Join(reportErr, e.dropClaim(bk, l, rec.RunID, self))
 		}
 	}
 	res.Action = ResumeRestored
@@ -301,11 +307,15 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 	if err := k.stopRenewing(); err != nil {
 		return res, err
 	}
-	if next == StatusIdle {
-		rec.Status, rec.Claim = StatusIdle, nil
-		return res, l.withJournal(bk, func() error { return e.writeRecord(rec) })
+	if rec.RestoreOnly {
+		return res, e.closeRecovery(bk, l, rec)
 	}
 
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, e.dropClaim(bk, l, rec.RunID, self))
+		}
+	}()
 	if rec.RootApproval != nil {
 		if err := e.reapplyRoot(ctx, l, self, rec, o); err != nil {
 			return res, err
@@ -317,16 +327,26 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 		rec.Status, rec.Claim = StatusIdle, nil
 		return res, errors.Join(err, l.withJournal(bk, func() error { return e.writeRecord(rec) }))
 	}
+	if resolve == nil {
+		return res, fmt.Errorf("%w: resume requires a unit resolver", ErrInvalidOptions)
+	}
 	u, p, err := resolve(ctx, rec.Unit)
 	if err != nil {
 		return res, fmt.Errorf("resolve %s for reapply: %w", rec.Unit, err)
+	}
+	if u == nil {
+		return res, fmt.Errorf("%w: resolver returned no unit for %q", ErrUnitMismatch, rec.Unit)
 	}
 	desc, err := u.Describe(ctx)
 	if err != nil {
 		return res, fmt.Errorf("describe %s: %w", rec.Unit, err)
 	}
+	p = e.clientPlan(rec.Unit, p)
 	if desc.Unit != rec.Unit || u.ID() != rec.Unit || p.Unit != rec.Unit {
 		return res, fmt.Errorf("%w: resolver returned %q for %q", ErrUnitMismatch, u.ID(), rec.Unit)
+	}
+	if err := e.checkClientDescription(desc); err != nil {
+		return res, err
 	}
 	if err := e.rootAdmissionError(desc.Scope); err != nil {
 		rec.Status, rec.Claim = StatusIdle, nil
@@ -372,6 +392,8 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 		// Backward compatibility for v1 records written before plan_digest_kind
 		// existed: accept either a canonical match or a verbatim digest match.
 		switch {
+		case rec.Client:
+			p.CannotUndo = finalised.CannotUndo
 		case finalised.Digest == rec.PlanDigest:
 			p = finalised
 		case p.Digest != "" && p.Digest == rec.PlanDigest:
@@ -387,6 +409,15 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 	}
 	res.Action = ResumeReapplied
 	return res, nil
+}
+
+func (e *Engine) closeRecovery(ctx context.Context, l *locks, rec *Record) error {
+	rec.Status, rec.Claim = StatusIdle, nil
+	if err := l.withJournal(ctx, func() error { return e.writeRecord(rec) }); err != nil {
+		return err
+	}
+	e.fault(PointIdle)
+	return nil
 }
 
 // reapplyRoot reuses the durable approval after restore. Both locks protect

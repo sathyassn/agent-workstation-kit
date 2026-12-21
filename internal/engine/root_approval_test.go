@@ -29,6 +29,7 @@ type rootTestUnit struct {
 	oneFileUnit
 	check  func(contract.Plan) error
 	status func() (contract.Status, error)
+	verify func()
 	calls  int
 }
 
@@ -62,6 +63,13 @@ func (u *rootTestUnit) Status(context.Context) (contract.Status, error) {
 		return u.status()
 	}
 	return contract.Status{Unit: u.ID()}, nil
+}
+
+func (u *rootTestUnit) Verify(ctx context.Context, p contract.Plan) (contract.Result, error) {
+	if u.verify != nil {
+		u.verify()
+	}
+	return u.oneFileUnit.Verify(ctx, p)
 }
 
 func rootTestEngine(t *testing.T) (*Engine, *rootTestUnit, contract.Plan) {
@@ -337,10 +345,8 @@ func TestRootResumeUsesOnlyApprovedInputs(t *testing.T) {
 			t.Parallel()
 			e, u, p := rootTestEngine(t)
 			interrupt := errors.New("interrupted")
-			e.opts.Fault = func(point Point) {
-				if point == PointApplied {
-					panic(interrupt)
-				}
+			u.verify = func() {
+				panic(interrupt)
 			}
 			func() {
 				defer func() {
@@ -351,7 +357,7 @@ func TestRootResumeUsesOnlyApprovedInputs(t *testing.T) {
 				}()
 				_ = e.ApplyRoot(t.Context(), u, p, ApprovalPhrase(p.Digest))
 			}()
-			e.opts.Fault = func(Point) {}
+			u.verify = nil
 			rec, err := e.readRecord()
 			if err != nil || rec == nil || rec.RootApproval == nil {
 				t.Fatalf("interrupted apply did not retain approval (%v)", err)

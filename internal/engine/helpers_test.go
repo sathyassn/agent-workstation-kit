@@ -27,6 +27,13 @@ const (
 
 var errNotRestored = errors.New("apply started from a state that was not restored")
 
+func requireFaultInjection(t *testing.T) {
+	t.Helper()
+	if !engine.FaultInjectionEnabledForTest {
+		t.Skip("requires -tags faultinject")
+	}
+}
+
 func ptr(s string) *string { return &s }
 
 // originalState is the machine before any apply; appliedState after one.
@@ -375,10 +382,52 @@ func runCrashing(fn func()) (crashed bool) {
 // dead, and returns the dead executor's identity.
 func (w *world) abandon(t *testing.T, p engine.Point, u contract.Unit) platform.ProcessIdentity {
 	t.Helper()
+	requireFaultInjection(t)
 	e, self := w.engine(t, func(o *engine.Options) { o.Fault = crashAt(p) })
 	if !runCrashing(func() { _ = e.Apply(context.Background(), u, testPlan()) }) {
 		t.Fatalf("apply did not reach %s", p)
 	}
 	w.table.Kill(self)
 	return self
+}
+
+const faultHostFile = "fault-hostname.json"
+
+func faultHostnameProvider(t *testing.T, w *world) contract.StateProvider {
+	t.Helper()
+	runner, err := platformtest.NewFileHostnameRunner(filepath.Join(w.dir, faultHostFile), platformtest.HostnameState{
+		Static:        testOrigHostname,
+		Pretty:        "Lab Fault Orig",
+		Transient:     testOrigHostname,
+		LocalHostName: testOrigHostname,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.wireHostnameRunner(runner)
+	return newHostnameProvider(runner)
+}
+
+// assertFinished checks the end state every run must reach: the unit
+// applied, the record idle, a verified receipt for the last run, and no
+// temporary files. When a fault-hostname fixture was seeded in w.dir, it also
+// verifies the applied hostname state.
+func assertFinished(t *testing.T, w *world, what string) {
+	t.Helper()
+	w.assertState(t, appliedState(), what)
+	w.assertNoTemps(t)
+	if _, err := os.Stat(filepath.Join(w.dir, faultHostFile)); err == nil {
+		hostProv := faultHostnameProvider(t, w)
+		gotHost, err := hostProv.Read(context.Background(), platform.HostnameKeyStatic)
+		if err != nil || gotHost.Value != testAppliedHostname {
+			t.Fatalf("%s: hostname = %+v, %v; want %q", what, gotHost, err, testAppliedHostname)
+		}
+	}
+	rec := w.record(t)
+	if rec == nil || rec.Status != engine.StatusIdle {
+		t.Fatalf("%s: record = %+v, want idle", what, rec)
+	}
+	if r := w.receipt(t, rec.RunID); r == nil || r.Outcome != contract.OutcomeVerified {
+		t.Fatalf("%s: receipt for %s = %+v, want verified", what, rec.RunID, r)
+	}
 }

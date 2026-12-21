@@ -14,6 +14,8 @@ const (
 	PointAtomicRenamed Point = "atomic.renamed"
 	// PointBackupEntry: one declared path is backed up.
 	PointBackupEntry Point = "backup.entry"
+	// PointManifest: the complete backup and its manifest are durable.
+	PointManifest Point = "backup.manifest"
 	// PointIntent: the apply record is durable; nothing is changed yet.
 	PointIntent Point = "intent.written"
 	// PointMutation: one target change is durable.
@@ -26,6 +28,8 @@ const (
 	PointStateWrite Point = "tx.state-write"
 	// PointLaunch: the containment name is durable; the tool is not started.
 	PointLaunch Point = "tx.launch"
+	// PointLaunchAck: the supervisor's identity is durable and its gate is held.
+	PointLaunchAck Point = "tx.launch-ack"
 	// PointCommandDone: a tool has ended.
 	PointCommandDone Point = "tx.command-done"
 	// PointCommandEmptied: a tool's containment is proven empty and the

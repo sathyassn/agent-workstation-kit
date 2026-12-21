@@ -353,6 +353,7 @@ func (e *Engine) backup(ctx context.Context, runID contract.RunID, desc contract
 	if err := e.writeJSON(filepath.Join(dir, manifestFile), m); err != nil {
 		return nil, err
 	}
+	e.fault(PointManifest)
 	return m, nil
 }
 
@@ -554,6 +555,9 @@ func (e *Engine) restoreInner(ctx context.Context, l *locks, rec *Record, m *Man
 // pre-validation failure exits 4 with zero state or file mutations.
 func (e *Engine) validateManifestForRestore(dir string, m *Manifest) error {
 	for _, en := range m.Entries {
+		if e.isClient() && en.Kind != KindAbsent && (en.Kind != KindFile || en.UID != os.Geteuid()) {
+			return fmt.Errorf("%w: cannot restore %q as an account file", ErrClientScope, en.Path)
+		}
 		if isPackageDBPath(en.Path) {
 			return fmt.Errorf("%w: %w: %q", ErrRestoreMismatch, ErrPackageDBPath, en.Path)
 		}
