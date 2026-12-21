@@ -1,0 +1,11 @@
+id = "TSK-1059"
+uid = "66cdd0b8-1195-46bc-8c2c-cccd94f179f3"
+kind = "TSK"
+title = "Prioritize main macOS runner slots over PR runs and limit concurrent PR macOS jobs"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-21T17:13:29Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
