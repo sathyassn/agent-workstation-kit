@@ -1,0 +1,11 @@
+id = "TSK-1054"
+uid = "1de6dd7d-01c4-4639-ac8b-6ed8c526183d"
+kind = "TSK"
+title = "feat(agent-work): slice drop-in for the Linux agent work service"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-21T07:24:51Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
