@@ -44,6 +44,18 @@ next_review = "2027-05-22"
 purpose = "CLI command tree, shared flags, completions and man-page generation"
 
 [[tool]]
+id = "go-md2man"
+kind = "go-library"
+module = "github.com/cpuguy83/go-md2man/v2"
+version = "v2.0.6"
+sum = "h1:XJtiaUW6dEEqVuZiMTn1ldk455QWwEIsMIJlo5vtkx0="
+source = "https://github.com/cpuguy83/go-md2man"
+licence = "MIT"
+last_review = "2026-12-03"
+next_review = "2027-06-03"
+purpose = "Render the generated command and exit status sections of wskit(1)"
+
+[[tool]]
 id = "fang"
 kind = "go-library"
 module = "charm.land/fang/v2"
