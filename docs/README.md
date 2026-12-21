@@ -100,6 +100,7 @@ restating changing product choices, field definitions, or operating rules.
 | Browser tunnel unit (loopback remote sign-in) | [Browser tunnel unit](browser-tunnel.md) |
 | Remote desktop unit (NoMachine & Screen Sharing) | [Remote desktop unit](remote-desktop.md) |
 | Acceptance, burn-in, and maintenance | [Validation and operations](09-validation-and-operations.md) |
+| Host doctor, drift checks, and reboot plan (`wskit doctor`) | [Doctor unit](doctor.md) |
 | Human/script/setup-agent boundaries | [Responsibility matrix](10-human-script-agent-matrix.md) |
 | Vendor claims and research dates | [Primary-source register](11-primary-sources.md) |
 | Inventory, migrations, canaries, and cohorts | [Fleet rollout and change management](12-fleet-rollout-and-change-management.md) |
