@@ -428,4 +428,6 @@ if path_is_root_controlled relative/path; then
   exit 1
 fi
 
+"$BASH" "$repo_dir/tests/test_owner_setup.sh"
+
 printf 'Shell behavior tests passed.\n'

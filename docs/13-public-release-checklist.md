@@ -37,8 +37,9 @@ do not replace legal approval or live-machine evidence.
 - [x] Obtain explicit owner approval before creating the public GitHub repository
       or pushing.
 - [x] Create the empty public repository without uploading unreviewed data.
-- [x] Require PRs, passing CI, independent approval, and protected default branch.
-- [x] Require both the repository-validation and secret-scan jobs.
+- [x] Protect the default branch with pull requests, passing CI, and independent
+      approval. For a new GitHub repository, follow the owner setup below.
+- [x] Check that the required CI names match the release policy.
 - [ ] Verify the commit, branch, and PR-body policy blocks a deliberately invalid
       hosted test branch.
 - [x] Prevent force pushes/deletion; keep Actions read-only by default.
@@ -47,6 +48,46 @@ do not replace legal approval or live-machine evidence.
       plan supports them.
 - [ ] Confirm agent identities cannot approve or merge their own work.
 - [x] Clone from the hosted source into a clean directory and rerun all checks.
+
+### Repository owner setup
+
+Use GitHub CLI signed in as a repository administrator. Run both steps from a
+reviewed checkout with that repository as the GitHub.com `origin`.
+
+1. Before merging the workflow PR, run the preview from its checkout. Review the
+   workflow pins and the prerequisites it discovers, then apply.
+
+   ```bash
+   scripts/maintenance/owner-setup.sh before-merge
+   scripts/maintenance/owner-setup.sh before-merge --apply
+   ```
+
+   The script checks external action references for full pins and enables
+   GitHub's full-SHA requirement for Actions. It reads literal job environments
+   and repository-scoped `secrets.NAME` and `vars.NAME` references in the kit's
+   block-style workflow syntax, including
+   literal bracket lookups. A workflow can declare a repository deploy key in
+   a YAML comment such as `# owner-setup deploy-key: workflow-reader`. Apply from
+   an interactive terminal. Enter secret values at the `gh` prompt and supply
+   only the public `.pub` file when asked for a deploy key. These prompts come
+   first, so stopping at one leaves the SHA requirement and environments
+   unchanged.
+2. Merge the reviewed workflow PR. Wait for its workflows to run on the
+   default branch, then preview and apply protection.
+
+   ```bash
+   scripts/maintenance/owner-setup.sh after-workflows
+   scripts/maintenance/owner-setup.sh after-workflows --apply
+   ```
+
+   The release policy requires `repository-validation`, `secret-scan`,
+   `macos-host-lock`, and `public-scan / result`. The command applies an active
+   default-branch ruleset with code-owner review and the policy checks found in
+   the last 300 push runs on the default branch. It names each check it did not
+   see and how many runs it read. Rerun the step after they appear. Apply requires `public-scan / result` and refuses to drop a
+   previously configured check.
+3. Repeat each step with `--apply` to confirm it reports `No changes needed.`
+   Verify the required checks and code-owner review in GitHub before release.
 
 ### First hosted import
 
@@ -71,8 +112,12 @@ run hosted CI -> protect main -> delete bootstrap branch
 2. Push that commit to `chore/initial-publish`; the pre-push gate runs normally.
 3. Create `refs/heads/main` at the same commit with the GitHub API and make it
    the default branch. Confirm the two commit IDs are identical.
-4. Run the CI workflow manually on `main`. After both jobs pass, require those
-   checks and pull-request review in branch protection.
+4. Preview and apply `before-merge` from the reviewed checkout. Wait for the
+   push workflow runs on `main` (manual dispatch is unavailable for
+   `public-scan.yml` and ignored by `after-workflows`; if no push run fired
+   when creating `refs/heads/main`, trigger one with a push to `main`), then
+   preview and apply `after-workflows` once their default-branch checks appear.
+   Confirm the four release-policy checks.
 5. Delete `chore/initial-publish`, clone the public source into a clean directory,
    and rerun both local gates. All later changes use reviewed pull requests.
 

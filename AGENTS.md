@@ -21,6 +21,7 @@ it before acting. `CLAUDE.md` includes it.
 | `scripts/bootstrap.sh` | Verify and install the pinned Go `wskit` as the setup user ([runbook](docs/runbooks/bootstrap-wskit.md)) |
 | `scripts/fleetctl.py` | Profiles: `init`, `validate`, `plan`, `setup` (handoff and readiness), `run` one phase |
 | `scripts/validate-fleet.py` | Whole-fleet validation of a private fleet checkout |
+| `scripts/maintenance/owner-setup.sh` | GitHub repository protection setup for the owner (`before-merge`, `after-workflows`, optional `--apply`) |
 | `scripts/*.sh`, `scripts/*.py` | Phase scripts the entry points call; each previews by default |
 | `scripts/lib/` | Shared code: `common.sh`, verifiers, path safety, UI |
 | `config/` | Kit defaults: `mise.toml`, `packages.toml`, example profiles in `config/profiles/` |

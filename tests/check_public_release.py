@@ -222,6 +222,15 @@ ALLOWED_EMAIL_DOMAINS = frozenset({
     "example.invalid",
 })
 
+# Public GitHub SSH remote endpoints, not personal email addresses.
+# Approved (Item 675) to exempt ONLY these exact two strings from the email
+# detector; every other *@github.com or *@ssh.github.com address stays blocked.
+_GITHUB_SSH_USER = "git"
+ALLOWED_EMAIL_ENDPOINTS = frozenset({
+    f"{_GITHUB_SSH_USER}@github.com",
+    f"{_GITHUB_SSH_USER}@ssh.github.com",
+})
+
 NON_EMAIL_TLDS = frozenset({
     "service",
     "socket",
@@ -769,12 +778,50 @@ def compute_exemption_digest(rule_id: str, value: str) -> str:
 # matched values that are NOT on the documented exact allow list.
 
 
+_GITHUB_SSH_LEFT_DELIMS = frozenset(" \t\r\n\"([{<,;:")
+_SHELL_PARAM_STRIP_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*##?$")
+_GITHUB_SSH_RIGHT_CONTEXT_RE = re.compile(r"^(?::[0-9]+/|:[A-Za-z0-9._*?-][A-Za-z0-9._/*?-]*|:\}|/)")
+
+
+def _is_standalone_github_ssh_endpoint(text: str, start: int, end: int) -> bool:
+    """Return True only when an allowed GitHub SSH endpoint is a complete token.
+
+    Rejects embedded RFC 5322 local-part prefixes (such as apostrophe, bang, or
+    equals without unambiguous SSH context) while permitting ssh:// URLs,
+    SCP-style :owner/repo remotes, paired quoted strings, and POSIX shell
+    parameter prefix-removal expressions.
+    """
+    prefix = text[:start]
+    suffix = text[end:]
+    if prefix.casefold().endswith("ssh://"):
+        return True
+    if start == 0:
+        return True
+    prev = text[start - 1]
+    if prev in _GITHUB_SSH_LEFT_DELIMS:
+        return True
+    if prev == "=":
+        return _GITHUB_SSH_RIGHT_CONTEXT_RE.match(suffix) is not None
+    if prev == "#" and _SHELL_PARAM_STRIP_RE.search(prefix) is not None:
+        return _GITHUB_SSH_RIGHT_CONTEXT_RE.match(suffix) is not None
+    if prev == "'":
+        if start > 1 and text[start - 2] not in _GITHUB_SSH_LEFT_DELIMS:
+            return False
+        return _GITHUB_SSH_RIGHT_CONTEXT_RE.match(suffix) is not None or suffix.startswith("'")
+    return False
+
+
 def detect_email(text: str) -> list[str]:
     if "@" not in text:
         return []
     hits: list[str] = []
     for match in EMAIL_RE.finditer(text):
         folded = match.group(1).casefold()
+        if (
+            folded in ALLOWED_EMAIL_ENDPOINTS
+            and _is_standalone_github_ssh_endpoint(text, match.start(1), match.end(1))
+        ):
+            continue
         _, _, domain = folded.partition("@")
         tld = domain.rsplit(".", 1)[-1]
         if tld in NON_EMAIL_TLDS:
