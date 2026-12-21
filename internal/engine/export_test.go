@@ -15,6 +15,16 @@ func SetIsRootForTest(o *Options, root bool) {
 	o.isRoot = func() bool { return root }
 }
 
+// SetEngineIsRootForTest changes the effective-root answer of an engine that
+// New has already built. The startup package-database scan has then run with
+// the test process's real privileges, so a test that is not UID 0 does not
+// fail closed on host directories it cannot read (such as Ubuntu's 0700
+// /var/lib/apt/lists/partial), while later admission checks see the simulated
+// root process.
+func SetEngineIsRootForTest(e *Engine, root bool) {
+	e.opts.isRoot = func() bool { return root }
+}
+
 func seedInternalAccountBaseline(t testing.TB, journalDir string) {
 	t.Helper()
 	path := filepath.Join(journalDir, BaselineRecordFile)

@@ -1180,6 +1180,10 @@ func TestUnmanageRootAdmissionAndRefusals(t *testing.T) {
 		}
 
 		// Now open with isRoot=true and Root="" -> both Unmanage and Adopt refuse with exit 2.
+		// With Root="" New scans the host package databases. A simulated root
+		// scan fails closed on directories an unprivileged test cannot read
+		// (Ubuntu's 0700 /var/lib/apt/lists/partial), so build the engine with
+		// the process's real privileges and simulate root only for admission.
 		rOpts := engine.Options{
 			JournalDir:      w.journal,
 			HostLock:        w.hostLock,
@@ -1188,11 +1192,12 @@ func TestUnmanageRootAdmissionAndRefusals(t *testing.T) {
 			Containment:     w.cont,
 			Inspector:       w.table.Inspector(w.table.Spawn()),
 		}
-		engine.SetIsRootForTest(&rOpts, true)
+		engine.SetIsRootForTest(&rOpts, false)
 		rEng, err := engine.New(rOpts)
 		if err != nil {
 			t.Fatal(err)
 		}
+		engine.SetEngineIsRootForTest(rEng, true)
 		if _, err := rEng.Unmanage(ctx, contract.UnitShell, resolver, engine.UnmanageOptions{}); err == nil || engine.ExitCode(err) != contract.ExitRefused {
 			t.Fatalf("root Unmanage of user unit err = %v (exit %d), want exit 2", err, engine.ExitCode(err))
 		}
