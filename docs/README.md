@@ -81,6 +81,7 @@ restating changing product choices, field definitions, or operating rules.
 | Hostnames and Linux `/etc/hosts` loopback | [Machine identity unit](machine-identity.md) |
 | Narrow `agentctl` sudoers unit | [Agentctl unit](agentctl.md) |
 | Rootless containers and agent workloads | [Workloads unit](workloads.md) |
+| Local account topologies and safe archives | [Accounts unit](accounts.md) |
 | Installed developer tools | [Development tooling](05-tooling.md) |
 | Pinned language runtimes (`mise`) | [Runtimes unit](runtimes.md) |
 | Exact-pinned OS packages and S5 masks | [Packages unit](packages.md) |

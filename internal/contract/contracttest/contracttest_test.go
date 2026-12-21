@@ -1037,6 +1037,47 @@ func (b *perCallLockTx) SetState(ctx context.Context, p contract.StateProvider, 
 	return nil
 }
 
+func TestGatedStateProviderSignalsAfterSnapshot(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := newGatedStateProvider(contract.State{Value: initialHostname})
+	if _, err := p.Snapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{})
+	resume := make(chan struct{})
+	secondCtx := &probeContext{
+		Context: ctx,
+		onErr: func() {
+			close(started)
+			<-resume
+		},
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Snapshot(secondCtx)
+		done <- err
+	}()
+
+	<-started
+	select {
+	case <-p.second:
+		t.Error("second snapshot was signalled before it captured state")
+	default:
+	}
+	close(resume)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.second:
+	default:
+		t.Error("second snapshot completed without signalling")
+	}
+}
+
 func TestSerializedCheckRejectsPerCallLock(t *testing.T) {
 	t.Parallel()
 
