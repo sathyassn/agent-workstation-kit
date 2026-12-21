@@ -18,6 +18,7 @@ it before acting. `CLAUDE.md` includes it.
 | Path | What it holds |
 |---|---|
 | `scripts/setup-workstation.sh` | The one setup entry point (plan, run, resume, status, doctor, checks) |
+| `scripts/bootstrap.sh` | Verify and install the pinned Go `wskit` as the setup user ([runbook](docs/runbooks/bootstrap-wskit.md)) |
 | `scripts/fleetctl.py` | Profiles: `init`, `validate`, `plan`, `setup` (handoff and readiness), `run` one phase |
 | `scripts/validate-fleet.py` | Whole-fleet validation of a private fleet checkout |
 | `scripts/*.sh`, `scripts/*.py` | Phase scripts the entry points call; each previews by default |

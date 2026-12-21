@@ -89,6 +89,7 @@ unit-non-privacy-check: bash-check
 	@"$(BASH_BIN)" tests/test_shell_behaviour.sh
 	@"$(BASH_BIN)" tests/test_resource_policy.sh
 	@"$(BASH_BIN)" tests/test_guardrails_phase1.sh
+	@$(SHELL) tests/test_bootstrap.sh
 
 unit-public-scan-check:
 	@$(PYTHON) -B -m unittest discover -s tests -t tests -p 'test_public_*.py'

@@ -135,6 +135,8 @@ that approved path. The normal base phase reuses this Homebrew installation.
 
 ## 6. Obtain toolkit and fleet checkouts
 
+For the Go kit, see [install the pinned `wskit`](bootstrap-wskit.md) after obtaining the checkout.
+
 Use separate directories for generic code and private desired state:
 
 ```text

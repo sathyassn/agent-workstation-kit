@@ -118,6 +118,7 @@ restating changing product choices, field definitions, or operating rules.
 
 | Task | Runbook |
 |---|---|
+| Install the pinned Go binary as the setup user | [Bootstrap `wskit`](runbooks/bootstrap-wskit.md) |
 | Start and hand off a Linux host | [Day-zero Linux](runbooks/day-zero-linux.md) |
 | Start and hand off a Mac | [Day-zero macOS](runbooks/day-zero-macos.md) |
 | Draft a handoff and check readiness for a fleet machine | [Guided fleet setup](runbooks/guided-fleet-setup.md) |
