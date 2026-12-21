@@ -84,6 +84,7 @@ restating changing product choices, field definitions, or operating rules.
 | Host security and resource controls | [Security and resource controls](07-security-and-resources.md) |
 | Hardened SSH drop-in and S5 release | [SSH unit](ssh.md) |
 | Mesh VPN daemon and hand-over sign-in | [Mesh VPN unit](mesh-vpn.md) |
+| Filesystem snapshots at baseline and stable points | [Snapshots unit](snapshots.md) |
 | Network, remote desktop, KVM, and file movement | [Network, remote access, and files](08-network-remote-access-and-files.md) |
 | Acceptance, burn-in, and maintenance | [Validation and operations](09-validation-and-operations.md) |
 | Human/script/setup-agent boundaries | [Responsibility matrix](10-human-script-agent-matrix.md) |
