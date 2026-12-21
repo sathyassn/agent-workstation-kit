@@ -1,0 +1,11 @@
+id = "TSK-1060"
+uid = "164cc808-61d7-40ea-ba79-e9b391eefd54"
+kind = "TSK"
+title = "Replace shared CHANGELOG.md PR edits with per-change changelog.d/ fragments assembled at release"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-21T17:13:55Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
