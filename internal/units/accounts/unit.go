@@ -457,6 +457,7 @@ type planBundle struct {
 	workingBefore  AccountState
 	createdWorking bool
 	chosenMacUID   int
+	changes        []contract.Change
 }
 
 // Unit implements contract.Unit for contract.UnitAccounts (EPC-014).
@@ -645,6 +646,7 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		workingBefore:  workingBefore,
 		createdWorking: createdWorking,
 		chosenMacUID:   chosenMacUID,
+		changes:        slices.Clone(changes),
 	}
 	planID, planDigest := computePlanID(b)
 	u.cachePlan(planID, b)
@@ -658,6 +660,35 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		BlockedBy:   blockers,
 		CannotUndo:  cannotUndo,
 	}, nil
+}
+
+// CheckPreconditions verifies live host facts for an approved root plan under
+// the engine's host and journal locks before Apply mutates the target.
+func (u *Unit) CheckPreconditions(ctx context.Context, p contract.Plan) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	b, err := u.lookup(p.ID)
+	if err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if p.Unit != u.ID() || !slices.Equal(p.Changes, b.changes) {
+		return fmt.Errorf("preconditions %s: %w: plan does not match approved change set", u.ID(), ErrPlanDrifted)
+	}
+	if err := verifyPreApplyState(ctx, u.host, b.manifestPath, b.manifestBefore); err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	curAcct, err := u.host.LookupAccount(ctx, b.cfg.WorkingUser)
+	if err != nil {
+		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
+	}
+	if curAcct.Exists != b.workingBefore.Exists {
+		return fmt.Errorf("preconditions %s: %w: account %s existence changed since plan", u.ID(), ErrPlanDrifted, b.cfg.WorkingUser)
+	}
+	if !b.createdWorking && !sameGroupSet(curAcct.Groups, b.workingBefore.Groups) {
+		return fmt.Errorf("preconditions %s: %w: account %s groups changed since plan", u.ID(), ErrPlanDrifted, b.cfg.WorkingUser)
+	}
+	return nil
 }
 
 // Apply re-checks pre-apply file and account drift, creates the working

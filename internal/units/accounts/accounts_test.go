@@ -16,10 +16,37 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/accounts"
 )
+
+var _ engine.RootUnit = (*accounts.Unit)(nil)
+
+const testRootFleetCommit = "test-fleet-commit"
+
+// rootedHost adapts *accounts.OSHost to an engine.Options.Root test root:
+// StateDir returns the virtual state directory that the engine resolves under
+// root, while ReadFile resolves virtual paths against root on disk.
+type rootedHost struct {
+	*accounts.OSHost
+	root            string
+	virtualStateDir string
+}
+
+func (h *rootedHost) StateDir() string { return h.virtualStateDir }
+
+func (h *rootedHost) realPath(p string) string {
+	if h.root == "" {
+		return p
+	}
+	return filepath.Join(h.root, p)
+}
+
+func (h *rootedHost) ReadFile(ctx context.Context, path string) (accounts.FileState, error) {
+	return h.OSHost.ReadFile(ctx, h.realPath(path))
+}
 
 type fakeInspector struct{ id platform.ProcessIdentity }
 
@@ -153,6 +180,7 @@ func (s *strictRemoveGroupManager) Delete(ctx context.Context, name string) erro
 }
 
 type revertTx struct {
+	root           string
 	declared       map[string]bool
 	backups        map[contract.BackupRef][]byte
 	failWriteOnce  bool
@@ -165,6 +193,13 @@ var (
 	_ contract.Tx           = (*revertTx)(nil)
 	_ accounts.BackupReader = (*revertTx)(nil)
 )
+
+func (r *revertTx) realPath(path string) string {
+	if r.root == "" {
+		return path
+	}
+	return filepath.Join(r.root, path)
+}
 
 func (r *revertTx) Backup(ref contract.BackupRef) ([]byte, bool) {
 	b, ok := r.backups[ref]
@@ -182,7 +217,7 @@ func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm f
 		r.failWriteOnce = false
 		return errors.New("injected write interruption")
 	}
-	if err := os.WriteFile(path, data, perm); err != nil {
+	if err := os.WriteFile(r.realPath(path), data, perm); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
 	return nil
@@ -196,7 +231,7 @@ func (r *revertTx) Remove(_ context.Context, path string) error {
 		r.failRemoveOnce = false
 		return errors.New("injected remove interruption")
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(r.realPath(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
 	return nil
@@ -526,12 +561,17 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	virtualStateDir := accounts.DefaultStateDir
+	realStateDir := filepath.Join(fsRoot, virtualStateDir)
+	realManifestPath := filepath.Join(realStateDir, accounts.ManifestFilename)
+	virtualManifestPath := filepath.Join(virtualStateDir, accounts.ManifestFilename)
 	stateDir := filepath.Join(realTmp, "state")
 	journalDir := filepath.Join(realTmp, "journal")
 	lockPath := filepath.Join(realTmp, "host.lock")
 	archiveDir := filepath.Join(realTmp, "archives")
 	agentHome := filepath.Join(realTmp, "home-lab-agent")
-	for _, d := range []string{stateDir, journalDir, archiveDir, agentHome} {
+	for _, d := range []string{realStateDir, stateDir, journalDir, archiveDir, agentHome} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
@@ -541,13 +581,17 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 	}
 
 	mgr := newFakeAccountManager()
-	mgr.onCreateManifest = filepath.Join(stateDir, accounts.ManifestFilename)
-	host := accounts.NewOSHost(accounts.OSMacOS,
-		accounts.WithStateDir(stateDir),
-		accounts.WithArchiveDir(archiveDir),
-		accounts.WithAccountManager(mgr),
-		accounts.WithActiveSignInUsers([]string{"lab_admin"}),
-	)
+	mgr.onCreateManifest = realManifestPath
+	host := &rootedHost{
+		OSHost: accounts.NewOSHost(accounts.OSMacOS,
+			accounts.WithStateDir(realStateDir),
+			accounts.WithArchiveDir(archiveDir),
+			accounts.WithAccountManager(mgr),
+			accounts.WithActiveSignInUsers([]string{"lab_admin"}),
+		),
+		root:            fsRoot,
+		virtualStateDir: virtualStateDir,
+	}
 	u := accounts.New(host)
 	in := contract.Inputs{
 		Platform: contract.PlatformFacts{OS: accounts.OSMacOS},
@@ -572,7 +616,7 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 
 	// AC-1 & AC-8: On macOS created working account (disabled password), Apply emits
 	// EventOutput stating it cannot sign in with a password (never a passwd handover).
-	evTx := &revertTx{declared: map[string]bool{filepath.Join(stateDir, accounts.ManifestFilename): true}}
+	evTx := &revertTx{root: fsRoot, declared: map[string]bool{virtualManifestPath: true}}
 	mgr.failCreate = errors.New("stop after emit")
 	if err := u.Apply(ctx, evTx, plan); err == nil {
 		t.Fatal("expected injected CreateAccount error")
@@ -589,7 +633,7 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 	if !sawNote {
 		t.Fatalf("expected EventOutput explaining disabled password + keychain warning, got %+v", evTx.events)
 	}
-	_ = os.Remove(filepath.Join(stateDir, accounts.ManifestFilename))
+	_ = os.Remove(realManifestPath)
 
 	// Finding #2: macOS UID collision in Plan selects next free UID and changes plan digest.
 	uidCollisionHost := accounts.NewOSHost(accounts.OSMacOS,
@@ -793,34 +837,40 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 	}
 	_ = os.Remove(filepath.Join(stateDir, accounts.ManifestFilename))
 
-	// AC-2/AC-4: When CreateAccount fails inside real engine.Engine.Apply,
+	// AC-2/AC-4: When CreateAccount fails inside real engine.Engine.ApplyRoot,
 	// accounts-state.json was already written first and is rolled back by the engine.
 	table := platformtest.NewProcessTable("boot-epc014-acct")
-	eng, err := engine.New(engine.Options{
+	eng, err := enginetest.NewRootEngine(t, engine.Options{
 		JournalDir:  journalDir,
 		HostLock:    lockPath,
+		Root:        fsRoot,
 		Scope:       contract.ScopeRoot,
 		Containment: platformtest.NewContainment(table),
 		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc014-acct"}},
 	})
 	if err != nil {
-		t.Fatalf("engine.New: %v", err)
+		t.Fatalf("enginetest.NewRootEngine: %v", err)
 	}
-	if err := eng.Apply(ctx, u, plan); err == nil {
-		t.Fatal("expected engine.Apply to fail when CreateAccount fails")
+	stagedPlan, err := eng.StageRootPlan(ctx, u, in, testRootFleetCommit)
+	if err != nil {
+		t.Fatalf("engine.StageRootPlan: %v", err)
+	}
+	phrase := engine.ApprovalPhrase(stagedPlan.Digest)
+	if err := eng.ApplyRoot(ctx, u, stagedPlan, phrase); err == nil {
+		t.Fatal("expected engine.ApplyRoot to fail when CreateAccount fails")
 	}
 	if !mgr.manifestExisted {
 		t.Fatal("expected accounts-state.json written BEFORE CreateAccount ran")
 	}
-	if _, err := os.Stat(filepath.Join(stateDir, accounts.ManifestFilename)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(realManifestPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected real engine to roll back accounts-state.json on CreateAccount failure, got err=%v", err)
 	}
 
-	// Now succeed through the real engine and verify full Apply + Revert!
+	// Now succeed through the real engine and verify full ApplyRoot + Revert!
 	mgr.failCreate = nil
 	mgr.manifestExisted = false
-	if err := eng.Apply(ctx, u, plan); err != nil {
-		t.Fatalf("engine.Apply: %v", err)
+	if err := eng.ApplyRoot(ctx, u, stagedPlan, phrase); err != nil {
+		t.Fatalf("engine.ApplyRoot: %v", err)
 	}
 	if !mgr.manifestExisted {
 		t.Fatal("expected accounts-state.json written BEFORE CreateAccount ran on success")
@@ -856,8 +906,8 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 	if !foundVerified {
 		t.Fatalf("no verified receipt found in %v", receiptEntries)
 	}
-	if receipt.Changes[0].After != plan.Changes[0].After {
-		t.Fatalf("plan After %q != receipt After %q", plan.Changes[0].After, receipt.Changes[0].After)
+	if receipt.Changes[0].After != stagedPlan.Changes[0].After {
+		t.Fatalf("plan After %q != receipt After %q", stagedPlan.Changes[0].After, receipt.Changes[0].After)
 	}
 
 	// Attach created homeDir on fake account, then prove Revert:
@@ -870,7 +920,7 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 	mgr.mu.Unlock()
 
 	desc, _ := u.Describe(ctx)
-	rtx := &revertTx{declared: map[string]bool{}, failRemoveOnce: true}
+	rtx := &revertTx{root: fsRoot, declared: map[string]bool{}, failRemoveOnce: true}
 	for _, p := range desc.OwnedPaths {
 		rtx.declared[p] = true
 	}
@@ -892,7 +942,7 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 
 	// Archive bound to the applied manifest digest via ArchiveWorkingHome unlocks Revert!
 	var appliedM accounts.StateManifest
-	rawManifest, err := os.ReadFile(filepath.Join(stateDir, accounts.ManifestFilename)) //nolint:gosec // temp manifest
+	rawManifest, err := os.ReadFile(realManifestPath) //nolint:gosec // temp manifest
 	if err != nil {
 		t.Fatalf("read applied manifest: %v", err)
 	}
@@ -911,10 +961,142 @@ func TestMacOSDisabledPasswordAndRealEngineApplyVerifyRevert(t *testing.T) {
 	if err := freshUnit.Revert(ctx, rtx, receipt); err != nil {
 		t.Fatalf("retry Revert after account deletion: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(stateDir, accounts.ManifestFilename)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(realManifestPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected accounts-state.json removed on Revert, got err=%v", err)
 	}
 	if err := freshUnit.Revert(ctx, rtx, receipt); err != nil {
 		t.Fatalf("idempotent repeat Revert: %v", err)
+	}
+}
+
+func TestRootApplyRequiresApproval(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	realTmp, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	fsRoot := filepath.Join(realTmp, "fsroot")
+	virtualStateDir := accounts.DefaultStateDir
+	realStateDir := filepath.Join(fsRoot, virtualStateDir)
+	realManifestPath := filepath.Join(realStateDir, accounts.ManifestFilename)
+	journalDir := filepath.Join(realTmp, "journal")
+	lockPath := filepath.Join(realTmp, "host.lock")
+	archiveDir := filepath.Join(realTmp, "archives")
+	for _, d := range []string{realStateDir, journalDir, archiveDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	mgr := newFakeAccountManager()
+	host := &rootedHost{
+		OSHost: accounts.NewOSHost(accounts.OSLinux,
+			accounts.WithStateDir(realStateDir),
+			accounts.WithArchiveDir(archiveDir),
+			accounts.WithAccountManager(mgr),
+			accounts.WithActiveSignInUsers([]string{"lab_admin"}),
+		),
+		root:            fsRoot,
+		virtualStateDir: virtualStateDir,
+	}
+	u := accounts.New(host)
+	in := contract.Inputs{
+		Platform: contract.PlatformFacts{OS: accounts.OSLinux},
+		Config: map[contract.ConfigKey]string{
+			accounts.ConfigKeyTopology: string(accounts.TopologySeparate),
+			accounts.ConfigKeyWorking:  "lab_agent",
+			accounts.ConfigKeyAdmin:    "lab_admin",
+			accounts.ConfigKeyGroups:   "staff",
+		},
+	}
+
+	eng, err := enginetest.NewRootEngine(t, engine.Options{
+		JournalDir:  journalDir,
+		HostLock:    lockPath,
+		Root:        fsRoot,
+		Scope:       contract.ScopeRoot,
+		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-acct-approval")),
+		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-acct-approval"}},
+	})
+	if err != nil {
+		t.Fatalf("enginetest.NewRootEngine: %v", err)
+	}
+	plan, err := eng.StageRootPlan(ctx, u, in, testRootFleetCommit)
+	if err != nil {
+		t.Fatalf("StageRootPlan: %v", err)
+	}
+
+	// 1. Direct Apply without root approval must fail with ErrRootApprovalRequired
+	// and mutate neither the manifest nor host accounts.
+	if err := eng.Apply(ctx, u, plan); !errors.Is(err, engine.ErrRootApprovalRequired) {
+		t.Fatalf("eng.Apply(root accounts without approval) = %v, want ErrRootApprovalRequired", err)
+	}
+	if _, err := os.Stat(realManifestPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("manifest created on unapproved Apply: err=%v", err)
+	}
+	if len(mgr.created) != 0 {
+		t.Fatalf("account created on unapproved Apply: %v", mgr.created)
+	}
+
+	// 2. ApplyRoot with a wrong approval phrase must fail closed with ExitPersonMustAct.
+	if err := eng.ApplyRoot(ctx, u, plan, "wrong-phrase"); !errors.Is(err, engine.ErrRootApprovalRequired) || engine.ExitCode(err) != contract.ExitPersonMustAct {
+		t.Fatalf("eng.ApplyRoot(wrong phrase) = %v (exit %d), want ErrRootApprovalRequired (exit %d)", err, engine.ExitCode(err), contract.ExitPersonMustAct)
+	}
+	if _, err := os.Stat(realManifestPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("manifest created on declined ApplyRoot: err=%v", err)
+	}
+	if len(mgr.created) != 0 {
+		t.Fatalf("account created on declined ApplyRoot: %v", mgr.created)
+	}
+
+	// 3. Real non-root engine (os.Geteuid() != 0) refuses StageRootPlan, Apply, and ApplyRoot.
+	if os.Geteuid() != 0 {
+		nonRootJournal := filepath.Join(realTmp, "journal-nonroot")
+		if err := os.MkdirAll(nonRootJournal, 0o700); err != nil {
+			t.Fatalf("mkdir nonRootJournal: %v", err)
+		}
+		nonRootEng, err := engine.New(engine.Options{
+			JournalDir:  nonRootJournal,
+			HostLock:    filepath.Join(realTmp, "host-nonroot.lock"),
+			Root:        fsRoot,
+			Scope:       contract.ScopeRoot,
+			Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-acct-approval")),
+			Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-acct-approval"}},
+		})
+		if err != nil {
+			t.Fatalf("engine.New(non-root): %v", err)
+		}
+		if _, err := nonRootEng.StageRootPlan(ctx, u, in, testRootFleetCommit); !errors.Is(err, engine.ErrRootApprovalRequired) {
+			t.Fatalf("nonRootEng.StageRootPlan = %v, want ErrRootApprovalRequired", err)
+		}
+		if err := nonRootEng.Apply(ctx, u, plan); !errors.Is(err, engine.ErrRootApprovalRequired) {
+			t.Fatalf("nonRootEng.Apply = %v, want ErrRootApprovalRequired", err)
+		}
+		if err := nonRootEng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); !errors.Is(err, engine.ErrRootApprovalRequired) {
+			t.Fatalf("nonRootEng.ApplyRoot = %v, want ErrRootApprovalRequired", err)
+		}
+	}
+
+	// 4. Live drift between StageRootPlan and ApplyRoot is caught by
+	// CheckPreconditions under both locks and refused with ErrRootInputsChanged.
+	mgr.accts["lab_agent"] = accounts.AccountState{Exists: true, Groups: []string{"users"}}
+	if err := eng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); !errors.Is(err, engine.ErrRootInputsChanged) || !errors.Is(err, accounts.ErrPlanDrifted) {
+		t.Fatalf("eng.ApplyRoot(drifted account) = %v, want ErrRootInputsChanged wrapping ErrPlanDrifted", err)
+	}
+	if _, err := os.Stat(realManifestPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("manifest created on drifted precondition refusal: err=%v", err)
+	}
+	delete(mgr.accts, "lab_agent")
+
+	// 5. Control: the exact same staged plan succeeds when supplied with the valid
+	// approval phrase through ApplyRoot, proving step 1 failed solely because of
+	// the root-approval gate.
+	if err := eng.ApplyRoot(ctx, u, plan, engine.ApprovalPhrase(plan.Digest)); err != nil {
+		t.Fatalf("eng.ApplyRoot(valid phrase) = %v, want nil", err)
+	}
+	if !mgr.created["lab_agent"] {
+		t.Fatal("expected lab_agent created after approved ApplyRoot")
 	}
 }
