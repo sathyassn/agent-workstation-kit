@@ -19,6 +19,15 @@ owner merges -> owner tags vX.Y.Z[-rc.N] -> owner publishes GitHub release
 private fleets set kit.lock to the version (without the v)
 ```
 
+## Set up a new GitHub repository
+
+The repository owner runs `scripts/maintenance/owner-setup.sh before-merge`
+from the reviewed workflow PR checkout, then repeats it with `--apply`.
+After merging the workflow PR and seeing checks run on the default branch,
+the owner previews `scripts/maintenance/owner-setup.sh after-workflows` and
+repeats it with `--apply`. Confirm all required checks are active before the
+first release. Follow the [repository owner setup checklist](../13-public-release-checklist.md#repository-owner-setup).
+
 ## Every pull request
 
 - Add one short bullet per change under `## [Unreleased]` in `CHANGELOG.md`.

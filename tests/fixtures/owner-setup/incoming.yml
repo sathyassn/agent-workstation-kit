@@ -1,0 +1,17 @@
+name: Owner setup fixture
+# owner-setup deploy-key: fixture-workflow
+jobs:
+  fixture:
+    environment:
+      name: 'Release / test'
+      url: https://example.com
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        env:
+          EXAMPLE: ${{ secrets.FIXTURE_SIGNING_MATERIAL }}
+          SECOND: ${{ secrets['FIXTURE_SECOND'] }}
+          SAME: ${{ secrets.fixture_signing_material }}
+          BUILTIN: ${{ secrets.GITHUB_TOKEN }}
+      - run: |
+          printf '%s\n' "${{ vars['FIXTURE_CHANNEL'] }}"
+          # uses: fixture/not-an-action@tag

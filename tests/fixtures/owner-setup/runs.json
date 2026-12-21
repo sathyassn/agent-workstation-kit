@@ -1,0 +1,23 @@
+[
+  {
+    "id": 10, "event": "push", "path": ".github/workflows/ci.yml",
+    "jobs": [
+      {"name": "repository-validation", "check_run_url": "https://api.github.com/repos/acme/example/check-runs/101"},
+      {"name": "secret-scan", "check_run_url": "https://api.github.com/repos/acme/example/check-runs/102"},
+      {"name": "public-scan / result", "check_run_url": "https://api.github.com/repos/acme/example/check-runs/106"},
+      {"name": "unrelated", "check_run_url": "https://api.github.com/repos/acme/example/check-runs/104"}
+    ]
+  },
+  {
+    "id": 11, "event": "pull_request", "path": ".github/workflows/ci.yml",
+    "jobs": [
+      {"name": "macos-host-lock", "check_run_url": "https://api.github.com/repos/acme/example/check-runs/105"}
+    ]
+  },
+  {
+    "id": 12, "event": "push", "path": ".github/workflows/public-scan.yml",
+    "jobs": [
+      {"name": "public-scan / result", "check_run_url": "https://api.github.com/repos/acme/example/check-runs/103"}
+    ]
+  }
+]

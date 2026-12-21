@@ -119,6 +119,9 @@ jobs:
       - name: Verify macOS root host apply lock contention
         run: sudo /usr/bin/python3 -I -B tests/verify_macos_host_lock.py
 
+      - name: Verify owner setup on macOS Bash 3.2
+        run: OWNER_TEST_BASH=/bin/bash /bin/bash tests/test_owner_setup.sh
+
   linux-public-scan:
     # Non-authoritative head-code self-test on Linux; authoritative privacy
     # verdict is `public-scan / result` in `.github/workflows/public-scan.yml`.
