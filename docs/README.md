@@ -76,8 +76,11 @@ restating changing product choices, field definitions, or operating rules.
 | macOS configuration phases | [macOS setup](03-macos-setup.md) |
 | Local users, privileges, and `agentctl` | [Accounts and access](04-accounts-and-access.md) |
 | Installed developer tools | [Development tooling](05-tooling.md) |
+| Pinned language runtimes (`mise`) | [Runtimes unit](runtimes.md) |
+| Exact-pinned OS packages and S5 masks | [Packages unit](packages.md) |
 | GitHub, GitLab, Atlassian, and model identities | [Agent and provider identities](06-agent-and-source-control-identities.md) |
 | Host security and resource controls | [Security and resource controls](07-security-and-resources.md) |
+| Hardened SSH drop-in and S5 release | [SSH unit](ssh.md) |
 | Network, remote desktop, KVM, and file movement | [Network, remote access, and files](08-network-remote-access-and-files.md) |
 | Acceptance, burn-in, and maintenance | [Validation and operations](09-validation-and-operations.md) |
 | Human/script/setup-agent boundaries | [Responsibility matrix](10-human-script-agent-matrix.md) |
@@ -87,6 +90,7 @@ restating changing product choices, field definitions, or operating rules.
 | Product purpose, users and non-goals | [Product](product.md) |
 | What the kit does, by capability | [Capabilities](capabilities.md) |
 | Code layout and areas of the Go kit | [Architecture](architecture.md) |
+| `wskit` commands, flags and exit statuses | [wskit manual](reference/README.md) |
 | Phases, epics and their order | [Roadmap](plan/roadmap.md) |
 | Which epic, task and test proves each design decision | [Traceability](plan/traceability.md) |
 | One named agent account per person, and what it can and cannot do | [Minimal agent account](plan/minimal-agent-account.md) and its [stress test](plan/minimal-agent-account-stress-test.md) |
@@ -105,6 +109,7 @@ restating changing product choices, field definitions, or operating rules.
 | Accept Minisforum MS-S1 Max hardware | [MS-S1 Max acceptance](hardware/minisforum-ms-s1-max.md) |
 | Create a draft PR or MR as the agent identity | [Draft change](runbooks/create-draft-change.md) |
 | Move a Linux host's agents to one named agent account | [Agent account switch](runbooks/agent-account-switch-linux.md) |
+| Let sandboxed agent seats run a few Orca CLI calls | [orca-seat-cli](runbooks/orca-seat-cli.md) |
 | Migrate legacy profiles | [Pre-v2 migration](runbooks/migrate-v1-to-v2.md) or [schema 2 to 3](runbooks/migrate-v2-to-v3.md) |
 
 ## Maintaining the kit
@@ -115,6 +120,7 @@ restating changing product choices, field definitions, or operating rules.
 | Work in this repository as an agent | [Agent operating manual](../AGENTS.md) |
 | Write a new decision record | [Decision template](decisions/template.md) |
 | Meet the engineering standard for a pull request | [Engineering standard](standards/engineering.md) |
+| Prepare a manual-step screenshot | [Manual-step screenshots](standards/screenshots.md) |
 | Review a pull request | [Review checklist](standards/review-checklist.md) |
 
 ## Design decisions and evidence
