@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -450,6 +451,61 @@ class MacShellCompatibilityTests(unittest.TestCase):
             self.assertEqual(0, result.returncode, result.stderr)
             self.assertIn("git clone", result.stdout)
             self.assertEqual([], list(Path(directory).iterdir()))
+
+    def test_shell_baseline_exports_autocompact_default_and_preserves_override(self):
+        zsh = shutil.which("zsh")
+        if zsh is None:
+            self.skipTest("zsh is required to source the managed baseline")
+        variable = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"
+        with tempfile.TemporaryDirectory() as directory:
+            for value, expected in ((None, "40"), ("", "40"), ("35", "35")):
+                with self.subTest(value=value):
+                    env = {"HOME": directory, "ZDOTDIR": directory, "PATH": os.defpath}
+                    if value is not None:
+                        env[variable] = value
+                    command = (
+                        'OSTYPE=linux-gnu\nsource "$1" || exit\n'
+                        f"exec printenv {variable}"
+                    )
+                    result = subprocess.run(
+                        [zsh, "-f", "-c", command, "zsh", str(ROOT / "dotfiles/zshrc.managed")],
+                        env=env, text=True, capture_output=True,
+                    )
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    self.assertEqual(expected, result.stdout.strip())
+
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_repeat_install_keeps_one_autocompact_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / ".antidote" / ".git").mkdir(parents=True)
+            bin_dir = home / "bin"
+            bin_dir.mkdir()
+            git = bin_dir / "git"
+            git.write_text(
+                '#!/bin/sh\n'
+                '[ "$1" = -C ] && [ "$2" = "$HOME/.antidote" ] || exit 1\n'
+                'shift 2\n'
+                'case "$*" in\n'
+                '  "rev-parse --verify --quiet v1.9.10^{commit}"|'
+                '"rev-parse v1.9.10^{commit}"|"rev-parse HEAD") echo fixture-commit ;;\n'
+                '  *) exit 1 ;;\n'
+                'esac\n'
+            )
+            git.chmod(0o755)
+            env = {"HOME": directory, "PATH": str(bin_dir) + os.pathsep + os.defpath}
+            command = ["/bin/bash", str(ROOT / "scripts/install-shell-baseline.sh"), "--antidote-ref", "v1.9.10"]
+            installed = home / ".zshrc"
+            preview = subprocess.run(command, env=env, text=True, capture_output=True)
+            self.assertEqual(0, preview.returncode, preview.stderr)
+            self.assertFalse(installed.exists())
+
+            for _ in range(2):
+                result = subprocess.run([*command, "--apply"], env=env, text=True, capture_output=True)
+                self.assertEqual(0, result.returncode, result.stderr)
+            lines = installed.read_text().splitlines()
+            self.assertEqual(1, lines.count(': "${CLAUDE_AUTOCOMPACT_PCT_OVERRIDE:=40}"'))
+            self.assertEqual(1, lines.count("export CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"))
 
     def test_local_accounts_preview_and_managed_gate_use_no_vendor_auth(self):
         with tempfile.TemporaryDirectory() as directory:

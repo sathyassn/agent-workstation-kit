@@ -22,6 +22,10 @@ fi
 export PAGER=less
 export LESS='-FRX'
 
+# Kit default. A project's .claude/settings.json env still takes precedence inside Claude Code.
+: "${CLAUDE_AUTOCOMPACT_PCT_OVERRIDE:=40}"
+export CLAUDE_AUTOCOMPACT_PCT_OVERRIDE
+
 if [[ -x "$HOME/.local/bin/mise" ]]; then
   eval "$("$HOME/.local/bin/mise" activate zsh)"
 elif command -v mise >/dev/null 2>&1; then
