@@ -87,6 +87,7 @@ restating changing product choices, field definitions, or operating rules.
 | Shell baseline, managed `.zshrc` block, and `CLAUDECODE` guard | [Shell unit](shell.md) |
 | Workspace layout and repositories | [Workspace unit](workspace.md) |
 | Catalog-driven MCP servers (`mcp` unit) | [MCP unit](mcp.md) |
+| Agent CLI settings, trust sync, and placeholders (`wskit agent-settings`) | [Agent-settings unit](agent-settings.md) |
 | GitHub, GitLab, Atlassian, and model identities | [Agent and provider identities](06-agent-and-source-control-identities.md) |
 | Host security and resource controls | [Security and resource controls](07-security-and-resources.md) |
 | Hardened SSH drop-in and S5 release | [SSH unit](ssh.md) |
