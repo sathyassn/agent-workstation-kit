@@ -59,6 +59,23 @@ const (
 	// PointRecoverLocked: the recoverer holds the execution locks and has
 	// re-read the record.
 	PointRecoverLocked Point = "recover.locked"
+	// PointRevertIntent: the revert record is durable; no undo step has run.
+	PointRevertIntent Point = "revert.intent"
+	// PointRevertStepStart: the pre-undo backup for one revert step is
+	// durable, before the undo runs.
+	PointRevertStepStart Point = "revert.step.start"
+	// PointRevertStepUndo: one revert step's unit Undo and manifest replay
+	// have finished, before its UndoReceipt is written.
+	PointRevertStepUndo Point = "revert.step.undo"
+	// PointRevertStepReceipt: one revert step's UndoReceipt is durable,
+	// before Completed and unit-index are updated.
+	PointRevertStepReceipt Point = "revert.step.receipt"
+	// PointRevertStepDone: one revert step is recorded in Completed and
+	// dependants are marked stale.
+	PointRevertStepDone Point = "revert.step.done"
+	// PointRevertReceipt: the RevertReceipt is durable; the revert record
+	// still says reverting.
+	PointRevertReceipt Point = "revert.receipt"
 )
 
 // FaultFunc is called at every Point. The release build passes nil.

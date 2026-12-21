@@ -127,6 +127,42 @@ var (
 	// ErrMatchFailed reports a match-digest verification with unexplained
 	// differences.
 	ErrMatchFailed = errors.New("match digest check failed")
+	// ErrInvalidPoint reports a malformed restore point ID or record.
+	ErrInvalidPoint = errors.New("invalid restore point")
+	// ErrPointNotFound reports a requested restore point or alias that does
+	// not exist.
+	ErrPointNotFound = errors.New("restore point not found")
+	// ErrPointUnreachable reports a target restore point that cannot be reached
+	// by reverting (for example a point newer than current state or whose
+	// recorded receipts are no longer applied).
+	ErrPointUnreachable = errors.New("restore point cannot be reached by revert")
+	// ErrPointExists reports an attempt to record a restore point whose ID
+	// already exists.
+	ErrPointExists = errors.New("restore point already exists")
+	// ErrPointInUse reports an attempt to retire a restore point that is
+	// currently targeted by an unfinished revert.
+	ErrPointInUse = errors.New("restore point is referenced by an unfinished revert")
+	// ErrStaleDependant reports an applied unit or dependency marked stale
+	// that must be re-verified before apply or resume continues.
+	ErrStaleDependant = errors.New("stale dependant must be re-verified before apply")
+	// ErrHasDependants reports a single-unit revert refused because other
+	// applied units depend on it; use revert --to POINT instead.
+	ErrHasDependants = errors.New("other applied units depend on this unit; use revert --to")
+	// ErrSafeguardRequired reports a revert step refused because its required
+	// safeguard (dead-man timer for SSH/firewall, or home archive for account
+	// removal) is not ready yet.
+	ErrSafeguardRequired = errors.New("revert refused without required safeguard")
+	// ErrProtectedAccessBroken reports an undo step that attempted to remove
+	// or alter an item in the protected-access closure.
+	ErrProtectedAccessBroken = errors.New("revert would break protected-access closure")
+	// ErrDebNotFound reports a kept .deb package required for a downgrade
+	// that is missing from the cache.
+	ErrDebNotFound = errors.New("kept deb package not found")
+	// ErrDebMismatch reports a kept .deb package whose content digest does
+	// not match its recorded digest.
+	ErrDebMismatch = errors.New("kept deb package digest mismatch")
+	// ErrRevertFailed reports a revert step that failed.
+	ErrRevertFailed = errors.New("revert failed")
 )
 
 // ExitCode maps an engine error to the process exit code (SPC-001 "Exit
@@ -149,6 +185,10 @@ func ExitCode(err error) contract.ExitCode {
 		errors.Is(err, ErrBackupMismatch),
 		errors.Is(err, ErrRestoreMismatch),
 		errors.Is(err, ErrRestoreValidation),
+		errors.Is(err, ErrPointInUse),
+		errors.Is(err, ErrStaleDependant),
+		errors.Is(err, ErrProtectedAccessBroken),
+		errors.Is(err, ErrDebMismatch),
 		errors.Is(err, platform.ErrContainmentNotEmpty),
 		errors.Is(err, platform.ErrSupervisorState):
 		return contract.ExitRecoveryBlocks
@@ -168,6 +208,13 @@ func ExitCode(err error) contract.ExitCode {
 		errors.Is(err, ErrBaselineImmutable),
 		errors.Is(err, ErrInvalidStateView),
 		errors.Is(err, ErrInvalidClosure),
+		errors.Is(err, ErrInvalidPoint),
+		errors.Is(err, ErrPointNotFound),
+		errors.Is(err, ErrPointUnreachable),
+		errors.Is(err, ErrPointExists),
+		errors.Is(err, ErrHasDependants),
+		errors.Is(err, ErrSafeguardRequired),
+		errors.Is(err, ErrDebNotFound),
 		errors.Is(err, platform.ErrForbiddenEnv):
 		return contract.ExitRefused
 	default:

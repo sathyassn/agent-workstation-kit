@@ -14,12 +14,28 @@ import (
 // Resolver returns the unit and its current plan for a reapply.
 type Resolver func(ctx context.Context, id contract.UnitID) (contract.Unit, contract.Plan, error)
 
-// ResumeOptions select how Resume handles an interrupted apply.
+// ResumeOptions select how Resume handles an interrupted apply or revert.
 type ResumeOptions struct {
 	// RestoreOnly restores and stops; it never reapplies.
 	RestoreOnly bool
 	// ResolveRootUnit selects the unit without replanning from live inputs.
 	ResolveRootUnit func(context.Context, contract.UnitID) (RootUnit, error)
+	// DowngradeDeb is invoked with each verified kept .deb path when resuming
+	// an interrupted revert that includes a package downgrade step.
+	DowngradeDeb func(ctx context.Context, deb KeptDeb, debPath string) error
+	// BaselinePath overrides the baseline record file used when verifying the
+	// baseline match digest on a resumed revert to baseline (default
+	// JournalDir/baseline.json).
+	BaselinePath string
+	// CollectState, when non-nil and resuming a revert to baseline, collects
+	// the live post-revert StateView and checks CompareMatchDigest against
+	// baseline before closing the revert as verified.
+	CollectState func(ctx context.Context) (contract.StateView, error)
+	// MatchOptions supplies provenance and accepted exceptions for the
+	// post-revert baseline match digest check on a resumed revert.
+	// ProtectedAccess is populated automatically from the persisted revert
+	// state.
+	MatchOptions MatchOptions
 }
 
 // ResumeAction is what Resume did.
@@ -37,6 +53,9 @@ const (
 	ResumeRestored ResumeAction = "restored"
 	// ResumeReapplied: the run was restored, then applied again.
 	ResumeReapplied ResumeAction = "reapplied"
+	// ResumeReverted: an interrupted revert resumed toward its target point
+	// and completed without reapplying.
+	ResumeReverted ResumeAction = "reverted"
 )
 
 // ResumeResult reports what Resume did.
@@ -44,6 +63,11 @@ type ResumeResult struct {
 	Action ResumeAction
 	// RunID is the interrupted run.
 	RunID contract.RunID
+	// Target is the revert target point when resuming an interrupted revert.
+	Target PointID
+	// MatchReport is populated when a resumed revert to baseline ran
+	// post-revert baseline match verification.
+	MatchReport *MatchReport `json:"match_report,omitempty"`
 }
 
 // Resume recovers an interrupted apply (SPC-001 "Intent, recovery and
@@ -253,9 +277,12 @@ func (e *Engine) dropClaim(ctx context.Context, l *locks, runID contract.RunID, 
 	})
 }
 
-// recoverLocked restores and reapplies. The caller holds the host lock and
-// the claim on rec.
+// recoverLocked restores and reapplies, or resumes an interrupted revert.
+// The caller holds the host lock and the claim on rec.
 func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.ProcessIdentity, rec *Record, resolve Resolver, o ResumeOptions, k *claimKeeper) (_ ResumeResult, err error) {
+	if rec.Op == OpRevert {
+		return e.resumeRevert(ctx, l, rec, resolve, o, k)
+	}
 	bk := context.WithoutCancel(ctx)
 	res := ResumeResult{RunID: rec.RunID}
 	receipt, err := e.readReceipt(rec.RunID)
@@ -267,8 +294,20 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 		if err := k.stopRenewing(); err != nil {
 			return res, err
 		}
-		rec.Status, rec.Claim = StatusIdle, nil
+		var descDeps []contract.UnitID
+		if resolve != nil {
+			if u, _, rerr := resolve(ctx, rec.Unit); rerr == nil && u != nil {
+				if d, derr := u.Describe(ctx); derr == nil && d.Unit == rec.Unit {
+					descDeps = d.DependsOn
+				}
+			}
+		}
 		res.Action = ResumeCompleted
+		if err := l.withJournal(bk, func() error {
+			return e.recordAppliedUnitLocked(contract.Description{Unit: rec.Unit, DependsOn: descDeps}, rec.RunID)
+		}); err != nil {
+			return res, err
+		}
 		return res, e.closeRecovery(bk, l, rec)
 	}
 	if receipt == nil || rec.Status != StatusRestored {
@@ -402,6 +441,25 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 			return res, errors.Join(
 				fmt.Errorf("%w: %s plan %s, run %s had %s", ErrPlanChanged, rec.Unit, finalised.Digest, rec.RunID, rec.PlanDigest),
 				l.withJournal(bk, func() error { return e.writeRecord(rec) }))
+		}
+	}
+	// Re-verify any stale dependencies before reapplying (EPC-005 AC-3).
+	var staleDeps []contract.UnitID
+	var curIdx *unitIndex
+	if err := l.withJournal(ctx, func() error {
+		var ierr error
+		curIdx, ierr = e.readUnitIndex()
+		if ierr != nil {
+			return ierr
+		}
+		staleDeps = curIdx.staleBlockers(desc.Unit, desc.DependsOn, e.catalogGraph(""))
+		return nil
+	}); err != nil {
+		return res, err
+	}
+	if len(staleDeps) > 0 {
+		if _, err := e.reverifyUnitsLocked(ctx, l, self, curIdx, staleDeps, resolve); err != nil {
+			return res, fmt.Errorf("%w: re-verify before resume reapply: %w", ErrStaleDependant, err)
 		}
 	}
 	if err := e.runApply(ctx, l, self, u, desc, p, nil); err != nil {

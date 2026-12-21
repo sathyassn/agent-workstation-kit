@@ -27,6 +27,8 @@ const (
 )
 
 // Drift errors identify a required decision or an invalid choice.
+// ErrDriftFound covers an apply over live drift and a revert over a target
+// that changed after its restore point; both stop for a choice (exit 6).
 var (
 	ErrDriftFound   = errors.New("managed state has drifted")
 	ErrAdoptPending = errors.New("adopt the live state into the configuration before applying")
@@ -120,10 +122,15 @@ func (e *Engine) Status(ctx context.Context, u contract.Unit) (_ contract.Status
 
 // lastVerifiedReceipt returns the latest verified receipt for unit with its
 // Changes carrying forward the latest verified change for each target across
-// prior verified runs (including after no-op repeat runs).
+// prior verified runs (including after no-op repeat runs). Runs that a revert
+// undid no longer describe the live state and are left out.
 func (e *Engine) lastVerifiedReceipt(unit contract.UnitID) (*contract.Receipt, error) {
 	if e.opts.JournalDir == "" {
 		return nil, nil
+	}
+	undone, err := e.undoneRuns()
+	if err != nil {
+		return nil, err
 	}
 	dir, err := openDir(filepath.Join(e.opts.JournalDir, receiptsDir))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -144,7 +151,7 @@ func (e *Engine) lastVerifiedReceipt(unit contract.UnitID) (*contract.Receipt, e
 			continue
 		}
 		id := contract.RunID(base)
-		if platform.ValidateRunID(id) != nil {
+		if platform.ValidateRunID(id) != nil || undone[id] {
 			continue
 		}
 		r, err := e.readReceipt(id)
@@ -190,6 +197,38 @@ func (e *Engine) lastVerifiedReceipt(unit contract.UnitID) (*contract.Receipt, e
 		effective.Changes = append(effective.Changes, byTarget[target])
 	}
 	return &effective, nil
+}
+
+// undoneRuns returns the runs that a revert undid, read from the undo
+// receipts (TSK-020).
+func (e *Engine) undoneRuns() (map[contract.RunID]bool, error) {
+	dir, err := openDir(filepath.Join(e.opts.JournalDir, undoDir))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dir.Close() }()
+	names, err := listDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	undone := map[contract.RunID]bool{}
+	for _, n := range names {
+		base, ok := strings.CutSuffix(n, jsonExt)
+		if !ok || platform.ValidateRunID(contract.RunID(base)) != nil {
+			continue
+		}
+		r, err := e.readUndoReceipt(contract.RunID(base))
+		if err != nil {
+			return nil, err
+		}
+		if r != nil {
+			undone[r.Undoes] = true
+		}
+	}
+	return undone, nil
 }
 
 // driftDecision checks live status under the host lock, before the engine

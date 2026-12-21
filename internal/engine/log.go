@@ -83,8 +83,18 @@ func (e *Engine) openStepLog(run contract.RunID, step contract.StepID, appendExi
 	return f, nil
 }
 
-func (e *Engine) withStepLog(run contract.RunID, step contract.StepID, fn func(io.Writer) error) (err error) {
-	f, err := e.openStepLog(run, step, false)
+func (e *Engine) withStepLog(run contract.RunID, step contract.StepID, fn func(io.Writer) error) error {
+	return e.runWithStepLog(run, step, false, fn)
+}
+
+// withRetriedStepLog appends to the step's log: a resumed revert step keeps
+// its run ID, so the log may already exist.
+func (e *Engine) withRetriedStepLog(run contract.RunID, step contract.StepID, fn func(io.Writer) error) error {
+	return e.runWithStepLog(run, step, true, fn)
+}
+
+func (e *Engine) runWithStepLog(run contract.RunID, step contract.StepID, appendExisting bool, fn func(io.Writer) error) (err error) {
+	f, err := e.openStepLog(run, step, appendExisting)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrToolLog, err)
 	}

@@ -90,6 +90,7 @@ func clientEngine(t *testing.T, w *world, mods ...func(*engine.Options)) *engine
 	if err != nil {
 		t.Fatal(err)
 	}
+	seedAccountBaseline(t, w.journal)
 	return e
 }
 

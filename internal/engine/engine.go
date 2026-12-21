@@ -112,6 +112,9 @@ type Options struct {
 	LookupEnv func(string) (string, bool)
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
+	// UnitStage optionally resolves the stage for a unit ID when overriding
+	// or extending the embedded unit catalog (for example in unit tests).
+	UnitStage func(contract.UnitID) contract.Stage
 	// Grace is how long a step may run on after a cancel request.
 	Grace time.Duration
 	// KillWait bounds terminate-then-kill when a containment is emptied.
@@ -720,6 +723,9 @@ func (e *Engine) apply(ctx context.Context, u contract.Unit, desc contract.Descr
 		if err := e.CheckBaselineGate(u.ID(), desc.Scope); err != nil {
 			return err
 		}
+		if err := e.checkStaleBlockersLocked(desc.Unit, desc.DependsOn); err != nil {
+			return err
+		}
 		if approval != nil {
 			staged, err := e.readRootBundle(p.Digest)
 			if err != nil {
@@ -833,7 +839,12 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 	}
 	e.fault(PointReceipt)
 	rec.Status = StatusIdle
-	if err := l.withJournal(bk, func() error { return e.writeRecord(rec) }); err != nil {
+	if err := l.withJournal(bk, func() error {
+		if err := e.recordAppliedUnitLocked(desc, runID); err != nil {
+			return err
+		}
+		return e.writeRecord(rec)
+	}); err != nil {
 		return e.failStep(rec, contract.StepReceipt, err, true)
 	}
 	e.fault(PointIdle)
@@ -953,7 +964,12 @@ func (e *Engine) restoreRun(ctx context.Context, l *locks, rec *Record, m *Manif
 	}
 	e.fault(PointRestored)
 	rec.Status = next
-	if err := l.withJournal(ctx, func() error { return e.writeRecord(rec) }); err != nil {
+	if err := l.withJournal(ctx, func() error {
+		if _, err := e.markDependantsStaleLocked(rec.Unit, rec.RunID, staleReasonRestore); err != nil {
+			return err
+		}
+		return e.writeRecord(rec)
+	}); err != nil {
 		return logErr, err
 	}
 	return logErr, nil
