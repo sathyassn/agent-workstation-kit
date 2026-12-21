@@ -19,5 +19,12 @@
 // Planner.Apply checks that nothing changed since the plan and then writes
 // kit.lock atomically. Any refusal writes nothing.
 //
+// Apply holds an exclusive flock on the fleet root folder from before that
+// check until kit.lock is renamed and the folder synced, and refuses with
+// ErrMoveInProgress instead of waiting, so two pin moves on one checkout
+// cannot both land. The lock keeps moves apart on one machine only, and a
+// network filesystem may not honour it; moves made on two machines are kept
+// apart by the fleet repository's review of each kit.lock commit.
+//
 // The download and the wskit fleet lock command are not part of this package.
 package lock

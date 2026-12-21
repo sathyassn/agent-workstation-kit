@@ -37,9 +37,12 @@ var (
 	// that changed between Plan and Apply, including a change to kit.lock's
 	// permissions alone.
 	ErrChangedSincePlan = errors.New("input changed since the plan")
+	// ErrMoveInProgress marks an Apply refused because another kit pin move
+	// on this machine holds the fleet root's move lock. Nothing was written;
+	// rerun after the other move ends.
+	ErrMoveInProgress = errors.New("another kit pin move is running")
 	// ErrNotDurable marks an Apply whose rename succeeded but whose folder
-	// sync failed, including a failure to open the fleet folder for the sync:
-	// the rename has already happened either way, so kit.lock already holds
+	// sync failed: the rename has already happened, so kit.lock already holds
 	// the new version, and the change may not survive a crash. No failure
 	// before the rename matches it.
 	ErrNotDurable = errors.New("kit.lock now holds the new version, but the change may not survive a crash")

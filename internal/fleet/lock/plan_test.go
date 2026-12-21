@@ -8,7 +8,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestPlanHappyPathRecordsOrder(t *testing.T) {
@@ -693,5 +697,783 @@ func TestPlanParsesTheVerifiedBytes(t *testing.T) {
 				t.Fatalf("Apply() = %v, want %v for the replaced SHA256SUMS", err, ErrChangedSincePlan)
 			}
 		})
+	}
+}
+
+// tryMoveLock tries the move lock on dir from a new descriptor. It reports
+// whether another descriptor holds it, and leaves the lock free if it took it.
+func tryMoveLock(dir string) (held bool, err error) {
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	switch err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); {
+	case errors.Is(err, unix.EWOULDBLOCK):
+		return true, nil
+	case err != nil:
+		return false, err
+	}
+	return false, unix.Flock(fd, unix.LOCK_UN)
+}
+
+// waitTimeout bounds every wait on a channel in the move-lock tests, so a
+// regression fails the test instead of hanging it.
+const waitTimeout = 10 * time.Second
+
+// holdMoveLock takes the move lock on dir from a new descriptor, as another
+// process would, and returns the function that releases it.
+func holdMoveLock(t *testing.T, dir string) func() {
+	t.Helper()
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = unix.Close(fd)
+		t.Fatalf("hold the move lock on %s: %v", dir, err)
+	}
+	var once sync.Once
+	release := func() { once.Do(func() { _ = unix.Close(fd) }) }
+	t.Cleanup(release)
+	return release
+}
+
+// applyBounded runs a contender Apply (or lock probe) in a goroutine and waits
+// up to timeout for it to return. If it blocks past timeout, onTimeout is
+// called so the lock holder releases or resumes, and applyBounded joins the
+// worker before returning so fixture cleanup never races with a live goroutine.
+func applyBounded(t *testing.T, timeout time.Duration, onTimeout func(), run func() error) (timedOut bool, err error) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		done <- run()
+	}()
+	select {
+	case err = <-done:
+		return false, err
+	case <-time.After(timeout):
+		if onTimeout != nil {
+			onTimeout()
+		}
+		select {
+		case err = <-done:
+			return true, err
+		case <-time.After(waitTimeout):
+			t.Fatalf("contender did not exit within %s after holder was released", waitTimeout)
+			return true, nil
+		}
+	}
+}
+
+// AC-1: while another holder has the move lock on the fleet root, Apply
+// refuses at once with ErrMoveInProgress, leaves kit.lock byte-identical and
+// leaves no temp file.
+func TestApplyRefusesWhileMoveLockHeld(t *testing.T) {
+	t.Run("lock held by another descriptor", func(t *testing.T) {
+		f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
+		p, _, calls := newTracedPlanner(nil)
+		plan, err := p.Plan(context.Background(), f.request())
+		if err != nil {
+			t.Fatalf("Plan() = %v", err)
+		}
+		release := holdMoveLock(t, f.fleet)
+		before := fleetEntries(t, f.fleet)
+		lockBefore := f.lockContent(t)
+		timedOut, err := applyBounded(t, waitTimeout, release, func() error {
+			return p.Apply(context.Background(), plan)
+		})
+		if timedOut {
+			t.Fatalf("Apply() blocked for %s while move lock was held (after release: %v)", waitTimeout, err)
+		}
+		if !errors.Is(err, ErrMoveInProgress) {
+			t.Fatalf("Apply() = %v, want %v", err, ErrMoveInProgress)
+		}
+		if !strings.Contains(err.Error(), f.fleet) {
+			t.Fatalf("Apply() = %q, want the fleet root named", err)
+		}
+		if calls.has(stepCheckUnchanged) || calls.has(stepWriteLock) {
+			t.Fatalf("steps = %v, want none past the move lock", calls.all())
+		}
+		if got := f.lockContent(t); got != lockBefore {
+			t.Fatalf("kit.lock = %q, want %q", got, lockBefore)
+		}
+		if after := fleetEntries(t, f.fleet); !slices.Equal(before, after) {
+			t.Fatalf("fleet entries = %v, want %v (no temp file)", after, before)
+		}
+		release()
+		if err := p.Apply(context.Background(), plan); err != nil {
+			t.Fatalf("Apply() after the lock was released = %v", err)
+		}
+		if got := f.lockContent(t); got != "1.0.0-alpha.2\n" {
+			t.Fatalf("kit.lock = %q, want %q", got, "1.0.0-alpha.2\n")
+		}
+	})
+
+	t.Run("first Apply paused before its rename", func(t *testing.T) {
+		f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
+		g := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.3")
+		first, _, _ := newTracedPlanner(nil)
+		firstPlan, err := first.Plan(context.Background(), f.request())
+		if err != nil {
+			t.Fatalf("first Plan() = %v", err)
+		}
+		second, _, _ := newTracedPlanner(nil)
+		secondPlan, err := second.Plan(context.Background(), Request{
+			FleetRoot: f.fleet, ReleaseDir: g.release, Version: "1.0.0-alpha.3", Binary: testBinary,
+		})
+		if err != nil {
+			t.Fatalf("second Plan() = %v", err)
+		}
+		paused, resume := make(chan struct{}), make(chan struct{})
+		var resumeOnce sync.Once
+		resumeFirst := func() { resumeOnce.Do(func() { close(resume) }) }
+		first.beforeRename = func(string) error {
+			close(paused)
+			<-resume
+			return nil
+		}
+		firstErr := make(chan error, 1)
+		firstDone := make(chan struct{})
+		go func() {
+			defer close(firstDone)
+			firstErr <- first.Apply(context.Background(), firstPlan)
+		}()
+		// Registered after the fixtures, so it runs before their folders are
+		// removed: a failed test never leaves the first Apply blocked.
+		t.Cleanup(func() {
+			resumeFirst()
+			select {
+			case <-firstDone:
+			case <-time.After(waitTimeout):
+				t.Errorf("first Apply() still running %s after it was resumed", waitTimeout)
+			}
+		})
+		select {
+		case <-paused:
+		case err := <-firstErr:
+			t.Fatalf("first Apply() = %v before it paused at its rename", err)
+		case <-time.After(waitTimeout):
+			t.Fatalf("first Apply() did not pause at its rename within %s", waitTimeout)
+		}
+
+		during := fleetEntries(t, f.fleet)
+		timedOut, err := applyBounded(t, waitTimeout, resumeFirst, func() error {
+			return second.Apply(context.Background(), secondPlan)
+		})
+		if timedOut {
+			t.Fatalf("second Apply() blocked for %s while first Apply held move lock (after resume: %v)", waitTimeout, err)
+		}
+		if !errors.Is(err, ErrMoveInProgress) {
+			t.Errorf("second Apply() = %v, want %v", err, ErrMoveInProgress)
+		}
+		if got := f.lockContent(t); got != "1.0.0-alpha.1\n" {
+			t.Errorf("kit.lock = %q while the first move is paused", got)
+		}
+		if after := fleetEntries(t, f.fleet); !slices.Equal(during, after) {
+			t.Errorf("fleet entries = %v, want %v (no temp file from the second Apply)", after, during)
+		}
+		resumeFirst()
+		select {
+		case err := <-firstErr:
+			if err != nil {
+				t.Fatalf("first Apply() = %v", err)
+			}
+		case <-time.After(waitTimeout):
+			t.Fatalf("first Apply() did not return within %s after it was resumed", waitTimeout)
+		}
+		if got := f.lockContent(t); got != "1.0.0-alpha.2\n" {
+			t.Fatalf("kit.lock = %q, want the first move's %q", got, "1.0.0-alpha.2\n")
+		}
+	})
+}
+
+// Regression test for test bounding: if a contender drops LOCK_NB and blocks
+// on flock, applyBounded times out within the bound, releases the holder so
+// the contender unblocks, and joins the worker before fixture cleanup.
+func TestApplyBoundedWaitDetectsBlockingLock(t *testing.T) {
+	f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
+	release := holdMoveLock(t, f.fleet)
+	released := false
+	onTimeout := func() {
+		released = true
+		release()
+	}
+
+	const shortBound = 100 * time.Millisecond
+	start := time.Now()
+	timedOut, err := applyBounded(t, shortBound, onTimeout, func() error {
+		fd, err := unix.Open(f.fleet, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = unix.Close(fd) }()
+		// Deliberately omit LOCK_NB to simulate a blocking-lock regression.
+		if err := unix.Flock(fd, unix.LOCK_EX); err != nil {
+			return err
+		}
+		return unix.Flock(fd, unix.LOCK_UN)
+	})
+	elapsed := time.Since(start)
+	if !timedOut {
+		t.Fatalf("blocking flock returned without timing out: err=%v", err)
+	}
+	if !released {
+		t.Fatal("onTimeout did not release the lock holder")
+	}
+	if err != nil {
+		t.Fatalf("blocking flock after holder release = %v, want nil", err)
+	}
+	if elapsed >= waitTimeout {
+		t.Fatalf("bounded wait took %s, want well below %s", elapsed, waitTimeout)
+	}
+}
+
+// Regression test for directory identity: replacing the fleet root directory
+// with another directory containing identical inputs while Apply holds the
+// move lock on the original directory is detected and refused cleanly, without
+// writing to either directory or leaking temp files.
+func TestApplyRefusesReplacedFleetRoot(t *testing.T) {
+	makeReplacement := func(t *testing.T, version string) string {
+		t.Helper()
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, LockFileName), version+"\n")
+		writeFile(t, filepath.Join(dir, SignersPath), placeholderSigner)
+		return dir
+	}
+
+	t.Run("swapped after lock before recheck", func(t *testing.T) {
+		f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
+		g := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.3")
+		replacement := makeReplacement(t, "1.0.0-alpha.1")
+		moved := filepath.Join(t.TempDir(), "moved-fleet")
+
+		first, _, _ := newTracedPlanner(nil)
+		firstPlan, err := first.Plan(context.Background(), f.request())
+		if err != nil {
+			t.Fatalf("first Plan() = %v", err)
+		}
+		second, _, _ := newTracedPlanner(nil)
+		secondPlan, err := second.Plan(context.Background(), Request{
+			FleetRoot: f.fleet, ReleaseDir: g.release, Version: "1.0.0-alpha.3", Binary: testBinary,
+		})
+		if err != nil {
+			t.Fatalf("second Plan() = %v", err)
+		}
+
+		paused, resume := make(chan struct{}), make(chan struct{})
+		var resumeOnce sync.Once
+		resumeFirst := func() { resumeOnce.Do(func() { close(resume) }) }
+		first.trace = func(step string) {
+			if step == stepCheckUnchanged {
+				close(paused)
+				<-resume
+			}
+		}
+
+		firstErr := make(chan error, 1)
+		firstDone := make(chan struct{})
+		go func() {
+			defer close(firstDone)
+			firstErr <- first.Apply(context.Background(), firstPlan)
+		}()
+		t.Cleanup(func() {
+			resumeFirst()
+			select {
+			case <-firstDone:
+			case <-time.After(waitTimeout):
+				t.Errorf("first Apply() still running %s after it was resumed", waitTimeout)
+			}
+		})
+
+		select {
+		case <-paused:
+		case err := <-firstErr:
+			t.Fatalf("first Apply() = %v before pausing at recheck", err)
+		case <-time.After(waitTimeout):
+			t.Fatalf("first Apply() did not pause at recheck within %s", waitTimeout)
+		}
+
+		// Swap the fleet root to a new directory with identical kit.lock and signer.
+		if err := os.Rename(f.fleet, moved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(replacement, f.fleet); err != nil {
+			t.Fatal(err)
+		}
+		movedBefore := fleetEntries(t, moved)
+
+		// A second Apply on the replacement directory locks the replacement
+		// inode; pause it before rename so both Apply calls are live together.
+		secondPaused, secondResume := make(chan struct{}), make(chan struct{})
+		var secondResumeOnce sync.Once
+		resumeSecond := func() { secondResumeOnce.Do(func() { close(secondResume) }) }
+		second.beforeRename = func(string) error {
+			close(secondPaused)
+			<-secondResume
+			return nil
+		}
+		secondErr := make(chan error, 1)
+		secondDone := make(chan struct{})
+		go func() {
+			defer close(secondDone)
+			secondErr <- second.Apply(context.Background(), secondPlan)
+		}()
+		t.Cleanup(func() {
+			resumeSecond()
+			select {
+			case <-secondDone:
+			case <-time.After(waitTimeout):
+				t.Errorf("second Apply() still running %s after it was resumed", waitTimeout)
+			}
+		})
+		select {
+		case <-secondPaused:
+		case err := <-secondErr:
+			t.Fatalf("second Apply() = %v before pausing at rename", err)
+		case <-time.After(waitTimeout):
+			t.Fatalf("second Apply() did not pause at rename within %s", waitTimeout)
+		}
+
+		// Resume the first Apply; it must detect the replaced root and refuse.
+		resumeFirst()
+		select {
+		case err := <-firstErr:
+			if !errors.Is(err, ErrChangedSincePlan) {
+				t.Fatalf("first Apply() = %v, want %v", err, ErrChangedSincePlan)
+			}
+			if errors.Is(err, ErrNotDurable) {
+				t.Fatalf("first Apply() = %v, must not match %v", err, ErrNotDurable)
+			}
+		case <-time.After(waitTimeout):
+			t.Fatalf("first Apply() did not return within %s after resume", waitTimeout)
+		}
+		if got := readFile(t, filepath.Join(f.fleet, LockFileName)); got != "1.0.0-alpha.1\n" {
+			t.Fatalf("replacement kit.lock = %q while second Apply paused, want unchanged", got)
+		}
+		if got := readFile(t, filepath.Join(moved, LockFileName)); got != "1.0.0-alpha.1\n" {
+			t.Fatalf("original moved kit.lock = %q, want unchanged", got)
+		}
+		if after := fleetEntries(t, moved); !slices.Equal(movedBefore, after) {
+			t.Fatalf("original moved entries = %v, want %v", after, movedBefore)
+		}
+
+		resumeSecond()
+		select {
+		case err := <-secondErr:
+			if err != nil {
+				t.Fatalf("second Apply() = %v, want nil", err)
+			}
+		case <-time.After(waitTimeout):
+			t.Fatalf("second Apply() did not return within %s after resume", waitTimeout)
+		}
+		if got := readFile(t, filepath.Join(f.fleet, LockFileName)); got != "1.0.0-alpha.3\n" {
+			t.Fatalf("replacement kit.lock = %q, want %q", got, "1.0.0-alpha.3\n")
+		}
+	})
+
+	t.Run("swapped before rename", func(t *testing.T) {
+		f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
+		replacement := makeReplacement(t, "1.0.0-alpha.1")
+		moved := filepath.Join(t.TempDir(), "moved-fleet")
+		before := fleetEntries(t, f.fleet)
+
+		p, _, _ := newTracedPlanner(nil)
+		plan, err := p.Plan(context.Background(), f.request())
+		if err != nil {
+			t.Fatalf("Plan() = %v", err)
+		}
+
+		paused, resume := make(chan struct{}), make(chan struct{})
+		var resumeOnce sync.Once
+		resumeApply := func() { resumeOnce.Do(func() { close(resume) }) }
+		p.beforeRename = func(string) error {
+			close(paused)
+			<-resume
+			return nil
+		}
+
+		applyErr := make(chan error, 1)
+		applyDone := make(chan struct{})
+		go func() {
+			defer close(applyDone)
+			applyErr <- p.Apply(context.Background(), plan)
+		}()
+		t.Cleanup(func() {
+			resumeApply()
+			select {
+			case <-applyDone:
+			case <-time.After(waitTimeout):
+				t.Errorf("Apply() still running %s after it was resumed", waitTimeout)
+			}
+		})
+
+		select {
+		case <-paused:
+		case err := <-applyErr:
+			t.Fatalf("Apply() = %v before pausing at rename", err)
+		case <-time.After(waitTimeout):
+			t.Fatalf("Apply() did not pause at rename within %s", waitTimeout)
+		}
+
+		if err := os.Rename(f.fleet, moved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(replacement, f.fleet); err != nil {
+			t.Fatal(err)
+		}
+		replBefore := fleetEntries(t, f.fleet)
+
+		resumeApply()
+		select {
+		case err := <-applyErr:
+			if !errors.Is(err, ErrChangedSincePlan) {
+				t.Fatalf("Apply() = %v, want %v", err, ErrChangedSincePlan)
+			}
+			if errors.Is(err, ErrNotDurable) {
+				t.Fatalf("Apply() = %v, must not match %v", err, ErrNotDurable)
+			}
+		case <-time.After(waitTimeout):
+			t.Fatalf("Apply() did not return within %s after resume", waitTimeout)
+		}
+
+		if got := readFile(t, filepath.Join(f.fleet, LockFileName)); got != "1.0.0-alpha.1\n" {
+			t.Fatalf("replacement kit.lock = %q, want unchanged", got)
+		}
+		if got := readFile(t, filepath.Join(moved, LockFileName)); got != "1.0.0-alpha.1\n" {
+			t.Fatalf("original moved kit.lock = %q, want unchanged", got)
+		}
+		if after := fleetEntries(t, moved); !slices.Equal(before, after) {
+			t.Fatalf("original moved entries = %v, want %v (temp file must be removed)", after, before)
+		}
+		if after := fleetEntries(t, f.fleet); !slices.Equal(replBefore, after) {
+			t.Fatalf("replacement entries = %v, want %v (no temp file)", after, replBefore)
+		}
+	})
+}
+
+// AC-2: Apply holds the move lock from before the input recheck until after
+// the folder sync, and releases it on every return path.
+func TestApplyHoldsMoveLockThroughWrite(t *testing.T) {
+	const (
+		success          = "success"
+		changedInput     = "changed input"
+		beforeRenameSeam = "before-rename"
+	)
+	writeSteps := []string{writeTemp, writeChmodTemp, writeSyncTemp, writeCloseTemp, writeRename, writeSyncFolder}
+	failAt := append([]string{success, changedInput, beforeRenameSeam}, writeSteps...)
+	for _, fail := range failAt {
+		t.Run(fail, func(t *testing.T) {
+			f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
+			p, _, calls := newTracedPlanner(nil)
+			plan, err := p.Plan(context.Background(), f.request())
+			if err != nil {
+				t.Fatalf("Plan() = %v", err)
+			}
+			if fail == changedInput {
+				writeFile(t, filepath.Join(f.fleet, LockFileName), "1.0.0-alpha.3\n")
+			}
+
+			var mu sync.Mutex
+			probed := map[string]bool{}
+			probe := func(step string) {
+				held, err := tryMoveLock(f.fleet)
+				if err != nil {
+					t.Errorf("probe at %s: %v", step, err)
+				}
+				mu.Lock()
+				probed[step] = held
+				mu.Unlock()
+			}
+			p.trace = func(step string) {
+				calls.add(step)
+				if step != stepTakeMoveLock {
+					probe(step)
+				}
+			}
+			injected := errors.New("injected " + fail + " failure")
+			p.failWrite = func(step string) error {
+				probe(step)
+				if step == fail {
+					return injected
+				}
+				return nil
+			}
+			p.beforeRename = func(string) error {
+				probe(beforeRenameSeam)
+				if fail == beforeRenameSeam {
+					return injected
+				}
+				return nil
+			}
+
+			err = p.Apply(context.Background(), plan)
+			switch fail {
+			case success:
+				if err != nil {
+					t.Fatalf("Apply() = %v", err)
+				}
+			case changedInput:
+				if !errors.Is(err, ErrChangedSincePlan) {
+					t.Fatalf("Apply() = %v, want %v", err, ErrChangedSincePlan)
+				}
+			default:
+				if !errors.Is(err, injected) {
+					t.Fatalf("Apply() = %v, want the injected failure", err)
+				}
+			}
+
+			take, check, release := calls.index(stepTakeMoveLock), calls.index(stepCheckUnchanged), calls.index(stepReleaseMoveLock)
+			if take < 0 || check < 0 || take > check {
+				t.Fatalf("steps = %v, want the move lock taken before the input recheck", calls.all())
+			}
+			if release < 0 || release != len(calls.all())-1 {
+				t.Fatalf("steps = %v, want the move lock released last", calls.all())
+			}
+			if len(probed) == 0 {
+				t.Fatal("no step was probed")
+			}
+			for step, held := range probed {
+				if !held {
+					t.Errorf("move lock free at %s, want it held", step)
+				}
+			}
+			for _, step := range []string{stepCheckUnchanged, stepReleaseMoveLock} {
+				if _, ok := probed[step]; !ok {
+					t.Errorf("step %s was not probed: %v", step, calls.all())
+				}
+			}
+			if fail == success || fail == writeSyncFolder {
+				for _, step := range append([]string{stepWriteLock, beforeRenameSeam}, writeSteps...) {
+					if _, ok := probed[step]; !ok {
+						t.Errorf("step %s was not probed", step)
+					}
+				}
+			}
+			if held, err := tryMoveLock(f.fleet); err != nil || held {
+				t.Fatalf("move lock after Apply returned: held %t, %v; want it free", held, err)
+			}
+		})
+	}
+}
+
+// AC-2: when the trace panics at the release step, Apply still releases the
+// move lock, so a second descriptor can take it.
+func TestApplyReleasesMoveLockWhenTracePanics(t *testing.T) {
+	f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
+	p, _, _ := newTracedPlanner(nil)
+	plan, err := p.Plan(context.Background(), f.request())
+	if err != nil {
+		t.Fatalf("Plan() = %v", err)
+	}
+	const injected = "injected trace panic"
+	p.trace = func(step string) {
+		if step == stepReleaseMoveLock {
+			panic(injected)
+		}
+	}
+	recovered := func() (r any) {
+		defer func() { r = recover() }()
+		_ = p.Apply(context.Background(), plan)
+		return nil
+	}()
+	if recovered != injected {
+		t.Fatalf("Apply() recovered %v, want the panic %q", recovered, injected)
+	}
+	if held, err := tryMoveLock(f.fleet); err != nil || held {
+		t.Fatalf("move lock after the trace panicked: held %t, %v; want it free", held, err)
+	}
+}
+
+// AC-3: after the first move lands and frees the lock, a second Apply whose
+// plan was made before it fails ErrChangedSincePlan and kit.lock keeps the
+// first move's version.
+func TestApplyStalePlanAfterFirstMove(t *testing.T) {
+	f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
+	g := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.3")
+	p, _, _ := newTracedPlanner(nil)
+	firstPlan, err := p.Plan(context.Background(), f.request())
+	if err != nil {
+		t.Fatalf("first Plan() = %v", err)
+	}
+	stalePlan, err := p.Plan(context.Background(), Request{
+		FleetRoot: f.fleet, ReleaseDir: g.release, Version: "1.0.0-alpha.3", Binary: testBinary,
+	})
+	if err != nil {
+		t.Fatalf("second Plan() = %v", err)
+	}
+	if err := p.Apply(context.Background(), firstPlan); err != nil {
+		t.Fatalf("first Apply() = %v", err)
+	}
+	if held, err := tryMoveLock(f.fleet); err != nil || held {
+		t.Fatalf("move lock after the first Apply: held %t, %v; want it free", held, err)
+	}
+	before := fleetEntries(t, f.fleet)
+	err = p.Apply(context.Background(), stalePlan)
+	if !errors.Is(err, ErrChangedSincePlan) {
+		t.Fatalf("stale Apply() = %v, want %v", err, ErrChangedSincePlan)
+	}
+	if errors.Is(err, ErrMoveInProgress) {
+		t.Fatalf("stale Apply() = %v, want no %v once the lock is free", err, ErrMoveInProgress)
+	}
+	if got := f.lockContent(t); got != "1.0.0-alpha.2\n" {
+		t.Fatalf("kit.lock = %q, want the first move's %q", got, "1.0.0-alpha.2\n")
+	}
+	if after := fleetEntries(t, f.fleet); !slices.Equal(before, after) {
+		t.Fatalf("fleet entries = %v, want %v", after, before)
+	}
+}
+
+// AC-4: Apply refuses a fleet root that is a link to a folder, or not a
+// folder, before any write.
+func TestApplyRefusesFleetRootNotAFolder(t *testing.T) {
+	t.Run("link to the fleet folder", func(t *testing.T) {
+		suffixes := []struct{ name, suffix string }{
+			{name: "bare", suffix: ""},
+			{name: "trailing slash", suffix: "/"},
+			{name: "trailing dot", suffix: "/."},
+		}
+		for _, tc := range suffixes {
+			suffix := tc.suffix
+			t.Run(tc.name, func(t *testing.T) {
+				f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
+				link := filepath.Join(t.TempDir(), "fleet-link")
+				if err := os.Symlink(f.fleet, link); err != nil {
+					t.Fatal(err)
+				}
+				req := f.request()
+				req.FleetRoot = link + suffix
+				p, _, calls := newTracedPlanner(nil)
+				plan, err := p.Plan(context.Background(), req)
+				if err != nil {
+					t.Fatalf("Plan() = %v", err)
+				}
+				before := fleetEntries(t, f.fleet)
+				if err := p.Apply(context.Background(), plan); !errors.Is(err, ErrInvalidRequest) {
+					t.Fatalf("Apply() = %v, want %v", err, ErrInvalidRequest)
+				}
+				if calls.has(stepCheckUnchanged) || calls.has(stepWriteLock) {
+					t.Fatalf("steps = %v, want none past the move lock", calls.all())
+				}
+				if got := f.lockContent(t); got != "1.0.0-alpha.1\n" {
+					t.Fatalf("kit.lock = %q after a refusal", got)
+				}
+				if after := fleetEntries(t, f.fleet); !slices.Equal(before, after) {
+					t.Fatalf("fleet entries = %v, want %v", after, before)
+				}
+			})
+		}
+	})
+	t.Run("a file in place of the folder", func(t *testing.T) {
+		f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
+		p, _, calls := newTracedPlanner(nil)
+		plan, err := p.Plan(context.Background(), f.request())
+		if err != nil {
+			t.Fatalf("Plan() = %v", err)
+		}
+		moved := filepath.Join(t.TempDir(), "fleet")
+		if err := os.Rename(f.fleet, moved); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, f.fleet, "not a folder\n")
+		if err := p.Apply(context.Background(), plan); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("Apply() = %v, want %v", err, ErrInvalidRequest)
+		}
+		if calls.has(stepCheckUnchanged) || calls.has(stepWriteLock) {
+			t.Fatalf("steps = %v, want none past the move lock", calls.all())
+		}
+		if got := readFile(t, f.fleet); got != "not a folder\n" {
+			t.Fatalf("file at the fleet root = %q after a refusal", got)
+		}
+		if got := readFile(t, filepath.Join(moved, LockFileName)); got != "1.0.0-alpha.1\n" {
+			t.Fatalf("kit.lock = %q after a refusal", got)
+		}
+	})
+}
+
+// AC-5 (journey): two Apply calls started together on one fleet root through
+// the exported API end with exactly one success, and kit.lock holds the
+// winner's version. Run it with -race -count=50.
+func TestApplyConcurrentMovesOneLands(t *testing.T) {
+	f := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.2")
+	g := newFixture(t, "1.0.0-alpha.1", "1.0.0-alpha.3")
+	reqs := []Request{
+		f.request(),
+		{FleetRoot: f.fleet, ReleaseDir: g.release, Version: "1.0.0-alpha.3", Binary: testBinary},
+	}
+	planners := make([]*Planner, len(reqs))
+	plans := make([]*Plan, len(reqs))
+	for i, req := range reqs {
+		planners[i] = &Planner{Verifier: &fakeVerifier{calls: &callLog{}}}
+		plan, err := planners[i].Plan(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Plan(%s) = %v", req.Version, err)
+		}
+		plans[i] = plan
+	}
+	before := fleetEntries(t, f.fleet)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	start := make(chan struct{})
+	errs := make([]error, len(plans))
+	var wg sync.WaitGroup
+	for i := range plans {
+		wg.Go(func() {
+			<-start
+			errs[i] = planners[i].Apply(ctx, plans[i])
+		})
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	// Registered after the fixtures so all workers are joined before
+	// t.TempDir removes the fleet and release folders.
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(waitTimeout):
+			t.Errorf("concurrent Apply workers still running %s after cancel", waitTimeout)
+		}
+	})
+	close(start)
+	select {
+	case <-done:
+	case <-time.After(waitTimeout):
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(waitTimeout):
+			t.Fatalf("the two Apply calls did not exit within %s after cancel", waitTimeout)
+		}
+		t.Fatalf("the two Apply calls did not return within %s", waitTimeout)
+	}
+
+	winner := -1
+	for i, err := range errs {
+		switch {
+		case err == nil:
+			if winner >= 0 {
+				t.Fatalf("both Apply calls succeeded: %v", errs)
+			}
+			winner = i
+		case errors.Is(err, ErrMoveInProgress), errors.Is(err, ErrChangedSincePlan):
+		default:
+			t.Fatalf("Apply(%s) = %v, want success, %v or %v", plans[i].To, err, ErrMoveInProgress, ErrChangedSincePlan)
+		}
+	}
+	if winner < 0 {
+		t.Fatalf("no Apply succeeded: %v", errs)
+	}
+	if got, want := f.lockContent(t), plans[winner].To+"\n"; got != want {
+		t.Fatalf("kit.lock = %q, want the winner's %q", got, want)
+	}
+	if after := fleetEntries(t, f.fleet); !slices.Equal(before, after) {
+		t.Fatalf("fleet entries = %v, want %v (no temp file)", after, before)
+	}
+	if held, err := tryMoveLock(f.fleet); err != nil || held {
+		t.Fatalf("move lock after both Apply calls: held %t, %v; want it free", held, err)
 	}
 }

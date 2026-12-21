@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 )
 
@@ -71,24 +70,29 @@ type planFields struct {
 	fleetRoot, releaseDir, binary, from, to, binarySHA256 string
 }
 
-// inputDigest is one file the plan read, and its sha256 at plan time.
+// inputDigest is one file the plan read, and its sha256 at plan time. When
+// fleetRel is set, Apply rechecks it relative to the locked fleet root
+// descriptor instead of re-resolving the fleet root pathname.
 type inputDigest struct {
-	path string
-	sum  [sha256.Size]byte
+	path     string
+	fleetRel string
+	sum      [sha256.Size]byte
 }
 
 // Steps the planner traces, in the order it runs them.
 const (
-	stepReadLock       = "read-lock"
-	stepCheckMove      = "check-move"
-	stepCheckSupport   = "check-support"
-	stepReadSigner     = "read-signer"
-	stepReadRelease    = "read-release"
-	stepVerify         = "verify-signature"
-	stepParseSums      = "parse-sums"
-	stepHashBinary     = "hash-binary"
-	stepCheckUnchanged = "check-unchanged"
-	stepWriteLock      = "write-lock"
+	stepReadLock        = "read-lock"
+	stepCheckMove       = "check-move"
+	stepCheckSupport    = "check-support"
+	stepReadSigner      = "read-signer"
+	stepReadRelease     = "read-release"
+	stepVerify          = "verify-signature"
+	stepParseSums       = "parse-sums"
+	stepHashBinary      = "hash-binary"
+	stepTakeMoveLock    = "take-move-lock"
+	stepCheckUnchanged  = "check-unchanged"
+	stepWriteLock       = "write-lock"
+	stepReleaseMoveLock = "release-move-lock"
 )
 
 // Steps of the kit.lock write, in order. Every step before writeSyncFolder
@@ -203,7 +207,7 @@ func (p *Planner) Plan(ctx context.Context, req Request) (*Plan, error) {
 
 	p.step(stepHashBinary)
 	binPath := filepath.Join(req.ReleaseDir, req.Binary)
-	got, _, err := hashRegular(binPath)
+	got, err := hashRegular(binPath)
 	if err != nil {
 		return nil, fmt.Errorf("release binary: %w", err)
 	}
@@ -228,8 +232,8 @@ func (p *Planner) Plan(ctx context.Context, req Request) (*Plan, error) {
 		BinarySHA256: fields.binarySHA256,
 		checked:      fields,
 		inputs: []inputDigest{
-			{path: lockPath, sum: sha256.Sum256(lockData)},
-			{path: signersPath, sum: sha256.Sum256(signers)},
+			{path: lockPath, fleetRel: LockFileName, sum: sha256.Sum256(lockData)},
+			{path: signersPath, fleetRel: SignersPath, sum: sha256.Sum256(signers)},
 			{path: sigPath, sum: sha256.Sum256(sig)},
 			{path: sumsPath, sum: sha256.Sum256(sums)},
 			{path: binPath, sum: got},
@@ -252,11 +256,15 @@ func (p *Planner) checkRequest(req Request) error {
 	return nil
 }
 
-// Apply writes plan.To to kit.lock. It first checks that kit.lock (its
-// content and its permissions), the signer file and every release file the
-// plan read are unchanged, then
-// writes atomically: a temporary file in the fleet root, fsync, rename over
-// kit.lock, and fsync of the folder.
+// Apply writes plan.To to kit.lock. It first takes the fleet root's move
+// lock, then checks that kit.lock (its content and its permissions), the
+// signer file and every release file the plan read are unchanged, then writes
+// atomically: a temporary file in the fleet root, fsync, rename over kit.lock,
+// and fsync of the folder. It releases the move lock on return.
+//
+// Apply does not wait for the move lock. While another Apply on this machine
+// holds it, Apply fails with ErrMoveInProgress and writes nothing. A fleet
+// root that is a link or not a folder fails with ErrInvalidRequest.
 //
 // A non-nil error has one of two outcomes:
 //   - It does not match ErrNotDurable: Apply refused or failed at or before
@@ -277,10 +285,28 @@ func (p *Planner) Apply(ctx context.Context, plan *Plan) error {
 		return fmt.Errorf("apply: %w", err)
 	}
 
+	p.step(stepTakeMoveLock)
+	ml, err := takeMoveLock(c.fleetRoot)
+	if err != nil {
+		return err
+	}
+	// Deferred calls run last-in first-out: the release step is traced while
+	// the lock is still held, and the release runs even if the trace panics.
+	defer ml.release()
+	defer p.step(stepReleaseMoveLock)
+
 	p.step(stepCheckUnchanged)
-	lockPath := filepath.Join(c.fleetRoot, LockFileName)
+	if err := ml.verifyPath(); err != nil {
+		return err
+	}
 	for _, in := range plan.inputs {
-		sum, info, err := hashRegular(in.path)
+		var sum [sha256.Size]byte
+		var perm fs.FileMode
+		if in.fleetRel != "" {
+			sum, perm, err = ml.hashRegular(in.fleetRel)
+		} else {
+			sum, err = hashRegular(in.path)
+		}
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrChangedSincePlan, err)
 		}
@@ -289,8 +315,8 @@ func (p *Planner) Apply(ctx context.Context, plan *Plan) error {
 		}
 		// The write gives the new kit.lock the mode Plan saw, so a mode
 		// change since then would be undone without notice.
-		if in.path == lockPath && info.Mode().Perm() != plan.lockMode {
-			return fmt.Errorf("%w: %s mode is %v, was %v", ErrChangedSincePlan, in.path, info.Mode().Perm(), plan.lockMode)
+		if in.fleetRel == LockFileName && perm != plan.lockMode {
+			return fmt.Errorf("%w: %s mode is %v, was %v", ErrChangedSincePlan, in.path, perm, plan.lockMode)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -302,12 +328,12 @@ func (p *Planner) Apply(ctx context.Context, plan *Plan) error {
 	}
 
 	p.step(stepWriteLock)
-	return p.writeLock(c.fleetRoot, line, plan.lockMode)
+	return p.writeLock(ml, line, plan.lockMode)
 }
 
-// writeLock replaces kit.lock in dir with content atomically.
-func (p *Planner) writeLock(dir, content string, mode fs.FileMode) error {
-	tmp, err := os.CreateTemp(dir, "."+LockFileName+".tmp-")
+// writeLock replaces kit.lock in the locked fleet root with content atomically.
+func (p *Planner) writeLock(ml *moveLock, content string, mode fs.FileMode) error {
+	tmp, tmpName, err := ml.createTemp("." + LockFileName + ".tmp-")
 	if err != nil {
 		return fmt.Errorf("write %s: %w", LockFileName, err)
 	}
@@ -316,7 +342,7 @@ func (p *Planner) writeLock(dir, content string, mode fs.FileMode) error {
 	defer func() {
 		if !renamed {
 			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
+			_ = ml.unlink(tmpName)
 		}
 	}()
 
@@ -342,27 +368,17 @@ func (p *Planner) writeLock(dir, content string, mode fs.FileMode) error {
 			return fmt.Errorf("write %s: %w", LockFileName, err)
 		}
 	}
+	if err := ml.verifyPath(); err != nil {
+		return err
+	}
 	if err := p.doWrite(writeRename, func() error {
-		return os.Rename(tmpPath, filepath.Join(dir, LockFileName))
+		return ml.rename(tmpName, LockFileName)
 	}); err != nil {
 		return fmt.Errorf("replace %s: %w", LockFileName, err)
 	}
 	renamed = true
-	if err := p.doWrite(writeSyncFolder, func() error { return syncDir(dir) }); err != nil {
-		return fmt.Errorf("%w: %s holds %q: %w", ErrNotDurable, filepath.Join(dir, LockFileName), content, err)
-	}
-	return nil
-}
-
-// syncDir makes the rename in dir durable.
-func syncDir(dir string) error {
-	d, err := os.Open(dir) // #nosec G304 -- the fleet root the caller named
-	if err != nil {
-		return fmt.Errorf("open %s to sync it: %w", dir, err)
-	}
-	defer func() { _ = d.Close() }()
-	if err := d.Sync(); err != nil {
-		return fmt.Errorf("sync %s: %w", dir, err)
+	if err := p.doWrite(writeSyncFolder, ml.sync); err != nil {
+		return fmt.Errorf("%w: %s holds %q: %w", ErrNotDurable, filepath.Join(ml.dir, LockFileName), content, err)
 	}
 	return nil
 }
