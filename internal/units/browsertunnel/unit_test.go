@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
@@ -193,6 +195,7 @@ func TestRevertRefusesForeignTargets(t *testing.T) {
 		{name: "xattr", suffix: "#xattr:com.apple.macl"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			var writes int
 			home, e, journal := setupEngine(t)
 			u := newUnit(t, Options{Home: home, HostChanges: []HostChange{{Action: HostSet, Alias: lab, HostName: labName}}})
 			foreign := newUnit(t, Options{Home: t.TempDir()})
@@ -202,25 +205,117 @@ func TestRevertRefusesForeignTargets(t *testing.T) {
 			must(t, err)
 			config, err := readFile(t.Context(), u.sshConfig)
 			must(t, err)
+			// A restore rewrites identical bytes, so bytes alone cannot show
+			// one. A rewrite gives a new inode and drops the attribute.
+			const attr = "com.example.wskit-test"
+			if runtime.GOOS == darwinOS {
+				must(t, unix.Setxattr(u.hostFile, attr, []byte("kept"), 0))
+			}
+			stats := statFiles(t, u.hostFile, u.sshConfig)
 			// Revert reads the receipt in reverse. Put the unknown target first
 			// so the known edits have been prepared when it is reached.
 			foreignChange := contract.AppliedChange{Change: contract.Change{
 				Target: foreign.hostFile + tt.suffix, Action: contract.ActionRemove,
 			}}
 			r.Changes = append([]contract.AppliedChange{foreignChange}, r.Changes...)
-			var writes int
 			step := revertStep{Unit: u, receipt: r, writes: &writes}
 			err = e.Apply(t.Context(), step, contract.Plan{Unit: u.ID()})
-			if !errors.Is(err, ErrConfig) {
-				t.Errorf("revert error = %v, want ErrConfig", err)
+			if !errors.Is(err, ErrConfig) || !errors.Is(err, contract.ErrApplyPreflight) {
+				t.Errorf("revert error = %v, want a preflight ErrConfig", err)
+			}
+			if errors.Is(err, engine.ErrApplyFailed) {
+				t.Errorf("revert error = %v, want no restore", err)
 			}
 			if writes != 0 {
 				t.Errorf("revert changed %d files, want zero", writes)
 			}
+			assertIdleFailed(t, journal, r.RunID)
 			assertFile(t, u.hostFile, hosts)
 			assertFile(t, u.sshConfig, config)
+			assertSameFiles(t, stats)
+			if runtime.GOOS == darwinOS {
+				buf := make([]byte, 16)
+				n, err := unix.Getxattr(u.hostFile, attr, buf)
+				if err != nil {
+					t.Errorf("host file lost its extended attribute: %v", err)
+				} else if string(buf[:n]) != "kept" {
+					t.Errorf("host file attribute = %q, want kept", buf[:n])
+				}
+			}
 			assertMissing(t, foreign.hostFile)
 		})
+	}
+}
+
+// A failure after the first write must still restore, so preflight stays
+// limited to refusals that come before any change.
+func TestRevertFailureAfterWriteRestores(t *testing.T) {
+	var writes int
+	edited := []byte("# Edited during revert\n")
+	home, e, journal := setupEngine(t)
+	u := newUnit(t, Options{Home: home, HostChanges: []HostChange{{Action: HostSet, Alias: lab, HostName: labName}}})
+	run(t, e, u, plan(t, e, u))
+	r := lastReceipt(t, journal)
+	hosts, err := readFile(t.Context(), u.hostFile)
+	must(t, err)
+	config, err := readFile(t.Context(), u.sshConfig)
+	must(t, err)
+	step := revertStep{Unit: u, receipt: r, writes: &writes, beforeWrite: func(n int) {
+		// Revert removes the Include first. Change the host file so its
+		// removal, the second write, fails.
+		if n == 2 {
+			write(t, u.hostFile, edited)
+		}
+	}}
+	err = e.Apply(t.Context(), step, contract.Plan{Unit: u.ID()})
+	if !errors.Is(err, engine.ErrApplyFailed) || errors.Is(err, contract.ErrApplyPreflight) {
+		t.Errorf("revert error = %v, want a restored failure", err)
+	}
+	if writes != 2 {
+		t.Errorf("revert attempted %d writes, want a failure at the second", writes)
+	}
+	assertIdleFailed(t, journal, r.RunID)
+	assertFile(t, u.hostFile, hosts)
+	assertFile(t, u.sshConfig, config)
+}
+
+func statFiles(t *testing.T, paths ...string) map[string]fs.FileInfo {
+	t.Helper()
+	stats := make(map[string]fs.FileInfo, len(paths))
+	for _, path := range paths {
+		info, err := os.Lstat(path)
+		must(t, err)
+		stats[path] = info
+	}
+	return stats
+}
+
+// assertSameFiles checks that each file keeps its inode and modification time.
+func assertSameFiles(t *testing.T, before map[string]fs.FileInfo) {
+	t.Helper()
+	for path, was := range before {
+		now, err := os.Lstat(path)
+		must(t, err)
+		if !os.SameFile(was, now) || !was.ModTime().Equal(now.ModTime()) {
+			t.Errorf("%s was rewritten", filepath.Base(path))
+		}
+	}
+}
+
+// assertIdleFailed checks that a new run ended idle with a failed receipt.
+func assertIdleFailed(t *testing.T, journal string, previous contract.RunID) {
+	t.Helper()
+	// #nosec G304 -- the journal belongs to the test.
+	data, err := os.ReadFile(filepath.Join(journal, "record.json"))
+	must(t, err)
+	var record engine.Record
+	must(t, json.Unmarshal(data, &record))
+	if record.Status != engine.StatusIdle {
+		t.Errorf("record status = %q, want idle", record.Status)
+	}
+	r := lastReceipt(t, journal)
+	if r.RunID == previous || r.Outcome != contract.OutcomeFailed {
+		t.Errorf("receipt %s outcome = %q, want a new failed receipt", r.RunID, r.Outcome)
 	}
 }
 
@@ -830,43 +925,53 @@ type countingFileTx struct {
 	contract.Tx
 	contract.FileTx
 	writes *int
+	// beforeWrite, when set, runs before the nth write attempt.
+	beforeWrite func(n int)
+}
+
+func (c countingFileTx) attempt() {
+	*c.writes++
+	if c.beforeWrite != nil {
+		c.beforeWrite(*c.writes)
+	}
 }
 
 func (c countingFileTx) WriteFile(ctx context.Context, path string, data []byte, perm fs.FileMode, owner contract.Owner) error {
-	*c.writes++
+	c.attempt()
 	return c.Tx.WriteFile(ctx, path, data, perm, owner)
 }
 
 func (c countingFileTx) EnsureBlock(ctx context.Context, path string, block contract.ManagedBlock) error {
-	*c.writes++
+	c.attempt()
 	return c.Tx.EnsureBlock(ctx, path, block)
 }
 
 func (c countingFileTx) RemoveBlock(ctx context.Context, path string, id contract.BlockID) error {
-	*c.writes++
+	c.attempt()
 	return c.Tx.RemoveBlock(ctx, path, id)
 }
 
 func (c countingFileTx) Remove(ctx context.Context, path string) error {
-	*c.writes++
+	c.attempt()
 	return c.Tx.Remove(ctx, path)
 }
 
 func (c countingFileTx) ReplaceFile(ctx context.Context, path string, before contract.Digest, data []byte) error {
-	*c.writes++
+	c.attempt()
 	return c.FileTx.ReplaceFile(ctx, path, before, data)
 }
 
 type revertStep struct {
 	*Unit
-	receipt contract.Receipt
-	writes  *int
+	receipt     contract.Receipt
+	writes      *int
+	beforeWrite func(n int)
 }
 
 func (s revertStep) Apply(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
 	if s.writes != nil {
 		if ftx, ok := tx.(contract.FileTx); ok {
-			tx = countingFileTx{Tx: tx, FileTx: ftx, writes: s.writes}
+			tx = countingFileTx{Tx: tx, FileTx: ftx, writes: s.writes, beforeWrite: s.beforeWrite}
 		}
 	}
 	return s.Revert(ctx, tx, s.receipt)
