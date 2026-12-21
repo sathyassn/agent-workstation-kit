@@ -280,7 +280,7 @@ func (e *Engine) dropClaim(ctx context.Context, l *locks, runID contract.RunID, 
 // recoverLocked restores and reapplies, or resumes an interrupted revert.
 // The caller holds the host lock and the claim on rec.
 func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.ProcessIdentity, rec *Record, resolve Resolver, o ResumeOptions, k *claimKeeper) (_ ResumeResult, err error) {
-	if rec.Op == OpRevert && !rec.rootUnitRevert() {
+	if rec.Op == OpRevert && rec.Revert != nil {
 		return e.resumeRevert(ctx, l, rec, resolve, o, k)
 	}
 	bk := context.WithoutCancel(ctx)
@@ -306,6 +306,9 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 		if err := l.withJournal(bk, func() error {
 			if rec.rootUnitRevert() {
 				return e.recordRootUnitRevertedLocked(rec)
+			}
+			if rec.receiptRevert() {
+				return e.recordReceiptRevertedLocked(rec)
 			}
 			if err := e.recordAppliedUnitLocked(contract.Description{Unit: rec.Unit, DependsOn: descDeps}, rec.RunID); err != nil {
 				return err

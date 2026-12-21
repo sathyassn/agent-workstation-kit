@@ -189,6 +189,17 @@ func (e *Engine) lastVerifiedReceipt(unit contract.UnitID) (*contract.Receipt, e
 		}
 		return cmp.Compare(a.RunID, b.RunID)
 	})
+	// Engine.Revert undoes the latest run that changed anything, so nothing
+	// up to its receipt describes the live state.
+	for i, r := range slices.Backward(verified) {
+		if IsRevertRunID(r.RunID) {
+			verified = verified[i+1:]
+			break
+		}
+	}
+	if len(verified) == 0 {
+		return nil, nil
+	}
 	byTarget := make(map[string]contract.AppliedChange)
 	for _, r := range verified {
 		for _, ch := range r.Changes {

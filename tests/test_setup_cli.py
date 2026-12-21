@@ -242,7 +242,11 @@ class NoWritesWithoutApplyTests(unittest.TestCase):
             for action in ("help", "doctor"):
                 result = subprocess.run(["bash", str(kit / "scripts/setup-workstation.sh"), action],
                                         capture_output=True, text=True, timeout=60, env=env)
-                self.assertEqual(0, result.returncode, action + ": " + result.stderr)
+                if action == "doctor" and result.returncode == 1 and "ALARM:" in result.stdout:
+                    # The live host's /var/crash may contain pre-existing *.crash reports.
+                    pass
+                else:
+                    self.assertEqual(0, result.returncode, action + ": " + result.stderr)
             self.assertEqual([], [str(path) for path in kit.rglob("__pycache__")])
 
     def test_doctor_fails_on_a_plain_file_token_without_printing_it(self):
@@ -260,6 +264,64 @@ class NoWritesWithoutApplyTests(unittest.TestCase):
             rows = ui.table.call_args[0][1]
             self.assertIn(("Forge token", "FAIL: token in a plain file: " + str(hosts) + "; sign in again with the keyring"), rows)
             self.assertNotIn(fake, repr(ui.mock_calls))
+
+    def test_doctor_alarms_on_var_crash_reports(self):
+        with tempfile.TemporaryDirectory() as crash_dir:
+            root = Path(crash_dir)
+            for name in ("_usr_bin_a.1000.crash", "_usr_bin_b.1000.crash", "comma, name.crash", "line1\nline2.crash"):
+                (root / name).write_text("ProblemType: Crash\n")
+            os.mkfifo(root / "pipe.crash")
+            target = root / "target.txt"
+            target.write_text("not a crash\n")
+            (root / "link.crash").symlink_to(target)
+            (root / "subdir.crash").mkdir()
+
+            ui = mock.Mock()
+            with mock.patch.object(setup_cli.sys, "platform", "linux"), \
+                    mock.patch.object(setup_cli.forge_tokens, "plain_token_files", return_value=[]), \
+                    mock.patch.object(setup_cli.forge_tokens, "expiry_rows", return_value=[]), \
+                    mock.patch.object(setup_cli, "CRASH_DIR", root):
+                rc = setup_cli.doctor(ui)
+            self.assertEqual(1, rc)
+            rows = ui.table.call_args[0][1]
+            crash_rows = [val for label, val in rows if "crash" in label.lower()]
+            self.assertEqual(1, len(crash_rows))
+            detail = crash_rows[0]
+            self.assertIn("ALARM:", detail)
+            self.assertNotIn("\n", detail)
+            self.assertNotIn("pipe.crash", detail)
+            self.assertNotIn("link.crash", detail)
+            self.assertNotIn("subdir.crash", detail)
+            for name in ("_usr_bin_a.1000.crash", "_usr_bin_b.1000.crash", "comma, name.crash", "line1\nline2.crash"):
+                self.assertIn(setup_cli.json.dumps(name, ensure_ascii=True), detail)
+
+        # Empty and missing crash directories pass with exit 0 on Linux.
+        with tempfile.TemporaryDirectory() as empty_dir:
+            for candidate in (Path(empty_dir), Path(empty_dir) / "missing"):
+                ui = mock.Mock()
+                with mock.patch.object(setup_cli.sys, "platform", "linux"), \
+                        mock.patch.object(setup_cli.forge_tokens, "plain_token_files", return_value=[]), \
+                        mock.patch.object(setup_cli.forge_tokens, "expiry_rows", return_value=[]), \
+                        mock.patch.object(setup_cli, "CRASH_DIR", candidate):
+                    self.assertEqual(0, setup_cli.doctor(ui))
+
+    def test_doctor_skips_var_crash_on_macos(self):
+        with tempfile.TemporaryDirectory() as crash_dir:
+            root = Path(crash_dir)
+            for name in ("_usr_bin_a.1000.crash", "_usr_bin_b.1000.crash"):
+                (root / name).write_text("ProblemType: Crash\n")
+            ui = mock.Mock()
+            with mock.patch.object(setup_cli.sys, "platform", "darwin"), \
+                    mock.patch.object(setup_cli.forge_tokens, "plain_token_files", return_value=[]), \
+                    mock.patch.object(setup_cli.forge_tokens, "expiry_rows", return_value=[]), \
+                    mock.patch.object(setup_cli, "CRASH_DIR", root):
+                rc = setup_cli.doctor(ui)
+            self.assertEqual(0, rc)
+            rows = ui.table.call_args[0][1]
+            crash_rows = [val for label, val in rows if "crash" in label.lower()]
+            self.assertEqual(1, len(crash_rows))
+            self.assertIn("skipped on macos", crash_rows[0])
+            self.assertNotIn("ALARM:", crash_rows[0])
 
     def test_root_paths_use_isolated_python_without_bytecode(self):
         # Root cannot run in tests; -I alone ignores PYTHONDONTWRITEBYTECODE, so -B is required.

@@ -1018,6 +1018,63 @@ func TestRevertSafeguardsDriftAndSingleUnit(t *testing.T) {
 	}
 }
 
+// TestReceiptRevertUpdatesIndexAndReceiptLookup covers Engine.Revert beside
+// the restore-point revert: the run it undoes, and a later run that changed
+// nothing, stop counting as applied, also after pruning.
+func TestReceiptRevertUpdatesIndexAndReceiptLookup(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	w := newWorld(t)
+	eng, _ := w.engine(t)
+	const path = "/etc/wskit-test/receipt-revert.conf"
+	write := true
+	u := &fixtureUnit{
+		id: contract.UnitRuntimes, ownedPaths: []string{path},
+		applyFn: func(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+			if !write {
+				return nil
+			}
+			return tx.WriteFile(ctx, path, []byte("v1\n"), 0o600, testOwner())
+		},
+		revertFn: func(ctx context.Context, tx contract.Tx, _ contract.Receipt) error {
+			return tx.Remove(ctx, path)
+		},
+	}
+	units := map[contract.UnitID]*fixtureUnit{u.id: u}
+	if err := eng.Apply(ctx, u, u.plan()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	st, err := eng.Status(ctx, u)
+	if err != nil || st.LastReceipt == nil {
+		t.Fatalf("Status after apply = (%+v, %v), want a receipt", st, err)
+	}
+	applied := *st.LastReceipt
+	write = false
+	if err := eng.Apply(ctx, u, u.plan()); err != nil {
+		t.Fatalf("repeat Apply: %v", err)
+	}
+
+	if err := eng.Revert(ctx, u, applied); err != nil {
+		t.Fatalf("Revert: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(w.root, path)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("file after Revert: %v, want none", err)
+	}
+	if _, err := eng.Prune(ctx, engine.PruneOptions{}); err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if st, err = eng.Status(ctx, u); err != nil || st.LastReceipt != nil {
+		t.Fatalf("Status after Revert = (%+v, %v), want no receipt", st.LastReceipt, err)
+	}
+	if _, err := eng.RevertUnit(ctx, u.id, mapResolver(units), engine.RevertOptions{}); !errors.Is(err, engine.ErrPointNotFound) {
+		t.Fatalf("RevertUnit after Revert = %v, want ErrPointNotFound", err)
+	}
+	write = true
+	if err := eng.Apply(ctx, u, u.plan()); err != nil {
+		t.Fatalf("Apply after Revert: %v", err)
+	}
+}
+
 type rootRevertFixtureUnit struct {
 	fixtureUnit
 }

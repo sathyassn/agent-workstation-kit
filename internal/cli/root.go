@@ -17,7 +17,9 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
 	"github.com/sathyassn/agent-workstation-kit/internal/ui"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/agentsettings"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/catalog"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/doctor"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/indexing"
 	"github.com/sathyassn/agent-workstation-kit/internal/version"
 )
@@ -98,7 +100,22 @@ type Options struct {
 	OpenRootEngine func(context.Context, *indexing.Unit) (*engine.Engine, error)
 	// IndexingOptions configures the indexing unit used by `wskit indexing` commands.
 	IndexingOptions indexing.Options
-	checkExecutable func() error
+	// CrashCheck configures the Linux /var/crash doctor check. Zero values
+	// inspect /var/crash on runtime.GOOS.
+	CrashCheck doctor.CrashCheckOptions
+	// AgentSettingsProvider overrides the GNOME notification provider used by
+	// wskit agent-settings. Nil uses linux.NewGSettingsProvider wired to Getenv.
+	AgentSettingsProvider agentsettings.NotificationProvider
+	// AgentSettingsOS overrides runtime.GOOS for wskit agent-settings. Empty
+	// uses runtime.GOOS.
+	AgentSettingsOS string
+	// AgentSettingsGeteuid overrides os.Geteuid for wskit agent-settings. Nil
+	// uses os.Geteuid.
+	AgentSettingsGeteuid func() int
+	// AgentSettingsEngine overrides the user-scope engine constructor for
+	// wskit agent-settings apply. Nil constructs a real Linux user engine.
+	AgentSettingsEngine func(agentsettings.NotificationProvider) (*engine.Engine, error)
+	checkExecutable     func() error
 }
 
 func (o Options) withDefaults() Options {
@@ -232,7 +249,7 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 		return classify(fang.Execute(ctx, root,
 			fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage(),
 			fang.WithErrorHandler(func(w io.Writer, styles fang.Styles, err error) {
-				if !errors.Is(err, errNextReported) {
+				if !isAlreadyReported(err) {
 					fang.DefaultErrorHandler(w, styles, err)
 				}
 			})))
@@ -266,7 +283,7 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 	if err == nil {
 		err = helpErr
 	}
-	if err == nil || errors.Is(err, errNextReported) {
+	if err == nil || isAlreadyReported(err) {
 		return err
 	}
 	if werr := writeError(profile, opts, err); werr != nil {
@@ -394,7 +411,7 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 		newExplainCommand(flags),
 		newStubCommand(contract.VerbStatus.String(), "Show the recorded status of every unit"),
 		newNextCommand(opts, flags),
-		newStubCommand(contract.VerbDoctor.String(), "Check the machine's health"),
+		newDoctorCommand(opts, flags),
 		setup,
 		restorePoints,
 		resume,
@@ -427,8 +444,18 @@ func addUnitCommands(root *cobra.Command, opts Options, flags *sharedFlags) {
 			unit.GroupID = groupUnits
 			root.AddCommand(unit)
 		}
+		if entry.ID == contract.UnitAgentSettings {
+			wireAgentSettingsUnit(unit, opts, flags)
+			continue
+		}
 		for _, v := range unitVerbs() {
 			cmd := newStubCommand(v.String(), fmt.Sprintf("%s the %s unit", v, name))
+			if entry.ID == contract.UnitDoctor && v == contract.VerbVerify {
+				cmd.Args = cobra.NoArgs
+				cmd.RunE = runE(func(cmd *cobra.Command, _ []string) error {
+					return runDoctorCheck(cmd, opts, flags)
+				})
+			}
 			if v == contract.VerbApply {
 				wireRootApply(cmd, opts, flags, func() RootSelection {
 					return RootSelection{Units: []contract.UnitID{entry.ID}, Config: flags.config}

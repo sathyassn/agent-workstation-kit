@@ -1143,12 +1143,17 @@ func (e *Engine) retentionSetsLocked(rec *Record, currentRelease string) (map[co
 	}
 
 	// A root unit revert is checked against the runs it undid, so neither may
-	// go without the other.
+	// go without the other. Without the receipt of an Engine.Revert, the run
+	// it undid would look applied again.
 	ids, err := e.listRunIDsLocked()
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	for _, id := range ids {
+		if IsRevertRunID(id) {
+			runs[id] = true
+			continue
+		}
 		r, err := e.readReceipt(id)
 		if err != nil {
 			return nil, nil, nil, err

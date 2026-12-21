@@ -412,6 +412,25 @@ func (e *Engine) recordRootUnitRevertedLocked(rec *Record) error {
 	return e.writeUnitIndex(idx)
 }
 
+// recordReceiptRevertedLocked drops the run Engine.Revert undid, and the runs
+// of the unit after it, from the unit index and marks dependants stale. The
+// later runs changed nothing: Revert undoes the latest run that did.
+func (e *Engine) recordReceiptRevertedLocked(rec *Record) error {
+	idx, err := e.readUnitIndex()
+	if err != nil {
+		return err
+	}
+	if en := idx.find(rec.Unit); en != nil {
+		if i := slices.Index(en.Receipts, rec.RevertedRun); i >= 0 {
+			for _, run := range slices.Clone(en.Receipts[i:]) {
+				idx.dropReceipt(rec.Unit, run)
+			}
+		}
+	}
+	idx.markStale(rec.Unit, rec.RunID, staleReasonRevert, e.opts.Now(), e.catalogGraph(""))
+	return e.writeUnitIndex(idx)
+}
+
 // readUnitReceipts lists unit's completed runs. A run that a revert to a
 // restore point undid is left out: its files are back as they were before it.
 func (e *Engine) readUnitReceipts(unit contract.UnitID) ([]journalReceiptInfo, error) {

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,6 +17,8 @@ from path_safety import outside_kit
 import forge_tokens
 
 COMMANDS = ("guide", "init", "plan", "run", "resume", "status", "check-access", "workloads", "doctor")
+CRASH_DIR = Path("/var/crash")
+APPORT_POLICY_NOTE = "keep apport enabled so genuine OS and runtime crashes stay captured for diagnosis"
 
 
 def load(filename):
@@ -54,6 +57,43 @@ def help_text(ui):
     ui.say("Walkthrough: docs/runbooks/resumable-setup.md")
 
 
+def crash_report_check(platform, crash_dir=CRASH_DIR):
+    if platform != "linux":
+        return ("Crash reports", f"skipped on {platform}: {crash_dir} check applies only on Linux", False)
+    try:
+        st = os.lstat(crash_dir)
+    except FileNotFoundError:
+        return ("Crash reports", f"skipped: {crash_dir} does not exist ({APPORT_POLICY_NOTE})", False)
+    except OSError as error:
+        return ("Crash reports", f"FAIL: cannot inspect {crash_dir}: {error}", True)
+    if not stat.S_ISDIR(st.st_mode):
+        return ("Crash reports", f"FAIL: {crash_dir} is not a directory", True)
+    try:
+        names = sorted(os.listdir(crash_dir))
+    except OSError as error:
+        return ("Crash reports", f"FAIL: cannot read {crash_dir}: {error}", True)
+    found = []
+    for name in names:
+        if len(name) <= len(".crash") or not name.endswith(".crash"):
+            continue
+        try:
+            entry_st = os.lstat(crash_dir / name)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            return ("Crash reports", f"FAIL: cannot inspect {crash_dir / name}: {error}", True)
+        if stat.S_ISREG(entry_st.st_mode):
+            found.append(name)
+    if not found:
+        return ("Crash reports", f"OK: no *.crash files in {crash_dir} ({APPORT_POLICY_NOTE})", False)
+    listed = ", ".join(json.dumps(name, ensure_ascii=True) for name in found)
+    return (
+        "Crash reports",
+        f"ALARM: found {len(found)} crash report(s) in {crash_dir}: {listed}; triage and clear the backlog ({APPORT_POLICY_NOTE})",
+        True,
+    )
+
+
 def doctor(ui):
     platform = "macos" if sys.platform == "darwin" else "linux" if sys.platform.startswith("linux") else "unsupported"
     rows = [("OS", platform), ("Python", sys.version.split()[0]), ("Source planning runtime", "ready" if sys.version_info >= (3, 11) else "Python 3.11+ required; use the day-zero guide")]
@@ -64,11 +104,13 @@ def doctor(ui):
     for path in plain:
         rows.append(("Forge token", "FAIL: token in a plain file: " + str(path) + "; sign in again with the keyring"))
     rows.extend(forge_tokens.expiry_rows())
+    crash_label, crash_detail, crash_alarm = crash_report_check(platform, CRASH_DIR)
+    rows.append((crash_label, crash_detail))
     ui.table(("Check", "Result"), rows)
     ui.say("Next: finish docs/runbooks/day-zero-" + ("macos" if platform == "macos" else "linux") + ".md, then plan the approved profile.")
     if platform == "unsupported":
         return 2
-    return 1 if plain else 0
+    return 1 if (plain or crash_alarm) else 0
 
 
 def path_input(ui, prompt, *, existing=False, new=False, directory=False, default=None):

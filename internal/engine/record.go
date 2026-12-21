@@ -33,6 +33,8 @@ const (
 	manifestFile    = "manifest.json"
 	privateMode     = 0o700
 	jsonExt         = ".json"
+
+	revertRunIDPrefix = "rev-"
 )
 
 // Operation names what a record is for (SPC-001 "Intent, recovery and
@@ -47,6 +49,11 @@ const (
 
 func (o Operation) valid() bool {
 	return o == OpApply || o == OpRevert
+}
+
+// IsRevertRunID reports whether id was issued for an Engine.Revert transaction.
+func IsRevertRunID(id contract.RunID) bool {
+	return strings.HasPrefix(string(id), revertRunIDPrefix)
 }
 
 // Status is where an operation stands.
@@ -142,13 +149,23 @@ type Record struct {
 	RestoreOnly      bool                     `json:"restore_only,omitempty"`
 	RootApproval     *rootApproval            `json:"root_approval,omitempty"`
 	// Revert is the state of a revert to a restore point or of one unit. It is
-	// nil for an approved root unit revert, which its staged bundle describes.
-	Revert         *RevertState `json:"revert,omitempty"`
-	CompletedSteps []string     `json:"completed_steps,omitempty"`
+	// nil for an approved root unit revert, which its staged bundle describes,
+	// and for a receipt revert, which names the run it undoes in RevertedRun.
+	Revert         *RevertState   `json:"revert,omitempty"`
+	RevertedRun    contract.RunID `json:"reverted_run,omitempty"`
+	CompletedSteps []string       `json:"completed_steps,omitempty"`
 }
 
 // rootUnitRevert reports a revert staged by StageRootRevert.
-func (r *Record) rootUnitRevert() bool { return r.Op == OpRevert && r.Revert == nil }
+func (r *Record) rootUnitRevert() bool {
+	return r.Op == OpRevert && r.Revert == nil && r.RevertedRun == ""
+}
+
+// receiptRevert reports a revert started by Engine.Revert. If interrupted it
+// is restored to the state before the revert, never resumed.
+func (r *Record) receiptRevert() bool {
+	return r.Op == OpRevert && r.Revert == nil && r.RevertedRun != ""
+}
 
 func (r *Record) unfinished() bool { return r != nil && r.Status != StatusIdle }
 
@@ -177,10 +194,16 @@ func (e *Engine) readRecord() (*Record, error) {
 	}
 	switch r.Op {
 	case OpApply:
-		if r.Status == StatusReverting || r.Revert != nil || r.Unit == "" {
+		if r.Status == StatusReverting || r.Revert != nil || r.RevertedRun != "" || r.Unit == "" {
 			return nil, fmt.Errorf("%w: %q: invalid apply record", ErrCorruptRecord, e.recordPath())
 		}
 	case OpRevert:
+		if r.receiptRevert() {
+			if r.Status == StatusReverting || r.Unit == "" || !r.RestoreOnly || platform.ValidateRunID(r.RevertedRun) != nil {
+				return nil, fmt.Errorf("%w: %q: invalid receipt revert record", ErrCorruptRecord, e.recordPath())
+			}
+			break
+		}
 		if r.Status != StatusReverting && r.Status != StatusIdle {
 			return nil, fmt.Errorf("%w: %q: revert record has invalid status %q", ErrCorruptRecord, e.recordPath(), r.Status)
 		}

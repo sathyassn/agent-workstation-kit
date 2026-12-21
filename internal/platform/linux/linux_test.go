@@ -360,6 +360,20 @@ func TestUserManagerFoundOnlyInRunUser(t *testing.T) {
 	if err := run(&linux.Containment{Runner: r, UID: uid, RunUserRoot: root}); !errors.Is(err, platform.ErrNoUserManager) {
 		t.Fatalf("folder writable by others: err = %v", err)
 	}
+	// Restore private permissions and close the listener without unlinking
+	// the socket inode so a stale bus socket remains on disk.
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // private test runtime directory
+		t.Fatal(err)
+	}
+	if uln, ok := ln.(*net.UnixListener); ok {
+		uln.SetUnlinkOnClose(false)
+	}
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(&linux.Containment{Runner: r, Inspector: &linux.ProcessInspector{ProcRoot: procFixture(t, "b", map[int]string{4242: "9"})}, UID: uid, RunUserRoot: root}); !errors.Is(err, platform.ErrNoUserManager) {
+		t.Fatalf("stale bus socket without listener: err = %v, want ErrNoUserManager", err)
+	}
 }
 
 // TestRefusedGateRunsNothing: when the supervisor's identity cannot be made

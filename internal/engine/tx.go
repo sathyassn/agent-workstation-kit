@@ -354,6 +354,24 @@ func (t *tx) readEditableFile(p parent) ([]byte, fileSpec, error) {
 	return cur, spec, nil
 }
 
+// Backup returns the raw bytes of a prior journal state backup identified by
+// ref ("<runID>:<fileName>") for a unit's Revert step. Invalid run IDs or
+// relative/traversal file names are refused.
+func (t *tx) Backup(ref contract.BackupRef) ([]byte, bool) {
+	runID, fileName, ok := strings.Cut(string(ref), ":")
+	if !ok || fileName == "" || fileName == "." || fileName == ".." || strings.ContainsAny(fileName, "/\\") {
+		return nil, false
+	}
+	if platform.ValidateRunID(contract.RunID(runID)) != nil {
+		return nil, false
+	}
+	data, err := readFileAt(filepath.Join(t.e.backupDir(contract.RunID(runID)), fileName))
+	if err != nil {
+		return nil, false
+	}
+	return data, true
+}
+
 // ReadBackup exposes only declared file backups of a verified run of this unit.
 func (t *tx) ReadBackup(ctx context.Context, id contract.RunID, path string) ([]byte, error) {
 	if _, err := t.begin(ctx, path); err != nil {
