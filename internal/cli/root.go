@@ -465,6 +465,7 @@ func addUnitCommands(root *cobra.Command, opts Options, flags *sharedFlags) {
 		for _, v := range unitVerbs() {
 			cmd := newStubCommand(v.String(), fmt.Sprintf("%s the %s unit", v, name))
 			if entry.ID == contract.UnitDoctor && v == contract.VerbVerify {
+				cmd.Short = "Check for " + doctorScope
 				cmd.Args = cobra.NoArgs
 				cmd.RunE = runE(func(cmd *cobra.Command, _ []string) error {
 					return runDoctorCheck(cmd, opts, flags)

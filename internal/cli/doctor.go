@@ -16,6 +16,11 @@ const (
 	statusLabelPass     = "PASS"
 	statusLabelSkip     = "SKIP"
 	statusLabelFail     = "FAIL"
+
+	// The command runs one check in this version. Its help and its output name
+	// that scope and the script that audits the whole host.
+	doctorScope     = "crash reports in " + doctor.DefaultCrashDir + " (Linux only)"
+	doctorHostAudit = "sudo /bin/bash /opt/agent-workstation-kit/scripts/validate-host.sh AGENT_ACCOUNT"
 )
 
 // errResultReported marks an error whose structured or plain output was
@@ -27,16 +32,27 @@ func isAlreadyReported(err error) bool {
 	return errors.Is(err, errNextReported) || errors.Is(err, errResultReported)
 }
 
+// doctorJSONResult is the JSON form of the result. OK is null when the check
+// was skipped, because a skipped check says nothing about the machine.
 type doctorJSONResult struct {
-	SchemaVersion int                    `json:"schema_version"`
-	OK            bool                   `json:"ok"`
-	Checks        []contract.CheckResult `json:"checks"`
+	SchemaVersion int               `json:"schema_version"`
+	OK            *bool             `json:"ok"`
+	Scope         string            `json:"scope"`
+	HostAudit     string            `json:"host_audit"`
+	Checks        []doctorJSONCheck `json:"checks"`
+}
+
+type doctorJSONCheck struct {
+	Name   contract.CheckName      `json:"name"`
+	Status doctor.CrashCheckStatus `json:"status"`
+	OK     *bool                   `json:"ok"`
+	Detail string                  `json:"detail"`
 }
 
 func newDoctorCommand(opts Options, f *sharedFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:   contract.VerbDoctor.String(),
-		Short: "Check the machine's health",
+		Short: "Check for " + doctorScope,
 		Args:  cobra.NoArgs,
 		RunE: runE(func(cmd *cobra.Command, _ []string) error {
 			return runDoctorCheck(cmd, opts, f)
@@ -52,19 +68,26 @@ func runDoctorCheck(cmd *cobra.Command, opts Options, f *sharedFlags) error {
 	if err != nil {
 		return fmt.Errorf("run doctor crash check: %w", err)
 	}
-	check := rep.ToCheckResult()
+	healthy := rep.Status == doctor.CrashStatusOK
+	ok := &healthy
 	label := statusLabelPass
 	switch rep.Status {
 	case doctor.CrashStatusSkipped:
 		label = statusLabelSkip
+		ok = nil
 	case doctor.CrashStatusAlarm:
 		label = statusLabelFail
 	}
-	plain := fmt.Sprintf("%s %s: %s", label, check.Name, check.Detail)
+	plain := fmt.Sprintf("%s %s: %s\nThis command checks only %s. For the full host audit, a person runs: %s",
+		label, doctor.CheckCrashReportsName, rep.Detail, doctorScope, doctorHostAudit)
 	payload := doctorJSONResult{
 		SchemaVersion: doctorSchemaVersion,
-		OK:            check.OK,
-		Checks:        []contract.CheckResult{check},
+		OK:            ok,
+		Scope:         doctorScope,
+		HostAudit:     doctorHostAudit,
+		Checks: []doctorJSONCheck{{
+			Name: doctor.CheckCrashReportsName, Status: rep.Status, OK: ok, Detail: rep.Detail,
+		}},
 	}
 	out := configRenderer(cmd, f.json)
 	if err := out.WriteResult(payload, plain); err != nil {

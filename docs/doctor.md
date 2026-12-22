@@ -9,6 +9,26 @@ policies, writes a `0600` masked full report to the root log folder and a
 `0600` redacted summary to the public export, and builds read-only coordinated
 reboot plans.
 
+## What `wskit doctor` checks in this version
+
+`wskit doctor` and `wskit doctor verify` run one read-only check: whether
+`/var/crash` on Linux holds `*.crash` reports. The checks described in the
+sections below are built in the unit but not yet reachable from the command.
+
+| Result | Plain line | JSON `status` | JSON `ok` | Exit |
+|---|---|---|---|---|
+| No crash reports | `PASS` | `ok` | `true` | 0 |
+| Crash reports found | `FAIL` | `alarm` | `false` | 1 |
+| Not checked (not Linux, or no `/var/crash`) | `SKIP` | `skipped` | `null` | 0 |
+
+A skipped check says nothing about the machine's health. For the full host
+audit on Linux or macOS, a person runs the existing script, which the command
+also names in its output:
+
+```bash
+sudo /bin/bash /opt/agent-workstation-kit/scripts/validate-host.sh AGENT_ACCOUNT
+```
+
 ## Checks and invariants
 
 - **Drift and exit code 6 (AC-1, AC-3):** When live state differs from recorded
