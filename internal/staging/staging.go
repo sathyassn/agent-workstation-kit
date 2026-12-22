@@ -577,6 +577,12 @@ func writeFileExclusiveSynced(path string, data []byte, mode fs.FileMode) error 
 		}
 		return fmt.Errorf("open %s: %w", path, err)
 	}
+	// OpenFile applies the process umask; the staged file must have exactly
+	// the manifest's mode, which verifyExactReleaseManifest checks on reuse.
+	if err := f.Chmod(mode); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("chmod %s: %w", path, err)
+	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
 		return fmt.Errorf("write %s: %w", path, err)

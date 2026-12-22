@@ -8,8 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/staging"
 )
@@ -347,5 +350,56 @@ func TestStageRejectsRawDotDotAfterSymlinkInBaseDir(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(realTmp, "escaped")); !os.IsNotExist(err) {
 		t.Fatalf("escaped dir was created in realTmp: %v", err)
+	}
+}
+
+// TestStageFileModesDoNotDependOnUmask stages under the default umask and
+// the umasks a hardened root uses. Every staged file must have exactly its
+// manifest mode, so a re-stage of the same release matches it. The umask is
+// process-wide, so this test is not parallel: Go starts the package's
+// parallel tests only after the sequential ones return, and every other test
+// here is parallel.
+func TestStageFileModesDoNotDependOnUmask(t *testing.T) {
+	for _, mask := range []int{0o022, 0o027, 0o077} {
+		t.Run(strconv.FormatInt(int64(mask), 8), func(t *testing.T) {
+			ctx := context.Background()
+			tmp, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatalf("eval symlinks: %v", err)
+			}
+			binPath, binSum := writeSource(t, tmp, "wskit", []byte("#!/bin/sh\necho staged\n"))
+			dataPath, dataSum := writeSource(t, tmp, "data.toml", []byte("schema_version = 1\n"))
+			baseDir := filepath.Join(tmp, "opt-kit")
+			bundle := staging.Bundle{
+				Version: "1.0.0",
+				Files: []staging.FileSpec{
+					{RelPath: staging.BinaryRelPath, SourcePath: binPath, SHA256: binSum, Mode: 0o755},
+					{RelPath: "share/data.toml", SourcePath: dataPath, SHA256: dataSum, Mode: 0o644},
+				},
+			}
+
+			old := unix.Umask(mask)
+			releaseDir, stageErr := staging.Stage(ctx, baseDir, bundle, fakeOwnerPolicy{})
+			var restageErr error
+			if stageErr == nil {
+				_, restageErr = staging.Stage(ctx, baseDir, bundle, fakeOwnerPolicy{})
+			}
+			unix.Umask(old)
+			if stageErr != nil {
+				t.Fatalf("Stage under umask %#o: %v", mask, stageErr)
+			}
+			if restageErr != nil {
+				t.Fatalf("re-Stage of the same release under umask %#o: %v", mask, restageErr)
+			}
+			for rel, want := range map[string]os.FileMode{staging.BinaryRelPath: 0o755, "share/data.toml": 0o644} {
+				info, err := os.Lstat(filepath.Join(releaseDir, rel))
+				if err != nil {
+					t.Fatalf("lstat %s: %v", rel, err)
+				}
+				if got := info.Mode().Perm(); got != want {
+					t.Errorf("%s has mode %#o under umask %#o, want %#o", rel, got, mask, want)
+				}
+			}
+		})
 	}
 }
