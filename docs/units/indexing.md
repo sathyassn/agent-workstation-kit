@@ -8,12 +8,29 @@ APFS development volume, where heavy churn in Git repositories, worktrees, and
 `node_modules` causes `mds_stores` and `fseventsd` to consume CPU and memory
 for days.
 
+## Available in this version
+
+The kit cannot apply `indexing` yet, so `wskit plan` shows it on macOS as
+skipped with the reason "Not available in this version". The sections below
+describe the unit as built; its plan and apply take effect once the two
+commands are wired.
+
+| Command | In this version |
+|---|---|
+| `wskit indexing explain` | Works |
+| `wskit indexing verify` | Works |
+| `wskit indexing status` | Works |
+| `wskit indexing revert` | Works; it has something to undo only where an earlier apply left a receipt |
+| `wskit indexing plan` | Not wired yet: exit 2, "not implemented yet" |
+| `wskit indexing apply` | Not wired yet: exit 2, "not implemented yet" |
+
 ## Default policy and opt-out
 
-- **Default on:** `registry/presets.toml` enables `indexing` for both
-  `developer` and `agent-host` at every tier (`minimal`, `standard`, `full`),
-  with `macos_development_volumes = "off"` and `keep_spotlight = false`.
-  `wskit plan` shows this default reason and source on macOS plans.
+- **Default on, once available:** `registry/presets.toml` enables `indexing`
+  for both `developer` and `agent-host` at every tier (`minimal`, `standard`,
+  `full`), with `macos_development_volumes = "off"` and
+  `keep_spotlight = false`. Until plan and apply are wired, the macOS entry in
+  `registry/capabilities.toml` keeps it out of every plan.
 - **Opt-out:** Set `indexing.macos_development_volumes = "on"` (or remove
   `indexing` from the plan) to skip future applies. To undo changes already
   applied, preview with `wskit indexing revert` and execute with staged root

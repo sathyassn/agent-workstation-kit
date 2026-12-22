@@ -55,7 +55,8 @@ func TestPresetMatrix(t *testing.T) {
 										t.Errorf("%s skipped without reason: %+v", u.ID, u)
 									}
 									if tier == Full {
-										feasible := u.Stage != nil &&
+										// Indexing is not wired in this version, so no plan selects it.
+										feasible := u.Stage != nil && u.ID != contract.UnitIndexing &&
 											(u.ID != contract.UnitBrowserTunnel || topology != contract.TopologySeparate)
 										if feasible != (u.Outcome == nil) {
 											t.Errorf("full feasibility for %s: selected=%t feasible=%t", u.ID, u.Outcome == nil, feasible)
@@ -468,7 +469,9 @@ func TestSeparatePackageOwnerCannotBeAgent(t *testing.T) {
 	}
 }
 
-func TestIndexingDefaultOnAllTiersAndOptOut(t *testing.T) {
+// Until `wskit indexing plan` and `wskit indexing apply` are wired, no plan may
+// offer indexing: every tier shows it as skipped and names what works.
+func TestIndexingNotAvailableOnMacOSInThisVersion(t *testing.T) {
 	t.Parallel()
 	s := Selectors{Platform: "macos-26"}
 	for _, purpose := range []Purpose{Developer, AgentHost} {
@@ -476,11 +479,18 @@ func TestIndexingDefaultOnAllTiersAndOptOut(t *testing.T) {
 			t.Run(string(purpose)+"/"+string(tier), func(t *testing.T) {
 				p := build(t, Config{Purpose: purpose, Tier: tier}, s)
 				u := findUnit(t, p, contract.UnitIndexing)
-				if u.Outcome != nil {
-					t.Fatalf("indexing should be selected by default for %s/%s on macOS, got outcome=%v reason=%q", purpose, tier, *u.Outcome, u.Reason)
+				if u.Outcome == nil || *u.Outcome != contract.OutcomeSkipped {
+					t.Fatalf("indexing is offered for %s/%s on macOS: %+v", purpose, tier, u)
 				}
-				if !strings.Contains(u.Reason, "registry/presets.toml") || !strings.Contains(strings.ToLower(u.Reason), "spotlight") {
-					t.Fatalf("indexing unit Reason = %q, want default reason and source", u.Reason)
+				for _, want := range []string{"Not available in this version", "explain", "verify", "status", "revert"} {
+					if !strings.Contains(u.Reason, want) {
+						t.Errorf("indexing Reason = %q, want %q", u.Reason, want)
+					}
+				}
+				for _, phase := range p.Phases {
+					if slices.Contains(phase.Units, contract.UnitIndexing) {
+						t.Errorf("stage %v still runs indexing", *phase.Stage)
+					}
 				}
 				optedOut := build(t, Config{Purpose: purpose, Tier: tier, Remove: []contract.UnitID{contract.UnitIndexing}}, s)
 				ou := findUnit(t, optedOut, contract.UnitIndexing)
