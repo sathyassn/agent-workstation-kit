@@ -93,6 +93,64 @@ class BoundedRunnerTests(unittest.TestCase):
         # the output pipe, so capture_output returned.
         self.assertLess(elapsed, 60)
 
+    def test_a_stuck_class_fixture_is_named(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            tests = write_suite(
+                Path(directory),
+                "import time, unittest\n"
+                "class First(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.assertTrue(True)\n"
+                "class Second(unittest.TestCase):\n"
+                "    @classmethod\n"
+                "    def setUpClass(cls):\n"
+                "        time.sleep(120)\n"
+                "    def test_never_reached(self):\n"
+                "        self.fail('setUpClass should have stalled')\n",
+            )
+            result, elapsed = self.run_runner(tests, "--per-test-seconds", "1")
+        self.assertEqual(124, result.returncode, result.stdout + result.stderr)
+        self.assertIn(
+            "STALL fixtures after test_fixture.First.test_ok: still running after 1 seconds", result.stderr
+        )
+        self.assertIn("setUpClass", result.stderr.split("STALL", 1)[1])
+        self.assertLess(elapsed, 60)
+
+    def test_a_stuck_import_during_discovery_is_named(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            tests = write_suite(
+                Path(directory),
+                "import time, unittest\n"
+                "time.sleep(120)\n"
+                "class Fixture(unittest.TestCase):\n"
+                "    def test_never_reached(self):\n"
+                "        pass\n",
+            )
+            result, elapsed = self.run_runner(tests, "--per-test-seconds", "1")
+        self.assertEqual(124, result.returncode, result.stdout + result.stderr)
+        self.assertIn("STALL test discovery: still running after 1 seconds", result.stderr)
+        self.assertLess(elapsed, 60)
+
+    def test_the_parent_stops_a_child_whose_watchdog_cannot_run(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            tests = write_suite(
+                Path(directory),
+                "import os, signal, unittest\n"
+                "class Fixture(unittest.TestCase):\n"
+                "    def test_stops_itself(self):\n"
+                "        # A stopped process runs no watchdog thread either.\n"
+                "        os.kill(os.getpid(), signal.SIGSTOP)\n",
+            )
+            result, elapsed = self.run_runner(
+                tests, "--per-test-seconds", "1", "--supervisor-grace-seconds", "1"
+            )
+        self.assertEqual(124, result.returncode, result.stdout + result.stderr)
+        self.assertIn(
+            "STALL test_fixture.Fixture.test_stops_itself: no progress from the test process for 2 seconds",
+            result.stderr,
+        )
+        self.assertLess(elapsed, 60)
+
 
 if __name__ == "__main__":
     unittest.main()
