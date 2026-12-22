@@ -106,10 +106,17 @@ jobs:
       - name: Run golangci-lint
         run: go tool golangci-lint run ./...
 
-      - name: Run tests with race detector
+      # The two parts together cover go list ./... (see go-test-core in the
+      # Makefile).
+      - name: Run core tests with race detector
         env:
           TMPDIR: ${{ runner.temp }}
-        run: go test -race ./...
+        run: make go-test-core
+
+      - name: Run unit tests with race detector
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: make go-test-units
 
       - name: Run TSK-018 backup, metadata and journey tests (AC-1, AC-3, AC-5)
         env:
@@ -119,9 +126,6 @@ jobs:
 
       - name: Run govulncheck
         run: go tool govulncheck ./...
-
-      - name: Run tests without race instrumentation
-        run: go test ./...
 
       - name: Read the staged wskit manual
         shell: bash
@@ -180,7 +184,7 @@ jobs:
       - name: Run fault-injection tests with race detector
         env:
           TMPDIR: ${{ runner.temp }}
-        run: go test -race -tags faultinject ./internal/engine/...
+        run: make go-test-faultinject
 
       - name: Run golangci-lint with fault injection
         run: go tool golangci-lint run --build-tags faultinject ./...

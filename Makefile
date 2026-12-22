@@ -3,7 +3,7 @@ PYTHON ?= python3
 BASH_BIN ?= bash
 IDENTITY_SOURCE ?= $(if $(filter true,$(GITHUB_ACTIONS)),ci,local)
 
-.PHONY: bash-check changelog-assemble changelog-check check ci-check git-discipline-check go-check go-release-check public-check public-draft-check repo-check repo-ci-check repo-non-privacy-check skill-check shell-check stage-wskit-release unit-check unit-non-privacy-check unit-public-scan-check python-check
+.PHONY: bash-check changelog-assemble changelog-check check ci-check git-discipline-check go-check go-release-check go-test-core go-test-faultinject go-test-units public-check public-draft-check repo-check repo-ci-check repo-non-privacy-check skill-check shell-check stage-wskit-release unit-check unit-non-privacy-check unit-public-scan-check python-check
 
 check: bash-check shell-check python-check unit-check skill-check repo-check git-discipline-check public-draft-check
 
@@ -23,8 +23,26 @@ public-draft-check:
 
 go-check:
 	go test ./...
+	@$(MAKE) --no-print-directory go-test-faultinject go-release-check
+
+# The race tests run as two parts that together cover `go list ./...`
+# exactly: go-test-units runs $(GO_UNITS_PACKAGES), and go-test-core runs
+# every other package, taken as the set difference of the two lists, so a
+# new package always lands in one part.
+GO_UNITS_PACKAGES := ./internal/units/...
+go-test-core:
+	@all="$$(go list ./...)" || exit 1; \
+	units="$$(go list $(GO_UNITS_PACKAGES))" || exit 1; \
+	core="$$(printf '%s\n' "$$all" | grep -vxF -e "$$units")" || \
+		{ echo "go-test-core: no packages outside $(GO_UNITS_PACKAGES)" >&2; exit 1; }; \
+	echo "go test -race: $$(printf '%s\n' "$$core" | wc -l | tr -d ' ') packages outside $(GO_UNITS_PACKAGES)"; \
+	go test -race $$core
+
+go-test-units:
+	go test -race $(GO_UNITS_PACKAGES)
+
+go-test-faultinject:
 	go test -race -tags faultinject ./internal/engine/...
-	@$(MAKE) --no-print-directory go-release-check
 
 # The release binary check. It fails when the test is missing, so deleting it
 # cannot leave the gate passing on the helper tests alone. The explicit -run
