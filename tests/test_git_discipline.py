@@ -178,6 +178,16 @@ class GitDisciplineTests(unittest.TestCase):
 
 class GitDisciplineIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
+        # Real git runs here, with the kit hooks. Keep it off the operator's
+        # global and system git config (signing, credential helpers,
+        # fsmonitor and the like) and off any terminal prompt, so a fixture
+        # commit or push can never wait on a passphrase or a person.
+        isolated = mock.patch.dict(
+            os.environ,
+            {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"},
+        )
+        isolated.start()
+        self.addCleanup(isolated.stop)
         self.tempdir = tempfile.TemporaryDirectory()
         self.repo = Path(self.tempdir.name)
         self.original_root = discipline.ROOT
@@ -205,6 +215,8 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
             check=True,
             capture_output=True,
             text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=120,
         )
         return result.stdout
 

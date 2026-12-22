@@ -1857,6 +1857,8 @@ class Round4ReviewRegressionTests(unittest.TestCase):
 
             checkout = base / "checkout"
             (checkout / "tests").mkdir(parents=True)
+            # The unit recipe runs the bounded runner from the checkout's tests.
+            shutil.copyfile(ROOT / "tests" / "run_unit_tests.py", checkout / "tests" / "run_unit_tests.py")
             (checkout / "tests" / "test_smoke.py").write_text(
                 "import pathlib, unittest\n"
                 "class Smoke(unittest.TestCase):\n"

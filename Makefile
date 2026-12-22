@@ -85,7 +85,7 @@ skill-check:
 	@$(PYTHON) tests/check_skill.py
 
 unit-non-privacy-check: bash-check
-	@$(PYTHON) -B -c 'import os, pathlib, sys, unittest; tdir = os.path.abspath("tests"); sys.path.insert(0, tdir); loader = unittest.TestLoader(); suite = unittest.TestSuite(loader.discover(tdir, pattern=p.name, top_level_dir=tdir) for p in sorted(pathlib.Path(tdir).glob("test_*.py")) if not p.name.startswith("test_public_")); res = unittest.TextTestRunner().run(suite); sys.exit(0 if res.wasSuccessful() and res.testsRun > 0 else 1)'
+	@$(PYTHON) -B tests/run_unit_tests.py < /dev/null
 	@"$(BASH_BIN)" tests/test_shell_behaviour.sh
 	@"$(BASH_BIN)" tests/test_resource_policy.sh
 	@"$(BASH_BIN)" tests/test_guardrails_phase1.sh
