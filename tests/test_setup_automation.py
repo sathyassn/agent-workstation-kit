@@ -589,6 +589,22 @@ class MacShellCompatibilityTests(unittest.TestCase):
                 self.assertIn("Execution plan ID: " + shown, output.getvalue())
                 self.assertEqual(offered, shown != without_replacement)
 
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_refuses_a_dangling_link(self):
+        for name in (".zshrc", ".zsh_plugins.txt"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                command, env = self.shell_baseline(directory)
+                home = Path(directory)
+                (home / name).symlink_to("not-there")
+                before = {path.name for path in home.iterdir()}
+                preview = subprocess.run(command, env=env, text=True, capture_output=True)
+                self.assertIn("apply will stop", preview.stderr)
+                result = subprocess.run([*command, "--apply"], env=env, text=True, capture_output=True)
+                self.assertNotEqual(0, result.returncode, result.stdout)
+                self.assertIn("differs", result.stderr)
+                self.assertEqual("not-there", os.readlink(home / name))
+                self.assertEqual(before, {path.name for path in home.iterdir()})
+
     def test_shell_phase_runs_in_the_home_that_the_preview_read(self):
         plan = {"profile": {"accounts": {"agent": "agent-01"}}, "source_files": {},
                 "phases": [{"name": "shell", "owner": "agent", "command": ["KIT/scripts/install-shell-baseline.sh", "--apply"]}]}

@@ -57,7 +57,8 @@ managed_destinations=("$HOME/.zshrc" "$HOME/.zsh_plugins.txt")
 managed_sources=("$repo_dir/dotfiles/zshrc.managed" "$repo_dir/dotfiles/zsh_plugins.txt")
 for ((index=0; index<${#managed_destinations[@]}; index++)); do
   destination=${managed_destinations[index]}
-  if [[ -e "$destination" ]] && ! same_regular_file "${managed_sources[index]}" "$destination"; then
+  # -e is false for a link to a missing file, so look for the link itself too.
+  if [[ -e "$destination" || -L "$destination" ]] && ! same_regular_file "${managed_sources[index]}" "$destination"; then
     if [[ "$destination" == "$HOME/.zshrc" ]] && is_earlier_zshrc "$destination"; then
       replace_earlier_zshrc=true
       continue
@@ -129,10 +130,10 @@ if [[ "$replace_earlier_zshrc" == true ]]; then
     publish "$earlier_zshrc_copy" cp -p -- "$HOME/.zshrc"
   fi
 fi
-if [[ "$replace_earlier_zshrc" == true || ! -e "$HOME/.zshrc" ]]; then
+if [[ "$replace_earlier_zshrc" == true || ( ! -e "$HOME/.zshrc" && ! -L "$HOME/.zshrc" ) ]]; then
   publish "$HOME/.zshrc" install -m 0644 "$repo_dir/dotfiles/zshrc.managed"
 fi
-if [[ ! -e "$HOME/.zsh_plugins.txt" ]]; then
+if [[ ! -e "$HOME/.zsh_plugins.txt" && ! -L "$HOME/.zsh_plugins.txt" ]]; then
   run install -m 0644 "$repo_dir/dotfiles/zsh_plugins.txt" "$HOME/.zsh_plugins.txt"
 fi
 
