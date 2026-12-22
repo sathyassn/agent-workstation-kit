@@ -577,7 +577,7 @@ def phase_for(
         command = (str(ROOT / "scripts/install-agentctl-linux.sh"), "--agent", accounts["agent"], "--target", machine["hostname"], *suffix)
         return Phase(name, command, True, "Installs the terminal broker and scoped sudoers entry.")
     if name == "shell":
-        return Phase(name, (str(ROOT / "scripts/install-shell-baseline.sh"), "--antidote-ref", tooling["antidote_ref"], *suffix), False, "Run as the agent account; existing dotfiles are preserved.")
+        return Phase(name, (str(ROOT / "scripts/install-shell-baseline.sh"), "--antidote-ref", tooling["antidote_ref"], *suffix), False, "Run as the agent account; an unchanged .zshrc from v0.2.0-rc.7 is copied and replaced, any other existing dotfile is preserved.")
     if name == "user-tooling":
         argv = [str(ROOT / "scripts/install-user-tooling.sh"), "--agents"]
         if "mise_version" in tooling:

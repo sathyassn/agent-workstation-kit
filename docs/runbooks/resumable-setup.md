@@ -104,6 +104,14 @@ receipt; an unrelated documentation edit does not. New code still needs renewed
 plan approval. Receipts describe the stated postconditions, not fresh-install,
 provider-authentication, encrypted-boot or GUI certification.
 
+The `agent` scope treats an existing `~/.zshrc` in one of three ways:
+
+| `~/.zshrc` is | Setup does |
+|---|---|
+| The current template | Nothing |
+| The unchanged template of v0.2.0-rc.7 | The preview, run as the agent account, prints `REPLACE shell: ...`. After approval, apply copies the file to `~/.zshrc.v0.2.0-rc.7` and installs the current template. To undo, move the copy back |
+| Any other file, or a symbolic link to the earlier template | Apply stops and changes nothing; merge the file by hand, then rerun |
+
 The executor does not invoke `sudo` or switch accounts to provision another
 role, and never accepts arbitrary commands from a journal. The existing root
 audit can inspect account tooling through its reviewed read-only target-user

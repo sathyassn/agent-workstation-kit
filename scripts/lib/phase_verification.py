@@ -24,6 +24,22 @@ def same_file(source, target):
     return target.is_file() and source.read_bytes() == target.read_bytes()
 
 
+# SHA-256 of dotfiles/zshrc.managed in v0.2.0-rc.7; scripts/install-shell-baseline.sh
+# applies the same rule. Only this exact file may be replaced.
+EARLIER_ZSHRC_SHA256 = "28aa7fde8c6fd4c7ebac0f91900e75b9bf7492676c00080a9cbb8d81e85cd6dc"
+
+
+def earlier_zshrc_notice(home):
+    """Say what the shell phase replaces in this home, or return None."""
+    import hashlib
+    target, copy = home / ".zshrc", home / ".zshrc.v0.2.0-rc.7"
+    if target.is_symlink() or not target.is_file() or hashlib.sha256(target.read_bytes()).hexdigest() != EARLIER_ZSHRC_SHA256:
+        return None
+    if copy.is_symlink() or copy.exists() and not same_file(target, copy):
+        return None
+    return str(target) + " is the unchanged template of v0.2.0-rc.7; apply copies it to " + str(copy) + " and installs the current template"
+
+
 def identity_matches(profile):
     machine = profile["machine"]
     platform = machine["platform"]

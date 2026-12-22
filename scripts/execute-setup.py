@@ -344,6 +344,12 @@ def main():
             for phase in phases:
                 command = command_for(phase)
                 print("Review command: " + (shlex.join(command) if command else "HUMAN GATE"))
+            account = pwd.getpwuid(os.geteuid())
+            if "shell" in selected and account.pw_name == profile["accounts"]["agent"]:
+                from phase_verification import earlier_zshrc_notice
+                notice = earlier_zshrc_notice(Path(account.pw_dir))
+                if notice:
+                    ui.say("REPLACE shell: " + notice, "yellow")
         if args.journal and args.journal.exists():
             saved = json.loads(args.journal.read_text())
             if not isinstance(saved, dict):

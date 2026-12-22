@@ -27,6 +27,8 @@ def module(name, filename):
 
 execution = module("execute_setup", "execute-setup.py")
 remote = module("verify_remote_access", "verify-remote-access.py")
+EARLIER_TEMPLATE = (ROOT / "tests/fixtures/shell-baseline/managed-v0.2.0-rc.7.zsh").read_bytes()
+CURRENT_TEMPLATE = (ROOT / "dotfiles/zshrc.managed").read_bytes()
 
 
 class PackageAutomationTests(unittest.TestCase):
@@ -474,28 +476,118 @@ class MacShellCompatibilityTests(unittest.TestCase):
                     self.assertEqual(0, result.returncode, result.stderr)
                     self.assertEqual(expected, result.stdout.strip())
 
+    def shell_baseline(self, directory):
+        """Prepare a home with a fake Antidote checkout; return the installer command and environment."""
+        home = Path(directory)
+        (home / ".antidote" / ".git").mkdir(parents=True)
+        bin_dir = home / "bin"
+        bin_dir.mkdir()
+        git = bin_dir / "git"
+        git.write_text(
+            '#!/bin/sh\n'
+            '[ "$1" = -C ] && [ "$2" = "$HOME/.antidote" ] || exit 1\n'
+            'shift 2\n'
+            'case "$*" in\n'
+            '  "rev-parse --verify --quiet v1.9.10^{commit}"|'
+            '"rev-parse v1.9.10^{commit}"|"rev-parse HEAD") echo fixture-commit ;;\n'
+            '  *) exit 1 ;;\n'
+            'esac\n'
+        )
+        git.chmod(0o755)
+        env = {"HOME": directory, "PATH": str(bin_dir) + os.pathsep + os.defpath}
+        return ["/bin/bash", str(ROOT / "scripts/install-shell-baseline.sh"), "--antidote-ref", "v1.9.10"], env
+
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_replaces_the_unchanged_earlier_template(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command, env = self.shell_baseline(directory)
+            installed = Path(directory) / ".zshrc"
+            backup = Path(directory) / ".zshrc.v0.2.0-rc.7"
+            installed.write_bytes(EARLIER_TEMPLATE)
+            preview = subprocess.run(command, env=env, text=True, capture_output=True)
+            self.assertEqual(0, preview.returncode, preview.stderr)
+            self.assertIn("unchanged template of v0.2.0-rc.7", preview.stdout)
+            self.assertIn("RUN: cp -p -- " + str(installed) + " " + str(backup), preview.stdout)
+            self.assertNotIn("apply will stop", preview.stderr)
+            self.assertEqual(EARLIER_TEMPLATE, installed.read_bytes())
+            self.assertFalse(backup.exists())
+
+            for _ in range(2):
+                result = subprocess.run([*command, "--apply"], env=env, text=True, capture_output=True)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(CURRENT_TEMPLATE, installed.read_bytes())
+                self.assertEqual(EARLIER_TEMPLATE, backup.read_bytes())
+            self.assertNotIn("RUN: cp", result.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_leaves_the_current_template_alone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command, env = self.shell_baseline(directory)
+            installed = Path(directory) / ".zshrc"
+            installed.write_bytes(CURRENT_TEMPLATE)
+            for arguments in ([], ["--apply"]):
+                result = subprocess.run([*command, *arguments], env=env, text=True, capture_output=True)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertNotIn(str(installed), result.stdout + result.stderr)
+            self.assertEqual(CURRENT_TEMPLATE, installed.read_bytes())
+            self.assertFalse((Path(directory) / ".zshrc.v0.2.0-rc.7").exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_refuses_a_changed_or_linked_file(self):
+        for name in ("changed earlier", "changed current", "link to earlier", "other backup"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                command, env = self.shell_baseline(directory)
+                installed = Path(directory) / ".zshrc"
+                backup = Path(directory) / ".zshrc.v0.2.0-rc.7"
+                content = EARLIER_TEMPLATE
+                if name == "link to earlier":
+                    (Path(directory) / "own-file").write_bytes(content)
+                    installed.symlink_to("own-file")
+                else:
+                    if name != "other backup":
+                        content = (EARLIER_TEMPLATE if name == "changed earlier" else CURRENT_TEMPLATE) + b"alias mine=ls\n"
+                    installed.write_bytes(content)
+                if name == "other backup":
+                    backup.write_bytes(b"mine\n")
+                preview = subprocess.run(command, env=env, text=True, capture_output=True)
+                self.assertEqual(0, preview.returncode, preview.stderr)
+                self.assertIn("apply will stop", preview.stderr)
+                result = subprocess.run([*command, "--apply"], env=env, text=True, capture_output=True)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("differs", result.stderr)
+                self.assertEqual(content, installed.read_bytes())
+                self.assertEqual(name == "link to earlier", installed.is_symlink())
+                self.assertEqual(name == "other backup", backup.exists())
+
+    def test_approval_preview_names_the_replacement(self):
+        platform = "macos" if sys.platform == "darwin" else "linux"
+        phases = [{"name": name, "owner": execution.expected_owner(name, platform), "note": "fixture",
+                   "command": ["KIT/scripts/" + sorted(execution.SCRIPTS[name])[0], "--apply"]}
+                  for name in execution.SCOPES[platform]["agent"]]
+        cases = {"earlier": (EARLIER_TEMPLATE, "agent-01", True), "current": (CURRENT_TEMPLATE, "agent-01", False),
+                 "changed": (EARLIER_TEMPLATE + b"alias mine=ls\n", "agent-01", False), "absent": (None, "agent-01", False),
+                 "another account": (EARLIER_TEMPLATE, "alice", False)}
+        for name, (content, account, offered) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                if content is not None:
+                    (Path(directory) / ".zshrc").write_bytes(content)
+                plan = {"schema": 1, "phases": phases, "source_files": {},
+                        "profile": {"state": "approved", "machine": {"hostname": "lab-ws-001", "platform": platform}, "accounts": {"agent": "agent-01"}}}
+                plan_file = Path(directory) / "plan.json"
+                plan_file.write_text(json.dumps(plan))
+                with mock.patch.object(execution, "verify_source"), mock.patch.object(execution, "host_binding", return_value="host-a"), \
+                        mock.patch.object(execution.pwd, "getpwuid", return_value=mock.Mock(pw_name=account, pw_dir=directory)), \
+                        mock.patch.object(sys, "argv", ["run", "--plan-file", str(plan_file), "--scope", "agent"]), \
+                        mock.patch("sys.stdout", new=io.StringIO()) as output:
+                    self.assertEqual(0, execution.main())
+                self.assertEqual(offered, "REPLACE shell: " in output.getvalue(), output.getvalue())
+                self.assertIn("PREVIEW ONLY", output.getvalue())
+
     @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
     def test_shell_baseline_repeat_install_keeps_one_autocompact_default(self):
         with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory)
-            (home / ".antidote" / ".git").mkdir(parents=True)
-            bin_dir = home / "bin"
-            bin_dir.mkdir()
-            git = bin_dir / "git"
-            git.write_text(
-                '#!/bin/sh\n'
-                '[ "$1" = -C ] && [ "$2" = "$HOME/.antidote" ] || exit 1\n'
-                'shift 2\n'
-                'case "$*" in\n'
-                '  "rev-parse --verify --quiet v1.9.10^{commit}"|'
-                '"rev-parse v1.9.10^{commit}"|"rev-parse HEAD") echo fixture-commit ;;\n'
-                '  *) exit 1 ;;\n'
-                'esac\n'
-            )
-            git.chmod(0o755)
-            env = {"HOME": directory, "PATH": str(bin_dir) + os.pathsep + os.defpath}
-            command = ["/bin/bash", str(ROOT / "scripts/install-shell-baseline.sh"), "--antidote-ref", "v1.9.10"]
-            installed = home / ".zshrc"
+            command, env = self.shell_baseline(directory)
+            installed = Path(directory) / ".zshrc"
             preview = subprocess.run(command, env=env, text=True, capture_output=True)
             self.assertEqual(0, preview.returncode, preview.stderr)
             self.assertFalse(installed.exists())
