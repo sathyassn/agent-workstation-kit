@@ -113,8 +113,21 @@ def require_supported_linux(path=Path("/etc/os-release")):
         raise ValueError("Linux apply supports the reviewed Ubuntu 24.04/26.04 paths only; complete OS qualification before using another image")
 
 
+def shell_replacement(plan):
+    """Say which file the shell phase replaces for the agent account, or return None."""
+    account = pwd.getpwuid(os.geteuid())
+    if account.pw_name != plan["profile"]["accounts"]["agent"]:
+        return None
+    from phase_verification import earlier_zshrc_notice
+    return earlier_zshrc_notice(Path(account.pw_dir))
+
+
 def approval_id(plan, scope):
     facts = {"host": host_binding()}
+    # A replacement that the reviewed preview did not show needs a new approval.
+    replacement = shell_replacement(plan) if scope == "agent" else None
+    if replacement:
+        facts["shell_replacement"] = replacement
     if scope == "resources" and plan["profile"]["machine"]["platform"] == "linux":
         facts["memory_kib"] = int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines() if line.startswith("MemTotal:")))
     return digest({"bundle": plan, "scope": scope, "target_facts": facts})
@@ -276,6 +289,9 @@ def execute(plan, phases, journal, *, runner=None, verifier=None, binding=None):
         env["AWK_PYTHON"] = sys.executable
         if os.geteuid() == 0:
             env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": pwd.getpwuid(0).pw_dir, "LC_ALL": "C", "AWK_PYTHON": "/usr/bin/python3", "PYTHONDONTWRITEBYTECODE": "1"}
+        elif name == "shell":
+            # The same home that the preview and the live checks read.
+            env["HOME"] = pwd.getpwuid(os.geteuid()).pw_dir
         preview = [arg for arg in command if arg != "--apply"]
         locks = {"pass_fds": tuple(HELD_LOCKS)} if HELD_LOCKS else {}
         preview_result = subprocess.CompletedProcess(preview, 0) if name == "audit" else runner(preview, env=env, check=False, **locks)
@@ -344,12 +360,9 @@ def main():
             for phase in phases:
                 command = command_for(phase)
                 print("Review command: " + (shlex.join(command) if command else "HUMAN GATE"))
-            account = pwd.getpwuid(os.geteuid())
-            if "shell" in selected and account.pw_name == profile["accounts"]["agent"]:
-                from phase_verification import earlier_zshrc_notice
-                notice = earlier_zshrc_notice(Path(account.pw_dir))
-                if notice:
-                    ui.say("REPLACE shell: " + notice, "yellow")
+            replacement = shell_replacement(plan) if args.scope == "agent" else None
+            if replacement:
+                ui.say("REPLACE shell: " + replacement, "yellow")
         if args.journal and args.journal.exists():
             saved = json.loads(args.journal.read_text())
             if not isinstance(saved, dict):

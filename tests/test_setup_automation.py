@@ -580,8 +580,23 @@ class MacShellCompatibilityTests(unittest.TestCase):
                         mock.patch.object(sys, "argv", ["run", "--plan-file", str(plan_file), "--scope", "agent"]), \
                         mock.patch("sys.stdout", new=io.StringIO()) as output:
                     self.assertEqual(0, execution.main())
+                    shown = execution.approval_id(plan, "agent")
+                    (Path(directory) / ".zshrc").write_bytes(CURRENT_TEMPLATE)
+                    without_replacement = execution.approval_id(plan, "agent")
                 self.assertEqual(offered, "REPLACE shell: " in output.getvalue(), output.getvalue())
                 self.assertIn("PREVIEW ONLY", output.getvalue())
+                self.assertIn("Execution plan ID: " + shown, output.getvalue())
+                self.assertEqual(offered, shown != without_replacement)
+
+    def test_shell_phase_runs_in_the_home_that_the_preview_read(self):
+        plan = {"profile": {"accounts": {"agent": "agent-01"}}, "source_files": {},
+                "phases": [{"name": "shell", "owner": "agent", "command": ["KIT/scripts/install-shell-baseline.sh", "--apply"]}]}
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+        with mock.patch.object(execution.pwd, "getpwuid", return_value=mock.Mock(pw_name="agent-01", pw_dir="/account-home")), \
+                mock.patch.object(execution.os, "geteuid", return_value=501), mock.patch.dict(os.environ, {"HOME": "/other-home"}), \
+                mock.patch("sys.stdout", new=io.StringIO()):
+            self.assertEqual(0, execution.execute(plan, plan["phases"], {}, runner=runner, verifier=lambda *_: True, binding="host-a"))
+        self.assertEqual(["/account-home"] * 2, [call.kwargs["env"]["HOME"] for call in runner.call_args_list])
 
     @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
     def test_shell_baseline_repeat_install_keeps_one_autocompact_default(self):
