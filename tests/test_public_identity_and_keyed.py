@@ -538,6 +538,36 @@ class LocalIdentityFailClosedTests(unittest.TestCase):
             self.assertIn(["scutil", "--get", key], seen)
             self.assertIn([ident.MACOS_SCUTIL_BIN, "--get", key], seen)
 
+    def test_macos_scutil_on_path_that_fails_to_run_never_falls_back(self) -> None:
+        ident = self._identity_mod()
+        base = self._base_runner("darwin", {})
+        fallback_calls: list[list[str]] = []
+
+        def run_cmd(cmd, *, cwd=None, timeout=5.0):
+            if cmd[0] == "scutil":
+                # PATH resolves scutil, but running it fails with ENOENT (for
+                # example a dangling link or a missing interpreter).
+                raise FileNotFoundError("scutil")
+            if cmd[0] == ident.MACOS_SCUTIL_BIN:
+                fallback_calls.append(list(cmd))
+                return base(["scutil", *cmd[1:]], cwd=cwd, timeout=timeout)
+            return base(cmd, cwd=cwd, timeout=timeout)
+
+        with self.assertRaises(ident.IdentityCollectionError) as raised:
+            ident.collect_local_identity(
+                ROOT,
+                normalize_fn=scan.normalize_text,
+                platform_name="darwin",
+                run_cmd=run_cmd,
+                get_pwuid=lambda _uid: _fake_pwuid(join("zora", "dev"), join("Zora", " ", "Vance")),
+                get_login=lambda: join("zora", "dev"),
+                get_hostname=lambda: join("nordic", "-box-1"),
+                which=lambda name: "/usr/local/bin/scutil" if name == "scutil" else None,
+                is_executable=lambda path: path == ident.MACOS_SCUTIL_BIN,
+            )
+        self.assertIn("scutil ComputerName", str(raised.exception))
+        self.assertEqual([], fallback_calls)
+
     def test_uninstalled_tailscale_is_reported_as_absent_and_passes(self) -> None:
         ident = self._identity_mod()
         for plat in ("linux", "darwin"):

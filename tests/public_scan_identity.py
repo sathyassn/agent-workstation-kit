@@ -10,7 +10,7 @@ Required local sources (error, timeout, or empty/missing value fails closed):
 - account username (pwd.getpwuid pw_name)
 - OS host name (socket.gethostname)
 - macOS scutil ComputerName and LocalHostName (scutil on PATH, else
-  /usr/sbin/scutil when PATH lacks it)
+  /usr/sbin/scutil only when PATH has no scutil at all)
 - Linux hostnamectl static hostname ("Static hostname:")
 
 Optional local sources (unavailable when absent/unset; never emit empty tokens;
@@ -273,13 +273,16 @@ def _exec_source(
     run_cmd: Callable[..., subprocess.CompletedProcess[str]],
     timeout: float,
     fallback_bin: str | None = None,
+    which: Callable[[str], str | None] | None = None,
     is_executable: Callable[[str], bool] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run one identity source command.
 
-    When the command is not found on PATH and fallback_bin is an executable
-    file, the same arguments run once with fallback_bin; its result is judged
-    exactly as the bare command's would be, so it still fails closed.
+    When the command is absent from PATH (which finds nothing) and
+    fallback_bin is an executable file, the same arguments run once with
+    fallback_bin; its result is judged exactly as the bare command's would
+    be, so it still fails closed. A command that PATH does resolve but that
+    fails to run never falls back: that failure fails closed.
     """
     try:
         return run_cmd(list(cmd), cwd=cwd, timeout=timeout)
@@ -288,7 +291,13 @@ def _exec_source(
             f"identity source '{source_label}' timed out; failing closed"
         ) from exc
     except FileNotFoundError as exc:
-        if fallback_bin is not None and is_executable is not None and is_executable(fallback_bin):
+        if (
+            fallback_bin is not None
+            and which is not None
+            and is_executable is not None
+            and which(cmd[0]) is None
+            and is_executable(fallback_bin)
+        ):
             return _exec_source(
                 [fallback_bin, *list(cmd)[1:]],
                 source_label,
@@ -530,6 +539,7 @@ def collect_local_identity(
                 run_cmd=runner,
                 timeout=timeout,
                 fallback_bin=MACOS_SCUTIL_BIN,
+                which=which_fn,
                 is_executable=exec_fn,
             )
             if proc.returncode != 0 or not proc.stdout.strip():
@@ -545,6 +555,7 @@ def collect_local_identity(
             run_cmd=runner,
             timeout=timeout,
             fallback_bin=MACOS_SCUTIL_BIN,
+            which=which_fn,
             is_executable=exec_fn,
         )
         if host_proc.returncode == 0:
