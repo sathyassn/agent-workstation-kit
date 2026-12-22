@@ -469,6 +469,14 @@ func TestSeparatePackageOwnerCannotBeAgent(t *testing.T) {
 	}
 }
 
+func TestIndexingLinuxReasonClaimsNoCheck(t *testing.T) {
+	t.Parallel()
+	u := findUnit(t, build(t, Config{}, Selectors{Platform: "ubuntu-24.04"}), contract.UnitIndexing)
+	if u.Outcome == nil || strings.Contains(u.Reason, "doctor") || !strings.Contains(u.Reason, "macOS") {
+		t.Fatalf("Linux indexing unit = %+v, want skipped as macOS only, with no doctor check", u)
+	}
+}
+
 // Until `wskit indexing plan` and `wskit indexing apply` are wired, no plan may
 // offer indexing: every tier shows it as skipped and names what works.
 func TestIndexingNotAvailableOnMacOSInThisVersion(t *testing.T) {
