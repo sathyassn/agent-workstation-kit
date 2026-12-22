@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"strconv"
 )
 
 // The enums below are named in SPC-001 "Interfaces and formats". They are
@@ -289,10 +288,7 @@ func (c *ExitCode) UnmarshalJSON(b []byte) error {
 	if isJSONNull(b) {
 		return fmt.Errorf("%w: exit code is null", ErrUnknownValue)
 	}
-	// Only a bare JSON integer is an exit code. Go 1.26's encoding/json
-	// decodes a map key through UnmarshalJSON as a quoted string, the same
-	// bytes as a quoted field value, so ExitCode cannot be a JSON map key:
-	// no contract type uses it as one.
+	// Only a bare JSON integer is an exit code. A quoted value fails here.
 	var n int
 	if err := json.Unmarshal(b, &n); err != nil {
 		return fmt.Errorf("exit code: %w", err)
@@ -300,13 +296,13 @@ func (c *ExitCode) UnmarshalJSON(b []byte) error {
 	return c.set(n)
 }
 
-// UnmarshalText decodes an ExitCode map key and rejects unknown values.
+// UnmarshalText refuses every input: an exit code is only ever a bare JSON
+// integer, never text or a JSON map key. Without it, encoding/json would
+// parse an integer map key with no check. The v1 decoder (the Go 1.26
+// default) sends a map key to UnmarshalJSON as a quoted string, which fails
+// there; the v2 decoder (GOEXPERIMENT=jsonv2) sends it here.
 func (c *ExitCode) UnmarshalText(b []byte) error {
-	n, err := strconv.Atoi(string(b))
-	if err != nil {
-		return fmt.Errorf("%w: exit code %q", ErrUnknownValue, string(b))
-	}
-	return c.set(n)
+	return fmt.Errorf("%w: exit code %q is not a bare JSON integer", ErrUnknownValue, string(b))
 }
 
 func (c *ExitCode) set(n int) error {
