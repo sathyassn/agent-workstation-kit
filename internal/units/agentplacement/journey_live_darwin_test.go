@@ -245,7 +245,7 @@ func TestLiveHostJourneyMacOS(t *testing.T) {
 // real /bin/ps, the same values the wrapper's --inside check reads.
 func livePlacement(t *testing.T, pid int) (nice, pri int) {
 	t.Helper()
-	out, err := exec.CommandContext(t.Context(), "/bin/ps", "-o", "nice=,pri=", "-p", strconv.Itoa(pid)).Output()
+	out, err := exec.CommandContext(t.Context(), "/bin/ps", "-o", "nice=,pri=", "-p", strconv.Itoa(pid)).Output() // #nosec G204 -- fixed /bin/ps, the only variable is an integer pid
 	if err != nil {
 		t.Fatalf("ps for pid %d: %v", pid, err)
 	}
