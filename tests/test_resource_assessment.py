@@ -91,7 +91,7 @@ esac
 def system_cat():
     path = shutil.which("cat", path=os.defpath)
     if path is None:
-        raise unittest.SkipTest("cat is not on the default PATH")
+        raise AssertionError("cat is not on the default PATH")
     return path
 
 
