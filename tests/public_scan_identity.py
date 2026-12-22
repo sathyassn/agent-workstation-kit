@@ -9,7 +9,8 @@ Required local sources (error, timeout, or empty/missing value fails closed):
 - git user.name and user.email
 - account username (pwd.getpwuid pw_name)
 - OS host name (socket.gethostname)
-- macOS scutil ComputerName and LocalHostName
+- macOS scutil ComputerName and LocalHostName (scutil on PATH, else
+  /usr/sbin/scutil when PATH lacks it)
 - Linux hostnamectl static hostname ("Static hostname:")
 
 Optional local sources (unavailable when absent/unset; never emit empty tokens;
@@ -54,6 +55,8 @@ IDENTITY_VERIFIED_MARKER = "PUBLIC_SCAN_IDENTITY_VERIFIED=1"
 COMMAND_TIMEOUT_SECONDS = 5.0
 MIN_IDENTITY_TOKEN_LEN = 3
 MACOS_TAILSCALE_APP_BIN = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+# macOS ships scutil here; a bare PATH such as /usr/bin:/bin leaves it out.
+MACOS_SCUTIL_BIN = "/usr/sbin/scutil"
 
 REQUIRED_LOCAL_SOURCES = (
     "git user.name",
@@ -269,7 +272,15 @@ def _exec_source(
     cwd: Path | None = None,
     run_cmd: Callable[..., subprocess.CompletedProcess[str]],
     timeout: float,
+    fallback_bin: str | None = None,
+    is_executable: Callable[[str], bool] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """Run one identity source command.
+
+    When the command is not found on PATH and fallback_bin is an executable
+    file, the same arguments run once with fallback_bin; its result is judged
+    exactly as the bare command's would be, so it still fails closed.
+    """
     try:
         return run_cmd(list(cmd), cwd=cwd, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
@@ -277,6 +288,14 @@ def _exec_source(
             f"identity source '{source_label}' timed out; failing closed"
         ) from exc
     except FileNotFoundError as exc:
+        if fallback_bin is not None and is_executable is not None and is_executable(fallback_bin):
+            return _exec_source(
+                [fallback_bin, *list(cmd)[1:]],
+                source_label,
+                cwd=cwd,
+                run_cmd=run_cmd,
+                timeout=timeout,
+            )
         raise IdentityCollectionError(
             f"identity source '{source_label}' command is unavailable; failing closed"
         ) from exc
@@ -510,6 +529,8 @@ def collect_local_identity(
                 f"scutil {scutil_key}",
                 run_cmd=runner,
                 timeout=timeout,
+                fallback_bin=MACOS_SCUTIL_BIN,
+                is_executable=exec_fn,
             )
             if proc.returncode != 0 or not proc.stdout.strip():
                 raise IdentityCollectionError(
@@ -523,6 +544,8 @@ def collect_local_identity(
             "scutil HostName",
             run_cmd=runner,
             timeout=timeout,
+            fallback_bin=MACOS_SCUTIL_BIN,
+            is_executable=exec_fn,
         )
         if host_proc.returncode == 0:
             host_val = host_proc.stdout.strip()

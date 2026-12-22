@@ -467,7 +467,30 @@ class LocalIdentityFailClosedTests(unittest.TestCase):
                 "scutil_localhost_error": ({"scutil --get LocalHostName": subprocess.CompletedProcess(["scutil"], 1, "", "err")}, {}),
                 "scutil_localhost_empty": ({"scutil --get LocalHostName": subprocess.CompletedProcess(["scutil"], 0, "  \n", "")}, {}),
                 "scutil_hostname_timeout": ({"scutil --get HostName": subprocess.TimeoutExpired(["scutil"], 5)}, {}),
-                "scutil_hostname_missing_bin": ({"scutil --get HostName": FileNotFoundError("scutil")}, {}),
+                "scutil_hostname_missing_bin": (
+                    {"scutil --get HostName": FileNotFoundError("scutil")},
+                    {"is_executable": lambda _path: False},
+                ),
+                # The /usr/sbin/scutil fallback is judged exactly like scutil on
+                # PATH: absent, failing or missing again still fails closed.
+                "scutil_computer_missing_everywhere": (
+                    {"scutil --get ComputerName": FileNotFoundError("scutil")},
+                    {"is_executable": lambda _path: False},
+                ),
+                "scutil_computer_fallback_error": (
+                    {
+                        "scutil --get ComputerName": FileNotFoundError("scutil"),
+                        "/usr/sbin/scutil --get ComputerName": subprocess.CompletedProcess(["scutil"], 1, "", "err"),
+                    },
+                    {"is_executable": lambda path: path == "/usr/sbin/scutil"},
+                ),
+                "scutil_hostname_fallback_vanished": (
+                    {
+                        "scutil --get HostName": FileNotFoundError("scutil"),
+                        "/usr/sbin/scutil --get HostName": FileNotFoundError("/usr/sbin/scutil"),
+                    },
+                    {"is_executable": lambda path: path == "/usr/sbin/scutil"},
+                ),
             },
         }
 
@@ -486,6 +509,34 @@ class LocalIdentityFailClosedTests(unittest.TestCase):
                     kwargs.update(kw_overrides)
                     with self.assertRaises(ident.IdentityCollectionError):
                         ident.collect_local_identity(ROOT, **kwargs)
+
+    def test_macos_scutil_falls_back_to_usr_sbin_when_path_lacks_it(self) -> None:
+        ident = self._identity_mod()
+        base = self._base_runner("darwin", {})
+        seen: list[list[str]] = []
+
+        def run_cmd(cmd, *, cwd=None, timeout=5.0):
+            seen.append(list(cmd))
+            if cmd[0] == "scutil":
+                raise FileNotFoundError("scutil")
+            if cmd[0] == ident.MACOS_SCUTIL_BIN:
+                return base(["scutil", *cmd[1:]], cwd=cwd, timeout=timeout)
+            return base(cmd, cwd=cwd, timeout=timeout)
+
+        ident.collect_local_identity(
+            ROOT,
+            normalize_fn=scan.normalize_text,
+            platform_name="darwin",
+            run_cmd=run_cmd,
+            get_pwuid=lambda _uid: _fake_pwuid(join("zora", "dev"), join("Zora", " ", "Vance")),
+            get_login=lambda: join("zora", "dev"),
+            get_hostname=lambda: join("nordic", "-box-1"),
+            which=lambda _bin: None,
+            is_executable=lambda path: path == ident.MACOS_SCUTIL_BIN,
+        )
+        for key in ("ComputerName", "LocalHostName", "HostName"):
+            self.assertIn(["scutil", "--get", key], seen)
+            self.assertIn([ident.MACOS_SCUTIL_BIN, "--get", key], seen)
 
     def test_uninstalled_tailscale_is_reported_as_absent_and_passes(self) -> None:
         ident = self._identity_mod()
