@@ -1,0 +1,11 @@
+id = "TSK-1062"
+uid = "e9bf3f7c-6c22-443c-8748-f45584fcf34a"
+kind = "TSK"
+title = "Correct the doctor report, the macOS indexing plan and the shell baseline upgrade"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-22T22:08:59Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
