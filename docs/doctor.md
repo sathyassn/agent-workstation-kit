@@ -21,6 +21,9 @@ sections below are built in the unit but not yet reachable from the command.
 | Crash reports found | `FAIL` | `alarm` | `false` | 1 |
 | Not checked (not Linux, or no `/var/crash`) | `SKIP` | `skipped` | `null` | 0 |
 
+The JSON result has `schema_version` 2. Version 1 had no `status`, `scope` or
+`host_audit`, and gave `"ok": true` for a skipped check.
+
 A skipped check says nothing about the machine's health. For the full host
 audit on Linux or macOS, a person runs the existing script, which the command
 also names in its output:

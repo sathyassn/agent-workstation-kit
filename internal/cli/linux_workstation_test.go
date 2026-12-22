@@ -98,9 +98,9 @@ func TestDoctorAndAgentSettingsCLIAreWired(t *testing.T) {
 		if err := json.Unmarshal([]byte(asJSON.stdout), &parsed); err != nil {
 			t.Fatalf("decode doctor JSON %q: %v", asJSON.stdout, err)
 		}
-		if parsed.SchemaVersion != 1 || parsed.OK == nil || *parsed.OK || len(parsed.Checks) != 1 ||
+		if parsed.SchemaVersion != 2 || parsed.OK == nil || *parsed.OK || len(parsed.Checks) != 1 ||
 			parsed.Checks[0].OK == nil || *parsed.Checks[0].OK || parsed.Checks[0].Status != doctor.CrashStatusAlarm {
-			t.Fatalf("doctor JSON = %s, want schema_version=1 ok=false failing check", asJSON.stdout)
+			t.Fatalf("doctor JSON = %s, want schema_version=2 ok=false failing check", asJSON.stdout)
 		}
 
 		// Unit verb `wskit doctor verify` uses the same check.
@@ -141,7 +141,7 @@ func TestDoctorAndAgentSettingsCLIAreWired(t *testing.T) {
 					if strings.Count(asJSON.stdout, tc.wantOK) != 2 || strings.Count(asJSON.stdout, `"ok":`) != 2 {
 						t.Errorf("%v JSON = %s, want %s for the result and the check", args, asJSON.stdout, tc.wantOK)
 					}
-					for _, want := range []string{tc.wantStatus, `"scope":"crash reports`, "scripts/validate-host.sh AGENT_ACCOUNT"} {
+					for _, want := range []string{`"schema_version":2`, tc.wantStatus, `"scope":"crash reports`, "scripts/validate-host.sh AGENT_ACCOUNT"} {
 						if !strings.Contains(asJSON.stdout, want) {
 							t.Errorf("%v JSON = %s, want %s", args, asJSON.stdout, want)
 						}

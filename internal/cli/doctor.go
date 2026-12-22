@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	doctorSchemaVersion = 1
+	doctorSchemaVersion = 2 // 2: ok can be null; status, scope and host_audit added
 	ruleDoctorReadOnly  = "doctor-is-read-only"
 	statusLabelPass     = "PASS"
 	statusLabelSkip     = "SKIP"
