@@ -566,13 +566,13 @@ class MacShellCompatibilityTests(unittest.TestCase):
                   for name in execution.SCOPES[platform]["agent"]]
         cases = {"earlier": (EARLIER_TEMPLATE, "agent-01", True), "current": (CURRENT_TEMPLATE, "agent-01", False),
                  "changed": (EARLIER_TEMPLATE + b"alias mine=ls\n", "agent-01", False), "absent": (None, "agent-01", False),
-                 "another account": (EARLIER_TEMPLATE, "alice", False)}
+                 "another account": (EARLIER_TEMPLATE, "other-account", False)}
         for name, (content, account, offered) in cases.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
                 if content is not None:
                     (Path(directory) / ".zshrc").write_bytes(content)
                 plan = {"schema": 1, "phases": phases, "source_files": {},
-                        "profile": {"state": "approved", "machine": {"hostname": "lab-ws-001", "platform": platform}, "accounts": {"agent": "agent-01"}}}
+                        "profile": {"state": "approved", "machine": {"hostname": "test-host", "platform": platform}, "accounts": {"agent": "agent-01"}}}
                 plan_file = Path(directory) / "plan.json"
                 plan_file.write_text(json.dumps(plan))
                 with mock.patch.object(execution, "verify_source"), mock.patch.object(execution, "host_binding", return_value="host-a"), \
