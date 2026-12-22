@@ -107,6 +107,8 @@ func TestLiveHostJourneyMacOS(t *testing.T) {
 		must(t, err)
 		run(t, h, u, plan(t, h, u, contract.TopologySingle))
 
+		runnerNice, runnerPri := livePlacement(t, os.Getpid())
+		runnerPlaced := darwin.Placed(runnerNice, runnerPri)
 		for _, tc := range []struct {
 			name  string
 			argv0 string
@@ -117,7 +119,25 @@ func TestLiveHostJourneyMacOS(t *testing.T) {
 			{"person zsh", "zsh", zsh, []string{"-i"}},
 		} {
 			nice, pri, placed, insideOK := probe(t, home, u.WrapperPath(), tc.argv0, tc.bin, tc.args)
-			if darwin.Placed(nice, pri) || placed != "" || insideOK {
+			// The wrapper exports WSKIT_AGENT_PLACED=1 before it execs, so an
+			// empty value proves the startup hook never ran it.
+			if placed != "" {
+				t.Fatalf("%s ran the wrapper in single topology: nice=%d pri=%d placed=%q", tc.name, nice, pri, placed)
+			}
+			// --inside always reports the live state that ps shows.
+			if insideOK != darwin.Placed(nice, pri) {
+				t.Fatalf("%s: --inside=%v disagrees with live nice=%d pri=%d", tc.name, insideOK, nice, pri)
+			}
+			if runnerPlaced {
+				// The runner is already placed, so the shell inherits that
+				// state and cannot be outside. The hook must leave it as
+				// inherited: no extra renice.
+				if nice != runnerNice {
+					t.Fatalf("%s changed the inherited nice %d to %d in single topology", tc.name, runnerNice, nice)
+				}
+				continue
+			}
+			if darwin.Placed(nice, pri) || insideOK {
 				t.Fatalf("%s should stay outside in single topology: nice=%d pri=%d placed=%q inside=%v",
 					tc.name, nice, pri, placed, insideOK)
 			}
@@ -156,10 +176,31 @@ func TestLiveHostJourneyMacOS(t *testing.T) {
 		p := plan(t, h, u, contract.TopologySingle)
 		must(t, h.apply(u, p))
 
-		// Verify lists the running child process outside placement without moving it.
+		// The child inherits the runner's nice value and QoS clamp, and an
+		// unprivileged process can lift neither. Under a runner that is
+		// already placed (for example an agent terminal) the child is inside
+		// placement, and detection must report it so.
+		childNice, childPri := livePlacement(t, pid)
 		res, err := u.Verify(t.Context(), p)
 		must(t, err)
 		outsideCheck := res.Checks[len(res.Checks)-1]
+		if darwin.Placed(childNice, childPri) {
+			if !outsideCheck.OK || strings.Contains(outsideCheck.Detail, strconv.Itoa(pid)) {
+				t.Fatalf("verify listed child %d that is inside placement (nice=%d pri=%d): %+v",
+					pid, childNice, childPri, outsideCheck)
+			}
+			report, err := u.Outside(t.Context())
+			must(t, err)
+			if len(report.Groups) != 0 {
+				t.Fatalf("outside report lists processes for child %d that is inside placement: %+v", pid, report)
+			}
+			t.Logf("runner is already placed (child nice=%d pri=%d), so no unprivileged child can be outside; "+
+				"checked that detection reports it inside. The outside-and-move path needs an unplaced runner.",
+				childNice, childPri)
+			return
+		}
+
+		// Verify lists the running child process outside placement without moving it.
 		if outsideCheck.OK || !strings.Contains(outsideCheck.Detail, strconv.Itoa(pid)) {
 			t.Fatalf("verify did not list live outside child %d: %+v", pid, outsideCheck)
 		}
@@ -198,4 +239,23 @@ func TestLiveHostJourneyMacOS(t *testing.T) {
 			t.Fatalf("live child %d disappeared before check", pid)
 		}
 	})
+}
+
+// livePlacement reads the live nice value and Mach priority of pid with the
+// real /bin/ps, the same values the wrapper's --inside check reads.
+func livePlacement(t *testing.T, pid int) (nice, pri int) {
+	t.Helper()
+	out, err := exec.CommandContext(t.Context(), "/bin/ps", "-o", "nice=,pri=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		t.Fatalf("ps for pid %d: %v", pid, err)
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) != 2 {
+		t.Fatalf("unexpected ps output for pid %d: %q", pid, out)
+	}
+	nice, err = strconv.Atoi(fields[0])
+	must(t, err)
+	pri, err = strconv.Atoi(fields[1])
+	must(t, err)
+	return nice, pri
 }
