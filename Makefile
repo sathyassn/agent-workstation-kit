@@ -3,7 +3,7 @@ PYTHON ?= python3
 BASH_BIN ?= bash
 IDENTITY_SOURCE ?= $(if $(filter true,$(GITHUB_ACTIONS)),ci,local)
 
-.PHONY: bash-check changelog-assemble changelog-check check ci-check git-discipline-check go-check go-release-check go-test-core go-test-faultinject go-test-units public-check public-draft-check repo-check repo-ci-check repo-non-privacy-check skill-check shell-check stage-wskit-release unit-check unit-non-privacy-check unit-public-scan-check python-check
+.PHONY: bash-check changelog-assemble changelog-check check ci-check git-discipline-check go-check go-release-check go-test-core go-test-faultinject go-test-faultinject-core go-test-faultinject-crash go-test-units public-check public-draft-check repo-check repo-ci-check repo-non-privacy-check skill-check shell-check stage-wskit-release unit-check unit-non-privacy-check unit-public-scan-check python-check
 
 check: bash-check shell-check python-check unit-check skill-check repo-check git-discipline-check public-draft-check
 
@@ -41,8 +41,18 @@ go-test-core:
 go-test-units:
 	go test -race $(GO_UNITS_PACKAGES)
 
-go-test-faultinject:
-	go test -race -tags faultinject ./internal/engine/...
+# The tagged engine tests run as two parts. go-test-faultinject-crash runs the
+# three crash sweeps with -run, and go-test-faultinject-core runs everything
+# else with -skip and the same pattern, so every top-level test runs in exactly
+# one part.
+GO_FAULTINJECT_CRASH_TESTS := ^(TestKillDuringRecoveryRecovers|TestClientFaultSweep|TestKillAtEveryApplyBoundaryRecovers)$$
+go-test-faultinject: go-test-faultinject-core go-test-faultinject-crash
+
+go-test-faultinject-core:
+	go test -race -tags faultinject -skip '$(GO_FAULTINJECT_CRASH_TESTS)' ./internal/engine/...
+
+go-test-faultinject-crash:
+	go test -race -tags faultinject -run '$(GO_FAULTINJECT_CRASH_TESTS)' ./internal/engine/...
 
 # The release binary check. It fails when the test is missing, so deleting it
 # cannot leave the gate passing on the helper tests alone. The explicit -run

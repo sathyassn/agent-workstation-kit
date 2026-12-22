@@ -92,12 +92,22 @@
       }
     },
     {
-      "name": "go-test-faultinject",
+      "name": "go-test-faultinject-core",
       "enabled": true,
       "runner": "custom",
       "modes": {
         "full": {
-          "command": "make go-test-faultinject"
+          "command": "make go-test-faultinject-core"
+        }
+      }
+    },
+    {
+      "name": "go-test-faultinject-crash",
+      "enabled": true,
+      "runner": "custom",
+      "modes": {
+        "full": {
+          "command": "make go-test-faultinject-crash"
         }
       }
     },

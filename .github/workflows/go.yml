@@ -181,10 +181,17 @@ jobs:
       - name: Verify Go modules
         run: go mod verify
 
+      # The two parts split the tagged engine tests with one -run/-skip
+      # pattern (see go-test-faultinject in the Makefile).
       - name: Run fault-injection tests with race detector
         env:
           TMPDIR: ${{ runner.temp }}
-        run: make go-test-faultinject
+        run: make go-test-faultinject-core
+
+      - name: Run fault-injection crash sweeps with race detector
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: make go-test-faultinject-crash
 
       - name: Run golangci-lint with fault injection
         run: go tool golangci-lint run --build-tags faultinject ./...

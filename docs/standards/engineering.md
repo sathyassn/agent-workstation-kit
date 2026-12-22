@@ -35,11 +35,14 @@ practice, relayed by the supervisor and approved as a process change.
   `faultinject` tag on Linux and macOS. `make go-check` runs the tagged race
   tests locally and needs a C compiler for `-race`. The full CodeFlow gate
   also runs tagged lint.
-- The full gate and Go CI run the race tests in three parts:
+- The full gate and Go CI run the race tests in four parts:
   `make go-test-core` (every package outside `./internal/units/...`),
-  `make go-test-units` (`./internal/units/...`) and
-  `make go-test-faultinject` (the tagged engine tests). The first two
-  together cover `go list ./...` exactly.
+  `make go-test-units` (`./internal/units/...`),
+  `make go-test-faultinject-core` and `make go-test-faultinject-crash`
+  (the tagged engine tests). The first two together cover `go list ./...`
+  exactly. The last two split the tagged tests with one pattern, passed to
+  `-run` for the three crash sweeps and to `-skip` for the rest, so each
+  test runs in exactly one part; `make go-test-faultinject` runs both.
 - Go CI and `make go-check` build their own binaries for the release targets
   Linux amd64, Linux arm64 and macOS arm64 with cgo disabled. The check, a Go
   test in `tests/release/` that runs only with `WSKIT_TEST_RELEASE_BINARIES=1`,
