@@ -109,8 +109,8 @@ The `agent` scope treats an existing `~/.zshrc` in one of three ways:
 | `~/.zshrc` is | Setup does |
 |---|---|
 | The current template | Nothing |
-| The unchanged template of v0.2.0-rc.7 | The preview, run as the agent account, prints `REPLACE shell: ...`. After approval, apply copies the file to `~/.zshrc.v0.2.0-rc.7` and installs the current template. To undo, move the copy back |
-| Any other file, or a symbolic link to the earlier template | Apply stops and changes nothing; merge the file by hand, then rerun |
+| The unchanged template of v0.2.0-rc.7 | The preview, run as the agent account, prints `REPLACE shell: ...`. The plan ID covers this replacement, so preview again whenever the file has changed since the preview, and before a resume after the replacement. Apply copies the file to `~/.zshrc.v0.2.0-rc.7` and installs the current template. To undo, move the copy back |
+| Any other file, or a symbolic link to the earlier template | The shell phase stops before it installs anything; merge the file by hand, then rerun |
 
 The executor does not invoke `sudo` or switch accounts to provision another
 role, and never accepts arbitrary commands from a journal. The existing root

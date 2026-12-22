@@ -507,7 +507,8 @@ class MacShellCompatibilityTests(unittest.TestCase):
             preview = subprocess.run(command, env=env, text=True, capture_output=True)
             self.assertEqual(0, preview.returncode, preview.stderr)
             self.assertIn("unchanged template of v0.2.0-rc.7", preview.stdout)
-            self.assertIn("RUN: cp -p -- " + str(installed) + " " + str(backup), preview.stdout)
+            self.assertIn("RUN: cp -p -- " + str(installed) + " " + str(backup) + ".tmp.REVIEW", preview.stdout)
+            self.assertIn("RUN: mv -f -- " + str(backup) + ".tmp.REVIEW " + str(backup), preview.stdout)
             self.assertNotIn("apply will stop", preview.stderr)
             self.assertEqual(EARLIER_TEMPLATE, installed.read_bytes())
             self.assertFalse(backup.exists())
@@ -597,6 +598,50 @@ class MacShellCompatibilityTests(unittest.TestCase):
                 mock.patch("sys.stdout", new=io.StringIO()):
             self.assertEqual(0, execution.execute(plan, plan["phases"], {}, runner=runner, verifier=lambda *_: True, binding="host-a"))
         self.assertEqual(["/account-home"] * 2, [call.kwargs["env"]["HOME"] for call in runner.call_args_list])
+
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_refuses_a_pipe_without_waiting_for_it(self):
+        for name in (".zshrc", ".zshrc.v0.2.0-rc.7"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                command, env = self.shell_baseline(directory)
+                (Path(directory) / ".zshrc").write_bytes(EARLIER_TEMPLATE)
+                (Path(directory) / name).unlink(missing_ok=True)
+                os.mkfifo(Path(directory) / name)
+                result = subprocess.run([*command, "--apply"], env=env, text=True, capture_output=True, timeout=20)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("differs", result.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_retries_after_an_interrupted_copy_or_install(self):
+        for tool in ("cp", "install"):
+            with self.subTest(tool), tempfile.TemporaryDirectory() as directory:
+                command, env = self.shell_baseline(directory)
+                home = Path(directory)
+                (home / ".zshrc").write_bytes(EARLIER_TEMPLATE)
+                broken = home / "bin" / tool
+                broken.write_text('#!/bin/sh\nfor target; do :; done\nprintf partial > "$target"\nexit 1\n')
+                broken.chmod(0o755)
+                self.assertNotEqual(0, subprocess.run([*command, "--apply"], env=env, capture_output=True).returncode)
+                self.assertEqual(EARLIER_TEMPLATE, (home / ".zshrc").read_bytes())
+                broken.unlink()
+                retry = subprocess.run([*command, "--apply"], env=env, text=True, capture_output=True)
+                self.assertEqual(0, retry.returncode, retry.stderr)
+                self.assertEqual(CURRENT_TEMPLATE, (home / ".zshrc").read_bytes())
+                self.assertEqual(EARLIER_TEMPLATE, (home / ".zshrc.v0.2.0-rc.7").read_bytes())
+                self.assertEqual([], [path.name for path in home.iterdir() if ".tmp." in path.name])
+
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_refuses_before_it_installs_anything(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command, env = self.shell_baseline(directory)
+            home = Path(directory)
+            shutil.rmtree(home / ".antidote")
+            (home / "bin/git").write_text('#!/bin/sh\n: > "$HOME/git-was-called"\nexit 1\n')
+            (home / ".zshrc").write_bytes(b"alias mine=ls\n")
+            result = subprocess.run([*command, "--apply"], env=env, text=True, capture_output=True)
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn("differs", result.stderr)
+            self.assertEqual({".zshrc", "bin"}, {path.name for path in home.iterdir()})
 
     @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
     def test_shell_baseline_repeat_install_keeps_one_autocompact_default(self):
