@@ -10,12 +10,14 @@ repo_dir=$(cd "$script_dir/.." && pwd)
 source "$script_dir/lib/common.sh"
 
 antidote_ref=''
+replace_earlier_zshrc=false
 while (($#)); do
   case "$1" in
     --apply) APPLY_CHANGES=true; shift ;;
+    --replace-earlier-zshrc) replace_earlier_zshrc=true; shift ;;
     --antidote-ref) antidote_ref=${2:?Missing Antidote release/tag}; shift 2 ;;
     --help|-h)
-      printf 'Usage: install-shell-baseline.sh --antidote-ref TAG [--apply]\n'
+      printf 'Usage: install-shell-baseline.sh --antidote-ref TAG [--replace-earlier-zshrc] [--apply]\n'
       exit 0
       ;;
     *) die "Unknown option: $1" ;;
@@ -34,7 +36,6 @@ fi
 # applies the same rule for the approval preview. Only this exact file may be replaced.
 earlier_zshrc_sha256='28aa7fde8c6fd4c7ebac0f91900e75b9bf7492676c00080a9cbb8d81e85cd6dc'
 earlier_zshrc_copy="$HOME/.zshrc.v0.2.0-rc.7"
-replace_earlier_zshrc=false
 
 file_sha256() {
   if command_exists sha256sum; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | awk '{print $1}'
@@ -52,6 +53,9 @@ is_earlier_zshrc() {
 }
 
 # Refuse an unknown file here, before anything is installed.
+if [[ "$replace_earlier_zshrc" == true ]] && ! is_earlier_zshrc "$HOME/.zshrc"; then
+  die "$HOME/.zshrc is not the unchanged template of v0.2.0-rc.7 that --replace-earlier-zshrc names. Preview again."
+fi
 # Indexed arrays also work with Apple's /bin/bash 3.2.
 managed_destinations=("$HOME/.zshrc" "$HOME/.zsh_plugins.txt")
 managed_sources=("$repo_dir/dotfiles/zshrc.managed" "$repo_dir/dotfiles/zsh_plugins.txt")
@@ -60,8 +64,8 @@ for ((index=0; index<${#managed_destinations[@]}; index++)); do
   # -e is false for a link to a missing file, so look for the link itself too.
   if [[ -e "$destination" || -L "$destination" ]] && ! same_regular_file "${managed_sources[index]}" "$destination"; then
     if [[ "$destination" == "$HOME/.zshrc" ]] && is_earlier_zshrc "$destination"; then
-      replace_earlier_zshrc=true
-      continue
+      [[ "$replace_earlier_zshrc" != true ]] || continue
+      warn "$destination is the unchanged template of v0.2.0-rc.7. Preview with --replace-earlier-zshrc to replace it."
     fi
     if [[ "$APPLY_CHANGES" == true ]]; then
       die "$destination already exists and differs from the managed baseline. Merge it, then rerun."

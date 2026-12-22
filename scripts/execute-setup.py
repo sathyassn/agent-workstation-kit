@@ -57,7 +57,7 @@ def verify_source(plan, root=ROOT):
             raise ValueError("source changed since preview: " + name)
 
 
-def command_for(phase, root=ROOT):
+def command_for(phase, root=ROOT, replacement=None):
     command = phase["command"]
     if command is None:
         return None
@@ -68,7 +68,8 @@ def command_for(phase, root=ROOT):
         raise ValueError("phase executable is not an approved kit script")
     executable = root / command[0][4:]
     interpreter = "/usr/bin/python3" if executable.suffix == ".py" else "/bin/bash"
-    return [interpreter, str(executable), *command[1:]]
+    decided = ["--replace-earlier-zshrc"] if replacement and phase["name"] == "shell" else []
+    return [interpreter, str(executable), *command[1:], *decided]
 
 
 def host_binding():
@@ -113,8 +114,13 @@ def require_supported_linux(path=Path("/etc/os-release")):
         raise ValueError("Linux apply supports the reviewed Ubuntu 24.04/26.04 paths only; complete OS qualification before using another image")
 
 
-def shell_replacement(plan):
-    """Say which file the shell phase replaces for the agent account, or return None."""
+def shell_replacement(plan, scope):
+    """Say which file the shell phase replaces for the agent account, or return None.
+
+    Read it once per run: the plan ID, the notice and the installer share the answer.
+    """
+    if scope != "agent":
+        return None
     account = pwd.getpwuid(os.geteuid())
     if account.pw_name != plan["profile"]["accounts"]["agent"]:
         return None
@@ -122,10 +128,9 @@ def shell_replacement(plan):
     return earlier_zshrc_notice(Path(account.pw_dir))
 
 
-def approval_id(plan, scope):
+def approval_id(plan, scope, replacement=None):
     facts = {"host": host_binding()}
     # A replacement that the reviewed preview did not show needs a new approval.
-    replacement = shell_replacement(plan) if scope == "agent" else None
     if replacement:
         facts["shell_replacement"] = replacement
     if scope == "resources" and plan["profile"]["machine"]["platform"] == "linux":
@@ -259,7 +264,7 @@ def write_journal(path, data):
         Path(temporary).unlink(missing_ok=True)
 
 
-def execute(plan, phases, journal, *, runner=None, verifier=None, binding=None):
+def execute(plan, phases, journal, *, runner=None, verifier=None, binding=None, replacement=None):
     runner = subprocess.run if runner is None else runner
     verifier = verify_phase if verifier is None else verifier
     host = host_binding() if binding is None else binding
@@ -269,7 +274,7 @@ def execute(plan, phases, journal, *, runner=None, verifier=None, binding=None):
     for index, phase in enumerate(phases, 1):
         name = phase["name"]
         ui.heading(str(index) + "/" + str(len(phases)) + " · " + name)
-        command = command_for(phase)
+        command = command_for(phase, replacement=replacement)
         if command is None:
             print("HUMAN GATE " + name + ": " + phase["note"])
             return 3
@@ -340,7 +345,11 @@ def main():
         if args.scope == "resources" and platform == "linux":
             facts["memory_kib"] = int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines() if line.startswith("MemTotal:")))
             print("Calculated resource policy: " + json.dumps(resource_values(profile, facts["memory_kib"]), sort_keys=True))
-        identity = approval_id(plan, args.scope)
+        # Status only shows receipts, so it never reads the shell file.
+        replacement = None if args.status else shell_replacement(plan, args.scope)
+        identity = approval_id(plan, args.scope, replacement)
+        if args.approve_plan and not (args.apply or args.status) and args.approve_plan != identity:
+            raise ValueError("plan or target facts differ from the given plan ID; preview again")
         selected = SCOPES[platform][args.scope]
         phases = [phase for phase in plan["phases"] if phase["name"] in selected]
         if [phase["name"] for phase in phases] != selected:
@@ -349,7 +358,8 @@ def main():
             name = phase["name"]
             if phase.get("owner") != expected_owner(name, platform):
                 raise ValueError("phase owner does not match the platform/role contract")
-        print("Execution plan ID: " + identity)
+        if not (args.status and args.scope == "agent"):  # the agent ID needs the shell file
+            print("Execution plan ID: " + identity)
         print("Target: " + profile["machine"]["hostname"] + " | scope: " + args.scope)
         if args.scope == "packages":
             print("Selected packages: " + json.dumps(plan.get("packages", {}), sort_keys=True))
@@ -358,9 +368,8 @@ def main():
         if not args.status:
             ui.table(("Phase", "Run as", "Action"), [(phase["name"], phase["owner"], phase["note"]) for phase in phases])
             for phase in phases:
-                command = command_for(phase)
+                command = command_for(phase, replacement=replacement)
                 print("Review command: " + (shlex.join(command) if command else "HUMAN GATE"))
-            replacement = shell_replacement(plan) if args.scope == "agent" else None
             if replacement:
                 ui.say("REPLACE shell: " + replacement, "yellow")
         if args.journal and args.journal.exists():
@@ -433,7 +442,7 @@ def main():
                 if not isinstance(journal, dict) or not isinstance(journal.get("executions", {}), dict):
                     raise ValueError("invalid execution journal")
                 journal["_journal_path"] = str(args.journal)
-                result = execute(plan, phases, journal)
+                result = execute(plan, phases, journal, replacement=replacement)
                 ui.outcome(result)
                 if result == 0:
                     ui.say("Receipt journal: " + str(args.journal))
