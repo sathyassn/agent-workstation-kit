@@ -1,4 +1,8 @@
-"""Exercise both probe branches with a PATH containing only stubs and text tools."""
+"""Exercise both probe branches with a PATH containing only stubs and text tools.
+
+The stubs run the system cat by its absolute path, under its own name: a
+multicall coreutils (uutils on Ubuntu 25.10) refuses a renamed symlink.
+"""
 
 import os
 from pathlib import Path
@@ -38,7 +42,7 @@ case "${0##*/}:$*" in
     case "${PROBE_SWAP:-sample}" in
       denied) deny ;;
       partial) echo 'vm.swapusage: total = 2048.00M  used = -  free = 2048.00M' ;;
-      sample) exec fixture_cat "$PROBE_FIXTURES/darwin-swap.txt" ;;
+      sample) exec "$PROBE_CAT" "$PROBE_FIXTURES/darwin-swap.txt" ;;
     esac
     ;;
   'id:-u agent-01') echo 1001 ;;
@@ -49,7 +53,7 @@ case "${0##*/}:$*" in
       Darwin) sample=darwin-ps.txt ;;
       Linux) sample=linux-ps.txt ;;
     esac
-    fixture_cat "$PROBE_FIXTURES/$sample"
+    "$PROBE_CAT" "$PROBE_FIXTURES/$sample"
     [ "${PROBE_DENY_ACCOUNT_PS:-0}" = 0 ] || deny
     ;;
   'ps:-eo user,pid,ppid,%cpu,%mem,rss,etime,comm --sort=-rss'|\
@@ -71,8 +75,30 @@ esac
 """
 
 
+# A multicall coreutils (uutils, busybox) picks the utility from the name it
+# was run under, and refuses a name it does not know.
+MULTICALL_CAT = r"""#!/bin/sh
+case "${0##*/}" in
+  cat) exec "$REAL_CAT" "$@" ;;
+  *)
+    printf 'Requested utility %s does not match executable name\n' "${0##*/}" >&2
+    exit 1
+    ;;
+esac
+"""
+
+
+def system_cat():
+    path = shutil.which("cat", path=os.defpath)
+    if path is None:
+        raise unittest.SkipTest("cat is not on the default PATH")
+    return path
+
+
 class ResourceAssessmentTest(unittest.TestCase):
-    def run_probe(self, platform, *args, expected_status=0, **overrides):
+    def run_probe(self, platform, *args, expected_status=0, cat=None, **overrides):
+        # The stubs run cat by its absolute path, under its own name.
+        cat = cat or system_cat()
         with tempfile.TemporaryDirectory() as temp_dir:
             stub_dir = Path(temp_dir)
             stub = stub_dir / "probe-stub"
@@ -81,17 +107,17 @@ class ResourceAssessmentTest(unittest.TestCase):
             for name in ("date", "uname", "free", "cat", "memory_pressure", "uptime",
                          "df", "sysctl", "id", "ps", "systemctl"):
                 (stub_dir / name).symlink_to(stub.name)
-            for name in ("awk", "sed", "tr", "cat"):
+            for name in ("awk", "sed", "tr"):
                 path = shutil.which(name, path=os.defpath)
                 self.assertIsNotNone(path, name)
-                alias = "fixture_cat" if name == "cat" else name
-                (stub_dir / alias).symlink_to(path)
+                (stub_dir / name).symlink_to(path)
 
             unexpected = stub_dir / "unexpected"
             result = subprocess.run(
                 ["/bin/bash", str(SCRIPT), *args],
                 env={
                     "PATH": temp_dir,
+                    "PROBE_CAT": cat,
                     "PROBE_FIXTURES": str(FIXTURES),
                     "PROBE_PLATFORM": platform,
                     "PROBE_UNEXPECTED": str(unexpected),
@@ -169,6 +195,33 @@ class ResourceAssessmentTest(unittest.TestCase):
     def test_unparseable_swap_field_keeps_other_fields(self):
         lines = self.run_probe("Darwin", PROBE_SWAP="partial")
         self.assert_readings(lines, SWAP_KEYS, ("2048.00M", "unavailable", "2048.00M"))
+
+    def test_fixtures_read_with_multicall_cat(self):
+        real_cat = system_cat()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tools = Path(temp_dir)
+            multicall = tools / "coreutils"
+            multicall.write_text(MULTICALL_CAT, encoding="utf-8")
+            multicall.chmod(0o755)
+            cat = tools / "cat"
+            cat.symlink_to(multicall.name)
+            renamed = tools / "fixture_cat"
+            renamed.symlink_to(multicall.name)
+
+            # The fake refuses a renamed link, as uutils coreutils does.
+            refused = subprocess.run(
+                [str(renamed), str(FIXTURES / "linux-ps.txt")],
+                env={"REAL_CAT": real_cat}, capture_output=True, timeout=10,
+            )
+            self.assertEqual(refused.returncode, 1)
+
+            mac = self.run_probe("Darwin", "--account", "agent-01",
+                                 cat=str(cat), REAL_CAT=real_cat)
+            linux = self.run_probe("Linux", "--account", "agent-01",
+                                   cat=str(cat), REAL_CAT=real_cat)
+        self.assert_readings(mac, SWAP_KEYS, ("2048.00M", "542.25M", "1505.75M"))
+        self.assert_readings(mac, ACCOUNT_KEYS, ("2", "12288", "12.00"))
+        self.assert_readings(linux, ACCOUNT_KEYS, ("3", "35000", "6.30"))
 
     def test_denied_ps_discards_partial_account_output(self):
         for platform in ("Darwin", "Linux"):
