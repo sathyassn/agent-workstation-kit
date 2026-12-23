@@ -104,12 +104,13 @@ receipt; an unrelated documentation edit does not. New code still needs renewed
 plan approval. Receipts describe the stated postconditions, not fresh-install,
 provider-authentication, encrypted-boot or GUI certification.
 
-The `agent` scope treats an existing `~/.zshrc` in one of three ways:
+The `agent` scope treats an existing `~/.zshrc` in one of these ways:
 
 | `~/.zshrc` is | Setup does |
 |---|---|
 | The current template | Nothing |
-| The unchanged template of v0.2.0-rc.7 | The preview, run as the agent account, prints `REPLACE shell: ...`. The plan ID covers this replacement, so preview again whenever the file has changed since the preview, and before a resume after the replacement. Apply copies the file to `~/.zshrc.v0.2.0-rc.7` and installs the current template; it stops if the file is no longer the approved one. To undo, move the copy back |
+| The unchanged template of v0.2.0-rc.7, and `~/.zshrc.v0.2.0-rc.7` is absent or has the same bytes | The preview, run as the agent account, prints `REPLACE shell: ...`. The plan ID covers this replacement, so preview again whenever the file has changed since the preview, and before a resume after the replacement. Apply copies the file to `~/.zshrc.v0.2.0-rc.7` and installs the current template; it stops if the file is no longer the approved one. To undo, move the copy back |
+| The unchanged template of v0.2.0-rc.7, but `~/.zshrc.v0.2.0-rc.7` has other content or is a link | The shell phase stops and changes nothing. Move `~/.zshrc.v0.2.0-rc.7` to another name, then preview and approve again |
 | Any other file, or a symbolic link to the earlier template or to a missing file | The shell phase stops before it installs anything; merge the file by hand, then rerun |
 
 `status` never reads this file, so for the `agent` scope it shows the receipts

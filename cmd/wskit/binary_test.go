@@ -40,8 +40,14 @@ func TestBuiltBinaryReportsOnlyWhatItDoes(t *testing.T) {
 
 	t.Run("doctor reports a skipped check as skipped", func(t *testing.T) {
 		t.Parallel()
-		if _, err := os.Lstat(doctor.DefaultCrashDir); runtime.GOOS == "linux" && !errors.Is(err, fs.ErrNotExist) {
-			t.Skipf("this host has %s, so the check is not skipped", doctor.DefaultCrashDir)
+		if runtime.GOOS == "linux" {
+			_, err := os.Lstat(doctor.DefaultCrashDir)
+			if err == nil {
+				t.Skipf("%s exists on this host, so doctor does not skip the check", doctor.DefaultCrashDir)
+			}
+			if !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("cannot tell whether %s exists: %v", doctor.DefaultCrashDir, err)
+			}
 		}
 		for _, args := range [][]string{{"doctor"}, {"doctor", "verify"}} {
 			if plain := wskit(t, args...); !strings.HasPrefix(plain, "SKIP doctor.var_crash:") {
