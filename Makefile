@@ -30,16 +30,19 @@ go-check:
 # every other package, taken as the set difference of the two lists, so a
 # new package always lands in one part.
 GO_UNITS_PACKAGES := ./internal/units/...
+# Ends a hang only. Go's own limit of 10 minutes per package is too short for
+# the crash sweeps on a busy Mac.
+GO_RACE_TIMEOUT := 45m
 go-test-core:
 	@all="$$(go list ./...)" || exit 1; \
 	units="$$(go list $(GO_UNITS_PACKAGES))" || exit 1; \
 	core="$$(printf '%s\n' "$$all" | grep -vxF -e "$$units")" || \
 		{ echo "go-test-core: no packages outside $(GO_UNITS_PACKAGES)" >&2; exit 1; }; \
 	echo "go test -race: $$(printf '%s\n' "$$core" | wc -l | tr -d ' ') packages outside $(GO_UNITS_PACKAGES)"; \
-	go test -race $$core
+	go test -race -timeout $(GO_RACE_TIMEOUT) $$core
 
 go-test-units:
-	go test -race $(GO_UNITS_PACKAGES)
+	go test -race -timeout $(GO_RACE_TIMEOUT) $(GO_UNITS_PACKAGES)
 
 # The tagged engine tests run as two parts. go-test-faultinject-crash runs the
 # three crash sweeps with -run, and go-test-faultinject-core runs everything
@@ -49,10 +52,10 @@ GO_FAULTINJECT_CRASH_TESTS := ^(TestKillDuringRecoveryRecovers|TestClientFaultSw
 go-test-faultinject: go-test-faultinject-core go-test-faultinject-crash
 
 go-test-faultinject-core:
-	go test -race -tags faultinject -skip '$(GO_FAULTINJECT_CRASH_TESTS)' ./internal/engine/...
+	go test -race -timeout $(GO_RACE_TIMEOUT) -tags faultinject -skip '$(GO_FAULTINJECT_CRASH_TESTS)' ./internal/engine/...
 
 go-test-faultinject-crash:
-	go test -race -tags faultinject -run '$(GO_FAULTINJECT_CRASH_TESTS)' ./internal/engine/...
+	go test -race -timeout $(GO_RACE_TIMEOUT) -tags faultinject -run '$(GO_FAULTINJECT_CRASH_TESTS)' ./internal/engine/...
 
 # The release binary check. It fails when the test is missing, so deleting it
 # cannot leave the gate passing on the helper tests alone. The explicit -run
