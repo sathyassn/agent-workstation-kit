@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import io
 import os
@@ -22,6 +23,50 @@ assert SPEC and SPEC.loader
 discipline = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = discipline
 SPEC.loader.exec_module(discipline)
+
+CODEFLOW_PREFIXES = ("task/", "plan/")
+TASK_FORM = "^task/ branch must be task/TSK-<three or more digits>-<slug>, "
+COMMON_FORM = "^branch description must be lower-case kebab-case "
+
+# Names task/ and plan/ refuse, each with the start of its message.
+MALFORMED_CODEFLOW_BRANCHES = (
+    ("task/", TASK_FORM),
+    ("task/foo", TASK_FORM),
+    ("task/kit-tasks", TASK_FORM),
+    ("task/TSK-1-x", TASK_FORM),
+    ("task/TSK-01-x", TASK_FORM),
+    ("task/TSK-1001", TASK_FORM),
+    ("task/TSK-1001-", TASK_FORM),
+    ("task/TSK-1001-x-", TASK_FORM),
+    ("task/TSK-1001--x", TASK_FORM),
+    ("task/tsk-1001-x", TASK_FORM),
+    ("task/TSK-1001X-x", TASK_FORM),
+    ("task/TSK-1001-Foo", TASK_FORM),
+    ("task/TSK-1001-a/b", TASK_FORM),
+    ("task/TSK-1001-a_b", TASK_FORM),
+    ("task/TSK-1001-TSK-1002-x", TASK_FORM),
+    ("task/foo-TSK-1001", TASK_FORM),
+    ("task/EPC-012-x", TASK_FORM),
+    # Arabic-Indic digits: digits to Unicode, not to this rule.
+    ("task/TSK-" + "".join(map(chr, (0x661, 0x662, 0x663))) + "-x", TASK_FORM),
+    ("plan/", COMMON_FORM),
+    ("plan/Kit-tasks", COMMON_FORM),
+    ("plan/EPC-012", COMMON_FORM),
+    ("plan/EPC-012-", COMMON_FORM),
+    ("plan/EPC-012-x-", COMMON_FORM),
+    ("plan/EPC-12-x", COMMON_FORM),
+    ("plan/EPC-012X-x", COMMON_FORM),
+    ("plan/EPC-012-Foo", COMMON_FORM),
+    ("plan/EPC-012-a/b", COMMON_FORM),
+    ("plan/EPC-012-EPC-013-x", COMMON_FORM),
+    ("plan/x-EPC-012", COMMON_FORM),
+)
+
+
+def with_codeflow_prefixes(policy: discipline.Policy) -> discipline.Policy:
+    """Return the policy with CodeFlow's task/ and plan/ prefixes added."""
+    extra = tuple(p for p in CODEFLOW_PREFIXES if p not in policy.branch_prefixes)
+    return dataclasses.replace(policy, branch_prefixes=policy.branch_prefixes + extra)
 
 
 class GitDisciplineTests(unittest.TestCase):
@@ -98,6 +143,65 @@ class GitDisciplineTests(unittest.TestCase):
 
         with self.assertRaisesRegex(discipline.DisciplineError, "must start"):
             discipline.validate_branch("FEAT/TSK-1050-slug", self.policy)
+
+    def test_policy_lists_task_and_plan_prefixes(self) -> None:
+        # Reads the repository file: passes once .codeflow/policy.json lists both.
+        self.assertIn("task/", self.policy.branch_prefixes)
+        self.assertIn("plan/", self.policy.branch_prefixes)
+
+    def test_branch_policy_accepts_codeflow_task_and_plan_branches(self) -> None:
+        policy = with_codeflow_prefixes(self.policy)
+        for branch in (
+            "task/TSK-1001-branch-names",
+            "task/TSK-001-x",
+            "task/TSK-1001-2",
+            "plan/x",
+            "plan/kit-tasks",
+            "plan/EPC-012-x",
+            "plan/EPC-006-page-viewer",
+            # After the epic, plan/ keeps the form every other prefix has.
+            "plan/TSK-1001-x",
+            "plan/EPC-012-TSK-1001-x",
+        ):
+            with self.subTest(branch=branch):
+                discipline.validate_branch(branch, policy)
+
+    def test_branch_policy_refuses_malformed_task_and_plan_branches(self) -> None:
+        policy = with_codeflow_prefixes(self.policy)
+        for branch, message in MALFORMED_CODEFLOW_BRANCHES:
+            with self.subTest(branch=branch):
+                with self.assertRaisesRegex(discipline.DisciplineError, message):
+                    discipline.validate_branch(branch, policy)
+
+    def test_only_plan_branches_may_start_with_an_epic(self) -> None:
+        policy = with_codeflow_prefixes(self.policy)
+        for prefix in policy.branch_prefixes:
+            if prefix in ("plan/", "task/", "dependabot/"):
+                continue
+            with self.subTest(prefix=prefix):
+                with self.assertRaisesRegex(discipline.DisciplineError, COMMON_FORM):
+                    discipline.validate_branch(f"{prefix}EPC-012-x", policy)
+
+    def test_branch_policy_keeps_prefix_and_protected_refusals(self) -> None:
+        policy = with_codeflow_prefixes(self.policy)
+        for branch in (
+            "",
+            "TSK-001-x",
+            "topic/TSK-001-x",
+            "Task/TSK-001-x",
+            "tasks/TSK-001-x",
+            "integration/EPC-012-x",
+            "spike/x",
+        ):
+            with self.subTest(branch=branch):
+                with self.assertRaisesRegex(
+                    discipline.DisciplineError, "must start with one of"
+                ):
+                    discipline.validate_branch(branch, policy)
+        with self.assertRaisesRegex(
+            discipline.DisciplineError, "^protected branch is not writable: main$"
+        ):
+            discipline.validate_branch("main", policy)
 
     def test_commit_policy_accepts_conventional_subject_and_bullets(self) -> None:
         discipline.validate_message(
@@ -514,6 +618,107 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
         self.assertNotIn("GIT_WORK_TREE", gate_env)
         self.assertNotIn("GIT_INDEX_FILE", gate_env)
         self.assertEqual(gate_env["PRESERVE_ME"], "yes")
+
+    def test_task_and_plan_branches_pass_every_entry_point(self) -> None:
+        zero = "0" * 40
+        body = "## Summary\nFixture.\n\n## Changes\n- Add a note.\n\n## Testing\n- Fixture.\n"
+        self.policy = with_codeflow_prefixes(self.policy)
+        for branch in ("task/TSK-001-fixture", "plan/fixture-plan", "plan/EPC-012-fixture"):
+            with self.subTest(branch=branch):
+                self._git("switch", "-q", "-c", branch, self.base)
+                (self.repo / "notes.md").write_text(f"# {branch}\n", encoding="utf-8")
+                self._git("add", "notes.md")
+                discipline.command_pre_commit(Namespace(), self.policy)
+                message_file = self.repo / ".git" / "TEST_COMMIT_MSG"
+                message_file.write_text("docs: add a fixture note\n", encoding="utf-8")
+                discipline.command_commit_msg(
+                    Namespace(message_file=str(message_file)), self.policy
+                )
+                self._git("commit", "-q", "-m", "docs: add a fixture note")
+                head = self._git("rev-parse", "HEAD").strip()
+                discipline.command_pre_merge(Namespace(), self.policy)
+                [cmd] = self._scan_commands(
+                    f"refs/heads/{branch} {head} refs/heads/{branch} {zero}\n"
+                )
+                self.assertIn(head, cmd)
+                with mock.patch.dict(os.environ, {"PR_BODY": body}, clear=False):
+                    discipline.command_ci(
+                        Namespace(
+                            base=self.base,
+                            head=head,
+                            branch=branch,
+                            pr_body_env="PR_BODY",
+                        ),
+                        self.policy,
+                    )
+
+    def test_malformed_task_and_plan_branches_fail_every_entry_point(self) -> None:
+        policy = with_codeflow_prefixes(self.policy)
+        message_file = self.repo / ".git" / "TEST_COMMIT_MSG"
+        message_file.write_text("docs: add a fixture note\n", encoding="utf-8")
+        body = "## Summary\nFixture.\n\n## Changes\n- None.\n"
+        for branch, message in MALFORMED_CODEFLOW_BRANCHES:
+            update = f"refs/heads/{branch} {self.base} refs/heads/{branch} {'0' * 40}\n"
+            ci_args = Namespace(
+                base=self.base, head=self.base, branch=branch, pr_body_env="PR_BODY"
+            )
+            entry_points = {
+                "pre-commit": lambda: discipline.command_pre_commit(Namespace(), policy),
+                "commit-msg": lambda: discipline.command_commit_msg(
+                    Namespace(message_file=str(message_file)), policy
+                ),
+                "pre-merge-commit": lambda: discipline.command_pre_merge(Namespace(), policy),
+                "pre-push": lambda: discipline.run_pre_push(io.StringIO(update), policy),
+                "ci": lambda: discipline.command_ci(ci_args, policy),
+            }
+            # Git cannot check out some of these names, so the hooks that read
+            # the current branch are given it here.
+            with (
+                mock.patch.object(discipline, "current_branch", return_value=branch),
+                mock.patch.dict(os.environ, {"PR_BODY": body}, clear=False),
+            ):
+                for name, run in entry_points.items():
+                    with self.subTest(entry_point=name, branch=branch):
+                        with self.assertRaisesRegex(discipline.DisciplineError, message):
+                            run()
+
+    def test_task_branch_commits_through_the_real_hook_shims(self) -> None:
+        self._git("switch", "-q", "-c", "chore/install-shims")
+        shutil.copytree(ROOT / ".codeflow", self.repo / ".codeflow")
+        # The fixture's own policy lists task/ and plan/, whatever the repository file says.
+        fixture_policy = self.repo / ".codeflow/policy.json"
+        raw = discipline.json.loads(fixture_policy.read_text(encoding="utf-8"))
+        prefixes = raw["git"]["branch_prefixes"]
+        prefixes.extend(p for p in CODEFLOW_PREFIXES if p not in prefixes)
+        fixture_policy.write_text(discipline.json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+        (self.repo / "scripts").mkdir()
+        shutil.copyfile(SCRIPT, self.repo / "scripts/check_git_discipline.py")
+        self._git("add", ".codeflow", "scripts")
+        self._git("commit", "-qm", "test: install shim fixture")
+        self._git("config", "core.hooksPath", ".codeflow/git-hooks")
+
+        def commit() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ["git", "commit", "--allow-empty", "-m", "test: commit on this branch"],
+                cwd=self.repo,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+
+        for branch in ("task/TSK-001-shim", "plan/shim-plan", "plan/EPC-012-shim"):
+            with self.subTest(accepted=branch):
+                self._git("switch", "-q", "-c", branch, "chore/install-shims")
+                result = commit()
+                self.assertEqual(0, result.returncode, result.stderr)
+        # Distinct numbers: refs that differ only in case collide on macOS.
+        for branch in ("task/tsk-002-shim", "task/foo", "plan/EPC-013"):
+            with self.subTest(refused=branch):
+                self._git("switch", "-q", "-c", branch, "chore/install-shims")
+                result = commit()
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("kebab-case", result.stderr)
 
     def _scan_commands(
         self,
