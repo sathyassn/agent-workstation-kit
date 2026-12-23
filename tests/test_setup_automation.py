@@ -561,6 +561,32 @@ class MacShellCompatibilityTests(unittest.TestCase):
                 self.assertEqual(name == "link to earlier", installed.is_symlink())
                 self.assertEqual(name == "other backup", backup.exists())
 
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_refuses_a_linked_backup(self):
+        from phase_verification import earlier_zshrc_notice
+        for name in ("same bytes", "missing file"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                command, env = self.shell_baseline(directory)
+                home = Path(directory)
+                installed, backup, target = home / ".zshrc", home / ".zshrc.v0.2.0-rc.7", home / "own-file"
+                installed.write_bytes(EARLIER_TEMPLATE)
+                self.assertIsNotNone(earlier_zshrc_notice(home))  # without a backup, the replacement is offered
+                if name == "same bytes":
+                    target.write_bytes(EARLIER_TEMPLATE)
+                backup.symlink_to("own-file")
+                before = {path.name for path in home.iterdir()}
+                self.assertIsNone(earlier_zshrc_notice(home))
+                for decided, message in (([], "differs"), (["--replace-earlier-zshrc"], "is not the unchanged template")):
+                    result = subprocess.run([*command, *decided, "--apply"], env=env, text=True, capture_output=True)
+                    self.assertNotEqual(0, result.returncode, result.stdout)
+                    self.assertIn(message, result.stderr)
+                    self.assertEqual(before, {path.name for path in home.iterdir()})
+                    self.assertEqual("own-file", os.readlink(backup))
+                    self.assertFalse(installed.is_symlink())
+                    self.assertEqual(EARLIER_TEMPLATE, installed.read_bytes())
+                    if name == "same bytes":
+                        self.assertEqual(EARLIER_TEMPLATE, target.read_bytes())
+
     def test_approval_preview_names_the_replacement(self):
         platform = "macos" if sys.platform == "darwin" else "linux"
         phases = [{"name": name, "owner": execution.expected_owner(name, platform), "note": "fixture",
