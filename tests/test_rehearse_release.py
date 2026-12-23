@@ -86,6 +86,36 @@ class PublishStepTest(unittest.TestCase):
                 with self.assertRaisesRegex(rehearsal.RehearsalError, "may delete nothing"):
                     self.rehearse.publish(self.step, self.built)
 
+    def test_a_folder_named_delete_is_no_deletion(self) -> None:
+        self.rehearse.work = self.out / "delete-after-review"
+        code, release, output = self.rehearse.publish(self.step, self.built)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(release["draft"], False)
+        calls = (self.rehearse.work / "publish/store/calls").read_text(encoding="utf-8")
+        self.assertIn("delete-after-review", calls)
+
+
+class MayDeleteTest(unittest.TestCase):
+    def test_reads_the_command_and_the_method(self) -> None:
+        api = "repos/o/r/releases/1"
+        cases = {
+            ("release", "delete", "v1", "--yes"): True,
+            ("release", "delete-asset", "v1", "file"): True,
+            ("-R", "o/r", "release", "delete", "v1"): True,
+            ("api", "-X", "DELETE", api): True,
+            ("api", api, "-XDELETE"): True,
+            ("api", "-iX", "delete", api): True,
+            ("api", "--method=DELETE", api): True,
+            ("api", "graphql", "-f", "query=mutation { deleteRef }"): True,
+            ("api", api, "--jq", ".delete"): False,
+            ("api", "-X", "GET", "repos/o/delete/releases"): False,
+            ("release", "download", "v1", "--dir", "/tmp/delete-after-review"): False,
+            ("release", "create", "v1", "--notes", "DELETE nothing"): False,
+        }
+        for args, want in cases.items():
+            with self.subTest(args):
+                self.assertEqual(rehearsal.may_delete(list(args)), want)
+
 
 if __name__ == "__main__":
     unittest.main()

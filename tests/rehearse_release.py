@@ -169,6 +169,21 @@ class RehearsalError(Exception):
     """The rehearsal cannot go on, or a check failed."""
 
 
+def may_delete(args: list[str]) -> bool:
+    """Say whether a gh call can delete something, by its command and HTTP method.
+
+    A path or a text that only holds the word "delete" does not count. An option
+    before the command hides the command, so such a call counts.
+    """
+    if args[:1] == ["api"]:
+        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        parser.add_argument("-X", "--method", default="")
+        parser.add_argument("-i", "--include", action="store_true")
+        known, rest = parser.parse_known_args(args[1:])
+        return known.method.upper() == "DELETE" or ("graphql" in rest and "delete" in " ".join(rest).lower())
+    return "".join(args[:1]).startswith("-") or "".join(args[1:2]).startswith("delete")
+
+
 @dataclass
 class Step:
     """One step of a workflow job."""
@@ -417,7 +432,7 @@ class Rehearsal:
         done = self.shell(step.run, folder, job | env, check=False)
         log = store / "calls"
         for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:
-            if "delete" in line.lower():
+            if may_delete(json.loads(line)):
                 raise RehearsalError(f"the publish job may delete nothing, but it called gh with {line}")
         state = store / "state.json"
         releases = json.loads(state.read_text(encoding="utf-8")) if state.exists() else {}
