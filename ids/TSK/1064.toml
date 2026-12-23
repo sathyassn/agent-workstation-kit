@@ -1,0 +1,11 @@
+id = "TSK-1064"
+uid = "bf140aa8-3392-4ab7-95f1-beb2029d03f4"
+kind = "TSK"
+title = "Recovery commands work in the shipped program or say they are not available"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-23T04:30:00Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
