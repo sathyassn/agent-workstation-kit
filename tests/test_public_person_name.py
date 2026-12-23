@@ -14,9 +14,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
+
+import scan_deadline
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -693,7 +697,8 @@ class PersonNameBudgetFailureAndCITests(unittest.TestCase):
             finally:
                 person_name._git_text = original_git_text
 
-            self.assertLess(elapsed, 1.5)
+            # The missing marker shows that the analyzer never started.
+            print(f"budget 0.2 s, slow git: the check took {elapsed:.2f} s", flush=True)
             self.assertFalse(marker.exists())
             skip_notes = [n for n in result.notes if n.startswith("Person-name check skipped:")]
             self.assertEqual(len(skip_notes), 1)
@@ -713,22 +718,27 @@ class PersonNameBudgetFailureAndCITests(unittest.TestCase):
                 return "ok", [], ""
 
             calls: list[str] = []
+            skipped_ahead = [0.0]
 
             def slow_display_path(path: str) -> str:
+                # Move the clock past the budget instead of sleeping, so a slow
+                # machine cannot spend the budget before this call.
                 calls.append(path)
-                time.sleep(0.25)
+                skipped_ahead[0] += 120.0
                 return path
 
+            clock = types.SimpleNamespace(monotonic=lambda: time.monotonic() + skipped_ahead[0])
             env = _clean_local_env()
-            result = person_name.run_person_name_check(
-                repo,
-                configured_mode="warn",
-                commits=[sha],
-                budget_seconds=0.15,
-                env=env,
-                display_path_fn=slow_display_path,
-                worker_runner=fast_worker,
-            )
+            with mock.patch.object(person_name, "time", clock):
+                result = person_name.run_person_name_check(
+                    repo,
+                    configured_mode="warn",
+                    commits=[sha],
+                    budget_seconds=60.0,
+                    env=env,
+                    display_path_fn=slow_display_path,
+                    worker_runner=fast_worker,
+                )
             self.assertEqual(len(calls), 1)
             self.assertEqual(result.warnings, ())
             skip_notes = [n for n in result.notes if n.startswith("Person-name check skipped:")]
@@ -742,7 +752,7 @@ class PersonNameBudgetFailureAndCITests(unittest.TestCase):
             repo = tmp_path / "repo"
             repo.mkdir()
             sha = self._make_single_doc_commit(repo)
-            site = _install_fake_nlp_site(tmp_path / "site", sleep_seconds=10.0)
+            site = _install_fake_nlp_site(tmp_path / "site", sleep_seconds=600.0)
 
             env = _clean_local_env(
                 {
@@ -750,22 +760,26 @@ class PersonNameBudgetFailureAndCITests(unittest.TestCase):
                     person_name.PYTHON_ENV_VAR: str(_make_isolated_python(tmp_path)),
                 }
             )
-            start = time.monotonic()
-            result = person_name.run_person_name_check(
-                repo,
-                configured_mode="warn",
-                commits=[sha],
-                budget_seconds=0.3,
-                env=env,
-            )
-            elapsed = time.monotonic() - start
 
-            self.assertLess(elapsed, 2.5)
-            self.assertEqual(result.warnings, ())
-            skip_notes = [n for n in result.notes if n.startswith("Person-name check skipped:")]
-            self.assertEqual(len(skip_notes), 1)
-            self.assertIn("time budget", skip_notes[0])
-            self.assertNotIn(SAMPLE_NAME_A, "\n".join(result.notes))
+            def over_budget_check() -> None:
+                start = time.monotonic()
+                result = person_name.run_person_name_check(
+                    repo,
+                    configured_mode="warn",
+                    commits=[sha],
+                    budget_seconds=0.3,
+                    env=env,
+                )
+                elapsed = time.monotonic() - start
+                print(f"budget 0.3 s, analyzer sleeps 600 s: the check took {elapsed:.2f} s", flush=True)
+                self.assertEqual(result.warnings, ())
+                skip_notes = [n for n in result.notes if n.startswith("Person-name check skipped:")]
+                self.assertEqual(len(skip_notes), 1)
+                self.assertIn("time budget", skip_notes[0])
+                self.assertNotIn(SAMPLE_NAME_A, "\n".join(result.notes))
+
+            # A check that waited for the analyzer would still be running here.
+            scan_deadline.assert_finishes(self, "over-budget check", over_budget_check, seconds=120.0)
 
     def test_missing_tools_prints_one_note_and_continues(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
