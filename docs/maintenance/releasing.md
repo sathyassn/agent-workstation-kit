@@ -201,15 +201,19 @@ the tag still names the merged commit.
 
 A failed run does not tell you whether the release is public. **Look at the
 releases page first**, logged in as the owner, because only then drafts are
-shown. Do not start the run again before you know which case it is:
+shown. The workflow never deletes a release or a draft; a person deletes a
+leftover draft by hand. Do not start the run again before you know which case it
+is:
 
 | What the releases page shows for the tag | What happened | What to do |
 |---|---|---|
-| Nothing | The run failed before the draft, or removed its draft | Read the error, then choose **Re-run failed jobs** |
-| A draft | The runner stopped, the draft could not be removed, or the last step failed | Delete the draft, then choose **Re-run failed jobs** |
-| A public release | The publication succeeded, but the job got an error back | Do not run it again. Check the four files and the tag as above |
+| Nothing | The run failed before it made the draft | Read the error, then choose **Re-run failed jobs** |
+| A draft | The run failed or stopped after it made the draft, or somebody made the draft by hand | Read the error and look at the draft. If the run left it, delete the draft but keep the tag, then choose **Re-run failed jobs** |
+| A public release | The run published it but got an error back, or it is older than the run | Do not run it again. Check its date, the commit in its notes, its four files and the tag |
 
-- **Re-run failed jobs** publishes the build that is already there.
+- **Re-run failed jobs** depends on what failed. If only the publish job failed,
+  it publishes the build that is already there. If the build job failed, it
+  builds again and then publishes.
 - **Re-run all jobs** builds again. The new build has the attempt number in its
   name, and the publish job takes exactly the build it is told, so two builds
   are never mixed.

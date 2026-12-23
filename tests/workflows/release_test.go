@@ -64,7 +64,8 @@ func TestReleaseWorkflowContract(t *testing.T) {
 		}
 	}
 	// The publish job may write, so it runs no action and no repository code.
-	for _, token := range []string{"uses:", "secrets.", "id-token", "git ", "make ", "go "} {
+	// It deletes nothing: what it finds by tag may be somebody else's release.
+	for _, token := range []string{"uses:", "secrets.", "id-token", "git ", "make ", "go ", "release delete", "DELETE", "trap "} {
 		if strings.Contains(publish, token) {
 			t.Errorf("the publish job of release.yml must not contain %q", token)
 		}

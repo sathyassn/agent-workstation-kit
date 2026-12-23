@@ -153,11 +153,6 @@ elif call == "release upload":
         (assets / args[-1]).write_text("damaged")
 elif call == "release download":
     shutil.copytree(assets, option("--dir"))
-elif call == "release view" and option("--jq") == ".isDraft":
-    print(json.dumps(releases[args[2]]["draft"]) if args[2] in releases else sys.exit("release not found"))
-elif call == "release delete" and releases[args[2]]["draft"]:
-    del releases[args[2]]
-    shutil.rmtree(assets)
 elif call == "release edit" and args[3:] == ["--draft=false"]:
     releases[args[2]]["draft"] = False
 else:
@@ -403,7 +398,8 @@ class Rehearsal:
     def publish(self, step: Step, built: Path, before: dict[str, object] | None = None, **env: str) -> tuple[int, object, str]:
         """Run the publish step against a new release store.
 
-        Return the exit code, the release that is left, and the output.
+        Return the exit code, the release that is left, and the output. A call
+        that would delete anything is an error, even if the step hides it.
         """
         folder = self.work / "publish"
         shutil.rmtree(folder, ignore_errors=True)
@@ -419,6 +415,10 @@ class Rehearsal:
         job |= {"RUNNER_TEMP": str(folder), "PATH": f"{folder / 'bin'}:{self.env['PATH']}"}
         job |= {"GH_STORE": str(store), "GH_ARTIFACT": str(built), "TAG_COMMIT": self.tagged}
         done = self.shell(step.run, folder, job | env, check=False)
+        log = store / "calls"
+        for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:
+            if "delete" in line.lower():
+                raise RehearsalError(f"the publish job may delete nothing, but it called gh with {line}")
         state = store / "state.json"
         releases = json.loads(state.read_text(encoding="utf-8")) if state.exists() else {}
         return done.returncode, releases.get(self.tag), done.stdout
@@ -431,7 +431,7 @@ class Rehearsal:
             raise RehearsalError(f"the publish job exited {code} with release {release}:\n{output}")
         store = self.work / "publish/store"
         calls = [json.loads(line)[:2] for line in (store / "calls").read_text(encoding="utf-8").splitlines()]
-        create, upload, last = calls.index(["release", "create"]) + 1, calls.index(["release", "upload"]) + 1, len(calls)
+        create, last = calls.index(["release", "create"]) + 1, len(calls)
         shutil.copytree(store / "assets", self.out / "release")
         print(f"PASS publish: public after {last} calls, pre-release: {public['prerelease']}")
 
@@ -456,12 +456,12 @@ class Rehearsal:
         # Each case: its name, the result, the release that may be left, and a
         # text the output must hold.
         cases: list[tuple[str, tuple[int, object, str], object, str]] = [
-            (f"call {number} of {last} fails", self.publish(step, built, FAIL_AT=str(number)), None, "on purpose")
-            for number in range(1, last)
+            (f"call {number} of {last} fails", self.publish(step, built, FAIL_AT=str(number)), draft if number > create else None, "on purpose")
+            for number in range(1, last + 1)
         ]
         cases += [
-            ("a file arrives damaged", self.publish(step, built, DAMAGE="1"), None, "draft was removed"),
-            ("the tag moved meanwhile", self.publish(step, built, TAG_COMMIT=self.commit), None, "tag moved"),
+            ("a file arrives damaged", self.publish(step, built, DAMAGE="1"), draft, "wskit-uploaded/"),
+            ("the tag moved meanwhile", self.publish(step, built, TAG_COMMIT=self.commit), draft, "tag moved"),
             ("a program does not fit SHA256SUMS", self.publish(step, changed(lambda f: (f / "wskit-linux-arm64").write_bytes(b"x"))), None, "FAILED"),
             ("the build holds another file", self.publish(step, changed(lambda f: (f / "extra").write_bytes(b""))), None, "exactly the three"),
             ("SHA256SUMS is empty", self.publish(step, rows(lambda r: [])), None, one_row),
@@ -470,13 +470,10 @@ class Rehearsal:
             ("SHA256SUMS has a row twice and one missing", self.publish(step, rows(lambda r: [r[0], r[0], r[1]])), None, one_row),
             ("SHA256SUMS has a row for another file", self.publish(step, rows(lambda r: [*r, "0" * 64 + "  other\n"])), None, one_row),
             ("SHA256SUMS has a row of another form", self.publish(step, rows(lambda r: [r[0], r[1], r[2].replace("  ", " *")])), None, one_row),
-            ("the draft is made, but reported as failed", self.publish(step, built, REPORT_AT=str(create)), None, "draft was removed"),
+            ("the draft is made, but reported as failed", self.publish(step, built, REPORT_AT=str(create)), draft, "on purpose"),
+            ("the runner stops", self.publish(step, built, STOP_AT=str(create + 1)), draft, ""),
             ("a draft is there already", self.publish(step, built, before=before[0]), before[0], "already has a release"),
             ("the release is public already", self.publish(step, built, before=before[1]), before[1], "already has a release"),
-            # In these cases a person must look at the releases page.
-            (f"call {last} of {last} fails", self.publish(step, built, FAIL_AT=str(last)), draft, "on purpose"),
-            ("the upload and the removal fail", self.publish(step, built, FAIL_AT=f"{upload},{upload + 2}"), draft, "draft may be left"),
-            ("the runner stops", self.publish(step, built, STOP_AT=str(upload)), draft, ""),
             ("the publication is done, but reported as failed", self.publish(step, built, REPORT_AT=str(last)), public, "on purpose"),
         ]
         for name, (code, release, output), left, text in cases:

@@ -51,28 +51,40 @@ class ParseStepsTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("sha256sum"), "the workflow's checksum tool is missing here")
 class PublishStepTest(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.out = Path(folder.name)
+        self.rehearse = rehearsal.Rehearsal(self.out, "HEAD", [], skip_fault_check=True, offline=True)
+        self.rehearse.tag, self.rehearse.tagged, self.rehearse.commit = "v1.0.0-alpha.1", "a" * 40, "b" * 40
+        self.built = self.rehearse.work / "built"
+        self.built.mkdir(parents=True)
+        lines = []
+        for binary in rehearsal.TARGETS:
+            (self.built / binary).write_text(binary, encoding="utf-8")
+            lines.append(f"{rehearsal.digest(self.built / binary)}  {binary}\n")
+        (self.built / "SHA256SUMS").write_text("".join(lines), encoding="utf-8")
+        self.step = rehearsal.parse_steps(WORKFLOW)["publish"][0]
+
     def test_a_fault_never_makes_an_unchecked_release_public(self) -> None:
-        with tempfile.TemporaryDirectory() as name:
-            out = Path(name)
-            rehearse = rehearsal.Rehearsal(out, "HEAD", [], skip_fault_check=True, offline=True)
-            rehearse.tag, rehearse.tagged, rehearse.commit = "v1.0.0-alpha.1", "a" * 40, "b" * 40
-            built = rehearse.work / "built"
-            built.mkdir(parents=True)
-            lines = []
-            for binary in rehearsal.TARGETS:
-                (built / binary).write_text(binary, encoding="utf-8")
-                lines.append(f"{rehearsal.digest(built / binary)}  {binary}\n")
-            (built / "SHA256SUMS").write_text("".join(lines), encoding="utf-8")
-            with contextlib.redirect_stdout(io.StringIO()) as shown:
-                rehearse.check_publish(rehearsal.parse_steps(WORKFLOW)["publish"][0], built)
-            for case in (
-                "leaves nothing: a file arrives damaged",
-                "leaves nothing: SHA256SUMS has a row twice",
-                "leaves a draft: the runner stops",
-                "leaves the public release: the publication is done, but reported as failed",
-            ):
-                self.assertIn(f"PASS the job fails and {case}\n", shown.getvalue())
-            self.assertEqual(len(list((out / "release").iterdir())), 4)
+        with contextlib.redirect_stdout(io.StringIO()) as shown:
+            self.rehearse.check_publish(self.step, self.built)
+        for case in (
+            "leaves nothing: SHA256SUMS has a row twice",
+            "leaves a draft: a file arrives damaged",
+            "leaves a draft: the runner stops",
+            "leaves the public release: the publication is done, but reported as failed",
+        ):
+            self.assertIn(f"PASS the job fails and {case}\n", shown.getvalue())
+        self.assertEqual(len(list((self.out / "release").iterdir())), 4)
+
+    def test_a_call_that_deletes_is_an_error_even_when_hidden(self) -> None:
+        commands = self.step.run
+        for call in ('gh release delete "$tag" --yes', 'gh api -X DELETE "repos/$GH_REPO/releases/1"'):
+            with self.subTest(call):
+                self.step.run = f"{commands}{call} || true\n"
+                with self.assertRaisesRegex(rehearsal.RehearsalError, "may delete nothing"):
+                    self.rehearse.publish(self.step, self.built)
 
 
 if __name__ == "__main__":
