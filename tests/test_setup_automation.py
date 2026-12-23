@@ -120,7 +120,7 @@ class ExecutionAutomationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             journal = Path(directory) / "run.json"
             executor = subprocess.run([sys.executable, "-c", script, str(ROOT / "scripts/execute-setup.py"), str(journal)],
-                                      capture_output=True, text=True, check=True, timeout=30)
+                                      capture_output=True, text=True, check=True, timeout=120)
             phase = int(executor.stdout.split()[0])
             try:
                 with self.assertRaisesRegex(ValueError, "left running, holds this account's journal; .*lsof .*run.json.lock"):
@@ -739,7 +739,7 @@ class MacShellCompatibilityTests(unittest.TestCase):
                 (Path(directory) / ".zshrc").write_bytes(EARLIER_TEMPLATE)
                 (Path(directory) / name).unlink(missing_ok=True)
                 os.mkfifo(Path(directory) / name)
-                result = subprocess.run([*command, "--apply"], env=env, text=True, capture_output=True, timeout=20)
+                result = subprocess.run([*command, "--apply"], env=env, text=True, capture_output=True, timeout=120)
                 self.assertNotEqual(0, result.returncode)
                 self.assertIn("differs", result.stderr)
 

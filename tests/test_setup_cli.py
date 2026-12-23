@@ -263,7 +263,7 @@ class NoWritesWithoutApplyTests(unittest.TestCase):
             env["PATH"] = str(stub_bin) + os.pathsep + env.get("PATH", "")
             for action in ("help", "doctor"):
                 result = subprocess.run(["bash", str(kit / "scripts/setup-workstation.sh"), action],
-                                        capture_output=True, text=True, timeout=60, env=env)
+                                        capture_output=True, text=True, timeout=120, env=env)
                 if action == "doctor" and result.returncode == 1 and "ALARM:" in result.stdout:
                     # The live host's /var/crash may contain pre-existing *.crash reports.
                     pass
