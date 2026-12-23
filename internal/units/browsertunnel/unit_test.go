@@ -249,7 +249,8 @@ func TestRevertRefusesForeignTargets(t *testing.T) {
 }
 
 // A failure after the first write must still restore, so preflight stays
-// limited to refusals that come before any change.
+// limited to refusals that come before any change. The restore keeps and names
+// the edit that made the second write fail.
 func TestRevertFailureAfterWriteRestores(t *testing.T) {
 	var writes int
 	edited := []byte("# Edited during revert\n")
@@ -257,8 +258,6 @@ func TestRevertFailureAfterWriteRestores(t *testing.T) {
 	u := newUnit(t, Options{Home: home, HostChanges: []HostChange{{Action: HostSet, Alias: lab, HostName: labName}}})
 	run(t, e, u, plan(t, e, u))
 	r := lastReceipt(t, journal)
-	hosts, err := readFile(t.Context(), u.hostFile)
-	must(t, err)
 	config, err := readFile(t.Context(), u.sshConfig)
 	must(t, err)
 	step := revertStep{Unit: u, receipt: r, writes: &writes, beforeWrite: func(n int) {
@@ -269,14 +268,18 @@ func TestRevertFailureAfterWriteRestores(t *testing.T) {
 		}
 	}}
 	err = e.Apply(t.Context(), step, contract.Plan{Unit: u.ID()})
-	if !errors.Is(err, engine.ErrApplyFailed) || errors.Is(err, contract.ErrApplyPreflight) {
-		t.Errorf("revert error = %v, want a restored failure", err)
+	if !errors.Is(err, engine.ErrFilesLeft) || errors.Is(err, contract.ErrApplyPreflight) {
+		t.Errorf("revert error = %v, want a failure that leaves the edited file", err)
+	}
+	var left *engine.FilesLeftError
+	if !errors.As(err, &left) || len(left.Files) != 1 || left.Files[0].Path != u.hostFile || !strings.Contains(left.Error(), u.hostFile) {
+		t.Errorf("revert error = %v, want it to name only %s", err, u.hostFile)
 	}
 	if writes != 2 {
 		t.Errorf("revert attempted %d writes, want a failure at the second", writes)
 	}
 	assertIdleFailed(t, journal, r.RunID)
-	assertFile(t, u.hostFile, hosts)
+	assertFile(t, u.hostFile, edited)
 	assertFile(t, u.sshConfig, config)
 }
 

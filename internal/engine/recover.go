@@ -345,11 +345,20 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 		// The durable intent and backup are the recovery authority.
 		// Supplemental diagnostics must not prevent the next start restoring.
 		reportErr := e.recordInterrupted(rec)
-		restoreLogErr, restoreErr := e.restoreRun(bk, l, rec, m, StatusRestored)
+		left, restoreLogErr, restoreErr := e.restoreRun(bk, l, rec, m, nil, StatusRestored)
 		reportErr = errors.Join(reportErr, restoreLogErr)
 		if restoreErr != nil {
 			_ = k.stopRenewing()
 			return res, errors.Join(reportErr, e.failStep(rec, contract.StepRevert, restoreErr, true), e.dropClaim(bk, l, rec.RunID, self))
+		}
+		if leftErr := left.orNil(); leftErr != nil {
+			// Close the run and never reapply: that would write over the files.
+			res.Action = ResumeRestored
+			reportErr = errors.Join(reportErr, e.failStep(rec, contract.StepRevert, leftErr, true))
+			if err := k.stopRenewing(); err != nil {
+				return res, errors.Join(reportErr, err, e.dropClaim(bk, l, rec.RunID, self))
+			}
+			return res, errors.Join(reportErr, e.closeRecovery(bk, l, rec))
 		}
 		if reportErr != nil {
 			res.Action = ResumeRestored

@@ -386,6 +386,10 @@ func (e *Engine) backup(ctx context.Context, runID contract.RunID, desc contract
 	if err := e.writeJSON(filepath.Join(dir, manifestFile), m); err != nil {
 		return nil, err
 	}
+	after := e.newAfter(m)
+	if err := after.write(after.rec); err != nil {
+		return nil, err
+	}
 	e.fault(PointManifest)
 	return m, nil
 }
@@ -536,48 +540,83 @@ func (e *Engine) readManifest(runID contract.RunID) (*Manifest, error) {
 // restore a kill interrupted is finished by running it again. Every error is
 // wrapped in ErrRestoreFailed so it fails closed with exit 4 and leaves the
 // intent unfinished.
-func (e *Engine) restore(ctx context.Context, l *locks, rec *Record, m *Manifest, log io.Writer) error {
-	if err := e.restoreInner(ctx, l, rec, m, log); err != nil {
-		return fmt.Errorf("%w: %w", ErrRestoreFailed, err)
+//
+// A file that is neither as before the run nor as the run recorded it is not an
+// error: restore leaves it, restores the others and names it in left. after is
+// what the run knows itself; it is nil after a crash, and the states then come
+// from afterFile.
+func (e *Engine) restore(ctx context.Context, l *locks, rec *Record, m *Manifest, after *afterLog, log io.Writer) (left *FilesLeftError, err error) {
+	left, err = e.restoreInner(ctx, l, rec, m, after, log)
+	if err != nil {
+		return left, fmt.Errorf("%w: %w", ErrRestoreFailed, errors.Join(err, left.orNil()))
 	}
-	return nil
+	return left, nil
 }
 
-func (e *Engine) restoreInner(ctx context.Context, l *locks, rec *Record, m *Manifest, log io.Writer) error {
+func (e *Engine) restoreInner(ctx context.Context, l *locks, rec *Record, m *Manifest, after *afterLog, log io.Writer) (*FilesLeftError, error) {
 	dir := e.backupDir(m.RunID)
+	left := &FilesLeftError{}
 	if err := e.validateManifestForRestore(dir, m); err != nil {
-		return err
+		return left, err
+	}
+	// Without a usable record nothing is known to be the run's own, so every
+	// file that is not as before the run stays.
+	var afterErr error
+	if after == nil {
+		after, afterErr = e.readAfter(m)
+	}
+	var watch func() func() error
+	if afterErr == nil {
+		watch = func() func() error { return after.watch(m) }
+	} else {
+		left.Unknown = afterErr.Error()
 	}
 	for _, st := range slices.Backward(m.States) {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("restore state %s: %w", st.Provider, err)
+			return left, fmt.Errorf("restore state %s: %w", st.Provider, err)
 		}
-		if err := e.restoreState(ctx, l, rec, dir, st, log); err != nil {
-			return err
+		if err := e.restoreState(ctx, l, rec, dir, st, log, watch); err != nil {
+			return left, err
 		}
 		e.fault(PointRestoreEntry)
 	}
 	for _, en := range slices.Backward(m.Entries) {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("restore: %w", err)
+			return left, fmt.Errorf("restore: %w", err)
 		}
-		if err := e.restoreOne(dir, en); err != nil {
-			return err
+		stays, err := e.restoreOne(dir, en, after.current(en.Path))
+		if err != nil {
+			return left, err
 		}
-		if err := e.verifyRestoredEntry(en); err != nil {
-			return err
+		if stays != nil {
+			left.Files = append(left.Files, *stays)
+			// Durable before anything else happens: after a crash the record
+			// alone could take the file for the run's own.
+			if afterErr == nil {
+				if err := after.markLeft(en.Path); err != nil {
+					return left, err
+				}
+			}
+		} else if err := e.verifyRestoredEntry(en); err != nil {
+			return left, err
 		}
 		e.fault(PointRestoreEntry)
 	}
 	for _, v := range e.opts.Validators {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("validate restore: %w", err)
+			return left, fmt.Errorf("validate restore: %w", err)
 		}
 		if err := v.Validate(ctx); err != nil {
-			return fmt.Errorf("%w: validator %q: %w", ErrRestoreValidation, v.Name(), err)
+			if left.orNil() != nil {
+				// The left files can be the reason, and each later start would
+				// meet them again. Report it with them and close the run.
+				left.Checks = append(left.Checks, fmt.Sprintf("validator %q: %s", v.Name(), err.Error()))
+				continue
+			}
+			return left, fmt.Errorf("%w: validator %q: %w", ErrRestoreValidation, v.Name(), err)
 		}
 	}
-	return nil
+	return left, nil
 }
 
 // validateManifestForRestore checks the whole manifest and every live target's
@@ -725,7 +764,9 @@ func (e *Engine) validateTargetRestorable(en ManifestEntry) error {
 	}
 }
 
-func (e *Engine) restoreState(ctx context.Context, l *locks, rec *Record, dir string, st ManifestState, log io.Writer) error {
+// restoreState replays one state snapshot. watch, when set, records what its
+// commands change at declared paths, as it does during the run.
+func (e *Engine) restoreState(ctx context.Context, l *locks, rec *Record, dir string, st ManifestState, log io.Writer, watch func() func() error) error {
 	data, err := readFileAt(filepath.Join(dir, st.Data))
 	if err != nil {
 		return fmt.Errorf("%w: read state backup %q: %w", ErrRestoreMismatch, st.Provider, err)
@@ -744,6 +785,7 @@ func (e *Engine) restoreState(ctx context.Context, l *locks, rec *Record, dir st
 			failed = err
 		}
 	}, func() error { return failed }, nil)
+	runner.watch = watch
 	restoreCtx := platform.WithCommandRunner(ctx, runner)
 	if err := p.Restore(restoreCtx, contract.Snapshot{Provider: st.Provider, Data: data}); err != nil {
 		return errors.Join(fmt.Errorf("%w: restore state %q: %w", ErrRestoreMismatch, st.Provider, err), failed)
@@ -762,7 +804,58 @@ func (e *Engine) restoreState(ctx context.Context, l *locks, rec *Record, dir st
 	return nil
 }
 
-func (e *Engine) restoreOne(dir string, en ManifestEntry) error {
+// restoreOne puts one target back into its state before the run, which is en
+// with its backup in dir. It does so only if the live target is in one of the
+// after states, which the caller read from the run's record. A target that is
+// already as before stays. One in any other state stays too and is returned:
+// somebody else changed it.
+//
+// The live target is compared once more directly before the rename or removal.
+// The file system has no replace that depends on content, so an edit saved
+// between that comparison and the rename or removal is still lost.
+func (e *Engine) restoreOne(dir string, en ManifestEntry, after []ManifestEntry) (*LeftFile, error) {
+	stays := &LeftFile{Path: en.Path}
+	if en.Kind == KindFile {
+		stays.Saved = filepath.Join(dir, en.Data)
+	}
+	if en.Kind == KindCreated {
+		// Its manifest entry identifies the run's own file, and restoreCreated
+		// leaves any other file at that path without reporting it.
+		return nil, e.putBack(dir, en, nil, nil)
+	}
+	real := e.real(en.Path)
+	p, err := e.openParent(real)
+	if en.Kind == KindAbsent && errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer p.close()
+	check := func(p parent) error { return e.checkRestorable(p, en, after) }
+	err = check(p)
+	if err == nil {
+		err = e.putBack(dir, en, check, nil)
+	}
+	switch {
+	case errors.Is(err, errTargetForeign):
+		return stays, e.removeTemps(real)
+	case errors.Is(err, errTargetBefore):
+		// A kill can have come between an earlier restore's rename and its
+		// folder sync.
+		return nil, errors.Join(e.removeTemps(real), e.syncDir(p))
+	default:
+		return nil, err
+	}
+}
+
+// putBack replaces or removes the target of en. check, when set, runs directly
+// before each change of the target and stops it with its error. An undo is a run
+// of its own and passes record, so that its restore knows what it wrote.
+func (e *Engine) putBack(dir string, en ManifestEntry, check func(parent) error, record *afterLog) error {
+	if check == nil {
+		check = func(parent) error { return nil }
+	}
 	real := e.real(en.Path)
 	if en.Kind != KindCreated {
 		if err := e.removeTemps(real); err != nil {
@@ -791,8 +884,19 @@ func (e *Engine) restoreOne(dir string, en ManifestEntry) error {
 		if st.Mode&unix.S_IFMT == unix.S_IFDIR {
 			return fmt.Errorf("%w: %q became a folder", ErrUnsupportedTarget, en.Path)
 		}
+		if record != nil {
+			if err := record.add(ManifestEntry{Path: en.Path, Kind: KindAbsent}); err != nil {
+				return err
+			}
+		}
+		if err := check(p); err != nil {
+			return err
+		}
 		if err := unix.Unlinkat(p.fd(), p.name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 			return fmt.Errorf("remove %q: %w", en.Path, err)
+		}
+		if record != nil {
+			record.done(en.Path)
 		}
 		return e.syncDir(p)
 	case KindFile:
@@ -804,15 +908,23 @@ func (e *Engine) restoreOne(dir string, en ManifestEntry) error {
 			return fmt.Errorf("%w: %q", ErrBackupMismatch, en.Path)
 		}
 		meta := en.fileMetadata()
-		return e.atomicWriteAt(p, fileSpec{
-			data:  data,
-			perm:  en.Mode,
-			owner: &contract.Owner{UID: en.UID, GID: en.GID},
-			meta:  &meta,
-		})
+		spec := fileSpec{
+			data:         data,
+			perm:         en.Mode,
+			owner:        &contract.Owner{UID: en.UID, GID: en.GID},
+			meta:         &meta,
+			beforeRename: func() error { return check(p) },
+		}
+		if record != nil {
+			record.track(&spec, en.Path)
+		}
+		return e.atomicWriteAt(p, spec)
 	case KindSymlink:
 		if cur, err := p.readlink(); err == nil && cur == en.Link {
 			return nil
+		}
+		if err := check(p); err != nil {
+			return err
 		}
 		if err := unix.Unlinkat(p.fd(), p.name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 			return fmt.Errorf("remove %q: %w", en.Path, err)

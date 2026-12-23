@@ -962,7 +962,11 @@ revert and restore-only have their own records and recovery (below, and the P1 c
   State providers write snapshots of their state.
   `manifest.json` is written and fsynced last, so a manifest exists only for a
   complete backup. A kill during the backup leaves no manifest, and the next
-  start backs up again.
+  start backs up again. `after.json` beside it then lists the states the run
+  leaves at each declared path. For a write or removal by the engine itself the
+  state is recorded before the change. What a command of the run changed is
+  recorded after the command. After a crash in between, and for a link that a
+  command made, a restore therefore leaves the file and names it.
 - **Intent, per operation.** Each operation writes its own record, naming
   it, before it changes anything: `apply`, `revert` or `restore-only`. An
   unfinished record blocks its own journal (the root journal, or that
@@ -983,7 +987,15 @@ revert and restore-only have their own records and recovery (below, and the P1 c
 - **Restore** writes `status=restoring` first. The manifest is replayed in
   reverse, then the validators run (`sshd -t`, `visudo -c`, `ufw status`).
   Restore is idempotent, and a `restoring` phase is always finished before
-  anything else runs.
+  anything else runs. A file is put back only if it is as the run left it: as
+  after its last change that took effect, or as after one recorded since. After
+  a crash the run does not know which change took effect, so it accepts the last
+  two states in `after.json`. A file that a restore left is marked there at once,
+  and a restore after a crash leaves and names it again. A file in any other
+  state was changed by somebody else: it stays, the run ends with an error that
+  names it and its saved copy, and the run is closed without a reapply. A
+  folder, a file with a second hard link or an unreadable file in that place
+  still stops the whole restore with exit 4, and the run stays open.
 - **Signals, cancellation and the terminal.** The engine is the one owner
   of cancellation.
   - The engine ignores SIGHUP. Each tool runs in a process group the engine

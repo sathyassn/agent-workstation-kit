@@ -1043,7 +1043,7 @@ func (e *Engine) runReceiptRevert(ctx context.Context, l *locks, self platform.P
 			!errors.Is(stepErr, ErrEmptinessUnknown) && !errors.Is(stepErr, ErrCancelled) {
 			return e.closePreflight(bk, l, rec, stepErr)
 		}
-		return e.failRun(bk, l, rec, m, stepErr)
+		return e.failRun(bk, l, rec, m, t.after, stepErr)
 	}
 	if err := e.writeReceipt(contract.Receipt{
 		RunID: runID, Unit: desc.Unit, PlanDigest: rec.PlanDigest, Changes: t.Changes(),
@@ -1167,10 +1167,10 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 			!errors.Is(stepErr, ErrEmptinessUnknown) && !errors.Is(stepErr, ErrCancelled) {
 			return e.closePreflight(bk, l, rec, stepErr)
 		}
-		return e.failRun(bk, l, rec, m, stepErr)
+		return e.failRun(bk, l, rec, m, t.after, stepErr)
 	}
 	if err := e.advanceStep(bk, l, rec, contract.StepReceipt); err != nil {
-		return e.failRun(bk, l, rec, m, err)
+		return e.failRun(bk, l, rec, m, t.after, err)
 	}
 	if err := e.writeReceipt(contract.Receipt{
 		RunID: runID, Unit: desc.Unit, PlanDigest: rec.PlanDigest, Changes: t.Changes(),
@@ -1256,16 +1256,21 @@ func (e *Engine) advanceStep(ctx context.Context, l *locks, rec *Record, step co
 
 // failRun records the problem before restoring. Diagnostic failures are
 // joined to the returned error and never prevent restoring the host.
-func (e *Engine) failRun(ctx context.Context, l *locks, rec *Record, m *Manifest, cause error) error {
+func (e *Engine) failRun(ctx context.Context, l *locks, rec *Record, m *Manifest, after *afterLog, cause error) error {
 	logErr, recordErr := e.recordFailure(rec, rec.Step, cause, true)
 	err := errors.Join(cause, logErr, recordErr)
 	if errors.Is(cause, ErrEmptinessUnknown) || errors.Is(cause, ErrCancelled) {
 		return err
 	}
-	restoreLogErr, restoreErr := e.restoreRun(ctx, l, rec, m, StatusIdle)
+	left, restoreLogErr, restoreErr := e.restoreRun(ctx, l, rec, m, after, StatusIdle)
 	err = errors.Join(err, restoreLogErr)
 	if restoreErr != nil {
 		return errors.Join(err, e.failStep(rec, contract.StepRevert, restoreErr, true))
+	}
+	if leftErr := left.orNil(); leftErr != nil {
+		// Not ErrApplyFailed: its text says that the run was restored. The
+		// failure record keeps the names after the command has ended.
+		return errors.Join(err, e.failStep(rec, contract.StepRevert, leftErr, true))
 	}
 	return fmt.Errorf("%w: %w", ErrApplyFailed, err)
 }
@@ -1300,10 +1305,14 @@ func (e *Engine) emitBackupWarnings(runID contract.RunID, unit contract.UnitID, 
 // writes a failed receipt for the run and moves the record to next. Any
 // revert-log failure is returned in logErr without obscuring whether the
 // restore itself succeeded.
-func (e *Engine) restoreRun(ctx context.Context, l *locks, rec *Record, m *Manifest, next Status) (logErr, err error) {
+//
+// When the restore left files alone, the record is closed whatever next is. A
+// later start is then neither blocked by these files nor does it restore or
+// reapply over them. The caller reports left. after is as for restore.
+func (e *Engine) restoreRun(ctx context.Context, l *locks, rec *Record, m *Manifest, after *afterLog, next Status) (left *FilesLeftError, logErr, err error) {
 	rec.Status, rec.Step = StatusRestoring, contract.StepRevert
 	if err := l.withJournal(ctx, func() error { return e.writeRecord(rec) }); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	e.fault(PointRestoreStart)
 	var output io.Writer
@@ -1319,16 +1328,20 @@ func (e *Engine) restoreRun(ctx context.Context, l *locks, rec *Record, m *Manif
 	} else {
 		logErr = fmt.Errorf("%w: %w", ErrToolLog, openErr)
 	}
-	if err := e.restore(ctx, l, rec, m, output); err != nil {
-		return logErr, err
+	left, err = e.restore(ctx, l, rec, m, after, output)
+	if err != nil {
+		return left, logErr, err
 	}
 	if err := e.writeReceipt(contract.Receipt{
 		RunID: rec.RunID, Unit: rec.Unit, PlanDigest: rec.PlanDigest,
 		Time: e.opts.Now().UTC(), Outcome: contract.OutcomeFailed,
 	}); err != nil {
-		return logErr, err
+		return left, logErr, err
 	}
 	e.fault(PointRestored)
+	if left.orNil() != nil {
+		next = StatusIdle
+	}
 	rec.Status = next
 	if err := l.withJournal(ctx, func() error {
 		if _, err := e.markDependantsStaleLocked(rec.Unit, rec.RunID, staleReasonRestore); err != nil {
@@ -1336,9 +1349,9 @@ func (e *Engine) restoreRun(ctx context.Context, l *locks, rec *Record, m *Manif
 		}
 		return e.writeRecord(rec)
 	}); err != nil {
-		return logErr, err
+		return left, logErr, err
 	}
-	return logErr, nil
+	return left, logErr, nil
 }
 
 // withGrace returns the step's context. It ignores ctx's end until the

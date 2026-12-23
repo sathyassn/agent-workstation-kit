@@ -47,6 +47,14 @@ scripts still do that.
   `adopt`, `unmanage` and the interview also describe code that no command
   reaches yet.
 
+**If an apply or an undo of one part fails,** `wskit` puts back the files it
+changed. A file that somebody else changed meanwhile stays as it is: the command
+ends with an error and names the file and the saved copy from before the run. Save
+your edit in another place before you apply again. The next apply that you approve
+writes the kit's version again: the whole file `agent-work-shell`, and in a
+startup file only the kit's block. This holds for files, not for the two GNOME
+settings.
+
 **If an apply is interrupted,** for example by Ctrl-C or a power cut, no file is
 left half written: each one is the old or the new version, and the old versions
 are in a backup. The next apply of the same part then stops with exit status 4
@@ -79,7 +87,8 @@ real account yet:
 
 Do not only move `record.json`: a later undo would then leave files behind. After
 an interrupted undo the same steps bring back the state before the undo; then
-run the undo again.
+run the undo again. The file `after.json` beside `manifest.json` is for `wskit`
+itself; you do not need it here.
 
 ### Added
 
@@ -221,6 +230,7 @@ run the undo again.
 
 ### Fixed
 
+- A failed `wskit` apply or undo no longer overwrites a file that somebody else changed while it ran. It compares each file directly before it puts the old one back, and leaves and names a file that is neither the old one nor its own. If a folder, a file with a second hard link or a file that it cannot read is in that place, it still stops with exit status 4 and the run stays open. A save in the moment between that comparison and the replacement can still be lost (TSK-1001).
 - `scripts/check_git_discipline.py` now allows the uppercase CodeFlow task-id token (`TSK-<digits>`) in branch descriptions while keeping lower-case kebab-case required everywhere else and continuing to accept existing lowercase `tsk-<digits>` branches (TSK-1057).
 - `.codeflow/git-hooks/reference-transaction` now loads `scripts/check_git_discipline.py` from `HEAD` while keeping transaction input on stdin, falling back to a conflict-free index stage-0 or working-tree checker only when `HEAD` is unborn or lacks the checker, so allowed ref updates succeed during working-copy merge conflicts and orphan/checker-less branch switches while protected-ref policy still fails closed if the checker is missing or invalid; `.codeflow/policy.json` is still read from the working tree (TSK-1046).
 - `fleetctl.py validate` now requires ASCII digits (`[0-9]`) instead of Unicode `\d` in `tooling.mise_version`, rejecting non-ASCII numerals at parity with the Go Schema 3 validator.
