@@ -47,8 +47,16 @@ func TestCancelAndGraceNeverEndPackageTransaction(t *testing.T) {
 			go func() { done <- e.Apply(ctx, &testUnit{root: w.root, pkg: pkg}, testPlan()) }()
 			<-started
 			cancel()
-			time.Sleep(10 * grace)
-			close(release)
+			if pkg {
+				// Nothing may happen, so give a wrong cancel time to show.
+				time.Sleep(10 * grace)
+				close(release)
+			} else {
+				// The end of the grace period must stop the tool. The release
+				// only ends the test when that never happens.
+				stop := time.AfterFunc(time.Minute, func() { close(release) })
+				defer stop.Stop()
+			}
 			err := <-done
 
 			if ended := <-toolCtxEnded; ended == pkg {

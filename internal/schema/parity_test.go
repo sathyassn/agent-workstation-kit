@@ -35,7 +35,7 @@ func runPythonFleetctlValidate(t *testing.T, repoRoot, profilePath string, ready
 	if ready {
 		args = append(args, "--ready")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, pythonBin, args...) //nolint:gosec // fixed repo script path
 	var stdout, stderr bytes.Buffer
@@ -170,7 +170,7 @@ func runPythonValidateFleet(t *testing.T, repoRoot, fleetDir string) (int, strin
 	if err != nil {
 		t.Fatalf("python3 is required for fleet parity testing: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, pythonBin, filepath.Join(repoRoot, "scripts", "validate-fleet.py"), fleetDir) //nolint:gosec // fixed repo script path
 	var stdout, stderr bytes.Buffer

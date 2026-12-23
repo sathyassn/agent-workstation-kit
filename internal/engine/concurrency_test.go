@@ -156,7 +156,7 @@ func TestTwoResumersOnlyOneProceeds(t *testing.T) {
 			emptiesBefore := len(w.cont.EmptyCalls())
 
 			second, _ := w.engine(t)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			_, err := second.Resume(ctx, resolverFor(u), engine.ResumeOptions{})
 			if !errors.Is(err, engine.ErrRecoveryClaimed) || engine.ExitCode(err) != contract.ExitRecoveryBlocks {

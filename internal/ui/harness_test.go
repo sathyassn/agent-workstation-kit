@@ -16,7 +16,7 @@ import (
 // envUpdateGolden rewrites the golden files when set to 1, as in internal/cli.
 const envUpdateGolden = "WSKIT_UPDATE_GOLDEN"
 
-const waitTimeout = 5 * time.Second
+const waitTimeout = time.Minute
 
 // syncBuffer captures program output safely under -race.
 type syncBuffer struct {

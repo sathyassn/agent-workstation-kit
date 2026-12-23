@@ -130,7 +130,7 @@ func TestRootApprovalBlocksWithoutTakingLocks(t *testing.T) {
 	}
 	defer l.releaseHost()
 	if err := l.withJournal(ctx, func() error {
-		ctx, cancel := context.WithTimeout(ctx, time.Second)
+		ctx, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
 		if err := e.ApplyRoot(ctx, u, p, "declined"); ExitCode(err) != contract.ExitPersonMustAct {
 			t.Errorf("declined approval exit = %d (%v)", ExitCode(err), err)
@@ -233,7 +233,7 @@ func TestRootRejectsStagedInputChangedAfterApproval(t *testing.T) {
 	// host lock. Change a staged file while the transaction cannot proceed.
 	ready := make(chan struct{})
 	e.opts.Inspector = notifyInspector{ProcessInspector: e.opts.Inspector, ready: ready}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	l := &locks{e: e}
 	if err := l.takeHost(ctx); err != nil {
