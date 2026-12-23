@@ -22,7 +22,7 @@ P0 Foundation --> P1 Core --> P2 Units (waves A, B, C in parallel) --> P3 Compos
 
 | Phase | Outcome | Epics |
 |---|---|---|
-| P0 Foundation | The repository is ready for Go: CodeFlow full tier, layout, module, CI with lint, tests, vulnerability scan and a signed release build, code generation from the schema, and the day-zero `bootstrap.sh` | EPC-001, EPC-002 |
+| P0 Foundation | The repository is ready for Go: CodeFlow full tier, layout, module, CI with lint, tests, vulnerability scan and a release build, code generation from the schema, and the day-zero `bootstrap.sh` | EPC-001, EPC-002 |
 | P1 Core | `wskit` runs: the CLI skeleton and contracts, the unit catalog and domains, schema-generated types, platforms, `plan`, `next --json`, the UI layer, and the transaction engine | EPC-003, EPC-004, EPC-005 |
 | P2 Units | Each part of the setup is a standalone unit with its own epic and PR series. Only the user-scope tunnel (EPC-006) comes before T2; resources (EPC-010) and macOS indexing (EPC-033) are the first units right after T2 | Wave A: EPC-006 (before T2), then EPC-010 and EPC-033, then EPC-007 to EPC-009, EPC-011, EPC-012; wave B: EPC-013 to EPC-018; wave C: EPC-019 to EPC-022 |
 | P3 Composition | Stages and gates compose the units; lockout guarantees, one config and the interview, the registry and staging, the update watch and the conductor recipe | EPC-023 to EPC-028 |
@@ -37,7 +37,7 @@ unit it owns, and an interrupted revert that resumes (ADR 0005 section 2c).
 
 | Epic | Phase | Outcome: after it merges, ... | Depends on | Units |
 |---|---|---|---|---|
-| EPC-001 Foundation for the Go kit | P0 | contributors build, lint, test and release a signed `wskit` for Linux and macOS from a CodeFlow full-tier repository | none | none |
+| EPC-001 Foundation for the Go kit | P0 | contributors build, lint, test and release `wskit` for Linux and macOS from a CodeFlow full-tier repository | none | none |
 | EPC-002 Public-safety scan hardening | P0 | the public scan blocks personal and identifying details with detectors that need no list and the contributor's own identity, fails closed, and never prints what it found; a keyed list is optional and off by default | none | none |
 | EPC-003 CLI skeleton and contracts (T1a to T1c) | P1 | an agent runs `wskit plan` and `wskit next --json`, units register through the generated catalog, and root steps run only from the staged binary | EPC-001 | none |
 | EPC-004 Terminal UI and plain output (T1d) | P1 | people get the guided terminal UI and agents get stable JSON and plain output from the same events | EPC-003 | none |
