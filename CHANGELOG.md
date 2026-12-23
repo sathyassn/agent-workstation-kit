@@ -198,6 +198,12 @@ run the undo again.
   ([#112](https://github.com/sathyassn/agent-workstation-kit/pull/112))
 - Workstation guardrails and maintenance tooling (`scripts/agent-runaway-watchdog.py`, `scripts/run-bounded`, `scripts/proactive-worktree-cleanup.sh`, `scripts/os-update-check.py`, `scripts/apply-os-updates-linux.sh`, `config/systemd/user/`, `config/launchd/`): adds the Linux/macOS 4-dimension runaway watchdog (with pre-signal PID-reuse identity verification via `/proc` on Linux and fail-closed `ps` verification on macOS/non-Linux) and systemd/launchd templates, the `run-bounded` command wrapper, hardened Linux user-slice OOM/cgroup policy at formula v3 (`scripts/apply-resource-policy-linux.sh`, `scripts/lib/common.sh`, `scripts/lib/phase_verification.py`, `scripts/validate-host.sh`: 16 GiB desktop reserve at >=32 GiB RAM, 50% oomd pressure limit with oomd checks gated on `systemd-oomd` presence, 1 GiB disk-only swap cap, ordered 75% `orca_agents.slice` / 85% `agent-work.slice` / 100% `user-<uid>.slice` ceilings, `--protect-desktop-uid`, and refusal of earlier receipts requiring revert then reapply), proactive worktree cleanup, and OS update check and owner-authenticated Linux update helpers with unit and shell tests.
   ([#93](https://github.com/sathyassn/agent-workstation-kit/pull/93))
+- A pushed version tag builds and publishes a `wskit` release (`.github/workflows/release.yml`): GitHub checks that the tag fits `VERSION` and points at a commit on `main`, builds the programs for `linux/amd64`, `linux/arm64` and `darwin/arm64` with `CGO_ENABLED=0`, and publishes them with their SHA-256 checksums in `SHA256SUMS`. The release stays a draft until every file is uploaded and read back, only the publish job can write, and no personal key is needed (TSK-004).
+- `make release-rehearsal OUT=FOLDER` (`tests/rehearse_release.py`) builds a test release without GitHub: it tags a clone, runs the commands of the release workflow, installs with the unmodified `scripts/bootstrap.sh`, checks that only a complete release becomes public and that the installer refuses broken releases, and leaves a folder that installs offline on another machine (TSK-004).
+- The branch policy allows CodeFlow's `task/TSK-NNN-<slug>` branches for
+  standalone tasks and `plan/<slug>` or `plan/EPC-NNN-<slug>` branches for
+  planning. `task/` takes that form only; every other prefix keeps its rule
+  (`scripts/check_git_discipline.py`, `.codeflow/policy.json`, TSK-1001).
 
 ### Changed
 
@@ -209,6 +215,9 @@ run the undo again.
 - The repository scan allows two exact sandbox wildcards only inside CodeFlow's own folders, and skips link checks there. CodeFlow's model-evaluation skill is left out until its eval case IDs stop matching CodeFlow's own secret scan.
 - Keep hosted macOS runners free for `main`: every push to `main` gets its own `CI` and `Go CI` concurrency group, so a later push or manual run no longer cancels it, and `Go fault injection (macos-latest)` and `Go root staging (macos-latest)` run on a pull request only when it changes the paths they test (TSK-1059).
 - A pull request records its changelog entry in its own file under `changelog.d/` instead of editing `CHANGELOG.md`, so open pull requests no longer conflict there. `make repo-check` now fails when a pull request that is not a release adds an entry to `CHANGELOG.md`, and when a release leaves fragments behind (TSK-1060).
+- `scripts/bootstrap.sh` replaces an older `wskit` that it installed itself. It keeps a file that somebody else put there or changed, never goes back to an older version, and keeps the old program when the new one does not match its checksum or does not run (TSK-006).
+- `wskit plan` shows `indexing` on macOS as skipped, "Not available in this version", because `wskit indexing plan` and `wskit indexing apply` are not wired yet. `wskit indexing explain`, `verify`, `status` and `revert` work, and `docs/units/indexing.md` lists all six. Export a new plan: exports made before this change are refused because `registry/capabilities.toml` changed (TSK-1062).
+- **Breaking:** the JSON of `wskit doctor` and `wskit doctor verify` has `schema_version` 2. `ok` is `null` for a skipped check, where it was `true`, and `status`, `scope` and `host_audit` are new. A script that reads it must accept version 2, read `status` (`ok`, `alarm` or `skipped`), and treat `"ok": null` as not checked, never as healthy. The exit codes are unchanged (TSK-1062).
 
 ### Fixed
 
@@ -243,6 +252,12 @@ run the undo again.
   `pre-kit`, or `as-found` when the account already holds kit receipts. An
   existing record, or a link at the record path, is never replaced (TSK-019)
 - Repository owner setup reads up to 300 push runs on the default branch, page by page, and reports a check it did not see as not seen in the last N runs; a failed page stops it before any write. Its interactive `before-merge --apply` asks for deploy keys, secrets and variables before it writes any other setting (TSK-040).
+- The release guide now says to set the new tag in `scripts/bootstrap.sh`, which accepts only the release it names; a test fails when the installer, its runbook and a `1.0.0` series `VERSION` differ (TSK-004).
+- A refused or stopped `scripts/bootstrap.sh` no longer leaves new empty folders in the home folder (TSK-006).
+- `wskit doctor` and `wskit doctor verify` no longer report a skipped check as healthy. They say that they check only crash reports in `/var/crash` on Linux, and name `scripts/validate-host.sh` for the full host audit (TSK-1062).
+- `wskit plan` no longer says that `wskit doctor` checks indexing on Linux (TSK-1062).
+- Setup no longer stops on a `.zshrc` that is the unchanged template of v0.2.0-rc.7. The `agent` scope preview names the replacement, and the approved apply keeps a copy as `.zshrc.v0.2.0-rc.7` and installs the current template. The plan ID covers the replacement, and `scripts/install-shell-baseline.sh` needs `--replace-earlier-zshrc` for it. Any other changed file is still refused, now before Antidote is installed, and so is a link to a missing file (TSK-1062).
+- `status` for the `agent` scope shows its receipts without reading `.zshrc`, and no longer prints a plan ID; the preview prints it (TSK-1062).
 
 ### Security
 
