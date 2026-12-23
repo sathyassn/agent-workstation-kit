@@ -1,4 +1,0 @@
-### Added
-
-- Schema 4 layered configuration library (`internal/schema/v4/`, `docs/reference/config-schema.md`, EPC-025): adds Schema 4 layered resolution (`default`, `derived`, `preset`, `file`, `cli`) aligned with `registry/presets.toml` (`developer`/`agent-host` purposes, `minimal`/`standard`/`full` tiers, purpose-derived `single`/`separate` topology), `Explain` provenance, derived defaults with no guessed git identity and secret/control-char/reserved-account refusal, quick/custom interview question ordering (`purpose -> tier -> topology -> plan`), exact digest parity between interview answers and `--set`/`--add`/`--remove`/`--config` mutations, and CI staleness verification of the generated Markdown schema reference (CLI command wiring follows under `EPC-003`).
-  ([#84](https://github.com/sathyassn/agent-workstation-kit/pull/84))
