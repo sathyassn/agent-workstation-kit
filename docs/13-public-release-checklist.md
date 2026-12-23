@@ -567,17 +567,16 @@ Two runs cover the criteria above. A third is optional.
 
 ### Release integrity
 
-- **Signed checksums for every target.**
-  - **Closes with:** a checksum file that covers every target the signed build
-    produces, signed with the release key.
-  - **Produced by:** TSK-004 (the signed release build); the release PR in
+- **Checksums for every target.**
+  - **Closes with:** a checksum file that covers every target the release build
+    produces.
+  - **Produced by:** TSK-004 (the release build); the release PR in
     EPC-030 task 5 attaches the result.
   - **Owner's verification:** after the release is published, the owner downloads
-    the assets, verifies the signature on the checksum file with the release
-    public key, then checks each downloaded binary against the signed checksum
-    file with system tools.
+    the assets, then checks each downloaded binary against the checksum file with
+    system tools.
   - **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5.
-  - [ ] The signed checksum file verifies for every target.
+  - [ ] Every published binary matches its entry in the checksum file.
 - **Public-release gates on the final commit.**
   - **Closes with:** `make ci-check`, the strict `make public-check` and the
     secret scan all pass on the exact clean release commit.
@@ -585,14 +584,14 @@ Two runs cover the criteria above. A third is optional.
   - **Recorded in:** the release PR and the 1.0.0 evidence index, EPC-030 task 5.
   - [ ] `make ci-check`, strict `make public-check` and the secret scan pass
         on the release commit.
-- **The owner tags, signs and publishes.**
-  - **Closes with:** the owner creates the tag, signs the checksum file and
-    publishes the release, as in [Versions](maintenance/releasing.md#versions).
-    A merged release PR is not publication, and an agent never tags or publishes.
+- **The owner tags, and GitHub builds and publishes.**
+  - **Closes with:** the owner creates the tag, and GitHub builds the programs
+    from it and publishes the release with their checksums, as in
+    [Versions](maintenance/releasing.md#versions). A merged release PR is not publication, and an agent never tags or publishes.
   - **Produced by:** the owner.
   - **Recorded in:** the published release, and wherever the owner tracks
     releases ([After the release](maintenance/releasing.md#after-the-release)).
-  - [ ] The owner has tagged, signed and published.
+  - [ ] The owner has tagged, and the release is published.
 
 ### Proposed additions to the criteria
 

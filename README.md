@@ -4,10 +4,10 @@ Set up dedicated Ubuntu and macOS machines where AI coding agents (Codex,
 Claude Code, Grok Build) run long-lived work, with every change previewed
 before it is applied.
 
-Current version: **0.2.0-rc.7**, a pre-release. It stays a release candidate
-until the Linux and macOS hardware exercises in the
-[public-release checklist](docs/13-public-release-checklist.md) are complete.
-Changes are listed in the [changelog](CHANGELOG.md).
+Current version: **1.0.0-alpha.1**, a preview for test accounts. It is the first
+version with the new program `wskit`. The Linux and macOS hardware exercises in
+the [public-release checklist](docs/13-public-release-checklist.md) are still
+open. Changes are listed in the [changelog](CHANGELOG.md).
 
 ## What it is
 
