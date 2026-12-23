@@ -50,22 +50,36 @@ scripts still do that.
 **If an apply is interrupted,** for example by Ctrl-C or a power cut, no file is
 left half written: each one is the old or the new version, and the old versions
 are in a backup. The next apply of the same part then stops with exit status 4
-until you clear the interrupted run by hand. These steps come from the code and
-have not been tried on a real machine yet:
+until you clear the interrupted run by hand. These steps worked in test folders
+on a Mac, with a stand-in for the GNOME settings. They have not been tried on a
+real account yet:
 
-1. Copy the folder `~/.local/state/agent-workstation-kit` to a safe place.
+1. Copy the folder `~/.local/state/agent-workstation-kit` to a safe place. The
+   next successful apply deletes the backup of the interrupted run.
 2. Open `record.json` in its `journal` folder (for `agent-settings` in
    `journal/agent-settings`) and note the `run_id`.
-3. If `receipts/RUN_ID.json` beside it says `verified`, everything was applied.
-   Go to step 5.
+3. If `receipts/RUN_ID.json` beside it says `verified`, the run was complete.
+   Go to step 6.
 4. Otherwise open `backups/RUN_ID/manifest.json` and put the old state back:
-   - `absent`: the file did not exist before. Delete it.
+   - `absent`: the file did not exist before. Delete it if it is there now.
    - `file`: copy the old content back from the backup file named in `data`. If
-     you edited the file since, only remove the block between
-     `# BEGIN wskit agent-placement` and `# END wskit agent-placement`.
-   - For `agent-settings`, set both notification switches to the values in the
-     backup file `state-0`.
-5. Move `record.json` out of the folder. Preview, then apply again.
+     you edited the file since, do not copy: only remove the block from
+     `# BEGIN wskit agent-placement` to `# END wskit agent-placement`.
+   - For `agent-settings`, read the two old values in the backup file `state-0`
+     and set them:
+
+     ```bash
+     gsettings set org.gnome.desktop.notifications show-in-lock-screen VALUE
+     gsettings set org.gnome.desktop.notifications.application:/org/gnome/desktop/notifications/application/gnome-settings-daemon/ enable VALUE
+     ```
+
+5. Delete files with `.wskit-tmp-` in their name beside the files from step 4.
+   There is at most one.
+6. Move `record.json` out of the folder. Preview, then apply again.
+
+Do not only move `record.json`: a later undo would then leave files behind. After
+an interrupted undo the same steps bring back the state before the undo; then
+run the undo again.
 
 ### Added
 
