@@ -653,7 +653,7 @@ by the run record or by the owner's hardware choice.
 | Project browser preview (part 2 of 3) | Proposed for closure | The preview belongs to the Python workload helper. The browser tunnel row under "Proposed additions to the criteria" covers the tunnel only. Epic to be confirmed by the owner. |
 | App restart, sleep and wake, independent recovery, host reboot (part 3 of 3) | Proposed for closure | Neither run is defined to restart an app, sleep or wake the host, or test independent recovery. Host reboot is covered only where the rc.7 Ubuntu reboot row carries it. Epic to be confirmed by the owner. |
 | Optional package and app sources, and update and rollback ownership | Carried in part | Package selection and rollback ownership: L1 (APT) and M1 (Homebrew), through the revert report. Update ownership is proposed for closure: the update watch epic (EPC-027) carries it. |
-| Human approves publication and the private fleet's new pin separately | Carried | The "owner tags, signs and publishes" row above. The fleet pin changes afterwards, in a reviewed pull request in the private fleet ([After the release](maintenance/releasing.md#after-the-release)). |
+| Human approves publication and the private fleet's new pin separately | Carried | The "owner tags, and GitHub builds and publishes" row above. The fleet pin changes afterwards, in a reviewed pull request in the private fleet ([After the release](maintenance/releasing.md#after-the-release)). |
 
 #### From the rc.7 automation
 

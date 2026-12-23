@@ -3,7 +3,7 @@ PYTHON ?= python3
 BASH_BIN ?= bash
 IDENTITY_SOURCE ?= $(if $(filter true,$(GITHUB_ACTIONS)),ci,local)
 
-.PHONY: bash-check changelog-assemble changelog-check check ci-check git-discipline-check go-check go-release-check go-test-core go-test-faultinject go-test-faultinject-core go-test-faultinject-crash go-test-units public-check public-draft-check repo-check repo-ci-check repo-non-privacy-check skill-check shell-check stage-wskit-release unit-check unit-non-privacy-check unit-public-scan-check python-check
+.PHONY: bash-check changelog-assemble changelog-check check ci-check git-discipline-check go-check go-release-check go-test-core go-test-faultinject go-test-faultinject-core go-test-faultinject-crash go-test-units public-check public-draft-check release-rehearsal repo-check repo-ci-check repo-non-privacy-check skill-check shell-check stage-wskit-release unit-check unit-non-privacy-check unit-public-scan-check python-check
 
 check: bash-check shell-check python-check unit-check skill-check repo-check git-discipline-check public-draft-check
 
@@ -66,6 +66,13 @@ go-release-check:
 	@go test -list '^$(RELEASE_TEST)$$' ./tests/release/ | grep -qx '$(RELEASE_TEST)' || \
 		{ echo "tests/release has no $(RELEASE_TEST)" >&2; exit 1; }
 	WSKIT_TEST_RELEASE_BINARIES=1 go test -count=1 -run=. -skip='^$$' -timeout 15m -v ./tests/release/
+
+# Run the release workflow's commands locally and install the result, all in a
+# new folder: make release-rehearsal OUT=/absolute/path/to/a/new/folder
+# Add OFFLINE=1 to use only the Go module cache.
+release-rehearsal:
+	@test -n "$(OUT)" || { echo "Set OUT to a new folder for the test release." >&2; exit 1; }
+	@$(PYTHON) -B tests/rehearse_release.py --out "$(OUT)" $(if $(filter 1,$(OFFLINE)),--offline)
 
 override WSKIT_STAGE_DIR := $(value WSKIT_STAGE_DIR)
 export WSKIT_STAGE_DIR

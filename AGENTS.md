@@ -306,7 +306,13 @@ Follow [releasing](docs/maintenance/releasing.md). Prepare the release pull
 request; the owner decides, tags and publishes. A final version is cut only
 when its criteria in that file hold.
 
-- Success: the release pull request passes both gates.
+For a Go release, set the new tag in `scripts/bootstrap.sh` and rehearse the
+release first: `make release-rehearsal OUT=PRIVATE/rehearsal`. It works without
+GitHub and changes only that new folder. The owner's pushed tag then makes
+GitHub build and publish the release.
+
+- Success: the rehearsal ends `READY:` and the release pull request passes both
+  gates.
 - Verify: `make ci-check` and `make public-check` exit 0 on the release branch.
 - Stop: before any tag or release; those are the owner's.
 
