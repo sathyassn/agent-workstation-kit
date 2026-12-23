@@ -23,7 +23,7 @@ it before acting. `CLAUDE.md` includes it.
 | `scripts/validate-fleet.py` | Whole-fleet validation of a private fleet checkout |
 | `scripts/maintenance/owner-setup.sh` | GitHub repository protection setup for the owner (`before-merge`, `after-workflows`, optional `--apply`) |
 | `scripts/*.sh`, `scripts/*.py` | Phase scripts the entry points call; each previews by default |
-| `scripts/install-shell-baseline.sh` | Agent shell files; `--replace-earlier-zshrc` replaces the unchanged v0.2.0-rc.7 `.zshrc`. Setup copies the earlier file to `.zshrc.v0.2.0-rc.7` if that file does not exist yet; an identical regular file is kept. Anything else there, also a link, stops setup before it changes anything. |
+| `scripts/install-shell-baseline.sh` | Agent shell files; `--replace-earlier-zshrc` replaces the unchanged v0.2.0-rc.7 `.zshrc`. Setup copies the earlier file to `.zshrc.v0.2.0-rc.7` if that file does not exist yet; an identical regular file is kept. Anything else there, also a symbolic link, stops setup before it changes anything. |
 | `scripts/lib/` | Shared code: `common.sh`, verifiers, path safety, UI |
 | `config/` | Kit defaults: `mise.toml`, `packages.toml`, example profiles in `config/profiles/` |
 | `templates/private-fleet/` | The folder an organisation copies into its private fleet repository |
