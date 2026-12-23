@@ -283,7 +283,7 @@ This is a user decision (2026-11-21).
   (`CGO_ENABLED=0`), one binary per OS and CPU: Linux on amd64 and arm64,
   macOS on arm64. `darwin/amd64` is left out on purpose, because only Apple
   silicon Macs are supported. Each
-  release carries checksums and a signature, pinned in the registry.
+  release carries SHA-256 checksums, pinned in the registry.
   - Only two things are not Go: data (the TOML schema, the registries and
     dotfile templates), and the day-zero one-liner, a few lines of POSIX sh
     that download the pinned binary, verify its checksum and run it.
@@ -361,7 +361,7 @@ This is a user decision (2026-11-21).
   - `check [--host]` is the doctor with fleet inputs;
   - `privacy-lint` is the public-safety scan (section 12), generic, with the optional keyed list on for a private fleet;
   - `lock show|bump` shows and moves the kit pin, verified against the
-    release checksum and signature;
+    release checksum;
   - `values get|set|explain` reads and writes company values with their
     schema docs.
 - **Everything configurable, from one schema.** Values come in layers, each
@@ -784,17 +784,17 @@ previous stable point, or to the baseline taken before the first change.
   `common.sh` for Go code.
 - **First install and staging use system tools only.** No `wskit` runs as
   root before it is staged. The documented root step, the same from T1 on:
-  1. download the binary, the checksum file and its signature into a
-     root-owned temporary folder (`curl`);
-  2. verify the signature of the checksum file with `ssh-keygen -Y verify`
-     against the release public key embedded in the docs and the
-     one-liner;
-  3. verify the binary against that checksum with the system tool
+  1. download the binary and the checksum file from the GitHub release over
+     https into a root-owned temporary folder (`curl`);
+  2. verify the binary against that checksum with the system tool
      (`sha256sum` on Linux, `shasum -a 256` on macOS);
-  4. install it at the staged path with `install -o root -m 0755`.
+  3. install it at the staged path with `install -o root -m 0755`.
 
-  The owner signs the checksum file with the release key when publishing,
-  from the first Go release. The binary never checks itself. From T6,
+  Releases carry no signature and need no personal key (owner's decision,
+  2026-12-23): GitHub builds the programs from the tag and publishes them with
+  their checksums. The checksum finds a damaged download. It does not protect
+  against somebody who can change the GitHub release.
+  The binary never checks itself. From T6,
   `wskit stage` performs later upgrades the same way, starting from an
   already staged and trusted binary.
 - **macOS Gatekeeper.** `curl` sets no quarantine attribute, so Gatekeeper
@@ -1740,10 +1740,9 @@ Open on macOS, and where each stands:
     root, the pinned `wskit` binary for the OS and CPU, verifies its
     SHA-256, and runs it to install one agent CLI from its vendor's verified
     source.
-  - Its trust anchor is the release public key and the checksums, embedded
-    in the one-liner text and in the docs. Every Go release is signed, and
-    the one-liner verifies both the signature and the checksum
-    (`ssh-keygen -Y verify`, which ships with both OSes).
+  - It trusts the pinned GitHub release, reached over https, and checks the
+    program against the `SHA256SUMS` file of that release with the system
+    tool. It needs no key (amended 2026-12-23).
   - It prints the sign-in step, then hands over to the conductor.
 - **Filesystem snapshots** (the `snapshots` unit in S7).
   Btrfs, ZFS or LVM-thin snapshots are taken at baseline and at each stable
@@ -2291,7 +2290,7 @@ stage, the stage has two scopes, as S2 on macOS and S8 do.
   release of deprecation warnings; the machine config has a schema version,
   and `wskit migrate` previews and reverses config migrations; JSON output
   and the `next` schema are versioned; catalog, registry and preset changes
-  are noted in the changelog. Releases are signed.
+  are noted in the changelog. Releases carry SHA-256 checksums.
 - **The final tree** matches the documented Go layout exactly: P5 deletes
   all frozen Python and shell, and a CI check compares the layout table in
   `docs/architecture.md` with the tree.
@@ -2316,7 +2315,7 @@ stage, the stage has two scopes, as S2 on macOS and S8 do.
 ```text
 D0 (this ADR, reviewed alone)
  -> P0 foundation: CodeFlow full tier, Go module and layout, CI (lint, test, govulncheck,
-       signed release build), code generation, bootstrap.sh; public-safety scan hardening
+       release build), code generation, bootstrap.sh; public-safety scan hardening
  -> T1 in four milestones, each its own PR:
        T1a CLI skeleton and contracts: cobra and fang, typed constants, catalog and domains,
            events and the UI sink interface, exit codes, frozen-code fixes

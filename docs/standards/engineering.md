@@ -82,7 +82,8 @@ practice, relayed by the supervisor and approved as a process change.
 
 ## Versioning and changes
 
-- Releases follow Semantic Versioning and are signed. The Go `wskit` starts
+- Releases follow Semantic Versioning and carry SHA-256 checksums. GitHub
+  builds them from the tag; no personal key is used. The Go `wskit` starts
   at 1.0.0: pre-releases are `1.0.0-alpha.N` (P1 and P2),
   `1.0.0-beta.N` (P3) and `1.0.0-rc.N` (P4). The Python `0.2.0-rc` line is
   frozen for fixes only and is never released as a final 0.2.0.
