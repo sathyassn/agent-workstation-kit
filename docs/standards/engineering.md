@@ -128,6 +128,9 @@ practice, relayed by the supervisor and approved as a process change.
   `commit standards` checks only the CodeFlow ID registry. The long ones run
   every night and by hand: every macOS job, the race and fault-injection tests,
   root staging, the release check and the full CodeFlow gate.
+- The public-safety scan reads every single commit and its message on Linux
+  only, on pull requests and pushes. On macOS it reads the present content of
+  `main`, at night and by hand.
 - `macos-host-lock` is a required check that runs only at night and by hand. On
   a pull request GitHub shows it as skipped and counts it as passed. That mark
   does not mean that the macOS check ran. A job skipped by its own `if` does

@@ -33,21 +33,26 @@ scripts still do that.
 
 | Part | On Ubuntu | On a Mac |
 |---|---|---|
-| `agent-placement` | Installs `~/.local/bin/agent-work-shell`. A shell started with it runs in its own group, `agent-work.slice`. `wskit` sets no memory limit for that group yet. | Installs the same file. A shell started with it runs at a lower priority. macOS has no memory limit for a group. |
+| `agent-placement` | Installs `~/.local/bin/agent-work-shell`. A shell started with it runs in its own group, `agent-work.slice`. If the user's service manager cannot be reached or refuses, the shell starts outside the group and prints a warning. `wskit` sets no memory limit for that group yet. | Installs the same file. A shell started with it runs at a lower priority. macOS has no memory limit for a group. |
 | `agent-settings` | In a GNOME desktop session, turns off notifications on the lock screen and those of the GNOME settings daemon. | Changes nothing and says so. |
 
 - **Which terminals:** with `--topology separate`, for an account that only
   agents use, `agent-placement` also adds a block to the zsh and bash startup
   files, so every interactive shell starts this way. Otherwise you set the file
   as the terminal shell in your agent manager by hand.
-- **Preview only:** every command previews until you add `--apply`.
-  `wskit plan` shows the whole setup for Ubuntu and macOS, but only the two
-  parts above can be applied. `wskit next` names the first step and does not
-  move on to the next one.
-- **No resume and no tested way back yet:** `wskit resume` and
-  `wskit revert --to baseline` change nothing and exit with status 2. There is
-  no tested way back from the two changes above. Try this version on a test
-  account, not on one you work in.
+- **Preview first, with one exception:** a command changes the two parts only
+  when you add `--apply`. The exception is
+  `wskit agent-placement verify --move`: it moves running agent processes into
+  the group at once, without `--apply`. On a Mac it lowers their priority.
+- **Plan and next step:** `wskit plan` shows the whole setup for Ubuntu and
+  macOS, but only the two parts above can be applied. `wskit next` names the
+  first step and does not move on to the next one.
+- **No resume yet:** `wskit resume` and `wskit revert --to` change nothing and
+  exit with status 2. Try this version on a test account, not on one you work in.
+- **Undo of one part:** `wskit agent-placement revert` and
+  `wskit agent-settings revert` preview by default. With `--apply` they brought
+  back the old state in test folders; on a real account they are untested. After
+  an interrupted apply they do not help: they stop with exit status 2 or 4.
 - **Not working yet:** `setup` (except `setup --unit agent-placement`),
   `interview`, `status`, `migrate`, `adopt` and `unmanage` also change nothing
   and exit with status 2.

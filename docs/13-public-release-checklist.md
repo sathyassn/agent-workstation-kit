@@ -389,7 +389,10 @@ Hash-bound binary exceptions live in `tests/public_scan_binary_exceptions.json`:
   gate. It runs on `pull_request_target` (targeting any branch) and pushes to
   `main` on `ubuntu-24.04`, and every night and by hand on `ubuntu-24.04` and
   `macos-latest`, with no secret. The night and manual runs scan the
-  present tree of `main` with the scanner of that same commit. On pull
+  present tree of `main` with the scanner of that same commit. So only the
+  Linux job scans every single commit and its message, on pull requests and
+  pushes. No hosted macOS run does that: a fault in the scan of commits that
+  shows only on macOS would not be seen in this workflow. On pull
   requests it checks out the pull request's exact target base commit
   (`github.event.pull_request.base.sha`, verified against `refs/heads/<base.ref>`)
   so a PR targeting an older or non-default branch cannot inherit exemptions

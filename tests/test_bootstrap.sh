@@ -493,6 +493,108 @@ EOF
     same "$(asset "$pinned")" "$HOME/$wskit"
 }
 
+# not_installed WHAT: the install ends with an error that says what is at the
+# final path and that the record may name the new version. It never reports
+# success and does not start the program.
+not_installed() {
+    rm -f "$BOOTSTRAP_CALL"
+    if bootstrap "$pinned" --apply; then fail "expected an error, because $1 is at the final path"; fi
+    grep -F "wskit $pinned is not installed: $1" "$fixture/output" >/dev/null || fail "the error does not name $1"
+    grep -F "$HOME/$record may already name $pinned" "$fixture/output" >/dev/null || fail 'the error does not name the record'
+    if grep -E '^(Verified|Replaced)' "$fixture/output" >/dev/null; then fail 'the installer reported success'; fi
+    test ! -e "$BOOTSTRAP_CALL" || fail 'the program was started'
+    nothing_left
+}
+
+folder_at_the_final_path_is_no_success() {
+    # A folder with files in it appears after the comparison. Both ln and mv
+    # then put the program into it. Its own files stay, and nothing is added.
+    mkdir "$HOME/theirs"
+    for file in new wskit .wskit; do printf 'their %s\n' "$file" > "$HOME/theirs/$file"; done
+    cp -R "$HOME/theirs" "$HOME/expected"
+    # Replacement.
+    installs "$older" --apply
+    at_move wskit <<'EOF'
+/bin/rm "$HOME/.local/bin/wskit"
+cp -R "$HOME/theirs" "$HOME/.local/bin/wskit"
+exec /bin/mv "$@"
+EOF
+    not_installed 'a folder'
+    diff -r "$HOME/expected" "$HOME/$wskit" || fail 'the replacement changed the folder'
+    rm -rf "$HOME/.local"
+    # First install, with a folder and then with a link to a folder.
+    at_move .wskit-bootstrap <<'EOF'
+/bin/mv "$@"
+cp -R "$HOME/theirs" "$HOME/.local/bin/wskit"
+EOF
+    not_installed 'a folder'
+    diff -r "$HOME/expected" "$HOME/$wskit" || fail 'the first install changed the folder'
+    rm -rf "$HOME/.local"
+    at_move .wskit-bootstrap <<'EOF'
+/bin/mv "$@"
+ln -s "$HOME/theirs" "$HOME/.local/bin/wskit"
+EOF
+    not_installed 'a link'
+    diff -r "$HOME/expected" "$HOME/theirs" || fail 'the first install changed the folder behind the link'
+}
+
+program_that_stays_in_a_folder_is_named() {
+    installs "$older" --apply
+    at_move wskit <<'EOF'
+/bin/rm "$HOME/.local/bin/wskit"
+mkdir "$HOME/.local/bin/wskit"
+printf 'theirs\n' > "$HOME/.local/bin/wskit/new"
+exec /bin/mv "$@"
+EOF
+    # The program is moved into the folder, and rm cannot take it out again.
+    cat > "$fixture/bin/rm" <<'EOF'
+#!/bin/sh
+for last do :; done
+case "$last" in "$HOME/.local/bin/wskit/"*) echo 'rm: refused' >&2; exit 1 ;; esac
+exec /bin/rm "$@"
+EOF
+    chmod +x "$fixture/bin/rm"
+    not_installed 'a folder'
+    moved=$(find "$HOME/$wskit" -name 'wskit.*')
+    test -f "$moved" || fail 'the program is not in the folder'
+    same "$(asset "$pinned")" "$moved"
+    grep -F "the program is in it as $moved;" "$fixture/output" >/dev/null || fail 'the error does not name the path'
+    test "$(cat "$HOME/$wskit/new")" = theirs || fail 'a file of the folder was changed'
+}
+
+other_result_at_the_final_path_is_no_success() {
+    installs "$older" --apply
+    at_move wskit <<'EOF'
+/bin/mv "$@"
+printf 'other\n' > "$HOME/.local/bin/wskit"
+EOF
+    not_installed 'another file'
+    rm -rf "$HOME/.local"
+    installs "$older" --apply
+    at_move wskit <<'EOF'
+/bin/mv "$@"
+/bin/mv "$HOME/.local/bin/wskit" "$HOME/elsewhere"
+ln -s "$HOME/elsewhere" "$HOME/.local/bin/wskit"
+EOF
+    not_installed 'a link'
+}
+
+failed_last_step_names_the_record() {
+    installs "$older" --apply
+    at_move wskit <<'EOF'
+exit 1
+EOF
+    rm -f "$BOOTSTRAP_CALL"
+    if bootstrap "$pinned" --apply; then fail 'a failed replacement counted as success'; fi
+    grep -F "could not replace $HOME/$wskit; $HOME/$record may already name $pinned" "$fixture/output" >/dev/null \
+        || fail 'the error does not name the record'
+    test ! -e "$BOOTSTRAP_CALL" || fail 'the program was started'
+    same "$(asset "$older")" "$HOME/$wskit"
+    nothing_left
+    installs "$pinned" --apply
+    same "$(asset "$pinned")" "$HOME/$wskit"
+}
+
 if [ "$#" -eq 0 ]; then
     set -- preview_changes_nothing help_names_the_check \
         wrong_system_is_refused wrong_use_is_refused \
@@ -506,7 +608,9 @@ if [ "$#" -eq 0 ]; then
         program_of_another_version_is_refused \
         lock_of_another_run_is_kept second_install_at_the_same_time_is_refused \
         stopped_replacement_can_be_repeated stopped_first_install_can_be_repeated \
-        killed_replacement_can_be_repeated
+        killed_replacement_can_be_repeated \
+        folder_at_the_final_path_is_no_success program_that_stays_in_a_folder_is_named \
+        other_result_at_the_final_path_is_no_success failed_last_step_names_the_record
 fi
 checks=0
 failures=0
@@ -522,7 +626,7 @@ for check do
     (set -e; "$check")
     status=$?
     set -e
-    rm -rf "${BOOTSTRAP_ASSETS:?}/$pinned" "$fixture/bin/mv"
+    /bin/rm -rf "${BOOTSTRAP_ASSETS:?}/$pinned" "$fixture/bin/mv" "$fixture/bin/rm"
     mv "$fixture/pristine" "$BOOTSTRAP_ASSETS/$pinned"
     if [ "$status" -eq 0 ]; then
         printf 'ok   %s\n' "$check"

@@ -19,21 +19,28 @@ scripts still do that.
 
 | Part | On Ubuntu | On a Mac |
 |---|---|---|
-| `agent-placement` | Installs `~/.local/bin/agent-work-shell`. A shell started with it runs in its own group, `agent-work.slice`. `wskit` sets no memory limit for that group yet. | Installs the same file. A shell started with it runs at a lower priority. macOS has no memory limit for a group. |
+| `agent-placement` | Installs `~/.local/bin/agent-work-shell`. A shell started with it runs in its own group, `agent-work.slice`. If the user's service manager cannot be reached or refuses, the shell starts outside the group and prints a warning. `wskit` sets no memory limit for that group yet. | Installs the same file. A shell started with it runs at a lower priority. macOS has no memory limit for a group. |
 | `agent-settings` | In a GNOME desktop session, turns off notifications on the lock screen and those of the GNOME settings daemon. | Changes nothing and says so. |
 
 - **Which terminals:** with `--topology separate`, for an account that only
   agents use, `agent-placement` also adds a block to the zsh and bash startup
   files, so every interactive shell starts this way. Otherwise you set the file
   as the terminal shell in your agent manager by hand.
-- **Preview only:** every command previews until you add `--apply`.
-  `wskit plan` shows the whole setup for Ubuntu and macOS, but only the two
-  parts above can be applied. `wskit next` names the first step and does not
-  move on to the next one.
-- **No resume and no tested way back yet:** `wskit resume` and
-  `wskit revert --to baseline` change nothing and exit with status 2. There is
-  no tested way back from the two changes above. Try this version on a test
-  account, not on one you work in.
+- **Preview first, with one exception:** a command changes the two parts only
+  when you add `--apply`. The exception is
+  `wskit agent-placement verify --move`: it moves running agent processes into
+  the group at once, without `--apply`. On a Mac it lowers their priority.
+- **Plan and next step:** `wskit plan` shows the whole setup for Ubuntu and
+  macOS, but only the two parts above can be applied. `wskit next` names the
+  first step and does not move on to the next one.
+- **Do not edit the shell files while an apply runs.** Setup can overwrite an
+  edit made at that moment.
+- **No resume yet:** `wskit resume` and `wskit revert --to` change nothing and
+  exit with status 2. Try this version on a test account, not on one you work in.
+- **Undo of one part:** `wskit agent-placement revert` and
+  `wskit agent-settings revert` preview by default. With `--apply` they brought
+  back the old state in test folders; on a real account they are untested. After
+  an interrupted apply they do not help: they stop with exit status 2 or 4.
 - **Not working yet:** `setup` (except `setup --unit agent-placement`),
   `interview`, `status`, `migrate`, `adopt` and `unmanage` also change nothing
   and exit with status 2.
@@ -55,24 +62,45 @@ writes the kit's version again: the whole file `agent-work-shell`, and in a
 startup file only the kit's block. This holds for files, not for the two GNOME
 settings.
 
+**On a full disk,** `wskit` may be unable to note that it left your file: the run
+then ends with exit status 4 and the words `record the state after the change`,
+and a later recovery can overwrite an edit that equals an earlier state of the
+run. After a failed run on a full disk, compare your own files with your copy
+before you start a recovery.
+
 **If an apply is interrupted,** for example by Ctrl-C or a power cut, no file is
 left half written: each one is the old or the new version, and the old versions
 are in a backup. The next apply of the same part then stops with exit status 4
-until you clear the interrupted run by hand. These steps worked in test folders
+until you clear the interrupted run by hand. The same happens when an apply or an
+undo fails and a folder, a file with a second hard link or a file that `wskit`
+cannot read is in the place of one of its files: it stops with exit status 4 and
+leaves the run open. For an interrupted apply these steps worked in test folders
 on a Mac, with a stand-in for the GNOME settings. They have not been tried on a
 real account yet:
 
-1. Copy the folder `~/.local/state/agent-workstation-kit` to a safe place. The
-   next successful apply deletes the backup of the interrupted run.
-2. Open `record.json` in its `journal` folder (for `agent-settings` in
-   `journal/agent-settings`) and note the `run_id`.
+1. Before anything else, copy the state folder to a safe place. It is
+   `$XDG_STATE_HOME/agent-workstation-kit` if that variable was set when you ran
+   `wskit`, otherwise `~/.local/state/agent-workstation-kit`. After step 6 the
+   next apply deletes the backup of the interrupted run, even if that apply fails.
+2. Open `record.json` in the `journal` folder of the state folder (for
+   `agent-settings` in `journal/agent-settings`) and note the `run_id`.
 3. If `receipts/RUN_ID.json` beside it says `verified`, the run was complete.
    Go to step 6.
 4. Otherwise open `backups/RUN_ID/manifest.json` and put the old state back:
-   - `absent`: the file did not exist before. Delete it if it is there now.
-   - `file`: copy the old content back from the backup file named in `data`. If
-     you edited the file since, do not copy: only remove the block from
-     `# BEGIN wskit agent-placement` to `# END wskit agent-placement`.
+   - `absent`: the file was not there before the run. That does not say who made
+     the file that is there now, so open it first:
+     - It is the kit's own if it has the line `Written by wskit agent-placement`
+       or `X-Wskit-Agent-Placement=true`, or if it holds only the block from
+       `# BEGIN wskit agent-placement` to `# END wskit agent-placement`. If you
+       have not changed it, delete it.
+     - If it holds that block and other lines, remove only the block.
+     - If you are not sure, or it is something else, keep the file.
+   - `file`: first compare the file with the backup file named in `data`. The run
+     itself changes only the block from `# BEGIN wskit agent-placement` to
+     `# END wskit agent-placement`; it replaces `agent-work-shell` as a whole.
+     - If there is no other difference, copy the old content back.
+     - If something else differs, or you are not sure, keep the file. In a
+       startup file, remove only that block.
    - For `agent-settings`, read the two old values in the backup file `state-0`
      and set them:
 
@@ -117,7 +145,7 @@ itself; you do not need it here.
 - The engineering standard and review checklist (`docs/standards/`), checked from the pull request template.
 - The traceability table from design decisions to epics, tasks and tests.
 - Epic EPC-033 for a macOS indexing unit, and the `indexing` unit in the catalog; the resources and indexing epics come right after T2, and an `audit-agent` unit joins the catalog. `registry/presets.toml` holds the preset unit sets and best-practice defaults; the catalog marks conditional edges and waits.
-- Day-zero `wskit` bootstrap for Linux and Apple silicon macOS: `scripts/bootstrap.sh --apply` downloads the pinned release from GitHub, checks its SHA-256 and installs it for the current user. It needs no key (TSK-006).
+- Day-zero `wskit` bootstrap for Linux and Apple silicon macOS: `scripts/bootstrap.sh --apply` downloads the pinned release from GitHub, checks its SHA-256 and its version, and installs it for the current user. It needs no key (TSK-006).
 - Conductor recipe v1 in `AGENTS.md` and `templates/private-fleet/AGENTS.md` (TSK-014): replaces the `planned: issue #5` numbering with `planned: EPC-NNN` roadmap references, documents the `wskit plan` / `wskit next --json` / `WSKIT_PLAIN=1` conductor loop and pilot review/merge rules, and adds `internal/cli/manual_test.go` to check every `wskit` command and flag written in inline code spans or fenced command lines in both manuals.
   (TSK-014)
 - Output modes and the plain and JSON front ends (`internal/ui/`, `internal/cli/`, `testdata/ui/`, TSK-015): implements SPC-001 mode precedence (`--json` over `--plain` and `WSKIT_PLAIN=1`, terminal UI only when both standard output and standard error are terminals and `TERM` is not `dumb`, else plain), accessibility resolution (`NO_COLOR`, `TERM=dumb`, non-terminal streams, narrow terminal width), versioned JSON result framing on standard output with JSON-line events on standard error, plain output with ANSI/carriage-return sanitisation and disabled prompts, unconditional suppression of tool output (`EventOutput`) from terminal streams in JSON and plain modes, `EventSink` and `ConsumeEvents` event-stream adapters, golden snapshot tests in `testdata/ui/`, and delegates `internal/cli` mode resolution, terminal checks, `NO_COLOR` fang gating, and error rendering to `internal/ui`.
@@ -156,7 +184,7 @@ itself; you do not need it here.
   (TSK-050)
 - A link health checker for reference links (`internal/registry/linkcheck/`, TSK-1006): each link gets exactly one of `ok`, `moved` (with the new URL), `broken`, `refused` or `invalid`, with the HTTP status and a reason. It only reads: HEAD, then GET only after 405 or 501, a fixed user agent, no cookie or authorisation header, and at most 64 KiB of any body. A link moved only when its own answer is a permanent redirect; temporary redirects are followed up to five hops; a redirect to plain http, to another scheme, to localhost or to a loopback, private, link-local, shared, multicast or unspecified address is broken and names the rule. An IPv6 address that carries such an IPv4 address (NAT64, local-use NAT64, 6to4, Teredo, IPv4-translated or IPv4-compatible) is refused by the same rule. A result never repeats a credential: user information is removed from the listed URL, and a parse failure gives a fixed reason. It retries once after 429 or 5xx, bounds each request with a timeout, runs at most four requests at once, sorts results by ID, and stops when its context ends. `NewClient` follows no redirect, keeps no cookies, uses no proxy, refuses TLS below 1.2 and refuses to connect to those addresses after name resolution. Reading `registry/sources.toml`, staleness and the scheduled watch job come later in EPC-027.
   (TSK-1006)
-- The core for verified kit pin moves in a private fleet (`internal/fleet/lock/`, TSK-1010): reads `kit.lock` (exactly one version line, no link); moves it only forward under semantic versioning, refusing the same version, a downgrade, a pre-release to an older final release and an invalid version, plus an injected platform-support check; verifies a local release folder before it changes the pin, parses `SHA256SUMS` strictly and checks the binary's SHA-256; and writes `kit.lock` atomically only after a plan whose inputs are unchanged. A target whose `kit.lock` line would be over the read limit is refused at `Plan`. When the folder sync fails after the rename, `Apply` returns `ErrNotDurable`, and `kit.lock` already holds the new version. The `wskit fleet lock` command and the download come later.
+- The core for verified kit pin moves in a private fleet (`internal/fleet/lock/`, TSK-1010): reads `kit.lock` (exactly one version line, no link); moves it only forward under semantic versioning, refusing the same version, a downgrade, a pre-release to an older final release and an invalid version, plus an injected platform-support check; verifies a local release folder before it changes the pin, parses `SHA256SUMS` strictly and checks the binary's SHA-256; and writes `kit.lock` atomically only after a plan whose inputs are unchanged. A target whose `kit.lock` line would be over the read limit is refused at `Plan`. When the folder sync fails after the rename, `Apply` returns `ErrNotDurable`, and `kit.lock` already holds the new version. The planner still requires a signature file beside `SHA256SUMS` and the fleet's `policy/allowed_signers`, so it does not accept this release, which carries checksums only. No command uses it yet. The `wskit fleet lock` command and the download come later.
   (TSK-1010)
 - One kit pin move at a time on a fleet checkout (`internal/fleet/lock/`, TSK-1015): `Apply` takes an exclusive, non-blocking `flock` on the fleet root folder before it rechecks its inputs and holds it until `kit.lock` is renamed and the folder synced. A second `Apply` on the same checkout fails at once with `ErrMoveInProgress`, naming the fleet root, and writes nothing; a fleet root that is a link or not a folder is refused with `ErrInvalidRequest`. The lock covers one machine; moves on two machines are kept apart by the fleet repository's review of each `kit.lock` commit, and a network filesystem may not honour `flock`.
   (TSK-1015)
@@ -224,19 +252,19 @@ itself; you do not need it here.
 - The repository scan allows two exact sandbox wildcards only inside CodeFlow's own folders, and skips link checks there. CodeFlow's model-evaluation skill is left out until its eval case IDs stop matching CodeFlow's own secret scan.
 - Keep hosted macOS runners free for `main`: every push to `main` gets its own `CI` and `Go CI` concurrency group, so a later push or manual run no longer cancels it (TSK-1059). The long Go checks and every macOS job run at night and by hand, not on a pull request or a push.
 - A pull request records its changelog entry in its own file under `changelog.d/` instead of editing `CHANGELOG.md`, so open pull requests no longer conflict there. `make repo-check` now fails when a pull request that is not a release adds an entry to `CHANGELOG.md`, and when a release leaves fragments behind (TSK-1060).
-- `scripts/bootstrap.sh` replaces an older `wskit` that it installed itself. It keeps a file that somebody else put there or changed, never goes back to an older version, and keeps the old program when the new one does not match its checksum or does not run (TSK-006).
+- `scripts/bootstrap.sh` replaces an older `wskit` that it installed itself. It keeps a file that somebody else put there or changed, never goes back to an older version, and keeps the old program when the new one does not match its checksum, does not run or reports another version. It reports success only when the final path then holds a regular file with the right checksum. A second run downloads and checks its files first; if another run is then changing the program, it stops and leaves the program as it is (TSK-006).
 - `wskit plan` shows `indexing` on macOS as skipped, "Not available in this version", because `wskit indexing plan` and `wskit indexing apply` are not wired yet. `wskit indexing explain`, `verify`, `status` and `revert` work, and `docs/units/indexing.md` lists all six. Export a new plan: exports made before this change are refused because `registry/capabilities.toml` changed (TSK-1062).
 - **Breaking:** the JSON of `wskit doctor` and `wskit doctor verify` has `schema_version` 2. `ok` is `null` for a skipped check, where it was `true`, and `status`, `scope` and `host_audit` are new. A script that reads it must accept version 2, read `status` (`ok`, `alarm` or `skipped`), and treat `"ok": null` as not checked, never as healthy. The exit codes are unchanged (TSK-1062).
 
 ### Fixed
 
-- A failed `wskit` apply or undo no longer overwrites a file that somebody else changed while it ran. It compares each file directly before it puts the old one back, and leaves and names a file that is neither the old one nor its own. If a folder, a file with a second hard link or a file that it cannot read is in that place, it still stops with exit status 4 and the run stays open. A save in the moment between that comparison and the replacement can still be lost (TSK-1001).
+- A failed `wskit` apply or undo no longer overwrites a file that somebody else changed while it ran. It compares each file directly before it puts the old one back, and leaves and names a file that is neither the old one nor its own. If a folder, a file with a second hard link or a file that it cannot read is in that place, it still stops with exit status 4 and the run stays open. After a crash the recovery cannot tell whether the last write happened, so it takes the last two recorded states for its own and replaces an edit that equals one of them. A save in the moment between that comparison and the replacement can still be lost (TSK-1001).
 - `scripts/check_git_discipline.py` now allows the uppercase CodeFlow task-id token (`TSK-<digits>`) in branch descriptions while keeping lower-case kebab-case required everywhere else and continuing to accept existing lowercase `tsk-<digits>` branches (TSK-1057).
 - `.codeflow/git-hooks/reference-transaction` now loads `scripts/check_git_discipline.py` from `HEAD` while keeping transaction input on stdin, falling back to a conflict-free index stage-0 or working-tree checker only when `HEAD` is unborn or lacks the checker, so allowed ref updates succeed during working-copy merge conflicts and orphan/checker-less branch switches while protected-ref policy still fails closed if the checker is missing or invalid; `.codeflow/policy.json` is still read from the working tree (TSK-1046).
 - `fleetctl.py validate` now requires ASCII digits (`[0-9]`) instead of Unicode `\d` in `tooling.mise_version`, rejecting non-ASCII numerals at parity with the Go Schema 3 validator.
 - A branch that merges `origin/main` can be pushed again. When the remote branch already existed, the pre-push privacy scan (`scripts/check_git_discipline.py`) took every commit since the remote branch's old tip, so it rescanned main's squash commits and refused the GitHub `Co-authored-by` noreply trailer that a pull request merge leaves there. It now leaves out commits reachable from the destination's live branch and tag tips, read with `git ls-remote` at the push location and kept only when this repository holds them, for existing branches as well as new ones. Local remote-tracking refs are no longer trusted, so a branch deleted or rewound on the destination cannot hide a commit from the scan. Commits new to the destination are scanned as before, and when the listing fails, times out or comes back empty only the remote branch's old tip bounds the scan (the whole history for a new branch).
 - CodeFlow id reservations can be pushed again. The pre-push hook (`scripts/check_git_discipline.py`) names commits pushed only to `codeflow/registry` with the scan's new `--registry-commits` option, and for those commits alone the email and identity rules skip the `issuer` line of `ids/<KIND>/<NNN>.toml` when that line holds exactly a GitHub noreply address. Every other line, path and ref is scanned as before (TSK-008).
-- The `private-dns` check allows Go's local-time selector (the `Local` member of package `time`) as one more exact allowed value; the check is otherwise unchanged. Linear-time checks of the public scan now run million-character inputs under a 15 s deadline in a child process that is killed on a stall, and the one-second scan budget uses the best of five runs, so short bursts of host load are less likely to fail them.
+- The `private-dns` check allows Go's local-time selector (the `Local` member of package `time`) as one more exact allowed value; the check is otherwise unchanged. Linear-time checks of the public scan now run million-character inputs in a child process that is killed after 60 s, so only a stall fails them. The scan of a typical change prints the time of the best of five runs and fails no test because of it.
 - `fleetctl.py run ... --apply` now exits 2 and prints platform-accurate `setup-workstation.sh` executor commands (with recovery/connection-context flags and staged root apply) or the Linux-only error for `agentctl` on macOS, so changes never bypass locks, receipts, source digests or staged-root checks; preview and read-only `audit` stay, docs now show the executor path, and `tests/check_repository.py` fails if a doc shows `fleetctl run ... --apply` again.
 - On macOS, `execute-setup.py` now places the privileged host lock under `/Library/Application Support/agent-workstation-kit/run/` (top folder `0755`, run folder created and required at root-owned `0700` on both OSes, checked with `secure_root_path`; a Linux run folder an earlier executor left at `0755` is tightened to `0700` in place on the same inode, any other loose mode is refused) instead of group-writable `/var/run`, with a macOS CI job verifying real root lock contention.
 - `install-local-deb-linux.sh` now refuses to install NoMachine `.deb` packages unless the UFW firewall is active with `DEFAULT_INPUT_POLICY=DROP` and `DEFAULT_FORWARD_POLICY=DROP`.

@@ -172,18 +172,47 @@ if [ "$action" != none ]; then
     } > "$work/record"
     mv -f "$work/record" "$record"
 fi
+# The shell cannot compare and move in one step. A file that somebody puts at
+# the final path between the comparison above and the move below is replaced. If
+# a folder appears there, ln and mv put the program into it, under the random
+# name that mktemp chose for this run. So no other file in it is replaced unless
+# one has exactly that name. The program is then taken out again, and the check
+# after the move finds the folder or a link.
+name=wskit.${work##*.}
+may_name="$record may already name $tag"
 case "$action" in
     install)
         # ln never replaces a file that appeared in the meantime.
-        ln "$work/wskit" "$installed" 2>/dev/null || die "could not install at $installed"
+        ln "$work/wskit" "$work/$name"
+        ln "$work/$name" "$installed" 2>/dev/null || die "could not install at $installed; $may_name"
         ;;
     replace)
         # The rename leaves either the old program or the new one, never a part.
-        ln "$work/wskit" "$work/new"
-        mv -f "$work/new" "$installed" || die "could not replace $installed"
-        printf 'Replaced wskit %s with %s.\n' "$old_tag" "$tag"
+        ln "$work/wskit" "$work/$name"
+        mv -f "$work/$name" "$installed" || die "could not replace $installed; $may_name"
         ;;
 esac
+if [ -d "$installed" ]; then
+    rm -f "$installed/$name" || die "wskit $tag is not installed: a folder is at $installed, and the program is in it as $installed/$name; $may_name"
+fi
+found=''
+if [ -L "$installed" ]; then
+    found='a link'
+elif [ -d "$installed" ]; then
+    found='a folder'
+elif [ ! -e "$installed" ]; then
+    found='nothing'
+elif [ ! -f "$installed" ]; then
+    found='something other than a file'
+elif ! now=$(checksum "$installed"); then
+    found='a file that cannot be read'
+elif [ "$now" != "$expected" ]; then
+    found='another file'
+fi
+[ -z "$found" ] || die "wskit $tag is not installed: $found is at $installed; $may_name"
+if [ "$action" = replace ]; then
+    printf 'Replaced wskit %s with %s.\n' "$old_tag" "$tag"
+fi
 trap '' HUP INT TERM
 rmdir "$lock" || die "could not delete $lock"
 locked=no

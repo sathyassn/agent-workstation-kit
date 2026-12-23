@@ -389,7 +389,9 @@ class Rehearsal:
         # other binaries.
         env = self.job_env() | {"RUNNER_TEMP": str(temp), "GOTOOLCHAIN": f"go{want[1]}"}
         if self.offline:
-            env["GOPROXY"] = "off"
+            # Without GONOPROXY=none, Go still fetches the modules that the
+            # user lists there or in GOPRIVATE.
+            env |= {"GOPROXY": "off", "GONOPROXY": "none"}
         print(f"PASS go: {self.run('go', 'env', 'GOVERSION', cwd=checkout, env=env).stdout.strip()}, as in go.mod")
         for step in steps:
             commands = step.run
@@ -522,6 +524,8 @@ class Rehearsal:
             ):
                 if want not in info:
                     raise RehearsalError(f"{name}: build info lacks {' '.join(want)}")
+            named = next(" ".join(line) for line in info if line[:1] == ("mod",))
+            print(f"PASS go version -m {name}: {named}")
         print(f"PASS source: every program names {self.tag} and the tagged commit, unchanged")
 
     def write_installer(self, source: Path) -> None:
