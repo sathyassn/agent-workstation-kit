@@ -109,11 +109,15 @@ The `agent` scope treats an existing `~/.zshrc` in one of these ways:
 | `~/.zshrc` is | Setup does |
 |---|---|
 | The current template | Nothing |
-| The unchanged template of v0.2.0-rc.7, and `~/.zshrc.v0.2.0-rc.7` is absent or has the same bytes | The preview, run as the agent account, prints `REPLACE shell: ...`. The plan ID covers this replacement, so preview again whenever the file has changed since the preview, and before a resume after the replacement. Apply copies the file to `~/.zshrc.v0.2.0-rc.7` and installs the current template; it stops if the file is no longer the approved one. To undo, move the copy back |
-| The unchanged template of v0.2.0-rc.7, but `~/.zshrc.v0.2.0-rc.7` has other content or is a link | The shell phase stops and changes nothing. Move `~/.zshrc.v0.2.0-rc.7` to another name, then preview and approve again |
+| The unchanged template of v0.2.0-rc.7, and `~/.zshrc.v0.2.0-rc.7` does not exist yet or is a regular file with the same bytes, not a link | The preview, run as the agent account, prints `REPLACE shell: ...`. The plan ID covers this replacement, so preview again whenever the file has changed since the preview, and before a resume after the replacement. Apply makes the copy if needed and installs the current template; it stops if the file is no longer the approved one. To undo, move the copy back |
+| The unchanged template of v0.2.0-rc.7, but `~/.zshrc.v0.2.0-rc.7` is anything else, also a link | The shell phase stops and changes nothing. Move `~/.zshrc.v0.2.0-rc.7` to another name, then preview and approve again |
 | Any other file, or a symbolic link to the earlier template or to a missing file | The shell phase stops before it installs anything; merge the file by hand, then rerun |
 
-`status` never reads this file, so for the `agent` scope it shows the receipts
+Setup copies the earlier file to `.zshrc.v0.2.0-rc.7` if that file does not
+exist yet; an identical regular file is kept. Anything else there, also a link,
+stops setup before it changes anything.
+
+`status` never reads `~/.zshrc`, so for the `agent` scope it shows the receipts
 but no plan ID; the preview prints the ID. To run
 `scripts/install-shell-baseline.sh` by itself on the earlier template, preview
 and apply it with `--replace-earlier-zshrc`.
