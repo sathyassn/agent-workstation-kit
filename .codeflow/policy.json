@@ -56,7 +56,9 @@
       "build/",
       "dependabot/",
       "revert/",
-      "codeflow/"
+      "codeflow/",
+      "task/",
+      "plan/"
     ],
     "security_review": "warn",
     "dep_audit": "warn",
