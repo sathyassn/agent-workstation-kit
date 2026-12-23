@@ -94,6 +94,28 @@ class SetupCLIUXTests(unittest.TestCase):
                 self.assertNotIn("--apply", call.call_args.args[1])
                 self.assertFalse(journal.exists())
 
+    def test_guided_status_never_reads_target_facts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "plan.json"
+            path.write_text("{}")
+            engine = mock.Mock()
+            engine.shell_replacement.side_effect = engine.approval_id.side_effect = PermissionError("fixture")
+            ui = UI(plain=True, stream=io.StringIO())
+            with mock.patch.object(setup_cli, "path_input", side_effect=[path, Path(directory) / "run.json"]), mock.patch.object(ui, "choice", return_value="agent"), mock.patch.object(setup_cli, "load", return_value=engine), mock.patch.object(setup_cli, "call", return_value=0) as call:
+                self.assertEqual(0, setup_cli.run_guide(ui, status=True))
+            self.assertIn("--status", call.call_args.args[1])
+
+    def test_guided_preview_is_bound_to_the_id_that_apply_will_use(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "plan.json"
+            path.write_text("{}")
+            engine = mock.Mock()
+            engine.approval_id.return_value = "reviewed"
+            ui = UI(plain=True, stream=io.StringIO())
+            with mock.patch.object(setup_cli, "path_input", side_effect=[path, Path(directory) / "run.json"]), mock.patch.object(ui, "choice", return_value="agent"), mock.patch.object(setup_cli, "load", return_value=engine), mock.patch.object(setup_cli, "call", return_value=2) as call:
+                self.assertEqual(2, setup_cli.run_guide(ui))
+            self.assertEqual(["--approve-plan", "reviewed"], call.call_args.args[1][-2:])
+
     def test_bundle_changed_during_preview_never_reaches_approval(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "plan.json"
@@ -241,7 +263,7 @@ class NoWritesWithoutApplyTests(unittest.TestCase):
             env["PATH"] = str(stub_bin) + os.pathsep + env.get("PATH", "")
             for action in ("help", "doctor"):
                 result = subprocess.run(["bash", str(kit / "scripts/setup-workstation.sh"), action],
-                                        capture_output=True, text=True, timeout=60, env=env)
+                                        capture_output=True, text=True, timeout=120, env=env)
                 if action == "doctor" and result.returncode == 1 and "ALARM:" in result.stdout:
                     # The live host's /var/crash may contain pre-existing *.crash reports.
                     pass

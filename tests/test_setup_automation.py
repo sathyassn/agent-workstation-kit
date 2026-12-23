@@ -27,6 +27,8 @@ def module(name, filename):
 
 execution = module("execute_setup", "execute-setup.py")
 remote = module("verify_remote_access", "verify-remote-access.py")
+EARLIER_TEMPLATE = (ROOT / "tests/fixtures/shell-baseline/managed-v0.2.0-rc.7.zsh").read_bytes()
+CURRENT_TEMPLATE = (ROOT / "dotfiles/zshrc.managed").read_bytes()
 
 
 class PackageAutomationTests(unittest.TestCase):
@@ -118,7 +120,7 @@ class ExecutionAutomationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             journal = Path(directory) / "run.json"
             executor = subprocess.run([sys.executable, "-c", script, str(ROOT / "scripts/execute-setup.py"), str(journal)],
-                                      capture_output=True, text=True, check=True, timeout=30)
+                                      capture_output=True, text=True, check=True, timeout=120)
             phase = int(executor.stdout.split()[0])
             try:
                 with self.assertRaisesRegex(ValueError, "left running, holds this account's journal; .*lsof .*run.json.lock"):
@@ -474,28 +476,311 @@ class MacShellCompatibilityTests(unittest.TestCase):
                     self.assertEqual(0, result.returncode, result.stderr)
                     self.assertEqual(expected, result.stdout.strip())
 
+    def shell_baseline(self, directory):
+        """Prepare a home with a fake Antidote checkout; return the installer command and environment."""
+        home = Path(directory)
+        (home / ".antidote" / ".git").mkdir(parents=True)
+        bin_dir = home / "bin"
+        bin_dir.mkdir()
+        git = bin_dir / "git"
+        git.write_text(
+            '#!/bin/sh\n'
+            '[ "$1" = -C ] && [ "$2" = "$HOME/.antidote" ] || exit 1\n'
+            'shift 2\n'
+            'case "$*" in\n'
+            '  "rev-parse --verify --quiet v1.9.10^{commit}"|'
+            '"rev-parse v1.9.10^{commit}"|"rev-parse HEAD") echo fixture-commit ;;\n'
+            '  *) exit 1 ;;\n'
+            'esac\n'
+        )
+        git.chmod(0o755)
+        env = {"HOME": directory, "PATH": str(bin_dir) + os.pathsep + os.defpath}
+        return ["/bin/bash", str(ROOT / "scripts/install-shell-baseline.sh"), "--antidote-ref", "v1.9.10"], env
+
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_replaces_the_unchanged_earlier_template(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command, env = self.shell_baseline(directory)
+            installed = Path(directory) / ".zshrc"
+            backup = Path(directory) / ".zshrc.v0.2.0-rc.7"
+            installed.write_bytes(EARLIER_TEMPLATE)
+            decided = [*command, "--replace-earlier-zshrc"]
+            preview = subprocess.run(decided, env=env, text=True, capture_output=True)
+            self.assertEqual(0, preview.returncode, preview.stderr)
+            self.assertIn("unchanged template of v0.2.0-rc.7", preview.stdout)
+            self.assertIn("RUN: cp -p -- " + str(installed) + " " + str(backup) + ".tmp.REVIEW", preview.stdout)
+            self.assertIn("RUN: mv -f -- " + str(backup) + ".tmp.REVIEW " + str(backup), preview.stdout)
+            self.assertNotIn("apply will stop", preview.stderr)
+            self.assertEqual(EARLIER_TEMPLATE, installed.read_bytes())
+            self.assertFalse(backup.exists())
+
+            for arguments in (decided, command):
+                result = subprocess.run([*arguments, "--apply"], env=env, text=True, capture_output=True)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(CURRENT_TEMPLATE, installed.read_bytes())
+                self.assertEqual(EARLIER_TEMPLATE, backup.read_bytes())
+            self.assertNotIn("RUN: cp", result.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_leaves_the_current_template_alone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command, env = self.shell_baseline(directory)
+            installed = Path(directory) / ".zshrc"
+            installed.write_bytes(CURRENT_TEMPLATE)
+            for arguments in ([], ["--apply"]):
+                result = subprocess.run([*command, *arguments], env=env, text=True, capture_output=True)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertNotIn(str(installed), result.stdout + result.stderr)
+            self.assertEqual(CURRENT_TEMPLATE, installed.read_bytes())
+            self.assertFalse((Path(directory) / ".zshrc.v0.2.0-rc.7").exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_refuses_a_changed_or_linked_file(self):
+        for name in ("changed earlier", "changed current", "link to earlier", "other backup"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                command, env = self.shell_baseline(directory)
+                installed = Path(directory) / ".zshrc"
+                backup = Path(directory) / ".zshrc.v0.2.0-rc.7"
+                content = EARLIER_TEMPLATE
+                if name == "link to earlier":
+                    (Path(directory) / "own-file").write_bytes(content)
+                    installed.symlink_to("own-file")
+                else:
+                    if name != "other backup":
+                        content = (EARLIER_TEMPLATE if name == "changed earlier" else CURRENT_TEMPLATE) + b"alias mine=ls\n"
+                    installed.write_bytes(content)
+                if name == "other backup":
+                    backup.write_bytes(b"mine\n")
+                preview = subprocess.run(command, env=env, text=True, capture_output=True)
+                self.assertEqual(0, preview.returncode, preview.stderr)
+                self.assertIn("apply will stop", preview.stderr)
+                result = subprocess.run([*command, "--apply"], env=env, text=True, capture_output=True)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("differs", result.stderr)
+                self.assertEqual(content, installed.read_bytes())
+                self.assertEqual(name == "link to earlier", installed.is_symlink())
+                self.assertEqual(name == "other backup", backup.exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_refuses_a_linked_backup(self):
+        from phase_verification import earlier_zshrc_notice
+        for name in ("same bytes", "missing file"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                command, env = self.shell_baseline(directory)
+                home = Path(directory)
+                installed, backup, target = home / ".zshrc", home / ".zshrc.v0.2.0-rc.7", home / "own-file"
+                installed.write_bytes(EARLIER_TEMPLATE)
+                self.assertIsNotNone(earlier_zshrc_notice(home))  # without a backup, the replacement is offered
+                if name == "same bytes":
+                    target.write_bytes(EARLIER_TEMPLATE)
+                backup.symlink_to("own-file")
+                before = {path.name for path in home.iterdir()}
+                self.assertIsNone(earlier_zshrc_notice(home))
+                for decided, message in (([], "differs"), (["--replace-earlier-zshrc"], "is not the unchanged template")):
+                    result = subprocess.run([*command, *decided, "--apply"], env=env, text=True, capture_output=True)
+                    self.assertNotEqual(0, result.returncode, result.stdout)
+                    self.assertIn(message, result.stderr)
+                    self.assertEqual(before, {path.name for path in home.iterdir()})
+                    self.assertEqual("own-file", os.readlink(backup))
+                    self.assertFalse(installed.is_symlink())
+                    self.assertEqual(EARLIER_TEMPLATE, installed.read_bytes())
+                    if name == "same bytes":
+                        self.assertEqual(EARLIER_TEMPLATE, target.read_bytes())
+
+    def test_approval_preview_names_the_replacement(self):
+        platform = "macos" if sys.platform == "darwin" else "linux"
+        phases = [{"name": name, "owner": execution.expected_owner(name, platform), "note": "fixture",
+                   "command": ["KIT/scripts/" + sorted(execution.SCRIPTS[name])[0], "--apply"]}
+                  for name in execution.SCOPES[platform]["agent"]]
+        cases = {"earlier": (EARLIER_TEMPLATE, "agent-01", True), "current": (CURRENT_TEMPLATE, "agent-01", False),
+                 "changed": (EARLIER_TEMPLATE + b"alias mine=ls\n", "agent-01", False), "absent": (None, "agent-01", False),
+                 "another account": (EARLIER_TEMPLATE, "other-account", False)}
+        for name, (content, account, offered) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                if content is not None:
+                    (Path(directory) / ".zshrc").write_bytes(content)
+                plan = {"schema": 1, "phases": phases, "source_files": {},
+                        "profile": {"state": "approved", "machine": {"hostname": "test-host", "platform": platform}, "accounts": {"agent": "agent-01"}}}
+                plan_file = Path(directory) / "plan.json"
+                plan_file.write_text(json.dumps(plan))
+                with mock.patch.object(execution, "verify_source"), mock.patch.object(execution, "host_binding", return_value="host-a"), \
+                        mock.patch.object(execution.pwd, "getpwuid", return_value=mock.Mock(pw_name=account, pw_dir=directory)), \
+                        mock.patch.object(sys, "argv", ["run", "--plan-file", str(plan_file), "--scope", "agent"]), \
+                        mock.patch("sys.stdout", new=io.StringIO()) as output:
+                    self.assertEqual(0, execution.main())
+                    shown = execution.approval_id(plan, "agent", execution.shell_replacement(plan, "agent"))
+                    without_replacement = execution.approval_id(plan, "agent")
+                self.assertEqual(offered, "REPLACE shell: " in output.getvalue(), output.getvalue())
+                self.assertIn("PREVIEW ONLY", output.getvalue())
+                self.assertIn("Execution plan ID: " + shown, output.getvalue())
+                self.assertEqual(offered, shown != without_replacement)
+
+    def run_agent_scope(self, directory, *arguments, notices):
+        """Run main() for the agent scope; each read of the shell file gives the next notice."""
+        import phase_verification
+        import readiness
+        platform = "macos" if sys.platform == "darwin" else "linux"
+        phases = [{"name": name, "owner": execution.expected_owner(name, platform), "note": "fixture",
+                   "command": ["KIT/scripts/" + sorted(execution.SCRIPTS[name])[0], "--apply"]}
+                  for name in execution.SCOPES[platform]["agent"]]
+        plan = {"schema": 1, "phases": phases, "source_files": {},
+                "profile": {"state": "approved", "machine": {"hostname": "test-host", "platform": platform}, "accounts": {"agent": "agent-01"}}}
+        plan_file = Path(directory) / "plan.json"
+        plan_file.write_text(json.dumps(plan))
+        with mock.patch.object(execution, "verify_source"), mock.patch.object(execution, "host_binding", return_value="host-a"), \
+                mock.patch.object(execution, "require_supported_linux"), \
+                mock.patch.object(readiness, "execution_evidence", return_value=("PASS", "fixture")), \
+                mock.patch.object(execution.pwd, "getpwuid", return_value=mock.Mock(pw_name="agent-01", pw_dir=directory)), \
+                mock.patch.object(phase_verification, "earlier_zshrc_notice", side_effect=notices) as read, \
+                mock.patch.object(execution, "execute", return_value=0) as execute, \
+                mock.patch.object(sys, "argv", ["run", "--plan-file", str(plan_file), "--scope", "agent", *arguments]), \
+                mock.patch("sys.stdout", new=io.StringIO()) as output, mock.patch("sys.stderr", new=io.StringIO()) as errors:
+            code = execution.main()
+        return code, output.getvalue(), errors.getvalue(), read, execute
+
+    @unittest.skipIf(os.geteuid() == 0, "the agent scope requires a non-root account")
+    def test_one_read_decides_the_plan_id_the_notice_and_the_apply(self):
+        def plan_id(output):
+            return next(line.partition(": ")[2] for line in output.splitlines() if line.startswith("Execution plan ID: "))
+
+        with tempfile.TemporaryDirectory() as directory:
+            code, output, _, read, _ = self.run_agent_scope(directory, notices=["old file", None])
+            self.assertEqual((0, 1), (code, read.call_count))
+            self.assertIn("REPLACE shell: old file", output)
+            self.assertIn("--replace-earlier-zshrc", output)
+            shown = plan_id(output)
+            without = plan_id(self.run_agent_scope(directory, notices=[None, "old file"])[1])
+            self.assertNotEqual(shown, without)
+            apply = ["--apply", "--confirm-target", "test-host", "--journal", directory + "/run.json", "--approve-plan"]
+            code, _, errors, read, execute = self.run_agent_scope(directory, *apply, shown, notices=["old file", None])
+            self.assertEqual((0, 1), (code, read.call_count), errors)
+            self.assertEqual("old file", execute.call_args.kwargs["replacement"])
+            for approved, notice in ((shown, None), (without, "old file")):
+                code, _, errors, _, execute = self.run_agent_scope(directory, *apply, approved, notices=[notice])
+                self.assertEqual(2, code)
+                self.assertIn("exact reviewed plan ID", errors)
+                execute.assert_not_called()
+            # The walkthrough passes the ID it computed; a preview of another state stops.
+            code, output, errors, _, _ = self.run_agent_scope(directory, "--approve-plan", shown, notices=[None])
+            self.assertEqual(2, code)
+            self.assertIn("preview again", errors)
+
+    def test_agent_status_shows_receipts_without_reading_the_shell_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Path(directory) / "run.json"
+            journal.write_text('{"executions": {}}')
+            code, output, errors, read, _ = self.run_agent_scope(
+                directory, "--status", "--journal", str(journal), notices=PermissionError("fixture"))
+            self.assertEqual(0, code, errors)
+            read.assert_not_called()
+            self.assertIn("Next candidate: shell", output)
+            self.assertNotIn("Execution plan ID", output)
+
+    def test_executor_passes_the_decision_to_the_shell_installer(self):
+        plan = {"profile": {"accounts": {"agent": "agent-01"}}, "source_files": {},
+                "phases": [{"name": "shell", "owner": "agent", "command": ["KIT/scripts/install-shell-baseline.sh", "--apply"]},
+                           {"name": "user-tooling", "owner": "agent", "command": ["KIT/scripts/install-user-tooling.sh", "--apply"]}]}
+        for replacement, expected in (("old file", [True, True, False, False]), (None, [False] * 4)):
+            with self.subTest(replacement), mock.patch("sys.stdout", new=io.StringIO()):
+                runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+                self.assertEqual(0, execution.execute(plan, plan["phases"], {}, runner=runner, verifier=lambda *_: True,
+                                                      binding="host-a", replacement=replacement))
+                self.assertEqual(expected, ["--replace-earlier-zshrc" in call.args[0] for call in runner.call_args_list])
+
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_refuses_a_file_that_does_not_match_the_decision(self):
+        cases = {"earlier, not decided": (EARLIER_TEMPLATE, []), "current, decided": (CURRENT_TEMPLATE, ["--replace-earlier-zshrc"]),
+                 "changed, decided": (b"alias mine=ls\n", ["--replace-earlier-zshrc"]), "absent, decided": (None, ["--replace-earlier-zshrc"])}
+        for name, (content, arguments) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                command, env = self.shell_baseline(directory)
+                home = Path(directory)
+                if content is not None:
+                    (home / ".zshrc").write_bytes(content)
+                before = {path.name for path in home.iterdir()}
+                result = subprocess.run([*command, *arguments, "--apply"], env=env, text=True, capture_output=True)
+                self.assertNotEqual(0, result.returncode, result.stdout)
+                self.assertNotIn("Unknown option", result.stderr)
+                self.assertEqual(before, {path.name for path in home.iterdir()})
+                if content is not None:
+                    self.assertEqual(content, (home / ".zshrc").read_bytes())
+
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_refuses_a_dangling_link(self):
+        for name in (".zshrc", ".zsh_plugins.txt"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                command, env = self.shell_baseline(directory)
+                home = Path(directory)
+                (home / name).symlink_to("not-there")
+                before = {path.name for path in home.iterdir()}
+                preview = subprocess.run(command, env=env, text=True, capture_output=True)
+                self.assertIn("apply will stop", preview.stderr)
+                result = subprocess.run([*command, "--apply"], env=env, text=True, capture_output=True)
+                self.assertNotEqual(0, result.returncode, result.stdout)
+                self.assertIn("differs", result.stderr)
+                self.assertEqual("not-there", os.readlink(home / name))
+                self.assertEqual(before, {path.name for path in home.iterdir()})
+
+    def test_shell_phase_runs_in_the_home_that_the_preview_read(self):
+        plan = {"profile": {"accounts": {"agent": "agent-01"}}, "source_files": {},
+                "phases": [{"name": "shell", "owner": "agent", "command": ["KIT/scripts/install-shell-baseline.sh", "--apply"]}]}
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+        with mock.patch.object(execution.pwd, "getpwuid", return_value=mock.Mock(pw_name="agent-01", pw_dir="/account-home")), \
+                mock.patch.object(execution.os, "geteuid", return_value=501), mock.patch.dict(os.environ, {"HOME": "/other-home"}), \
+                mock.patch("sys.stdout", new=io.StringIO()):
+            self.assertEqual(0, execution.execute(plan, plan["phases"], {}, runner=runner, verifier=lambda *_: True, binding="host-a"))
+        self.assertEqual(["/account-home"] * 2, [call.kwargs["env"]["HOME"] for call in runner.call_args_list])
+
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_refuses_a_pipe_without_waiting_for_it(self):
+        for name in (".zshrc", ".zshrc.v0.2.0-rc.7"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                command, env = self.shell_baseline(directory)
+                (Path(directory) / ".zshrc").write_bytes(EARLIER_TEMPLATE)
+                (Path(directory) / name).unlink(missing_ok=True)
+                os.mkfifo(Path(directory) / name)
+                result = subprocess.run([*command, "--apply"], env=env, text=True, capture_output=True, timeout=120)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("differs", result.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_retries_after_an_interrupted_copy_or_install(self):
+        for tool in ("cp", "install"):
+            with self.subTest(tool), tempfile.TemporaryDirectory() as directory:
+                command, env = self.shell_baseline(directory)
+                command.append("--replace-earlier-zshrc")
+                home = Path(directory)
+                (home / ".zshrc").write_bytes(EARLIER_TEMPLATE)
+                broken = home / "bin" / tool
+                broken.write_text('#!/bin/sh\nfor target; do :; done\nprintf partial > "$target"\nexit 1\n')
+                broken.chmod(0o755)
+                self.assertNotEqual(0, subprocess.run([*command, "--apply"], env=env, capture_output=True).returncode)
+                self.assertEqual(EARLIER_TEMPLATE, (home / ".zshrc").read_bytes())
+                broken.unlink()
+                retry = subprocess.run([*command, "--apply"], env=env, text=True, capture_output=True)
+                self.assertEqual(0, retry.returncode, retry.stderr)
+                self.assertEqual(CURRENT_TEMPLATE, (home / ".zshrc").read_bytes())
+                self.assertEqual(EARLIER_TEMPLATE, (home / ".zshrc.v0.2.0-rc.7").read_bytes())
+                self.assertEqual([], [path.name for path in home.iterdir() if ".tmp." in path.name])
+
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_refuses_before_it_installs_anything(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command, env = self.shell_baseline(directory)
+            home = Path(directory)
+            shutil.rmtree(home / ".antidote")
+            (home / "bin/git").write_text('#!/bin/sh\n: > "$HOME/git-was-called"\nexit 1\n')
+            (home / ".zshrc").write_bytes(b"alias mine=ls\n")
+            result = subprocess.run([*command, "--apply"], env=env, text=True, capture_output=True)
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn("differs", result.stderr)
+            self.assertEqual({".zshrc", "bin"}, {path.name for path in home.iterdir()})
+
     @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
     def test_shell_baseline_repeat_install_keeps_one_autocompact_default(self):
         with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory)
-            (home / ".antidote" / ".git").mkdir(parents=True)
-            bin_dir = home / "bin"
-            bin_dir.mkdir()
-            git = bin_dir / "git"
-            git.write_text(
-                '#!/bin/sh\n'
-                '[ "$1" = -C ] && [ "$2" = "$HOME/.antidote" ] || exit 1\n'
-                'shift 2\n'
-                'case "$*" in\n'
-                '  "rev-parse --verify --quiet v1.9.10^{commit}"|'
-                '"rev-parse v1.9.10^{commit}"|"rev-parse HEAD") echo fixture-commit ;;\n'
-                '  *) exit 1 ;;\n'
-                'esac\n'
-            )
-            git.chmod(0o755)
-            env = {"HOME": directory, "PATH": str(bin_dir) + os.pathsep + os.defpath}
-            command = ["/bin/bash", str(ROOT / "scripts/install-shell-baseline.sh"), "--antidote-ref", "v1.9.10"]
-            installed = home / ".zshrc"
+            command, env = self.shell_baseline(directory)
+            installed = Path(directory) / ".zshrc"
             preview = subprocess.run(command, env=env, text=True, capture_output=True)
             self.assertEqual(0, preview.returncode, preview.stderr)
             self.assertFalse(installed.exists())

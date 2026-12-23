@@ -42,7 +42,7 @@ class BrokenGitTests(unittest.TestCase):
 
     def run_entry(self, *arguments):
         environment = {**os.environ, "PATH": str(self.stubs) + os.pathsep + os.environ["PATH"]}
-        return subprocess.run([sys.executable, *arguments], capture_output=True, text=True, env=environment, timeout=60)
+        return subprocess.run([sys.executable, *arguments], capture_output=True, text=True, env=environment, timeout=120)
 
     def test_every_fleet_entry_point_reports_the_failure(self):
         commands = (
@@ -85,7 +85,7 @@ class BashGateTests(unittest.TestCase):
 
     def gate(self, shell):
         return subprocess.run(["make", "--no-print-directory", "-C", str(ROOT), "bash-check", "BASH_BIN=" + shell],
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=120)
 
     def fake_bash(self, folder, prints):
         path = Path(folder) / ("bash-" + (prints or "empty"))
@@ -133,7 +133,7 @@ class SymlinkedFleetRootTests(unittest.TestCase):
             link.symlink_to(real)
             result = subprocess.run([sys.executable, str(ROOT / "scripts/setup-workstation.py"),
                                      "--fleet-root", str(link), "--profile", "machines/x.toml"],
-                                    capture_output=True, text=True, timeout=60)
+                                    capture_output=True, text=True, timeout=120)
             self.assertEqual(2, result.returncode)
             self.assertIn("must not be a symlink", result.stderr)
 

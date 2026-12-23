@@ -65,16 +65,6 @@ type CrashCheckReport struct {
 	Detail            string
 }
 
-// ToCheckResult converts r into a contract.CheckResult suitable for doctor
-// unit verification output.
-func (r CrashCheckReport) ToCheckResult() contract.CheckResult {
-	return contract.CheckResult{
-		Name:   CheckCrashReportsName,
-		OK:     r.Status != CrashStatusAlarm,
-		Detail: r.Detail,
-	}
-}
-
 // CheckCrashReports performs a strictly read-only scan of the Linux crash
 // report directory (DefaultCrashDir by default) for any *.crash files.
 //

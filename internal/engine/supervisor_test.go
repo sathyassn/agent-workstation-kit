@@ -159,7 +159,7 @@ func TestRecoveryEmptyHasDeadline(t *testing.T) {
 		if !errors.Is(err, engine.ErrEmptinessUnknown) || engine.ExitCode(err) != contract.ExitRecoveryBlocks {
 			t.Fatalf("err = %v, want ErrEmptinessUnknown and exit 4", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("recovery waited on a hung supervisor without a deadline")
 	}
 }

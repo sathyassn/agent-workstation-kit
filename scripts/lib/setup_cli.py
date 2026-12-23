@@ -221,14 +221,17 @@ def run_guide(ui, status=False):
     scope = ui.choice("Owner scope", ("packages", "machine", "agent", "resources", "audit"), "packages")
     journal_path = path_input(ui, "Private journal for this executing account", default=str(Path.home() / ".local/state/agent-workstation-kit/setup.json"))
     args = ["--plan-file", str(plan_path), "--scope", scope, "--journal", str(journal_path)]
+    if status:
+        return call("execute-setup.py", [*args, "--status"])
     engine = load("execute-setup.py")
     reviewed_bytes = plan_path.read_bytes()
     plan = json.loads(reviewed_bytes)
-    reviewed_approval = engine.approval_id(plan, scope)
-    code = call("execute-setup.py", [*args, *(["--status"] if status else [])])
-    if code != 0 or status:
+    reviewed_approval = engine.approval_id(plan, scope, engine.shell_replacement(plan, scope))
+    # The preview stops if it sees another state than the ID that apply will use.
+    code = call("execute-setup.py", [*args, "--approve-plan", reviewed_approval])
+    if code != 0:
         return code
-    if plan_path.read_bytes() != reviewed_bytes or engine.approval_id(plan, scope) != reviewed_approval:
+    if plan_path.read_bytes() != reviewed_bytes or engine.approval_id(plan, scope, engine.shell_replacement(plan, scope)) != reviewed_approval:
         ui.say("Plan or target facts changed during preview; preview again before approving.", "yellow")
         return 2
     selected = engine.SCOPES[plan["profile"]["machine"]["platform"]][scope]

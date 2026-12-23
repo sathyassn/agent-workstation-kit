@@ -194,7 +194,7 @@ func TestLostClaimStopsRecovery(t *testing.T) {
 	}()
 	<-paused
 	setClaim(t, w, engine.Claim{RunID: w.record(t).RunID, Claimant: other, Expires: time.Now().Add(time.Hour)})
-	time.Sleep(50 * time.Millisecond) // several renewal ticks
+	time.Sleep(time.Second) // hundreds of renewal ticks, so a busy machine still runs one
 	close(resume)
 	if err := <-done; !errors.Is(err, engine.ErrRecoveryClaimed) || engine.ExitCode(err) != contract.ExitRecoveryBlocks {
 		t.Fatalf("err = %v, want ErrRecoveryClaimed and exit 4", err)

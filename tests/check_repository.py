@@ -234,7 +234,7 @@ PLANNED = re.compile(r"[Pp]lanned: EPC-\d{3}")
 def _help(root: Path, command: list[str], cache: dict) -> str:
     key = tuple(command)
     if key not in cache:
-        result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=60, check=False)
+        result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=120, check=False)
         cache[key] = result.stdout + result.stderr
     return cache[key]
 

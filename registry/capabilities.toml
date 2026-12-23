@@ -22,7 +22,15 @@ reason = "Screen Sharing is enabled by the operator at the access gate."
 unit = "indexing"
 os = "linux"
 skip = true
-reason = "Linux indexing is checked by doctor."
+reason = "This unit manages macOS volumes only. The kit does not check or change indexing on Linux in this version."
+
+# Delete this gap when `wskit indexing plan` and `wskit indexing apply` are
+# wired; registry/presets.toml then selects indexing on macOS again.
+[[gap]]
+unit = "indexing"
+os = "darwin"
+skip = true
+reason = "Not available in this version: wskit indexing plan and wskit indexing apply are not wired yet. wskit indexing explain, verify, status and revert work."
 
 [[gap]]
 unit = "snapshots"

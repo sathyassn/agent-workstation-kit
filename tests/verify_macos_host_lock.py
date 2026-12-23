@@ -80,7 +80,7 @@ def verify_real_macos_lock() -> int:
                     + ", got " + format(actual_mode, "04o")
                 )
 
-        contender = subprocess.run(contender_cmd, capture_output=True, text=True, check=False, timeout=30)
+        contender = subprocess.run(contender_cmd, capture_output=True, text=True, check=False, timeout=120)
         if contender.returncode != CONTEND_REFUSED_EXIT:
             raise AssertionError(
                 "expected second process to be refused with exit " + str(CONTEND_REFUSED_EXIT)
@@ -89,7 +89,7 @@ def verify_real_macos_lock() -> int:
         if "host's privileged setup lock" not in contender.stderr:
             raise AssertionError("unexpected contender refusal message: " + contender.stderr)
 
-    released = subprocess.run(contender_cmd, capture_output=True, text=True, check=False, timeout=30)
+    released = subprocess.run(contender_cmd, capture_output=True, text=True, check=False, timeout=120)
     if released.returncode != 0:
         raise AssertionError(
             "expected lock to be acquirable after release, got exit "

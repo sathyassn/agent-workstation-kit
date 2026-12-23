@@ -1343,7 +1343,8 @@ revert and restore-only have their own records and recovery (below, and the P1 c
 - **Account homes** are archived, root-only, before revert removes an account
   the kit created. The archive ships with the `accounts` unit. Deleting an archive is a separate step the human approves.
 - **Shell baseline.** `install-shell-baseline.sh` installs `~/.zshrc` and
-  `~/.zsh_plugins.txt` only when they are absent. When a CLI installer has
+  `~/.zsh_plugins.txt` only when they are absent, and replaces a `~/.zshrc`
+  that is the unchanged template of v0.2.0-rc.7. When a CLI installer has
   written a `.zshrc` first, apply stops and asks for a manual merge, and a
   host where the phase never ran has no baseline at all. The `shell` unit's
   epic ships these, in the shell unit's first PR:

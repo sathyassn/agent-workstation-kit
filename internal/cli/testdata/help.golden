@@ -17,7 +17,7 @@ Usage:
 Commands:
   adopt            Adopt existing machine state into a unit
   disarm           Disarm an armed dead-man timer
-  doctor           Check the machine's health
+  doctor           Check for crash reports in /var/crash (Linux only)
   explain          Explain a unit or a configuration field
   next             Show the next action for the conductor
   plan             Show the resolved setup plan

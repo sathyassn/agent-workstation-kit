@@ -66,6 +66,26 @@ The checked-in hooks provide fast local feedback. Hosted CI repeats policy,
 secret, documentation, and repository checks. Required branch protection is the
 merge boundary; a local hook alone is not sufficient enforcement.
 
+## When a check fails or an issue turns up
+
+Understand it first, then decide. This holds during development, not only before a merge.
+
+1. **Is the test or finding right?** If not, correct it. Never weaken a test to make it pass.
+2. **Show stopper:** the product is wrong, unusable or unsafe, or loses data. Fix it before shipping.
+3. **Required:** a "must" criterion or key requirement is not met, or the owner or a project team member wants it fixed now. Do not ship it quietly. Bring them three options and a recommendation: fix now, ship and fix by a named date, or change the requirement. They decide. Other work goes on.
+4. **Everything else ships and is fixed after.** The lead decides. Before the merge it gets a task with an owner and a date, and one plain line in the pull request, plus one in the release notes if users can notice it.
+5. **The environment failed, not the product:** run the check elsewhere, repair the environment, and do not hold the work.
+6. **Still unclear after 15 minutes:** ask a second model. Never run the same thing again unchanged.
+
+"Fix later" without an owner and a date does not count. The same small flaw put off twice goes to the project team. When planning, mark each acceptance criterion "must" or "can follow".
+
+## Time limits and night runs
+
+- No test fails because of elapsed time. A test checks the result and prints the
+  time. A time limit only ends a hang, and is at least twice the longest
+  measured time.
+- The Kit lead reads the results of the runs at night each morning.
+
 ## Releases
 
 Releases follow [docs/maintenance/releasing.md](docs/maintenance/releasing.md):

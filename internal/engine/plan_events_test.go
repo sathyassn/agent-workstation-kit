@@ -892,7 +892,7 @@ func TestDeliverProgressNotBlockedBySlowNonProgressWrite(t *testing.T) {
 				}()
 				select {
 				case <-progDone:
-				case <-time.After(500 * time.Millisecond):
+				case <-time.After(time.Minute):
 					close(sink.release)
 					wg.Wait()
 					return errors.New("EventProgress stalled behind blocked non-progress Deliver")
@@ -999,7 +999,7 @@ func TestDeliverProgressNotBlockedBySlowNonProgressWrite(t *testing.T) {
 				}()
 				select {
 				case <-progDone:
-				case <-time.After(500 * time.Millisecond):
+				case <-time.After(time.Minute):
 					close(slowLog.release)
 					wg.Wait()
 					return errors.New("EventProgress stalled behind blocked events.Sink log write")

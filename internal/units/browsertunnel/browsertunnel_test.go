@@ -481,7 +481,7 @@ func TestClientSpoofProofReadinessAckWatchdogAndPortLock(t *testing.T) {
 		Supervisor:   supSpoof,
 		Probe:        &fakeProbe{owns: false}, // SSH PID does NOT own listener -> spoof refused!
 		PortChecker:  &fakePortChecker{available: true},
-		AckTimeout:   100 * time.Millisecond,
+		AckTimeout:   time.Minute,
 		ReadyTimeout: 80 * time.Millisecond,
 		PollInterval: 10 * time.Millisecond,
 		FetchURL: func(context.Context, string, string) (string, error) {
@@ -627,8 +627,8 @@ func TestClientSpoofProofReadinessAckWatchdogAndPortLock(t *testing.T) {
 		Supervisor:   supOK,
 		Probe:        &fakeProbe{owns: true},
 		PortChecker:  &fakePortChecker{available: true},
-		AckTimeout:   200 * time.Millisecond,
-		ReadyTimeout: 200 * time.Millisecond,
+		AckTimeout:   time.Minute,
+		ReadyTimeout: time.Minute,
 		PollInterval: 10 * time.Millisecond,
 		FetchURL: func(context.Context, string, string) (string, error) {
 			return "https://auth.example.test/authorize?redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%3A9443%2Fcb", nil

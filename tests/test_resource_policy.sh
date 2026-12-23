@@ -1116,9 +1116,13 @@ hold_lock() {
 fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
 fcntl.flock(fd, fcntl.LOCK_EX)
 open(sys.argv[2], "w").close()
-time.sleep(120)' "$target" "$ready" &
+time.sleep(3600)' "$target" "$ready" &
   lock_pid=$!
-  until [[ -e "$ready" ]]; do sleep 0.1; done
+  # release_lock and the exit trap end the holder, not its sleep.
+  until [[ -e "$ready" ]]; do
+    kill -0 "$lock_pid" 2>/dev/null || fail 'the lock holder ended before it took the lock'
+    sleep 0.1
+  done
 }
 release_lock() {
   kill "$lock_pid" 2>/dev/null || true

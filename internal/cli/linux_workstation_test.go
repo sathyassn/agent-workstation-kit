@@ -98,14 +98,56 @@ func TestDoctorAndAgentSettingsCLIAreWired(t *testing.T) {
 		if err := json.Unmarshal([]byte(asJSON.stdout), &parsed); err != nil {
 			t.Fatalf("decode doctor JSON %q: %v", asJSON.stdout, err)
 		}
-		if parsed.SchemaVersion != 1 || parsed.OK || len(parsed.Checks) != 1 || parsed.Checks[0].OK {
-			t.Fatalf("doctor JSON = %+v, want schema_version=1 ok=false failing check", parsed)
+		if parsed.SchemaVersion != 2 || parsed.OK == nil || *parsed.OK || len(parsed.Checks) != 1 ||
+			parsed.Checks[0].OK == nil || *parsed.Checks[0].OK || parsed.Checks[0].Status != doctor.CrashStatusAlarm {
+			t.Fatalf("doctor JSON = %s, want schema_version=2 ok=false failing check", asJSON.stdout)
 		}
 
 		// Unit verb `wskit doctor verify` uses the same check.
 		verify := executeWithOpts(t, opts, contract.VerbDoctor.String(), contract.VerbVerify.String())
 		if ExitCodeFor(verify.err) != contract.ExitFailed || !strings.Contains(verify.stdout, "ALARM:") {
 			t.Fatalf("wskit doctor verify = err:%v stdout:%q, want exit 1 with ALARM", verify.err, verify.stdout)
+		}
+	})
+
+	t.Run("wskit doctor names its scope and never reports a skipped check as healthy", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name, os, label, wantOK, wantStatus string
+		}{
+			{"check ran", "linux", "PASS", `"ok":true`, `"status":"ok"`},
+			{"check skipped", "darwin", "SKIP", `"ok":null`, `"status":"skipped"`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				opts := Options{CrashCheck: doctor.CrashCheckOptions{OS: tc.os, Dir: t.TempDir()}}
+				for _, args := range [][]string{
+					{contract.VerbDoctor.String()},
+					{contract.VerbDoctor.String(), contract.VerbVerify.String()},
+				} {
+					plain := executeWithOpts(t, opts, args...)
+					if plain.err != nil {
+						t.Fatalf("%v = %v, want exit 0", args, plain.err)
+					}
+					for _, want := range []string{tc.label + " doctor.var_crash:", "checks only crash reports", "scripts/validate-host.sh AGENT_ACCOUNT"} {
+						if !strings.Contains(plain.stdout, want) {
+							t.Errorf("%v stdout = %q, want %q", args, plain.stdout, want)
+						}
+					}
+					asJSON := executeWithOpts(t, opts, append(args, "--json")...)
+					if asJSON.err != nil {
+						t.Fatalf("%v --json = %v, want exit 0", args, asJSON.err)
+					}
+					if strings.Count(asJSON.stdout, tc.wantOK) != 2 || strings.Count(asJSON.stdout, `"ok":`) != 2 {
+						t.Errorf("%v JSON = %s, want %s for the result and the check", args, asJSON.stdout, tc.wantOK)
+					}
+					for _, want := range []string{`"schema_version":2`, tc.wantStatus, `"scope":"crash reports`, "scripts/validate-host.sh AGENT_ACCOUNT"} {
+						if !strings.Contains(asJSON.stdout, want) {
+							t.Errorf("%v JSON = %s, want %s", args, asJSON.stdout, want)
+						}
+					}
+				}
+			})
 		}
 	})
 

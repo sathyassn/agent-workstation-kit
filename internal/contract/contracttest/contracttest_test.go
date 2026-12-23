@@ -1409,9 +1409,11 @@ func TestSerializedCheckWaitsForSecondCallEntry(t *testing.T) {
 		t.Parallel()
 		rep := &fakeReporter{}
 		tx := &delayedEntryTx{
-			FakeTx:     NewFakeTx(standardTestDescription(), nil),
-			entryDelay: 300 * time.Millisecond,
-			snapDelay:  800 * time.Millisecond,
+			FakeTx: NewFakeTx(standardTestDescription(), nil),
+			// Together longer than serialProbeWait, so a wait that starts before
+			// the entry misses the Snapshot; alone, snapDelay leaves room.
+			entryDelay: 900 * time.Millisecond,
+			snapDelay:  300 * time.Millisecond,
 			unserial:   true,
 		}
 		checkSetStateSerialized(context.Background(), rep, tx, tx)

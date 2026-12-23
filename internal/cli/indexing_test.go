@@ -114,7 +114,7 @@ func (t *testSetupTx) Run(ctx context.Context, c contract.Command) (contract.Com
 }
 
 // M2 + B4 + B5 + M4 + EPC-033 AC-4:
-//   - `wskit plan --platform macos-26` surfaces indexing's default reason and source.
+//   - `wskit plan --platform macos-26` shows indexing as not available in this version.
 //   - `wskit indexing verify` executes the exact emitted Handover.Verify.Argv at the CLI,
 //     including for default resolved workspaces and separate non-root accounts without
 //     access to root-only state.
@@ -124,13 +124,13 @@ func (t *testSetupTx) Run(ctx context.Context, c contract.Command) (contract.Com
 func TestRegressionM2_IndexingCLIAndPlanReasonSource(t *testing.T) {
 	t.Parallel()
 
-	// 1. Plan (plain + JSON) must surface indexing's default reason and source.
+	// 1. Plan (plain + JSON) must not offer indexing while its plan and apply are not wired.
 	rPlain := execute(t, "plan", "--platform", "macos-26")
 	if rPlain.err != nil {
 		t.Fatalf("wskit plan --platform macos-26: %v (stderr=%q)", rPlain.err, rPlain.stderr)
 	}
-	if !strings.Contains(rPlain.stdout, "registry/presets.toml") || !strings.Contains(strings.ToLower(rPlain.stdout), "spotlight") {
-		t.Fatalf("plain plan output missing indexing default reason/source:\n%s", rPlain.stdout)
+	if !strings.Contains(rPlain.stdout, "  indexing skipped. Not available in this version") {
+		t.Fatalf("plain plan output does not show indexing as not available:\n%s", rPlain.stdout)
 	}
 
 	rJSON := execute(t, "plan", "--platform", "macos-26", "--json")
@@ -145,8 +145,8 @@ func TestRegressionM2_IndexingCLIAndPlanReasonSource(t *testing.T) {
 	for _, u := range p.Units {
 		if u.ID == contract.UnitIndexing {
 			foundIdx = true
-			if !strings.Contains(u.Reason, "registry/presets.toml") {
-				t.Fatalf("JSON plan indexing unit Reason = %q, want default reason and source", u.Reason)
+			if u.Outcome == nil || *u.Outcome != contract.OutcomeSkipped || !strings.Contains(u.Reason, "Not available in this version") {
+				t.Fatalf("JSON plan offers indexing: %+v", u)
 			}
 		}
 	}

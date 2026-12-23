@@ -107,7 +107,7 @@ func runChild(t *testing.T, dir, mode string, env ...string) (engine.Point, bool
 			t.Fatal(err)
 		}
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	// #nosec G204,G702 -- re-runs this test binary.
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHelperFaultChild$", "-test.count=1")
