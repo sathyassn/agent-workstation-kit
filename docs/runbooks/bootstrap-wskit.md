@@ -57,8 +57,8 @@ way. What it does depends on the file at `$HOME/.local/bin/wskit`:
   characters can stay in `$HOME/.local/bin`. You can delete it. Run the script
   again; the old or the new program is in place, never a part of one.
 
-To remove `wskit`, first undo its changes with `wskit revert --to baseline`,
-then delete `wskit` and `.wskit-bootstrap` from `$HOME/.local/bin`.
+To remove `wskit`, delete `wskit` and `.wskit-bootstrap` from
+`$HOME/.local/bin`. This does not undo changes that `wskit` made.
 
 ## Next step
 

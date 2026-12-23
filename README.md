@@ -22,6 +22,36 @@ Changes are listed in the [changelog](CHANGELOG.md).
 - **Guides and a setup skill** for the person and the AI agent doing the setup.
   Agents start with [AGENTS.md](AGENTS.md).
 
+## The new program, `wskit`
+
+`wskit` will replace the scripts step by step. To install it, follow
+[Install `wskit`](docs/runbooks/bootstrap-wskit.md).
+
+**This is what runs.** `wskit` 1.0.0-alpha.1 is a first trial version. It
+changes two things under one account. It does not set up a workstation; the
+scripts still do that.
+
+| Part | On Ubuntu | On a Mac |
+|---|---|---|
+| `agent-placement` | Installs `~/.local/bin/agent-work-shell`. A shell started with it runs in its own group, `agent-work.slice`. `wskit` sets no memory limit for that group yet. | Installs the same file. A shell started with it runs at a lower priority. macOS has no memory limit for a group. |
+| `agent-settings` | In a GNOME desktop session, turns off notifications on the lock screen and those of the GNOME settings daemon. | Changes nothing and says so. |
+
+- **Which terminals:** with `--topology separate`, for an account that only
+  agents use, `agent-placement` also adds a block to the zsh and bash startup
+  files, so every interactive shell starts this way. Otherwise you set the file
+  as the terminal shell in your agent manager by hand.
+- **Preview only:** every command previews until you add `--apply`.
+  `wskit plan` shows the whole setup for Ubuntu and macOS, but only the two
+  parts above can be applied. `wskit next` names the first step and does not
+  move on to the next one.
+- **No resume and no tested way back yet:** `wskit resume` and
+  `wskit revert --to baseline` change nothing and exit with status 2. There is
+  no tested way back from the two changes above. Try this version on a test
+  account, not on one you work in.
+- **Not working yet:** `setup` (except `setup --unit agent-placement`),
+  `interview`, `status`, `migrate`, `adopt` and `unmanage` also change nothing
+  and exit with status 2.
+
 ## How it fits together
 
 ```text
