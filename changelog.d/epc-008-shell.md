@@ -1,4 +1,0 @@
-### Added
-
-- `shell` unit (`internal/units/shell/`, `dotfiles/zshrc.managed`, `docs/shell.md`, EPC-008): installs the managed `# BEGIN wskit-shell` .. `# END wskit-shell` block in `~/.zshrc` via `EnsureBlock` (preserving all foreign content byte-for-byte) plus `~/.zsh_plugins.txt`, guards interactive extras (`antidote`, `compinit`, prompt, aliases) on presence of `CLAUDECODE` or `AGENT_NONINTERACTIVE` (`-o interactive && -z "${CLAUDECODE+x}" && -z "${AGENT_NONINTERACTIVE+x}"`), supports `shell.prompt` (`default`/`starship`/`none`), and verifies `Apply` through the real engine, retry-safe `Revert` against real engine receipts and durable backups, and real `zsh` subshell behaviour (live `wskit` CLI wiring stays in `EPC-003`).
-  ([#70](https://github.com/sathyassn/agent-workstation-kit/pull/70))

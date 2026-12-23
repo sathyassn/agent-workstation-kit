@@ -40,6 +40,10 @@ var (
 	// ErrApplyFailed reports an apply that failed and was restored; a
 	// failed receipt records it. Exit 1.
 	ErrApplyFailed = errors.New("apply failed and was restored")
+	// ErrFilesLeft reports a run whose restore left files alone because they
+	// are neither as before the run nor as the run recorded them. The other
+	// files are restored and a failed receipt closes the run. Exit 1.
+	ErrFilesLeft = errors.New("the run was not fully put back: these files are neither as before the run nor as it recorded them, so they stay as they are")
 	// ErrVerifyFailed reports a Verify that did not return verified.
 	ErrVerifyFailed = errors.New("verify did not pass")
 	// ErrEventLog reports that an event could not be written, so the step
@@ -215,6 +219,8 @@ func ExitCode(err error) contract.ExitCode {
 		errors.Is(err, platform.ErrContainmentNotEmpty),
 		errors.Is(err, platform.ErrSupervisorState):
 		return contract.ExitRecoveryBlocks
+	case errors.Is(err, ErrFilesLeft):
+		return contract.ExitFailed
 	case errors.Is(err, ErrDriftChoice),
 		errors.Is(err, contract.ErrUndeclaredTarget),
 		errors.Is(err, ErrClientScope),

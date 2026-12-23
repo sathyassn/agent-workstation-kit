@@ -42,6 +42,8 @@ func failureAdvice(step contract.StepID, err error) (failureClass, failureAction
 		return failureInterrupted, failureRestore
 	case errors.Is(err, ErrRestoreFailed):
 		return failurePostcondition, failureRepair
+	case errors.Is(err, ErrFilesLeft):
+		return failureConflict, failureRepair
 	case errors.Is(err, ErrEventLog), errors.Is(err, ErrToolLog):
 		return failurePrecondition, failureRepair
 	case errors.Is(err, fs.ErrPermission):

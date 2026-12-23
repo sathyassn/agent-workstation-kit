@@ -1,0 +1,163 @@
+name: Release wskit
+
+# A pushed version tag builds the wskit programs and publishes them, with their
+# checksums, as a GitHub release. Only the publish job may write, and it runs no
+# code from the repository.
+on:
+  push:
+    tags:
+      - 'v1.0.0'
+      - 'v1.0.0-*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # The attempt number keeps the builds of a repeated run apart. The publish
+    # job takes the build this name stands for, and no other.
+    outputs:
+      name: wskit-${{ github.ref_name }}-${{ github.run_attempt }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # All history, to check that the tagged commit is on main.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check tag, version and branch
+        run: |
+          set -euo pipefail
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v1\.0\.0(-(alpha|beta|rc)\.[1-9][0-9]*)?$ ]]; then
+            echo '::error::Use v1.0.0 or v1.0.0-{alpha,beta,rc}.N with a positive integer N.'
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_NAME#v}" != "$(cat VERSION)" ]]; then
+            echo '::error::The release tag must match VERSION at the tagged commit.'
+            exit 1
+          fi
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            echo '::error::The checkout is not the commit that was tagged.'
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo '::error::The tagged commit is not on main.'
+            exit 1
+          fi
+
+      - name: Set up Go from go.mod
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Download and verify Go modules
+        run: |
+          set -euo pipefail
+          go mod download
+          go mod verify
+
+      - name: Check release binaries for fault injection
+        run: make go-release-check
+
+      - name: Build binaries and generate SHA-256 checksums
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          release_dir="$RUNNER_TEMP/wskit-release"
+          mkdir -p "$release_dir"
+          GOOS=linux GOARCH=amd64 go build -mod=readonly -trimpath -o "$release_dir/wskit-linux-amd64" ./cmd/wskit
+          GOOS=linux GOARCH=arm64 go build -mod=readonly -trimpath -o "$release_dir/wskit-linux-arm64" ./cmd/wskit
+          GOOS=darwin GOARCH=arm64 go build -mod=readonly -trimpath -o "$release_dir/wskit-darwin-arm64" ./cmd/wskit
+          for bin in wskit-linux-amd64 wskit-linux-arm64 wskit-darwin-arm64; do
+            info="$(go version -m "$release_dir/$bin")"
+            awk -v want="$GITHUB_REF_NAME" '$1 == "mod" && $2 == "github.com/sathyassn/agent-workstation-kit" && $3 == want { found = 1 } END { exit !found }' <<< "$info"
+            for setting in CGO_ENABLED=0 "vcs.revision=$GITHUB_SHA" vcs.modified=false; do
+              awk -v want="$setting" '$1 == "build" && $2 == want { found = 1 } END { exit !found }' <<< "$info"
+            done
+          done
+          cd "$release_dir"
+          sha256sum wskit-linux-amd64 wskit-linux-arm64 wskit-darwin-arm64 > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+
+      - name: Upload binaries and checksum manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wskit-${{ github.ref_name }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/wskit-release/
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read # to download the build of this run
+      contents: write # to create the release
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The release stays a draft until every file is uploaded and read back.
+      # A failure before that can leave the draft, which is not public. This job
+      # removes nothing: a person looks at the draft and deletes it.
+      - name: Publish the release
+        env:
+          BUILD_NAME: ${{ needs.build.outputs.name }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          build="$RUNNER_TEMP/wskit-build"
+          gh run download "$GITHUB_RUN_ID" --name "$BUILD_NAME" --dir "$build"
+          cd "$build"
+          files=(SHA256SUMS wskit-darwin-arm64 wskit-linux-amd64 wskit-linux-arm64)
+          if [[ "$(LC_ALL=C ls -A)" != "$(printf '%s\n' "${files[@]}")" ]]; then
+            echo '::error::The build must hold exactly the three binaries and SHA256SUMS.'
+            exit 1
+          fi
+          rows="$(grep -c '' SHA256SUMS || true)"
+          for program in "${files[@]:1}"; do
+            if [[ "$rows" != 3 || "$(grep -Ecx "[0-9a-f]{64}  $program" SHA256SUMS)" != 1 ]]; then
+              echo '::error::SHA256SUMS must hold exactly one row for each of the three programs.'
+              exit 1
+            fi
+          done
+          sha256sum --check --strict SHA256SUMS
+
+          known="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name')"
+          if grep -Fxq -- "$tag" <<< "$known"; then
+            echo '::error::This tag already has a release or a draft. Nothing was changed. Look at it before this job runs again; docs/maintenance/releasing.md says what to do.'
+            exit 1
+          fi
+
+          options=(--draft --verify-tag --title "${tag#v}")
+          if [[ "$tag" == *-* ]]; then
+            options+=(--prerelease)
+          fi
+          notes="Built by GitHub Actions from commit $GITHUB_SHA. SHA256SUMS holds the SHA-256 checksum of each program.
+
+          Changes: https://github.com/$GH_REPO/blob/$tag/CHANGELOG.md"
+          gh release create "$tag" "${options[@]}" --notes "$notes"
+          gh release upload "$tag" "${files[@]}"
+          gh release download "$tag" --dir "$RUNNER_TEMP/wskit-uploaded"
+          diff -r . "$RUNNER_TEMP/wskit-uploaded"
+          if [[ "$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo '::error::The tag moved while the release was built.'
+            exit 1
+          fi
+          gh release edit "$tag" --draft=false

@@ -31,6 +31,15 @@ type fileSpec struct {
 	perm  fs.FileMode
 	owner *contract.Owner // nil keeps the creating process's owner
 	meta  *FileMetadata   // nil applies no xattrs or ACL
+	// staged, when set, sees the finished and synced temporary file. The
+	// target is unchanged if it returns an error.
+	staged func(tmp *os.File) error
+	// beforeRename, when set, runs directly before the rename. The target is
+	// unchanged if it returns an error.
+	beforeRename func() error
+	// renamed, when set, runs directly after the rename took effect and before
+	// the folder sync, which can still fail.
+	renamed func()
 }
 
 // atomicWrite replaces path with spec: it writes a temporary file in the same
@@ -149,14 +158,28 @@ func (e *Engine) atomicWriteAt(p parent, spec fileSpec) error {
 	if err := tmp.Sync(); err != nil {
 		return fail(fmt.Errorf("fsync %q: %w", tmp.Name(), err))
 	}
+	if spec.staged != nil {
+		if err := spec.staged(tmp); err != nil {
+			return fail(err)
+		}
+	}
 	if err := tmp.Close(); err != nil {
 		_ = unix.Unlinkat(p.fd(), tmpName, 0)
 		return fmt.Errorf("close %q: %w", tmp.Name(), err)
 	}
 	e.fault(PointAtomicTemp)
+	if spec.beforeRename != nil {
+		if err := spec.beforeRename(); err != nil {
+			_ = unix.Unlinkat(p.fd(), tmpName, 0)
+			return err
+		}
+	}
 	if err := unix.Renameat(p.fd(), tmpName, p.fd(), p.name); err != nil {
 		_ = unix.Unlinkat(p.fd(), tmpName, 0)
 		return fmt.Errorf("rename %q: %w", p.path(), err)
+	}
+	if spec.renamed != nil {
+		spec.renamed()
 	}
 	e.trace(traceEntry, p.dir.Name(), p.name)
 	e.fault(PointAtomicRenamed)

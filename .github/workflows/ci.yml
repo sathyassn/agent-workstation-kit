@@ -3,9 +3,16 @@
 # self-tests only and MUST NOT be used as the required privacy gate: the
 # authoritative base-revision privacy verdict comes solely from
 # `.github/workflows/public-scan.yml` (`public-scan / result`).
+#
+# The two macOS jobs run every night and by hand, not on a pull request or a
+# push. `macos-host-lock` is a required check: on a pull request it is skipped,
+# and GitHub counts a skipped check as passed. That mark does not mean that the
+# macOS check ran.
 name: CI
 
 on:
+  schedule:
+    - cron: "7 6 * * *"
   workflow_dispatch:
   pull_request:
     branches: [main]
@@ -36,6 +43,11 @@ jobs:
 
       - name: Install shell analysis
         run: sudo apt-get update && sudo apt-get install --yes shellcheck
+
+      - name: Say which required check did not run here
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        run: |
+          echo "macos-host-lock did not run here: it runs every night and by hand. Its skipped mark is not a passed macOS check." | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Run non-privacy repository gate
         env:
@@ -111,6 +123,9 @@ jobs:
           fi
 
   macos-host-lock:
+    # Required check. It runs at night and by hand; a skipped mark on a pull
+    # request is not a passed macOS check.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 10
     steps:
@@ -156,6 +171,7 @@ jobs:
     # Non-authoritative head-code self-test on macOS; authoritative privacy
     # verdict is `public-scan / result` in `.github/workflows/public-scan.yml`.
     name: macos-public-scan (non-authoritative head self-test)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 10
     steps:

@@ -1,6 +1,11 @@
+# Pull requests and pushes to main run only the short checks. The long ones
+# (race tests, release check, fault injection, root staging, everything on
+# macOS) run every night and by hand.
 name: Go CI
 
 on:
+  schedule:
+    - cron: "17 6 * * *"
   workflow_dispatch:
   pull_request:
     branches: [main]
@@ -19,43 +24,64 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
-  # Decides which optional macOS jobs a pull request needs, so pull requests
-  # leave hosted macOS runners free for main. It is skipped outside pull
-  # requests. The jobs below drop macOS only on an explicit 'false', so a push, a
-  # manual run or a failure here keeps the full matrix.
-  macos-scope:
-    name: Go macOS scope
-    if: github.event_name == 'pull_request'
+  go-short:
+    name: Go short checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      fault_injection: ${{ steps.scope.outputs.fault_injection }}
-      root_staging: ${{ steps.scope.outputs.root_staging }}
+    timeout-minutes: 15
     steps:
-      - name: Check out the merge commit and its parents
+      - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
           persist-credentials: false
 
-      - name: Compare the pull request with its base
-        id: scope
-        shell: bash
+      - name: Set up Go from go.mod
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          # Pull requests may restore the default branch's module and build cache;
+          # go mod verify checks module zips against go.sum.
+          cache: true
+
+      - name: Download and verify Go modules
         run: |
-          # HEAD is the pull request's merge commit and HEAD^1 its base. A git
-          # error counts as a change, so it keeps the macOS job.
-          changed() {
-            if git diff --quiet HEAD^1 HEAD -- "$@"; then echo false; else echo true; fi
-          }
-          shared=(.github/workflows/go.yml go.mod go.sum internal/contract internal/engine internal/platform)
-          fault_injection="$(changed "${shared[@]}" .golangci.yml schema/json)"
-          root_staging="$(changed "${shared[@]}" cmd/wskit internal/cli internal/version)"
-          printf 'fault_injection=%s\nroot_staging=%s\n' "$fault_injection" "$root_staging" | tee -a "$GITHUB_OUTPUT"
+          go mod download
+          go mod verify
+
+      - name: Check gofmt
+        run: |
+          out="$(gofmt -l .)" || exit 1
+          if [ -n "$out" ]; then
+            printf '%s\n' "$out"
+            exit 1
+          fi
+
+      - name: Check gofmt and goimports
+        run: |
+          out="$(go tool golangci-lint fmt --diff)" || exit 1
+          if [ -n "$out" ]; then
+            printf '%s\n' "$out"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run golangci-lint
+        run: go tool golangci-lint run ./...
+
+      - name: Run govulncheck
+        run: go tool govulncheck ./...
+
+      - name: Verify workflow action pins
+        run: python3 tests/verify_action_pins.py
 
   go-check:
     name: Go (${{ matrix.os }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # The longest measured run took 9 minutes, on macOS. The release check inside
+    # has its own limit of 15 minutes.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -148,20 +174,17 @@ jobs:
           test -n "$version"
           grep -F "wskit $version" "$stage/manual.txt"
 
-      - name: Verify workflow action pins
-        if: matrix.os == 'ubuntu-24.04'
-        run: python3 tests/verify_action_pins.py
-
   fault-injection:
     name: Go fault injection (${{ matrix.os }})
-    needs: macos-scope
-    if: ${{ !cancelled() }}
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.macos-scope.outputs.fault_injection == 'false' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "macos-latest"]') }}
+        os:
+          - ubuntu-24.04
+          - macos-latest
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -198,14 +221,15 @@ jobs:
 
   root-staging:
     name: Go root staging (${{ matrix.os }})
-    needs: macos-scope
-    if: ${{ !cancelled() }}
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.macos-scope.outputs.root_staging == 'false' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "macos-latest"]') }}
+        os:
+          - ubuntu-24.04
+          - macos-latest
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

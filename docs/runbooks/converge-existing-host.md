@@ -5,7 +5,9 @@
 > **Applies from `wskit` 1.0.0:** This runbook covers hosts managed by the Go
 > `wskit` 1.0.0 release. Until `wskit` 1.0.0 is installed on the host, keep
 > using [automated and resumable setup](resumable-setup.md) with the frozen
-> scripts. Preview every command before passing `--apply`.
+> scripts. Preview every command before passing `--apply`. In the preview
+> `1.0.0-alpha.1`, `wskit resume` and `wskit revert --to` are not built yet:
+> they change nothing and exit with status 2.
 
 Use this runbook to bring an already configured Linux or macOS workstation under
 `wskit` management (`EPC-032`). On the first convergence run, `wskit` captures

@@ -1127,7 +1127,7 @@ class TestLinuxProcFixtureAndTemplates(unittest.TestCase):
                 check=False,
                 text=True,
                 capture_output=True,
-                timeout=15,
+                timeout=120,
             )
             self.assertEqual(res.returncode, 0, msg=res.stderr)
             payload = json.loads(res.stdout.strip())

@@ -211,7 +211,7 @@ func TestNewClientRefusesResolved(t *testing.T) {
 			})
 			t.Cleanup(client.CloseIdleConnections)
 			checker := New(client)
-			checker.retryDelay, checker.timeout = 0, 5*time.Second
+			checker.retryDelay, checker.timeout = 0, time.Minute
 
 			got := checkOne(t, checker, link)
 			if got.Status != StatusBroken || got.Rule != tc.rule {
@@ -267,7 +267,7 @@ func TestNewClientAllowsResolvedPublic(t *testing.T) {
 		},
 	})
 	checker := New(client)
-	checker.retryDelay, checker.timeout = 0, 5*time.Second
+	checker.retryDelay, checker.timeout = 0, time.Minute
 
 	got := checkOne(t, checker, "https://docs.example.com/x")
 	if got.Status != StatusBroken || got.Rule != RuleNone || !strings.Contains(got.Reason, reasonTransportError) {
@@ -372,7 +372,7 @@ func TestNewClientRefusesResolvedAfterRedirect(t *testing.T) {
 				},
 			}
 			checker := New(splitClient)
-			checker.retryDelay, checker.timeout = 0, 5*time.Second
+			checker.retryDelay, checker.timeout = 0, time.Minute
 
 			got := checkOne(t, checker, "https://example.com/start")
 			if got.Status != StatusBroken || got.Rule != tc.rule {

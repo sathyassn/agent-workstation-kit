@@ -23,6 +23,7 @@ it before acting. `CLAUDE.md` includes it.
 | `scripts/validate-fleet.py` | Whole-fleet validation of a private fleet checkout |
 | `scripts/maintenance/owner-setup.sh` | GitHub repository protection setup for the owner (`before-merge`, `after-workflows`, optional `--apply`) |
 | `scripts/*.sh`, `scripts/*.py` | Phase scripts the entry points call; each previews by default |
+| `scripts/install-shell-baseline.sh` | Agent shell files; `--replace-earlier-zshrc` replaces the unchanged v0.2.0-rc.7 `.zshrc`. Setup copies the earlier file to `.zshrc.v0.2.0-rc.7` if that file does not exist yet; an identical regular file is kept. Anything else there, also a symbolic link, stops setup before it changes anything. |
 | `scripts/lib/` | Shared code: `common.sh`, verifiers, path safety, UI |
 | `config/` | Kit defaults: `mise.toml`, `packages.toml`, example profiles in `config/profiles/` |
 | `templates/private-fleet/` | The folder an organisation copies into its private fleet repository |
@@ -305,7 +306,13 @@ Follow [releasing](docs/maintenance/releasing.md). Prepare the release pull
 request; the owner decides, tags and publishes. A final version is cut only
 when its criteria in that file hold.
 
-- Success: the release pull request passes both gates.
+For a Go release, set the new tag in `scripts/bootstrap.sh` and rehearse the
+release first: `make release-rehearsal OUT=PRIVATE/rehearsal`. It works without
+GitHub and changes only that new folder. The owner's pushed tag then makes
+GitHub build and publish the release.
+
+- Success: the rehearsal ends `READY:` and the release pull request passes both
+  gates.
 - Verify: `make ci-check` and `make public-check` exit 0 on the release branch.
 - Stop: before any tag or release; those are the owner's.
 
@@ -407,6 +414,8 @@ evidence that it is complete.
 ## 7. Contributing changes
 
 - Work on a `{type}/{kebab-name}` branch; never commit to `main`.
+  CodeFlow's standalone tasks use `task/TSK-NNN-<slug>`, and planning uses
+  `plan/<slug>` or `plan/EPC-NNN-<slug>`.
 - Use Conventional Commit subjects (`.codeflow/policy.json`), at most three
   short body bullets, and no AI attribution or emoji. Keep each commit focused,
   and mark a breaking interface or schema change explicitly.

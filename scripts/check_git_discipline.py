@@ -197,6 +197,18 @@ def validate_branch(
         ):
             return
         raise DisciplineError("Dependabot branch description is invalid")
+    # CodeFlow anchors a standalone task's record on task/TSK-NNN-<slug>, so
+    # task/ takes that form and nothing else.
+    if branch.startswith("task/"):
+        if not re.fullmatch(r"TSK-[0-9]{3,}(?:-[a-z0-9]+)+", remainder):
+            raise DisciplineError(
+                "task/ branch must be task/TSK-<three or more digits>-<slug>, "
+                "with a lower-case kebab-case slug"
+            )
+        return
+    # A planning branch may name its epic first; the rest follows the common form.
+    if branch.startswith("plan/"):
+        remainder = re.sub(r"\AEPC-[0-9]{3,}-", "", remainder)
     if not re.fullmatch(
         r"(?:TSK-[0-9]+|[a-z0-9]+)(?:-(?:TSK-[0-9]+|[a-z0-9]+))*", remainder
     ):

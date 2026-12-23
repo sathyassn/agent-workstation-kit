@@ -82,7 +82,8 @@ practice, relayed by the supervisor and approved as a process change.
 
 ## Versioning and changes
 
-- Releases follow Semantic Versioning and are signed. The Go `wskit` starts
+- Releases follow Semantic Versioning and carry SHA-256 checksums. GitHub
+  builds them from the tag; no personal key is used. The Go `wskit` starts
   at 1.0.0: pre-releases are `1.0.0-alpha.N` (P1 and P2),
   `1.0.0-beta.N` (P3) and `1.0.0-rc.N` (P4). The Python `0.2.0-rc` line is
   frozen for fixes only and is never released as a final 0.2.0.
@@ -118,15 +119,25 @@ practice, relayed by the supervisor and approved as a process change.
 ## CI authority and scaffold updates
 
 - `ci.yml` and `go.yml` run on pull requests targeting `main`, pushes to
-  `main`, and manual dispatches. CodeFlow and the public-safety scan also
-  run for pull requests targeting integration branches.
-- Hosted macOS runners are shared, so a workflow with a macOS job cancels
-  superseded pull request runs and gives every push to `main` its own
-  concurrency group. `Go fault injection (macos-latest)` and
-  `Go root staging (macos-latest)` run on `main`, on manual dispatches, and on
-  pull requests that change the paths listed in the `macos-scope` job of
-  `go.yml`. Do not make those two checks required: a pull request that skips
-  them would wait for them.
+  `main`, every night, and manual dispatches. CodeFlow and the public-safety
+  scan also run for pull requests targeting integration branches.
+- A pull request and a push to `main` run only the short checks, on Linux:
+  repository checks, secret scans, the public-safety scan, `go vet`, lint,
+  `govulncheck`, the package audit and `go test ./...`. The commit, branch and
+  pull request text rules run on a pull request only; on a push,
+  `commit standards` checks only the CodeFlow ID registry. The long ones run
+  every night and by hand: every macOS job, the race and fault-injection tests,
+  root staging, the release check and the full CodeFlow gate.
+- The public-safety scan reads every single commit and its message on Linux
+  only, on pull requests and pushes. On macOS it reads the present content of
+  `main`, at night and by hand.
+- `macos-host-lock` is a required check that runs only at night and by hand. On
+  a pull request GitHub shows it as skipped and counts it as passed. That mark
+  does not mean that the macOS check ran. A job skipped by its own `if` does
+  not hold a pull request; a workflow that never starts does, so `ci.yml` keeps
+  its `pull_request` trigger.
+- A workflow with a macOS job cancels superseded pull request runs and gives
+  every other run its own concurrency group.
 - CodeFlow 3.1.1's workflows use no secret: its policy workflow runs on
   `pull_request_target` and checks out only the base commit, so a pull
   request cannot change the job that judges it. When a later CodeFlow

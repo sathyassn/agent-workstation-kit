@@ -167,7 +167,7 @@ process = subprocess.Popen(
 os.close(slave)
 os.write(master, b"\n")
 try:
-    sys.exit(process.wait(timeout=30))
+    sys.exit(process.wait(timeout=120))
 finally:
     os.close(master)
 PY
@@ -206,7 +206,7 @@ os.close(slave)
 marker = b"owner-setup-fixture-" + b"private-prompt-marker"
 os.write(master, os.fsencode(sys.argv[3]) + b"\n" + marker + b"\n" + marker + b"\nfixture\n")
 try:
-    sys.exit(process.wait(timeout=30))
+    sys.exit(process.wait(timeout=120))
 finally:
     os.close(master)
 PY

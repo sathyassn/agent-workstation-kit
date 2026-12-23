@@ -4,10 +4,10 @@ Set up dedicated Ubuntu and macOS machines where AI coding agents (Codex,
 Claude Code, Grok Build) run long-lived work, with every change previewed
 before it is applied.
 
-Current version: **0.2.0-rc.7**, a pre-release. It stays a release candidate
-until the Linux and macOS hardware exercises in the
-[public-release checklist](docs/13-public-release-checklist.md) are complete.
-Changes are listed in the [changelog](CHANGELOG.md).
+Current version: **1.0.0-alpha.1**, a preview for test accounts. It is the first
+version with the new program `wskit`. The Linux and macOS hardware exercises in
+the [public-release checklist](docs/13-public-release-checklist.md) are still
+open. Changes are listed in the [changelog](CHANGELOG.md).
 
 ## What it is
 
@@ -21,6 +21,41 @@ Changes are listed in the [changelog](CHANGELOG.md).
   its real machines. This public kit holds no real machines, people or secrets.
 - **Guides and a setup skill** for the person and the AI agent doing the setup.
   Agents start with [AGENTS.md](AGENTS.md).
+
+## The new program, `wskit`
+
+`wskit` will replace the scripts step by step. To install it, follow
+[Install `wskit`](docs/runbooks/bootstrap-wskit.md).
+
+**This is what runs.** `wskit` 1.0.0-alpha.1 is a first trial version. It
+changes two things under one account. It does not set up a workstation; the
+scripts still do that.
+
+| Part | On Ubuntu | On a Mac |
+|---|---|---|
+| `agent-placement` | Installs `~/.local/bin/agent-work-shell`. A shell started with it runs in its own group, `agent-work.slice`. If the user's service manager cannot be reached or refuses, the shell starts outside the group and prints a warning. `wskit` sets no memory limit for that group yet. | Installs the same file. A shell started with it runs at a lower priority. macOS has no memory limit for a group. |
+| `agent-settings` | In a GNOME desktop session, turns off notifications on the lock screen and those of the GNOME settings daemon. | Changes nothing and says so. |
+
+- **Which terminals:** with `--topology separate`, for an account that only
+  agents use, `agent-placement` also adds a block to the zsh and bash startup
+  files, so every interactive shell starts this way. Otherwise you set the file
+  as the terminal shell in your agent manager by hand.
+- **Preview first, with one exception:** a command changes the two parts only
+  when you add `--apply`. The exception is
+  `wskit agent-placement verify --move`: it moves running agent processes into
+  the group at once, without `--apply`. On a Mac it lowers their priority.
+- **Plan and next step:** `wskit plan` shows the whole setup for Ubuntu and
+  macOS, but only the two parts above can be applied. `wskit next` names the
+  first step and does not move on to the next one.
+- **No resume yet:** `wskit resume` and `wskit revert --to` change nothing and
+  exit with status 2. Try this version on a test account, not on one you work in.
+- **Undo of one part:** `wskit agent-placement revert` and
+  `wskit agent-settings revert` preview by default. With `--apply` they brought
+  back the old state in test folders; on a real account they are untested. After
+  an interrupted apply they do not help: they stop with exit status 2 or 4.
+- **Not working yet:** `setup` (except `setup --unit agent-placement`),
+  `interview`, `status`, `migrate`, `adopt` and `unmanage` also change nothing
+  and exit with status 2.
 
 ## How it fits together
 

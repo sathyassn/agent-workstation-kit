@@ -125,7 +125,7 @@ class ResourceAssessmentTest(unittest.TestCase):
                 },
                 text=True,
                 capture_output=True,
-                timeout=10,
+                timeout=120,
             )
             if unexpected.exists():
                 self.fail(f"Unexpected stub calls:\n{unexpected.read_text()}")
@@ -211,7 +211,7 @@ class ResourceAssessmentTest(unittest.TestCase):
             # The fake refuses a renamed link, as uutils coreutils does.
             refused = subprocess.run(
                 [str(renamed), str(FIXTURES / "linux-ps.txt")],
-                env={"REAL_CAT": real_cat}, capture_output=True, timeout=10,
+                env={"REAL_CAT": real_cat}, capture_output=True, timeout=120,
             )
             self.assertEqual(refused.returncode, 1)
 

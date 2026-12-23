@@ -52,7 +52,7 @@ from pathlib import Path
 
 IDENTITY_RULE_ID = "identity"
 IDENTITY_VERIFIED_MARKER = "PUBLIC_SCAN_IDENTITY_VERIFIED=1"
-COMMAND_TIMEOUT_SECONDS = 5.0
+COMMAND_TIMEOUT_SECONDS = 60.0
 MIN_IDENTITY_TOKEN_LEN = 3
 MACOS_TAILSCALE_APP_BIN = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 # macOS ships scutil here; a bare PATH such as /usr/bin:/bin leaves it out.

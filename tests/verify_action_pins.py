@@ -88,7 +88,7 @@ def verify_pin(pin: str, tag: str) -> str | None:
             capture_output=True,
             text=True,
             env=env,
-            timeout=60,
+            timeout=120,
             check=False,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired) as exc:

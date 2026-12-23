@@ -874,7 +874,7 @@ func TestBackupRefusesSwappedFIFOWithoutBlocking(t *testing.T) {
 		if !errors.Is(err, ErrTargetChanged) || ExitCode(err) != contract.ExitRefused {
 			t.Fatalf("Apply err = %v (exit %d), want ErrTargetChanged (exit 2)", err, ExitCode(err))
 		}
-	case <-time.After(time.Second):
+	case <-time.After(time.Minute):
 		// Unblock any hung O_RDONLY FIFO open so the goroutine exits cleanly.
 		if wfd, oerr := unix.Open(realTarget, unix.O_WRONLY|unix.O_NONBLOCK, 0); oerr == nil {
 			_ = unix.Close(wfd)

@@ -3,7 +3,7 @@ PYTHON ?= python3
 BASH_BIN ?= bash
 IDENTITY_SOURCE ?= $(if $(filter true,$(GITHUB_ACTIONS)),ci,local)
 
-.PHONY: bash-check changelog-assemble changelog-check check ci-check git-discipline-check go-check go-release-check go-test-core go-test-faultinject go-test-faultinject-core go-test-faultinject-crash go-test-units public-check public-draft-check repo-check repo-ci-check repo-non-privacy-check skill-check shell-check stage-wskit-release unit-check unit-non-privacy-check unit-public-scan-check python-check
+.PHONY: bash-check changelog-assemble changelog-check check ci-check git-discipline-check go-check go-release-check go-test-core go-test-faultinject go-test-faultinject-core go-test-faultinject-crash go-test-units public-check public-draft-check release-rehearsal repo-check repo-ci-check repo-non-privacy-check skill-check shell-check stage-wskit-release unit-check unit-non-privacy-check unit-public-scan-check python-check
 
 check: bash-check shell-check python-check unit-check skill-check repo-check git-discipline-check public-draft-check
 
@@ -30,16 +30,19 @@ go-check:
 # every other package, taken as the set difference of the two lists, so a
 # new package always lands in one part.
 GO_UNITS_PACKAGES := ./internal/units/...
+# Ends a hang only. Go's own limit of 10 minutes per package is too short for
+# the crash sweeps on a busy Mac.
+GO_RACE_TIMEOUT := 45m
 go-test-core:
 	@all="$$(go list ./...)" || exit 1; \
 	units="$$(go list $(GO_UNITS_PACKAGES))" || exit 1; \
 	core="$$(printf '%s\n' "$$all" | grep -vxF -e "$$units")" || \
 		{ echo "go-test-core: no packages outside $(GO_UNITS_PACKAGES)" >&2; exit 1; }; \
 	echo "go test -race: $$(printf '%s\n' "$$core" | wc -l | tr -d ' ') packages outside $(GO_UNITS_PACKAGES)"; \
-	go test -race $$core
+	go test -race -timeout $(GO_RACE_TIMEOUT) $$core
 
 go-test-units:
-	go test -race $(GO_UNITS_PACKAGES)
+	go test -race -timeout $(GO_RACE_TIMEOUT) $(GO_UNITS_PACKAGES)
 
 # The tagged engine tests run as two parts. go-test-faultinject-crash runs the
 # three crash sweeps with -run, and go-test-faultinject-core runs everything
@@ -49,10 +52,10 @@ GO_FAULTINJECT_CRASH_TESTS := ^(TestKillDuringRecoveryRecovers|TestClientFaultSw
 go-test-faultinject: go-test-faultinject-core go-test-faultinject-crash
 
 go-test-faultinject-core:
-	go test -race -tags faultinject -skip '$(GO_FAULTINJECT_CRASH_TESTS)' ./internal/engine/...
+	go test -race -timeout $(GO_RACE_TIMEOUT) -tags faultinject -skip '$(GO_FAULTINJECT_CRASH_TESTS)' ./internal/engine/...
 
 go-test-faultinject-crash:
-	go test -race -tags faultinject -run '$(GO_FAULTINJECT_CRASH_TESTS)' ./internal/engine/...
+	go test -race -timeout $(GO_RACE_TIMEOUT) -tags faultinject -run '$(GO_FAULTINJECT_CRASH_TESTS)' ./internal/engine/...
 
 # The release binary check. It fails when the test is missing, so deleting it
 # cannot leave the gate passing on the helper tests alone. The explicit -run
@@ -63,6 +66,13 @@ go-release-check:
 	@go test -list '^$(RELEASE_TEST)$$' ./tests/release/ | grep -qx '$(RELEASE_TEST)' || \
 		{ echo "tests/release has no $(RELEASE_TEST)" >&2; exit 1; }
 	WSKIT_TEST_RELEASE_BINARIES=1 go test -count=1 -run=. -skip='^$$' -timeout 15m -v ./tests/release/
+
+# Run the release workflow's commands locally and install the result, all in a
+# new folder: make release-rehearsal OUT=/absolute/path/to/a/new/folder
+# Add OFFLINE=1 to use only the Go module cache.
+release-rehearsal:
+	@test -n "$(OUT)" || { echo "Set OUT to a new folder for the test release." >&2; exit 1; }
+	@$(PYTHON) -B tests/rehearse_release.py --out "$(OUT)" $(if $(filter 1,$(OFFLINE)),--offline)
 
 override WSKIT_STAGE_DIR := $(value WSKIT_STAGE_DIR)
 export WSKIT_STAGE_DIR

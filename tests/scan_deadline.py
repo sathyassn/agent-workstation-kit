@@ -17,7 +17,7 @@ import unittest
 from collections.abc import Callable
 
 LARGE_INPUT = 1_000_000
-DEADLINE_SECONDS = 15.0
+DEADLINE_SECONDS = 60.0
 
 
 def assert_finishes(

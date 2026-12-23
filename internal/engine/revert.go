@@ -1557,8 +1557,14 @@ func (e *Engine) executeUndoStep(
 	// from a clean, known state.
 	var stepManifest *Manifest
 	if existing, merr := e.readManifest(step.Run); merr == nil && existing != nil {
-		if rerr := e.restore(bk, l, rec, existing, nil); rerr != nil {
+		left, rerr := e.restore(bk, l, rec, existing, nil, nil)
+		if rerr != nil {
 			return nil, rerr
+		}
+		if leftErr := left.orNil(); leftErr != nil {
+			// The step cannot start from a known state; resumeRevert closes
+			// the revert.
+			return nil, leftErr
 		}
 		stepManifest = existing
 	} else {
@@ -1610,7 +1616,7 @@ func (e *Engine) executeUndoStep(
 		return nil, serr
 	}
 
-	keptProviders, keptPaths, err := e.replayManifestForRevert(bk, l, rec, origManifest, closure, keepPaths)
+	keptProviders, keptPaths, err := e.replayManifestForRevert(bk, l, rec, undoTx, origManifest, closure, keepPaths)
 	if err != nil {
 		return nil, err
 	}
@@ -1655,11 +1661,13 @@ func (e *Engine) executeUndoStep(
 }
 
 // replayManifestForRevert replays origManifest in reverse order, skipping any
-// file path or state provider protected by closure or drift-keep policy.
+// file path or state provider protected by closure or drift-keep policy. What it
+// writes is recorded for undo, the running undo step.
 func (e *Engine) replayManifestForRevert(
 	ctx context.Context,
 	l *locks,
 	rec *Record,
+	undo *tx,
 	orig *Manifest,
 	closure *ProtectedAccessClosure,
 	keepPaths map[string]bool,
@@ -1697,7 +1705,7 @@ func (e *Engine) replayManifestForRevert(
 		if err := ctx.Err(); err != nil {
 			return nil, nil, fmt.Errorf("revert state %s: %w", st.Provider, err)
 		}
-		if err := e.restoreState(ctx, l, rec, dir, st, nil); err != nil {
+		if err := e.restoreState(ctx, l, rec, dir, st, nil, undo.watchTargets); err != nil {
 			return nil, nil, fmt.Errorf("%w: %w", ErrRestoreFailed, err)
 		}
 		e.fault(PointRestoreEntry)
@@ -1706,7 +1714,9 @@ func (e *Engine) replayManifestForRevert(
 		if err := ctx.Err(); err != nil {
 			return nil, nil, fmt.Errorf("revert entry %s: %w", en.Path, err)
 		}
-		if err := e.restoreOne(dir, en); err != nil {
+		// The drift check and the operator's choice came before this undo, so
+		// the target is replaced in whatever state it is.
+		if err := e.putBack(dir, en, nil, undo.after); err != nil {
 			return nil, nil, fmt.Errorf("%w: %w", ErrRestoreFailed, err)
 		}
 		if err := e.verifyRestoredEntry(en); err != nil {
@@ -1843,13 +1853,14 @@ func (e *Engine) resumeRevert(
 	if o.RestoreOnly || rec.RestoreOnly {
 		// Restore any in-flight partial undo step back to its pre-step backup
 		// and close the revert with OutcomeFailed (never reapplying).
+		var left *FilesLeftError
 		nextIdx := rec.Revert.next()
 		if nextIdx < len(rec.Revert.Steps) {
 			step := rec.Revert.Steps[nextIdx]
 			if ur, uerr := e.readUndoReceipt(step.Run); uerr == nil && ur == nil {
 				if m, merr := e.readManifest(step.Run); merr == nil && m != nil {
-					if rerr := e.restore(bk, l, rec, m, nil); rerr != nil {
-						return res, rerr
+					if left, err = e.restore(bk, l, rec, m, nil, nil); err != nil {
+						return res, err
 					}
 				}
 			}
@@ -1858,7 +1869,7 @@ func (e *Engine) resumeRevert(
 			return res, err
 		}
 		res.Action = ResumeRestored
-		return res, nil
+		return res, left.orNil()
 	}
 
 	if resolve == nil {
@@ -1873,6 +1884,12 @@ func (e *Engine) resumeRevert(
 	}
 	staleMarked, _, walkErr := e.walkRevert(ctx, l, rec, resolve, revertOpts, k)
 	if walkErr != nil {
+		if errors.Is(walkErr, ErrFilesLeft) && !errors.Is(walkErr, ErrRestoreFailed) {
+			// Every later start would leave the same files, so close the
+			// revert. Its finished steps keep their undo receipts.
+			res.Action = ResumeRestored
+			return res, errors.Join(walkErr, e.closeRevert(bk, l, rec, contract.OutcomeFailed, staleMarked, k))
+		}
 		return res, walkErr
 	}
 	if rec.Revert.Target == PointBaseline && revertOpts.CollectState != nil {

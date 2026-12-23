@@ -1110,15 +1110,26 @@ done
 # held for the whole apply or revert, refuses a second apply and a revert,
 # and stays valid even after revert deletes the state folder.
 hold_lock() {
-  local target=$1 ready="$work/lock-ready"
+  local target=$1 ready="$work/lock-ready" deadline=$((SECONDS + ${LOCK_WAIT_SECONDS:-120}))
   rm -f "$ready"
   python3 -c 'import fcntl, os, sys, time
 fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
 fcntl.flock(fd, fcntl.LOCK_EX)
 open(sys.argv[2], "w").close()
-time.sleep(120)' "$target" "$ready" &
+time.sleep(3600)' "$target" "$ready" &
   lock_pid=$!
-  until [[ -e "$ready" ]]; do sleep 0.1; done
+  # release_lock and the exit trap end the holder, not its sleep.
+  until [[ -e "$ready" ]]; do
+    kill -0 "$lock_pid" 2>/dev/null || fail 'the lock holder ended before it took the lock'
+    if ((SECONDS >= deadline)); then
+      # KILL also ends a holder that hangs or is stopped.
+      kill -KILL "$lock_pid" 2>/dev/null || true
+      wait "$lock_pid" 2>/dev/null || true
+      lock_pid=''
+      fail 'the lock holder did not take the lock in time'
+    fi
+    sleep 0.1
+  done
 }
 release_lock() {
   kill "$lock_pid" 2>/dev/null || true

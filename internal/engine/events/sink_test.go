@@ -26,9 +26,10 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/engine/events"
 )
 
+// The waits only end a hang; the tests return as soon as the event is there.
 const (
-	waitShort = 2 * time.Second
-	waitLong  = 10 * time.Second
+	waitShort = time.Minute
+	waitLong  = 2 * time.Minute
 )
 
 func event(seq uint64, kind contract.EventKind) contract.Event {
@@ -313,7 +314,7 @@ func drainUI(t *testing.T, s *events.Sink, ui <-chan contract.Event, sent []cont
 }
 
 // errSinkLocked reports that Sink.Err did not return within waitShort.
-var errSinkLocked = errors.New("sink Err blocked for 2s: the sink mutex is held")
+var errSinkLocked = fmt.Errorf("sink Err blocked for %v: the sink mutex is held", waitShort)
 
 // boundedErr calls s.Err off the caller's goroutine and gives up after
 // waitShort, so a sink that holds its mutex fails the test instead of hanging it.

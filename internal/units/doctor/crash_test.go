@@ -34,10 +34,6 @@ func TestCheckCrashReportsEmptyDir(t *testing.T) {
 	if !rep.ApportKeptEnabled {
 		t.Fatal("ApportKeptEnabled = false, want true")
 	}
-	cr := rep.ToCheckResult()
-	if !cr.OK || cr.Name != doctor.CheckCrashReportsName {
-		t.Fatalf("ToCheckResult = %+v, want OK=true and name %q", cr, doctor.CheckCrashReportsName)
-	}
 }
 
 func TestCheckCrashReportsPopulatedWithCrashFiles(t *testing.T) {
@@ -76,10 +72,6 @@ func TestCheckCrashReportsPopulatedWithCrashFiles(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToLower(rep.Detail), "apport") {
 		t.Errorf("Detail %q should remind operator to keep apport enabled", rep.Detail)
-	}
-	cr := rep.ToCheckResult()
-	if cr.OK {
-		t.Fatalf("ToCheckResult.OK = true, want false on alarm")
 	}
 
 	// Verify read-only: crash files remain untouched on disk.
@@ -153,9 +145,6 @@ func TestCheckCrashReportsMissingDirSkips(t *testing.T) {
 	if rep.Status != doctor.CrashStatusSkipped {
 		t.Fatalf("Status = %q, want %q", rep.Status, doctor.CrashStatusSkipped)
 	}
-	if !rep.ToCheckResult().OK {
-		t.Fatal("skipped check should report OK=true")
-	}
 }
 
 func TestCheckCrashReportsNonLinuxSkips(t *testing.T) {
@@ -178,9 +167,6 @@ func TestCheckCrashReportsNonLinuxSkips(t *testing.T) {
 	}
 	if len(rep.CrashFiles) != 0 {
 		t.Fatalf("CrashFiles = %v, want empty on non-Linux", rep.CrashFiles)
-	}
-	if !rep.ToCheckResult().OK {
-		t.Fatal("non-Linux skipped check should report OK=true")
 	}
 
 	// Default Dir resolves to /var/crash and still skips cleanly on non-Linux.

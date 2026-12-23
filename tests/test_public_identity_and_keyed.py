@@ -2223,6 +2223,54 @@ class Round2ReviewRegressionTests(unittest.TestCase):
                     )
                     self.assertEqual(expected_rc, res_proc.returncode, res_proc.stdout + res_proc.stderr)
 
+    def test_night_and_manual_scans_read_the_tree_of_main_only(self) -> None:
+        workflow = (ROOT / ".github/workflows/public-scan.yml").read_text(encoding="utf-8")
+        step = "Fetch commit range to scan as git data"
+        script = self._extract_workflow_step_run(".github/workflows/public-scan.yml", step)
+        # The Linux and the macOS step are the same text, so the run below covers both.
+        blocks = [part.split("\n      - name: ", 1)[0] for part in workflow.split(f"- name: {step}\n")[1:]]
+        self.assertEqual(2, len(blocks))
+        self.assertEqual(blocks[0], blocks[1])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git(root, "init", "-q", "-b", "main")
+            (root / "a.txt").write_text("one\n", encoding="utf-8")
+            git(root, "add", "-A")
+            git(root, "commit", "-q", "-m", "chore: first")
+            (root / "a.txt").write_text("two\n", encoding="utf-8")
+            git(root, "commit", "-q", "-a", "-m", "chore: second")
+            head = git(root, "rev-parse", "HEAD").stdout.strip()
+            for event, ref, sha, passes in (
+                ("schedule", "refs/heads/main", head, True),
+                ("workflow_dispatch", "refs/heads/main", head, True),
+                ("workflow_dispatch", "refs/heads/feat/other", head, False),
+                ("schedule", "refs/heads/main", "1" * 40, False),
+                # A push without an earlier commit still fails closed.
+                ("push", "refs/heads/main", head, False),
+            ):
+                with self.subTest(event=event, ref=ref, matching=sha == head):
+                    output = root / ".git" / "output.txt"
+                    output.write_text("", encoding="utf-8")
+                    proc = subprocess.run(
+                        ["bash", "-c", script],
+                        cwd=root,
+                        env={
+                            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                            "EVENT_NAME": event,
+                            "GITHUB_REF": ref,
+                            "PUSH_BEFORE": "",
+                            "PUSH_HEAD": sha,
+                            "REPOSITORY": "acme/lab",
+                            "GITHUB_OUTPUT": str(output),
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(passes, proc.returncode == 0, proc.stdout + proc.stderr)
+                    expected = f"mode=tree\nhead={head}\n" if passes else ""
+                    self.assertEqual(expected, output.read_text(encoding="utf-8"))
+
     def test_l5_unchanged_identity_lines_do_not_exhaust_finding_cap_before_scoping(self) -> None:
         author = join("Kestrel", " ", "Nolan")
         email = join("knolan", "@", "northwind-lab", ".test")

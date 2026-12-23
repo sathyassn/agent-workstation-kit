@@ -57,6 +57,7 @@ type tx struct {
 	protectedPaths map[string]bool
 	keptDriftPaths map[string]bool
 	log            io.Writer // set before the unit enters a step
+	after          *afterLog // the states this run leaves, for a restore
 
 	// opMu serialises mutating calls; mu guards the fields below it.
 	opMu         sync.Mutex
@@ -81,6 +82,7 @@ func newTx(e *Engine, l *locks, rec *Record, desc contract.Description, m *Manif
 		keys:         map[contract.StateKey]bool{},
 		env:          map[string]bool{},
 		droppedNoted: map[string]bool{},
+		after:        e.newAfter(m),
 	}
 	for _, en := range m.Entries {
 		t.paths[en.Path] = true
@@ -207,7 +209,9 @@ func (t *tx) WriteFile(ctx context.Context, path string, data []byte, perm fs.Fi
 	if err := p.refuseUnsafeTarget(); err != nil {
 		return err
 	}
-	if err := t.e.atomicWriteAt(p, fileSpec{data: data, perm: perm, owner: &owner}); err != nil {
+	spec := fileSpec{data: data, perm: perm, owner: &owner}
+	t.after.track(&spec, path)
+	if err := t.e.atomicWriteAt(p, spec); err != nil {
 		return err
 	}
 	action := contract.ActionReplace
@@ -294,9 +298,13 @@ func (t *tx) editFile(
 		return nil
 	}
 	if next == nil {
+		if err := t.after.add(ManifestEntry{Path: path, Kind: KindAbsent}); err != nil {
+			return err
+		}
 		if err := unix.Unlinkat(p.fd(), p.name, 0); err != nil {
 			return fmt.Errorf("remove %q: %w", path, err)
 		}
+		t.after.done(path)
 		if err := t.e.syncDir(p); err != nil {
 			return err
 		}
@@ -304,6 +312,11 @@ func (t *tx) editFile(
 		return nil
 	}
 	spec.data = next
+	if t.after.known(en, currentEntry(path, cur, spec)) {
+		t.after.track(&spec, path)
+	}
+	// Otherwise the file holds somebody's edit made since the backup, and so
+	// will the result. It stays unrecorded, so a restore keeps it.
 	if err := t.e.atomicWriteAt(p, spec); err != nil {
 		return err
 	}
@@ -313,6 +326,17 @@ func (t *tx) editFile(
 	}
 	t.record(en, action, digest(next))
 	return nil
+}
+
+// currentEntry describes what readEditableFile read from path.
+func currentEntry(path string, cur []byte, spec fileSpec) ManifestEntry {
+	if spec.owner == nil || spec.meta == nil {
+		return ManifestEntry{Path: path, Kind: KindAbsent}
+	}
+	return ManifestEntry{
+		Path: path, Kind: KindFile, Mode: spec.perm, UID: spec.owner.UID, GID: spec.owner.GID, Digest: digest(cur),
+		XattrsStatus: spec.meta.XattrsStatus, Xattrs: spec.meta.Xattrs, ACLStatus: spec.meta.ACLStatus, ACL: spec.meta.ACL,
+	}
 }
 
 func (t *tx) readEditableFile(p parent) ([]byte, fileSpec, error) {
@@ -401,9 +425,13 @@ func (t *tx) Remove(ctx context.Context, path string) error {
 	if err := p.refuseUnsafeTarget(); err != nil {
 		return err
 	}
+	if err := t.after.add(ManifestEntry{Path: path, Kind: KindAbsent}); err != nil {
+		return err
+	}
 	if err := unix.Unlinkat(p.fd(), p.name, 0); err != nil {
 		return fmt.Errorf("remove %q: %w", path, err)
 	}
+	t.after.done(path)
 	if err := t.e.syncDir(p); err != nil {
 		return err
 	}
@@ -563,6 +591,9 @@ type containedCommandRunner struct {
 	emit    func(contract.Event)
 	// mu guards rec when invoked from a tx; nil during single-threaded recovery.
 	mu *sync.Mutex
+	// watch, when set, is called before the command; the function it returns
+	// records what the command changed at declared paths.
+	watch func() func() error
 }
 
 func (e *Engine) containedStateRunner(
@@ -573,7 +604,7 @@ func (e *Engine) containedStateRunner(
 	onFail func(error),
 	sinkErr func() error,
 	emit func(contract.Event),
-) platform.CommandRunner {
+) containedCommandRunner {
 	return containedCommandRunner{
 		e: e, l: l, rec: rec, pkgTxn: pkgTxn, log: log,
 		onFail: onFail, sinkErr: sinkErr, emit: emit,
@@ -584,8 +615,13 @@ func (t *tx) containedRunner(pkgTxn bool) containedCommandRunner {
 	return containedCommandRunner{
 		e: t.e, l: t.l, rec: t.rec, pkgTxn: pkgTxn,
 		onFail: t.fail, sinkErr: t.sinkErr, emit: t.Emit, mu: &t.mu, log: t.log,
+		watch: t.watchTargets,
 	}
 }
+
+// watchTargets returns a function that records what a command, started after
+// this call, changed at declared paths.
+func (t *tx) watchTargets() func() error { return t.after.watch(t.m) }
 
 func (r containedCommandRunner) Run(ctx context.Context, spec platform.ExecSpec) (platform.ExecResult, error) {
 	if r.lock != nil {
@@ -604,7 +640,14 @@ func (r containedCommandRunner) Run(ctx context.Context, spec platform.ExecSpec)
 		}
 	}
 	var outBuf, errBuf platform.SyncBuffer
+	changed := func() error { return nil }
+	if r.watch != nil {
+		changed = r.watch()
+	}
 	res, err := r.e.runContained(ctx, r.l, r.rec, r.mu, spec.Argv, spec.Env, spec.Dir, 0, r.pkgTxn, &outBuf, &errBuf, r.onFail, r.sinkErr, r.emit, r.log)
+	if recErr := changed(); recErr != nil {
+		err = errors.Join(err, recErr)
+	}
 	return platform.ExecResult{
 		ExitCode: res.ExitCode,
 		Stdout:   outBuf.String(),
@@ -640,7 +683,12 @@ func (t *tx) Run(ctx context.Context, c contract.Command) (contract.CommandResul
 	if err := t.sinkErr(); err != nil {
 		return contract.CommandResult{}, err
 	}
-	return t.e.runContained(ctx, t.l, t.rec, &t.mu, c.Argv, t.toolEnv(c.EnvKeys), c.Dir, c.Timeout, c.PackageTransaction, nil, nil, t.fail, t.sinkErr, t.Emit, t.log)
+	changed := t.watchTargets()
+	res, err := t.e.runContained(ctx, t.l, t.rec, &t.mu, c.Argv, t.toolEnv(c.EnvKeys), c.Dir, c.Timeout, c.PackageTransaction, nil, nil, t.fail, t.sinkErr, t.Emit, t.log)
+	if recErr := changed(); recErr != nil {
+		err = errors.Join(err, recErr)
+	}
+	return res, err
 }
 
 func (e *Engine) nextCmdSeq(rec *Record, mu *sync.Mutex) int {
