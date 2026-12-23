@@ -13,8 +13,8 @@ if [ "${1:-}" = --help ]; then
     printf '%s\n' 'Usage: bootstrap.sh' \
         '       bootstrap.sh --apply [wskit arguments...]' \
         "Without --apply it only shows what it would do. With --apply it downloads wskit $tag" \
-        'and its SHA256SUMS file from GitHub over https, and installs nothing if the SHA-256' \
-        'does not match.'
+        'and its SHA256SUMS file from GitHub over https. It installs nothing if the SHA-256' \
+        'does not match or the program reports another version.'
     exit 0
 fi
 
@@ -57,6 +57,9 @@ done
 installed=$bin_dir/wskit
 # One line for each program this script installed: its SHA-256 and its tag.
 record=$bin_dir/.wskit-bootstrap
+# This folder exists while one run compares, records and replaces the program.
+lock=$bin_dir/.wskit-bootstrap.lock
+locked=no
 work=''
 had_local=no
 had_bin=no
@@ -64,13 +67,17 @@ had_bin=no
 [ ! -d "$bin_dir" ] || had_bin=yes
 
 cleanup() {
+    [ "$locked" = no ] || rmdir "$lock" 2>/dev/null || :
     [ -z "$work" ] || rm -rf "$work"
     # Remove the folders this run made; rmdir keeps one that holds a file.
     [ "$had_bin" = yes ] || rmdir "$bin_dir" 2>/dev/null || :
     [ "$had_local" = yes ] || rmdir "$HOME/.local" 2>/dev/null || :
 }
+stop_on_signal() {
+    trap 'die "stopped before it was finished"' HUP INT TERM
+}
 trap cleanup EXIT
-trap 'die "stopped before it was finished"' HUP INT TERM
+stop_on_signal
 
 umask 077
 mkdir -p "$bin_dir"
@@ -110,10 +117,12 @@ older() {
 }
 
 download SHA256SUMS
+# The whole row must be the SHA-256, two spaces and the file name.
 expected=$(LC_ALL=C awk -v asset="$asset" '
-    $2 == asset { count++; digest = $1 }
+    $2 == asset { count++; row = $0 }
     END {
-        if (count != 1 || length(digest) != 64 || digest ~ /[^0-9a-f]/) exit 1
+        digest = substr(row, 1, 64)
+        if (count != 1 || row != digest "  " asset || digest ~ /[^0-9a-f]/) exit 1
         print digest
     }
 ' "$work/SHA256SUMS") || die "expected one SHA-256 entry for $asset"
@@ -122,6 +131,16 @@ download "$asset" wskit
 actual=$(checksum "$work/wskit") || die "could not compute SHA-256 for $asset"
 [ "$actual" = "$expected" ] || die "SHA-256 mismatch for $asset"
 chmod 0755 "$work/wskit"
+version=$("$work/wskit" version </dev/null) || die "wskit $tag does not run here; nothing was installed"
+[ "$version" = "$tag" ] || die "the program reports version $version instead of $tag; nothing was installed"
+
+# A signal between making the folder and noting it would leave the folder behind.
+trap '' HUP INT TERM
+if mkdir "$lock" 2>/dev/null; then locked=yes; fi
+stop_on_signal
+if [ "$locked" = no ]; then
+    die "could not make $lock: another install is running, or one was killed; if none is running, delete that folder, then run this again"
+fi
 
 if [ -L "$record" ] || { [ -e "$record" ] && [ ! -f "$record" ]; }; then
     die "$record must be a regular file"
@@ -145,8 +164,8 @@ if [ -e "$installed" ] || [ -L "$installed" ]; then
 fi
 
 if [ "$action" != none ]; then
-    "$work/wskit" version </dev/null >/dev/null || die "wskit $tag does not run here; nothing was installed"
-    # Write the record first, so an interrupted run leaves no unknown program.
+    # Write the record first: a run stopped before the replacement then leaves
+    # the old program and a record that names both, and the next run can go on.
     {
         if [ -f "$record" ]; then cat "$record"; fi
         printf '%s %s\n' "$expected" "$tag"
@@ -165,6 +184,10 @@ case "$action" in
         printf 'Replaced wskit %s with %s.\n' "$old_tag" "$tag"
         ;;
 esac
+trap '' HUP INT TERM
+rmdir "$lock" || die "could not delete $lock"
+locked=no
+stop_on_signal
 if [ "$#" -eq 0 ]; then
     set -- --help
 fi

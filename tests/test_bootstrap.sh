@@ -16,7 +16,7 @@ newer=v99.0.0-alpha.1
 
 mkdir "$fixture/bin" "$fixture/homes" "$fixture/releases"
 export BOOTSTRAP_ASSETS="$fixture/releases" BOOTSTRAP_REQUESTS="$fixture/requests"
-export BOOTSTRAP_CALL="$fixture/call" BOOTSTRAP_UID=1000
+export BOOTSTRAP_CALL="$fixture/call" BOOTSTRAP_BAD_CURL="$fixture/bad-curl" BOOTSTRAP_UID=1000
 export BOOTSTRAP_OS=Linux BOOTSTRAP_CPU=x86_64 BOOTSTRAP_CUT='' BOOTSTRAP_STOP=''
 export PATH="$fixture/bin:$PATH"
 
@@ -34,27 +34,32 @@ cat > "$fixture/bin/id" <<'EOF'
 EOF
 # BOOTSTRAP_CUT=ASSET:STATUS delivers half of ASSET and ends with STATUS.
 # BOOTSTRAP_STOP=ASSET sends the installer a TERM signal during ASSET.
+# A call of any other form is noted in BOOTSTRAP_BAD_CURL, which fails the check.
 cat > "$fixture/bin/curl" <<'EOF'
 #!/bin/sh
 set -eu
-[ "$1" = -q ] && [ "$2" = --fail ] && [ "$3" = --silent ] && [ "$4" = --show-error ]
-[ "$5" = --location ] && [ "$6" = --proto ] && [ "$7" = '=https' ]
-[ "$8" = --proto-redir ] && [ "$9" = '=https' ]
-shift 9
-[ "$1" = --output ]
+bad() {
+    printf 'the installer called curl in another form: %s\n' "$1" > "$BOOTSTRAP_BAD_CURL"
+    exit 1
+}
+[ "$#" -eq 12 ] || bad "$# arguments"
+for want in -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --output; do
+    [ "$1" = "$want" ] || bad "$1 instead of $want"
+    shift
+done
 base=https://github.com/sathyassn/agent-workstation-kit/releases/download/
-case "$3" in
-    "$base"*/*) path=${3#"$base"} ;;
-    *) exit 1 ;;
+case "$2" in
+    "$base"*/*) path=${2#"$base"} ;;
+    *) bad "$2" ;;
 esac
 asset=${path##*/}
 printf '%s\n' "$asset" >> "$BOOTSTRAP_REQUESTS"
 if [ "${BOOTSTRAP_CUT%%:*}" = "$asset" ]; then
     size=$(wc -c < "$BOOTSTRAP_ASSETS/$path")
-    head -c "$((size / 2))" "$BOOTSTRAP_ASSETS/$path" > "$2"
+    head -c "$((size / 2))" "$BOOTSTRAP_ASSETS/$path" > "$1"
     exit "${BOOTSTRAP_CUT##*:}"
 fi
-cp "$BOOTSTRAP_ASSETS/$path" "$2"
+cp "$BOOTSTRAP_ASSETS/$path" "$1"
 if [ "$BOOTSTRAP_STOP" = "$asset" ]; then kill -TERM "$PPID"; fi
 EOF
 chmod +x "$fixture/bin/"*
@@ -73,13 +78,15 @@ sums() {
     (cd "$BOOTSTRAP_ASSETS/$1" && sha256sum wskit-* > SHA256SUMS)
 }
 
-# Each test program writes its target, tag and arguments to BOOTSTRAP_CALL.
+# Each test program prints its tag for the argument `version`. For other
+# arguments it writes its target, tag and arguments to BOOTSTRAP_CALL.
 release() {
     mkdir "$BOOTSTRAP_ASSETS/$1"
     for target in linux-amd64 linux-arm64 darwin-arm64; do
         {
             printf '#!/bin/sh\nprogram="%s %s"\n' "$target" "$1"
             cat <<'EOF'
+if [ "$*" = version ]; then printf '%s\n' "${program#* }"; exit; fi
 printf '%s\n' "$program" "$@" > "$BOOTSTRAP_CALL"
 EOF
         } > "$BOOTSTRAP_ASSETS/$1/wskit-$target"
@@ -97,17 +104,33 @@ installer() {
     printf '%s\n' "$fixture/bootstrap-$1.sh"
 }
 
-# bootstrap TAG [arguments...]
-bootstrap() {
-    script=$(installer "$1")
-    shift
-    "${BOOTSTRAP_SH:-/bin/sh}" "$script" "$@" > "$fixture/output" 2>&1
-}
-
 fail() {
     printf '%s\n' "$1" >&2
     if [ -f "$fixture/output" ]; then sed 's/^/    installer: /' "$fixture/output" >&2; fi
     exit 1
+}
+
+# bootstrap TAG [arguments...]
+bootstrap() {
+    script=$(installer "$1")
+    shift
+    result=0
+    "${BOOTSTRAP_SH:-/bin/sh}" "$script" "$@" > "$fixture/output" 2>&1 || result=$?
+    # A wrong download call ends the check, also where a refusal is expected.
+    test ! -e "$BOOTSTRAP_BAD_CURL" || fail "$(cat "$BOOTSTRAP_BAD_CURL")"
+    return "$result"
+}
+
+# at_move NAME: the next time the installer moves a file to NAME, the commands
+# on standard input run in place of that move, with the arguments of mv.
+at_move() {
+    {
+        printf '#!/bin/sh\nfor last do :; done\n'
+        # shellcheck disable=SC2016 # the stand-in expands these itself
+        printf 'if [ "${last##*/}" != %s ]; then exec /bin/mv "$@"; fi\nrm "$0"\n' "$1"
+        cat
+    } > "$fixture/bin/mv"
+    chmod +x "$fixture/bin/mv"
 }
 
 installs() {
@@ -140,7 +163,13 @@ called() {
     test "$(cat "$BOOTSTRAP_CALL")" = "$(printf '%s\n' "$@")" || fail "expected the call: $*"
 }
 
+nothing_left() {
+    test -z "$(find "$HOME" -name '.wskit.*' -o -name '*.lock')" || fail 'a work folder or the lock was left behind'
+}
+
 wskit=.local/bin/wskit
+record=.local/bin/.wskit-bootstrap
+lock=.local/bin/.wskit-bootstrap.lock
 asset() { printf '%s\n' "$BOOTSTRAP_ASSETS/$1/wskit-linux-amd64"; }
 
 release "$pinned"
@@ -184,9 +213,30 @@ right_checksum_installs() {
     called "linux-amd64 $pinned" --help
     same "$(asset "$pinned")" "$HOME/$wskit"
     test -x "$HOME/$wskit"
-    test -z "$(find "$HOME" -name '.wskit.*')" || fail 'a work folder was left behind'
-    installs "$pinned" --apply version
-    called "linux-amd64 $pinned" version
+    nothing_left
+    installs "$pinned" --apply plan
+    called "linux-amd64 $pinned" plan
+    nothing_left
+}
+
+# The checks below rely on the fake download to reject every other curl call.
+other_download_options_fail_the_check() {
+    good=$root/scripts/bootstrap.sh
+    # shellcheck disable=SC2329 # bootstrap calls it; the change ends with this check
+    installer() { printf '%s\n' "$fixture/changed.sh"; }
+    for change in "s/--proto '=https'/--proto '=http,https'/" "s/--proto '=https'/--proto-default '=https'/" \
+        "s/--proto-redir '=https'/--proto-redir '=http,https'/" 's/ --fail / --fail-early /' \
+        's/ --location / /' 's/curl -q /curl /' 's,https://github,http://github,'; do
+        sed "$change" "$good" > "$fixture/changed.sh"
+        if cmp -s "$good" "$fixture/changed.sh"; then fail "this change does not fit the installer: $change"; fi
+        # Both an expected success and an expected refusal must fail.
+        if (installs "$pinned" --apply) 2>/dev/null; then fail "an install passed with $change"; fi
+        rm "$BOOTSTRAP_BAD_CURL"
+        if (refuses 'download failed for SHA256SUMS' "$pinned" --apply) 2>/dev/null; then
+            fail "a refusal passed with $change"
+        fi
+        rm "$BOOTSTRAP_BAD_CURL"
+    done
 }
 
 each_system_gets_its_program() {
@@ -227,6 +277,22 @@ missing_or_bad_entry_is_refused() {
     refuses 'expected one SHA-256 entry for wskit-linux-amd64' "$pinned" --apply
 }
 
+entry_of_another_form_is_refused() {
+    manifest=$BOOTSTRAP_ASSETS/$pinned/SHA256SUMS
+    cp "$manifest" "$fixture/manifest"
+    for change in 's/wskit-linux-amd64$/& extra/' 's/wskit-linux-amd64$/& /' 's/wskit-linux-amd64$/&.old/' \
+        's/  \(wskit-linux-amd64\)$/ \1/' 's/  \(wskit-linux-amd64\)$/   \1/' \
+        's/  \(wskit-linux-amd64\)$/ *\1/' 's/^\(.*wskit-linux-amd64\)$/ \1/' \
+        's/^.\(.*wskit-linux-amd64\)$/A\1/'; do
+        sed "$change" "$fixture/manifest" > "$manifest"
+        refuses 'expected one SHA-256 entry for wskit-linux-amd64' "$pinned" --apply
+        # Except for the entry of another file, a good entry does not help.
+        case "$change" in *.old/|*' *'*) continue ;; esac
+        grep 'wskit-linux-amd64$' "$fixture/manifest" >> "$manifest"
+        refuses 'expected one SHA-256 entry for wskit-linux-amd64' "$pinned" --apply
+    done
+}
+
 two_entries_are_refused() {
     manifest=$BOOTSTRAP_ASSETS/$pinned/SHA256SUMS
     # The same entry twice, then a second entry with another checksum.
@@ -254,13 +320,13 @@ stopped_download_leaves_nothing() {
 older_version_is_replaced() {
     installs "$older" --apply
     same "$(asset "$older")" "$HOME/$wskit"
-    installs "$pinned" --apply version
+    installs "$pinned" --apply plan
     same "$(asset "$pinned")" "$HOME/$wskit"
-    called "linux-amd64 $pinned" version
+    called "linux-amd64 $pinned" plan
     grep -F "Replaced wskit $older with $pinned." "$fixture/output" >/dev/null || fail 'no report'
     installs "$newer" --apply
     same "$(asset "$newer")" "$HOME/$wskit"
-    test -z "$(find "$HOME" -name '.wskit.*')" || fail 'a work folder was left behind'
+    nothing_left
 }
 
 newer_version_is_kept() {
@@ -325,22 +391,104 @@ program_that_does_not_run_is_not_installed() {
     refuses "wskit $pinned does not run here" "$pinned" --apply
 }
 
-interrupted_replacement_can_be_repeated() {
+program_of_another_version_is_refused() {
+    # The files of another release with a checksum list that fits them.
     installs "$older" --apply
-    # Kill the installer at the moment it would replace the program.
-    cat > "$fixture/bin/mv" <<'EOF'
-#!/bin/sh
-for last do :; done
-case "$last" in */wskit) kill -KILL "$PPID"; exit 1 ;; esac
+    cp "$(asset "$newer")" "$(asset "$pinned")"
+    sums "$pinned"
+    refuses "the program reports version $newer instead of $pinned" "$pinned" --apply
+    same "$(asset "$older")" "$HOME/$wskit"
+    # A version that only starts with the tag is another version.
+    printf '#!/bin/sh\necho %s+dirty\n' "$pinned" > "$(asset "$pinned")"
+    sums "$pinned"
+    refuses "the program reports version $pinned+dirty instead of $pinned" "$pinned" --apply
+    rm -rf "$HOME/.local"
+    refuses "the program reports version $pinned+dirty instead of $pinned" "$pinned" --apply
+}
+
+lock_of_another_run_is_kept() {
+    mkdir -p "$HOME/$lock"
+    refuses "could not make $HOME/$lock: another install is running" "$pinned" --apply
+    rmdir "$HOME/$lock"
+    installs "$older" --apply
+    mkdir "$HOME/$lock"
+    refuses "could not make $HOME/$lock: another install is running" "$pinned" --apply
+    rmdir "$HOME/$lock"
+    installs "$pinned" --apply
+    nothing_left
+}
+
+second_install_at_the_same_time_is_refused() {
+    installs "$older" --apply
+    # While one install writes its record, a second one of a newer version starts.
+    SECOND=$(installer "$newer")
+    export SECOND
+    for name in .wskit-bootstrap wskit; do
+        at_move "$name" <<'EOF'
+if "${BOOTSTRAP_SH:-/bin/sh}" "$SECOND" --apply > "$BOOTSTRAP_CALL.second" 2>&1; then
+    echo 'the second install went on' >> "$BOOTSTRAP_CALL.second"
+fi
 exec /bin/mv "$@"
 EOF
-    chmod +x "$fixture/bin/mv"
+        installs "$pinned" --apply
+        grep -F "could not make $HOME/$lock: another install is running" "$BOOTSTRAP_CALL.second" >/dev/null \
+            || fail "the second install was not refused: $(cat "$BOOTSTRAP_CALL.second")"
+        same "$(asset "$pinned")" "$HOME/$wskit"
+        nothing_left
+        rm -rf "$HOME/.local"
+        installs "$older" --apply
+    done
+    installs "$newer" --apply
+    same "$(asset "$newer")" "$HOME/$wskit"
+}
+
+# Ends the installer with a TERM signal when its record is in place and its
+# program is not.
+stops_after_the_record() {
+    at_move .wskit-bootstrap <<'EOF'
+/bin/mv "$@"
+kill -TERM "$PPID"
+EOF
+    if bootstrap "$pinned" --apply; then fail 'the signal did not stop the installer'; fi
+    grep -F 'stopped before it was finished' "$fixture/output" >/dev/null || fail 'no message'
+    test "$(tail -n 1 "$HOME/$record")" = "$(sha256sum < "$(asset "$pinned")" | cut -d ' ' -f 1) $pinned" \
+        || fail 'the record does not name the new program'
+    nothing_left
+}
+
+stopped_replacement_can_be_repeated() {
+    installs "$older" --apply
+    stops_after_the_record
+    same "$(asset "$older")" "$HOME/$wskit"
+    # The record still names the old program, so the next run may replace it.
+    installs "$pinned" --apply
+    same "$(asset "$pinned")" "$HOME/$wskit"
+    installs "$newer" --apply
+    same "$(asset "$newer")" "$HOME/$wskit"
+}
+
+stopped_first_install_can_be_repeated() {
+    stops_after_the_record
+    test ! -e "$HOME/$wskit" || fail 'a stopped first install left a program'
+    installs "$pinned" --apply
+    same "$(asset "$pinned")" "$HOME/$wskit"
+}
+
+killed_replacement_can_be_repeated() {
+    installs "$older" --apply
+    # Kill the installer at the moment it would replace the program.
+    at_move wskit <<'EOF'
+kill -KILL "$PPID"
+exit 1
+EOF
     # The shell reports the kill on its error output, which is expected here.
     if { bootstrap "$pinned" --apply; } 2>/dev/null; then
         fail 'the kill did not stop the installer'
     fi
-    rm "$fixture/bin/mv"
     same "$(asset "$older")" "$HOME/$wskit"
+    # Nothing can clean up after a kill, so the lock stays and is named.
+    refuses "could not make $HOME/$lock: another install is running, or one was killed" "$pinned" --apply
+    rmdir "$HOME/$lock"
     installs "$pinned" --apply
     same "$(asset "$pinned")" "$HOME/$wskit"
 }
@@ -348,14 +496,17 @@ EOF
 if [ "$#" -eq 0 ]; then
     set -- preview_changes_nothing help_names_the_check \
         wrong_system_is_refused wrong_use_is_refused \
-        right_checksum_installs each_system_gets_its_program \
+        right_checksum_installs each_system_gets_its_program other_download_options_fail_the_check \
         changed_file_is_refused wrong_checksum_is_refused missing_checksum_list_is_refused \
-        missing_or_bad_entry_is_refused two_entries_are_refused cut_download_is_refused \
-        stopped_download_leaves_nothing \
+        missing_or_bad_entry_is_refused entry_of_another_form_is_refused two_entries_are_refused \
+        cut_download_is_refused stopped_download_leaves_nothing \
         older_version_is_replaced newer_version_is_kept versions_replace_in_order \
         file_of_somebody_else_is_kept changed_program_is_kept link_and_folder_are_kept \
         old_version_stays_when_the_new_one_is_bad program_that_does_not_run_is_not_installed \
-        interrupted_replacement_can_be_repeated
+        program_of_another_version_is_refused \
+        lock_of_another_run_is_kept second_install_at_the_same_time_is_refused \
+        stopped_replacement_can_be_repeated stopped_first_install_can_be_repeated \
+        killed_replacement_can_be_repeated
 fi
 checks=0
 failures=0
@@ -364,7 +515,7 @@ for check do
     HOME=$fixture/homes/$check
     export HOME
     mkdir "$HOME"
-    rm -rf "$fixture/pristine" "$BOOTSTRAP_CALL" "$BOOTSTRAP_REQUESTS" "$fixture/output"
+    rm -rf "$fixture/pristine" "$BOOTSTRAP_CALL" "$BOOTSTRAP_REQUESTS" "$BOOTSTRAP_BAD_CURL" "$fixture/output"
     cp -R "$BOOTSTRAP_ASSETS/$pinned" "$fixture/pristine"
     # The subshell keeps `set -e`, which a condition would turn off.
     set +e
