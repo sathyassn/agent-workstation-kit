@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Cross-platform bounded command runner for agent build and test subprocesses.
+#
+# On Linux, wraps the command in a transient systemd user scope under
+# agent-work.slice with hard MemoryMax, MemorySwapMax=0, OOMPolicy=kill,
+# CPUQuota, and TasksMax limits, plus a bounded V8 heap via NODE_OPTIONS.
+# Note: CPUQuota is enforced only when the cgroup v2 `cpu` controller is
+# delegated to user@<uid>.service; otherwise systemd silently ignores it.
+# On macOS (or Linux without a reachable systemd user bus), applies soft
+# process limits via `ulimit -S -u` (skipped with a warning if the user's
+# current process/task count already meets or exceeds --tasks-max) and bounds
+# the V8 heap via NODE_OPTIONS.
+
+set -euo pipefail
+
+memory_max="4G"
+memory_swap_max="0"
+cpu_quota="400%"
+tasks_max="512"
+node_heap_mb="2048"
+slice_name="agent-work.slice"
+set_node_heap=true
+dry_run=false
+require_cgroup=false
+
+usage() {
+  cat <<'EOF'
+Usage: run-bounded [options] [--] <command> [args...]
+
+Runs a command under bounded memory, swap, CPU, and task limits.
+
+Options:
+  --memory-max SIZE       Hard memory ceiling for the scope (default: 4G)
+  --memory-swap-max SIZE  Hard swap ceiling for the scope (default: 0)
+  --cpu-quota PCT         CPUQuota for the scope (default: 400%)
+  --tasks-max N           Maximum concurrent processes/threads (default: 512)
+  --node-heap-mb N        V8 --max-old-space-size in MiB for NODE_OPTIONS (default: 2048)
+  --no-node-heap          Do not modify NODE_OPTIONS
+  --require-cgroup        Fail closed on Linux if systemd-run --user --scope is unavailable
+  --dry-run               Print the wrapped command without executing it
+  -h, --help              Show this help text
+
+Linux cgroup note: transient scopes are placed in --slice=agent-work.slice so
+slice memory ceilings and systemd-oomd rules apply. CPUQuota requires the cgroup
+v2 `cpu` controller to be delegated to user@<uid>.service; without delegation,
+systemd silently ignores CPUQuota.
+EOF
+}
+
+need_value() {
+  if (($# < 2)) || [[ -z "$2" ]]; then
+    printf 'run-bounded: ERROR: %s requires a non-empty value\n' "$1" >&2
+    exit 2
+  fi
+}
+
+while (($# > 0)); do
+  case "$1" in
+    --memory-max) need_value "$@"; memory_max=$2; shift 2 ;;
+    --memory-swap-max) need_value "$@"; memory_swap_max=$2; shift 2 ;;
+    --cpu-quota) need_value "$@"; cpu_quota=$2; shift 2 ;;
+    --tasks-max) need_value "$@"; tasks_max=$2; shift 2 ;;
+    --node-heap-mb) need_value "$@"; node_heap_mb=$2; shift 2 ;;
+    --no-node-heap) set_node_heap=false; shift ;;
+    --require-cgroup) require_cgroup=true; shift ;;
+    --dry-run) dry_run=true; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) printf 'run-bounded: ERROR: unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+
+if (($# == 0)); then
+  printf 'run-bounded: ERROR: a command is required\n' >&2
+  usage >&2
+  exit 2
+fi
+
+if ! [[ "$memory_max" =~ ^[1-9][0-9]*[KMGTP]?$ ]]; then
+  printf 'run-bounded: ERROR: invalid --memory-max: %s\n' "$memory_max" >&2
+  exit 2
+fi
+if ! [[ "$memory_swap_max" =~ ^(0|[1-9][0-9]*[KMGTP]?)$ ]]; then
+  printf 'run-bounded: ERROR: invalid --memory-swap-max: %s\n' "$memory_swap_max" >&2
+  exit 2
+fi
+if ! [[ "$cpu_quota" =~ ^[1-9][0-9]*%$ ]]; then
+  printf 'run-bounded: ERROR: invalid --cpu-quota (expected e.g. 400%%): %s\n' "$cpu_quota" >&2
+  exit 2
+fi
+if ! [[ "$tasks_max" =~ ^[1-9][0-9]*$ ]]; then
+  printf 'run-bounded: ERROR: invalid --tasks-max: %s\n' "$tasks_max" >&2
+  exit 2
+fi
+if [[ "$set_node_heap" == true ]] && ! [[ "$node_heap_mb" =~ ^[1-9][0-9]*$ ]]; then
+  printf 'run-bounded: ERROR: invalid --node-heap-mb: %s\n' "$node_heap_mb" >&2
+  exit 2
+fi
+
+effective_node_options="${NODE_OPTIONS:-}"
+if [[ "$set_node_heap" == true ]] && [[ "$effective_node_options" != *"--max-old-space-size="* ]]; then
+  effective_node_options="${effective_node_options:+${effective_node_options} }--max-old-space-size=${node_heap_mb}"
+fi
+
+print_quoted() {
+  local arg
+  for arg in "$@"; do
+    printf '%q ' "$arg"
+  done
+  printf '\n'
+}
+
+systemd_user_available() {
+  command -v systemd-run >/dev/null 2>&1 || return 1
+  command -v systemctl >/dev/null 2>&1 || return 1
+  systemctl --user is-system-running >/dev/null 2>&1 && return 0
+  # degraded still accepts transient user scopes
+  local state
+  state=$(systemctl --user is-system-running 2>/dev/null || true)
+  [[ "$state" == running || "$state" == degraded || "$state" == starting ]]
+}
+
+os_name="${AWK_RUN_BOUNDED_OS:-$(uname -s)}"
+
+if [[ "$os_name" == Linux ]]; then
+  cmd=(
+    systemd-run --user --scope --quiet --collect
+    "--slice=${slice_name}"
+    -p "MemoryMax=${memory_max}"
+    -p "MemorySwapMax=${memory_swap_max}"
+    -p "OOMPolicy=kill"
+    -p "CPUQuota=${cpu_quota}"
+    -p "TasksMax=${tasks_max}"
+    --
+  )
+  if [[ -n "$effective_node_options" ]]; then
+    cmd+=(env "NODE_OPTIONS=${effective_node_options}")
+  fi
+  cmd+=("$@")
+
+  if [[ "$dry_run" == true ]]; then
+    print_quoted "${cmd[@]}"
+    exit 0
+  fi
+
+  if systemd_user_available; then
+    exec "${cmd[@]}"
+  fi
+
+  if [[ "$require_cgroup" == true ]]; then
+    printf 'run-bounded: ERROR: systemd user manager is unavailable and --require-cgroup was set\n' >&2
+    exit 1
+  fi
+  printf 'run-bounded: WARNING: systemd user manager unavailable; falling back to ulimit + NODE_OPTIONS\n' >&2
+fi
+
+if [[ "$dry_run" == true ]]; then
+  printf 'ulimit -S -u %s && ' "$tasks_max"
+  if [[ -n "$effective_node_options" ]]; then
+    print_quoted env "NODE_OPTIONS=${effective_node_options}" "$@"
+  else
+    print_quoted "$@"
+  fi
+  exit 0
+fi
+
+current_user_tasks() {
+  local uid count
+  uid=$(id -u)
+  if [[ "$os_name" == Linux ]]; then
+    count=$(ps -L -u "$uid" -o tid= 2>/dev/null | wc -l | tr -d '[:space:]' || true)
+  else
+    count=$(ps -u "$uid" -o pid= 2>/dev/null | wc -l | tr -d '[:space:]' || true)
+  fi
+  printf '%s' "${count:-0}"
+}
+
+# Soft process ceiling only (-S); skip with a warning when the user's current
+# process/task count already meets or exceeds tasks_max so exec/fork still works.
+user_tasks=$(current_user_tasks)
+if [[ "$user_tasks" =~ ^[0-9]+$ ]] && ((user_tasks >= tasks_max)); then
+  printf 'run-bounded: WARNING: current user task count (%s) already meets or exceeds --tasks-max (%s); skipping ulimit -S -u\n' \
+    "$user_tasks" "$tasks_max" >&2
+else
+  ulimit -S -u "$tasks_max" 2>/dev/null || true
+fi
+if [[ -n "$effective_node_options" ]]; then
+  export NODE_OPTIONS="$effective_node_options"
+fi
+exec "$@"

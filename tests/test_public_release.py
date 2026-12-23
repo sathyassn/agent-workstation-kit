@@ -718,6 +718,7 @@ class CodeownersCoverageTests(unittest.TestCase):
             self.assertTrue(any("tests/public_scan_identity.py" in i for i in issues), issues)
             self.assertTrue(any("tests/public_scan_keyed.py" in i for i in issues), issues)
             self.assertTrue(any("tests/public_scan_keyed_list.json" in i for i in issues), issues)
+            self.assertTrue(any("tests/public_scan_person_name.py" in i for i in issues), issues)
             self.assertTrue(any("tests/public_scan_modes.json" in i for i in issues), issues)
             self.assertTrue(any("tests/public_scan_exemptions.json" in i for i in issues), issues)
             self.assertTrue(any("tests/public_scan_binary_exceptions.json" in i for i in issues), issues)
@@ -729,6 +730,7 @@ class CodeownersCoverageTests(unittest.TestCase):
                 "/tests/public_scan_identity.py @owner\n"
                 "/tests/public_scan_keyed.py @owner\n"
                 "/tests/public_scan_keyed_list.json @owner\n"
+                "/tests/public_scan_person_name.py @owner\n"
                 "/tests/public_scan_modes.json @owner\n"
                 "/tests/public_scan_exemptions.json @owner\n"
                 "/tests/public_scan_binary_exceptions.json @owner\n"
@@ -745,6 +747,7 @@ class CodeownersCoverageTests(unittest.TestCase):
                 "/tests/public_scan_identity.py @owner\n"
                 "/tests/public_scan_keyed.py @owner\n"
                 "/tests/public_scan_keyed_list.json @owner\n"
+                "/tests/public_scan_person_name.py @owner\n"
                 "/tests/public_scan_modes.json @owner\n"
                 "/tests/public_scan_exemptions.json @owner\n"
                 "/tests/public_scan_binary_exceptions.json @owner\n"
@@ -753,6 +756,48 @@ class CodeownersCoverageTests(unittest.TestCase):
             )
             issues = check_repository.codeowners_issues(root)
             self.assertTrue(any("tests/public_scan_identity.py" in i for i in issues), issues)
+
+    def test_github_ssh_endpoints_exact_allowlist(self) -> None:
+        gh = join("git", "@", "github.com")
+        gh_ssh = join("git", "@", "ssh.github.com")
+        self.assertEqual(
+            frozenset({gh, gh_ssh}),
+            public_release.ALLOWED_EMAIL_ENDPOINTS,
+        )
+        for allowed in (
+            f"{gh}:org/repo.git",
+            f"'{gh}:org/repo.git'",
+            f"OWNER_TEST_ORIGIN={gh}:acme/example.git",
+            f"OWNER_TEST_ORIGIN=ssh://{gh}/acme/example.git",
+            f"ssh://{gh_ssh}:443/org/repo.git",
+            f"'ssh://{gh_ssh}:443/org/repo.git'",
+            f"{gh.upper()}:org/repo.git",
+            f"Git@{gh_ssh.split('@', 1)[1]}:443/org/repo.git",
+        ):
+            self.assertEqual([], public_release.detect_email(allowed), allowed)
+
+        for blocked in (
+            join("user", "@", "github.com"),
+            join("ops", "@", "ssh.github.com"),
+            join("git+tag", "@", "github.com"),
+            join("git", "@", "sub.github.com"),
+            join("git", "@", "gitlab.com"),
+        ):
+            self.assertEqual([blocked], public_release.detect_email(blocked), blocked)
+
+        # Embedded RFC 5322 local-part prefixes (apostrophe, bang, '=' without
+        # SSH context, and unpaired leading apostrophe) MUST NOT be exempted.
+        for embedded, expected in (
+            (f"foo'{gh}", gh),
+            (f"foo'{gh_ssh}", gh_ssh),
+            (f"foo!{gh}", gh),
+            (f"foo!{gh_ssh}", gh_ssh),
+            (f"foo={gh}", gh),
+            (f"foo={gh_ssh}", gh_ssh),
+            (f"'{gh}", gh),
+            (f"'{gh_ssh}", gh_ssh),
+        ):
+            self.assertEqual([expected], public_release.detect_email(embedded), embedded)
 
 
 if __name__ == "__main__":

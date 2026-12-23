@@ -166,3 +166,53 @@ topics = ["containers", "security", "doctor"]
 purpose = "Podman host security metadata reference used to verify rootless execution."
 last_verified = "2026-11-19"
 next_review = "2027-05-19"
+
+[[source]]
+id = "apple-apfs-volumes"
+url = "https://support.apple.com/guide/disk-utility/add-delete-or-erase-apfs-volumes-dskua9e6a110/mac"
+units = ["indexing"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["indexing", "apfs", "macos"]
+purpose = "Adding a dedicated APFS volume inside an existing APFS container for development repositories and build output."
+last_verified = "2026-12-19"
+next_review = "2027-06-19"
+
+[[source]]
+id = "apple-spotlight-privacy"
+url = "https://support.apple.com/guide/mac-help/prevent-spotlight-searches-in-files-mchl1bb43b84/mac"
+units = ["indexing"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["indexing", "spotlight", "macos"]
+purpose = "Excluding development folders or dedicated volumes from Spotlight indexing through System Settings or mdutil."
+last_verified = "2026-12-19"
+next_review = "2027-06-19"
+
+[[source]]
+id = "apple-fsevents"
+url = "https://developer.apple.com/documentation/coreservices/file_system_events"
+units = ["indexing"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["indexing", "fsevents", "macos"]
+purpose = "File System Events architecture on macOS: live event delivery continues while the per-volume on-disk log is disabled with .fseventsd/no_log."
+last_verified = "2026-12-19"
+next_review = "2027-06-19"
+
+[[source]]
+id = "apple-file-provider"
+url = "https://developer.apple.com/documentation/fileprovider"
+units = ["indexing"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["indexing", "file-provider", "macos"]
+purpose = "File Provider domains and cloud storage sync roots that must never receive volume-level indexing suppression."
+last_verified = "2026-12-19"
+next_review = "2027-06-19"
+
+[[source]]
+id = "apple-timemachine-exclusions"
+url = "https://support.apple.com/guide/mac-help/exclude-files-from-a-time-machine-backup-mh15622/mac"
+units = ["indexing"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["indexing", "time-machine", "macos"]
+purpose = "Excluding high-churn dedicated development volumes from Time Machine backups when a backup destination is configured."
+last_verified = "2026-12-19"
+next_review = "2027-06-19"

@@ -121,6 +121,8 @@ const (
 	ProviderAccounts    StateProviderName = "accounts"
 	ProviderLaunchd     StateProviderName = "launchd"
 	ProviderAppFirewall StateProviderName = "app-firewall"
+	ProviderIndexing    StateProviderName = "indexing"
+	ProviderGSettings   StateProviderName = "gsettings"
 )
 
 // Description is what a unit declares before anything runs: the only paths,

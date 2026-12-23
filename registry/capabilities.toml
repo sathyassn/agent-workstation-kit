@@ -40,3 +40,13 @@ reason = "The agent owns the private hook store, while the person connects over 
 unit = "resource-limits"
 os = "darwin"
 reason = "macOS has no per-group memory ceiling. The resource unit uses priority and process limits."
+
+[[gap]]
+unit = "agent-placement"
+os = "darwin"
+reason = "macOS has no group memory ceiling. Agent placement sets the utility QoS and nice 5 only."
+
+[[gap]]
+unit = "agent-placement"
+topology = "single"
+reason = "The shell hook is off by default because your own shells share this account. Set agent_placement.shell_hook to true to start every interactive shell inside the ceiling. Terminals the agent manager opens through agent-work-shell are placed either way."

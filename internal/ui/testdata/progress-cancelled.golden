@@ -1,0 +1,9 @@
+Setting up lab-ws-01
+
+  done    baseline
+  done    ssh
+
+Recent
+  baseline: create /etc/sysctl.d/60-agent-workstation.conf
+
+Run ended: cancelled (exit 130).

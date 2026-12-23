@@ -16,6 +16,7 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/packages"
@@ -527,18 +528,25 @@ func TestApplyVerifyIdempotentReplanAndInterruptedRevertThroughRealEngine(t *tes
 	// A test Root with ScopeUser passes the Wave 1 root admission check; the
 	// unit still describes its own scope.
 	eng, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Root:        fsRoot,
-		Scope:       contract.ScopeUser,
-		Containment: cont,
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc013-pkg"}},
+		JournalDir:      journalDir,
+		HostLock:        lockPath,
+		Root:            fsRoot,
+		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
+		Scope:           contract.ScopeUser,
+		Containment:     cont,
+		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc013-pkg"}},
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
 	}
-	if err := eng.Apply(ctx, unit, plan); err != nil {
-		t.Fatalf("engine.Apply: %v", err)
+	// Pre-existing guard manifest without APT pins is reported as drift by
+	// Status; Apply refuses until the caller explicitly authorises re-apply
+	// (TSK-021).
+	if err := eng.Apply(ctx, unit, plan); !errors.Is(err, engine.ErrDriftFound) {
+		t.Fatalf("engine.Apply with pre-existing manifest = %v, want ErrDriftFound", err)
+	}
+	if err := eng.ApplyWithDrift(ctx, unit, plan, engine.DriftReapply); err != nil {
+		t.Fatalf("engine.ApplyWithDrift: %v", err)
 	}
 	if !maskedAtInstallTime {
 		t.Fatal("SSH and NoMachine services were NOT masked before apt-get install ran")

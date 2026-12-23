@@ -274,6 +274,9 @@ func (e *Engine) mkdirDurableAt(p parent) error {
 	err := unix.Mkdirat(p.fd(), p.name, privateMode)
 	switch {
 	case err == nil:
+		if err := setNewDirMode(p); err != nil {
+			return err
+		}
 		e.trace(traceEntry, p.dir.Name(), p.name)
 	case errors.Is(err, unix.EEXIST):
 		st, statErr := p.lstat()
@@ -287,6 +290,43 @@ func (e *Engine) mkdirDurableAt(p parent) error {
 		return fmt.Errorf("create folder %q: %w", p.path(), err)
 	}
 	return e.syncDir(p)
+}
+
+// setNewDirMode restores privateMode on a directory just created with Mkdirat
+// even when a restrictive process umask cleared owner read or search bits.
+func setNewDirMode(p parent) error {
+	dfd, err := unix.Openat(p.fd(), p.name, dirFlags, 0)
+	if err == nil {
+		chmodErr := unix.Fchmod(dfd, privateMode)
+		_ = unix.Close(dfd)
+		if chmodErr != nil {
+			return fmt.Errorf("chmod folder %q: %w", p.path(), chmodErr)
+		}
+		return nil
+	}
+	if !errors.Is(err, unix.EACCES) {
+		return fmt.Errorf("open folder %q: %w", p.path(), err)
+	}
+	st, statErr := p.lstat()
+	if statErr != nil {
+		return statErr
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return fmt.Errorf("%w: %q is not a folder", ErrPathLink, p.path())
+	}
+	if err := chmodUnreadableDir(p); err != nil {
+		return fmt.Errorf("chmod folder %q: %w", p.path(), err)
+	}
+	dfd, err = unix.Openat(p.fd(), p.name, dirFlags, 0)
+	if err != nil {
+		return fmt.Errorf("open folder %q: %w", p.path(), err)
+	}
+	chmodErr := unix.Fchmod(dfd, privateMode)
+	_ = unix.Close(dfd)
+	if chmodErr != nil {
+		return fmt.Errorf("chmod folder %q: %w", p.path(), chmodErr)
+	}
+	return nil
 }
 
 // createTargetParents creates only missing ancestors of a declared file.

@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +22,7 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
+	"github.com/sathyassn/agent-workstation-kit/internal/redact"
 )
 
 // State key prefixes for the typed operations, as the contract fakes use.
@@ -44,13 +47,16 @@ type errReporter interface{ Err() error }
 
 // tx is the contract.Tx a unit gets for one apply.
 type tx struct {
-	e     *Engine
-	l     *locks
-	desc  contract.Description
-	m     *Manifest
-	paths map[string]bool
-	keys  map[contract.StateKey]bool
-	env   map[string]bool
+	e              *Engine
+	l              *locks
+	desc           contract.Description
+	m              *Manifest
+	paths          map[string]bool
+	keys           map[contract.StateKey]bool
+	env            map[string]bool
+	protectedPaths map[string]bool
+	keptDriftPaths map[string]bool
+	log            io.Writer // set before the unit enters a step
 
 	// opMu serialises mutating calls; mu guards the fields below it.
 	opMu         sync.Mutex
@@ -119,12 +125,20 @@ func (t *tx) sinkErr() error {
 	return errors.Join(sinkErr, failed)
 }
 
-// begin checks that a mutation may start: the target is declared, the step
-// is not cancelled, and no earlier event or journal write has failed.
+// begin checks that a mutation may start: the target is declared, is not
+// protected by an active revert's protected-access closure or drift-keep
+// policy, the step is not cancelled, and no earlier event or journal write has
+// failed.
 func (t *tx) begin(ctx context.Context, path string) (ManifestEntry, error) {
 	en, ok := t.m.entry(path)
 	if !ok || !t.paths[path] {
 		return ManifestEntry{}, &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
+	}
+	if t.protectedPaths[path] {
+		if t.keptDriftPaths[path] {
+			return ManifestEntry{}, fmt.Errorf("%w: path %q is preserved by drift-keep policy", ErrDriftFound, path)
+		}
+		return ManifestEntry{}, fmt.Errorf("%w: path %q is in the protected-access closure", ErrProtectedAccessBroken, path)
 	}
 	if err := ctx.Err(); err != nil {
 		return ManifestEntry{}, fmt.Errorf("tx: %w", err)
@@ -176,6 +190,9 @@ func (t *tx) record(en ManifestEntry, action contract.ChangeAction, after contra
 
 // WriteFile replaces path with data atomically.
 func (t *tx) WriteFile(ctx context.Context, path string, data []byte, perm fs.FileMode, owner contract.Owner) error {
+	if t.e.isClient() && owner.UID != -1 && owner.UID != os.Geteuid() {
+		return ErrClientScope
+	}
 	t.opMu.Lock()
 	defer t.opMu.Unlock()
 	en, err := t.begin(ctx, path)
@@ -337,48 +354,30 @@ func (t *tx) readEditableFile(p parent) ([]byte, fileSpec, error) {
 	return cur, spec, nil
 }
 
+// Backup returns the raw bytes of a prior journal state backup identified by
+// ref ("<runID>:<fileName>") for a unit's Revert step. Invalid run IDs or
+// relative/traversal file names are refused.
+func (t *tx) Backup(ref contract.BackupRef) ([]byte, bool) {
+	runID, fileName, ok := strings.Cut(string(ref), ":")
+	if !ok || fileName == "" || fileName == "." || fileName == ".." || strings.ContainsAny(fileName, "/\\") {
+		return nil, false
+	}
+	if platform.ValidateRunID(contract.RunID(runID)) != nil {
+		return nil, false
+	}
+	data, err := readFileAt(filepath.Join(t.e.backupDir(contract.RunID(runID)), fileName))
+	if err != nil {
+		return nil, false
+	}
+	return data, true
+}
+
 // ReadBackup exposes only declared file backups of a verified run of this unit.
 func (t *tx) ReadBackup(ctx context.Context, id contract.RunID, path string) ([]byte, error) {
 	if _, err := t.begin(ctx, path); err != nil {
 		return nil, err
 	}
-	if err := platform.ValidateRunID(id); err != nil {
-		return nil, fmt.Errorf("backup run: %w", err)
-	}
-	r, err := t.e.readReceipt(id)
-	if err != nil {
-		return nil, err
-	}
-	if r == nil || r.RunID != id || r.Unit != t.desc.Unit || r.Outcome != contract.OutcomeVerified {
-		return nil, fmt.Errorf("%w: no verified receipt for run %q", ErrCorruptRecord, id)
-	}
-	m, err := t.e.readManifest(id)
-	if err != nil {
-		return nil, err
-	}
-	en, ok := m.entry(path)
-	if !ok || m.Unit != r.Unit {
-		return nil, fmt.Errorf("%w: no backup for %q in run %q", ErrCorruptRecord, path, id)
-	}
-	switch en.Kind {
-	case KindAbsent:
-		return nil, nil
-	case KindFile:
-		index, err := strconv.Atoi(en.Data)
-		if err != nil || index < 0 || strconv.Itoa(index) != en.Data || index >= len(m.Entries) || m.Entries[index].Path != path {
-			return nil, fmt.Errorf("%w: invalid file backup for %q", ErrCorruptRecord, path)
-		}
-		data, err := readFileAt(filepath.Join(t.e.backupDir(id), en.Data))
-		if err != nil {
-			return nil, err
-		}
-		if digest(data) != en.Digest {
-			return nil, fmt.Errorf("%w: %q", ErrBackupMismatch, path)
-		}
-		return data, nil
-	default:
-		return nil, fmt.Errorf("%w: %q is not a file backup", ErrUnsupportedTarget, path)
-	}
+	return t.e.readVerifiedBackup(t.desc.Unit, id, path)
 }
 
 // Remove deletes path. A missing path is no change.
@@ -557,6 +556,8 @@ type containedCommandRunner struct {
 	l       *locks
 	rec     *Record
 	pkgTxn  bool
+	log     io.Writer
+	lock    *sync.Mutex // serialises commands when Verify calls the runner directly
 	onFail  func(error)
 	sinkErr func() error
 	emit    func(contract.Event)
@@ -568,24 +569,29 @@ func (e *Engine) containedStateRunner(
 	l *locks,
 	rec *Record,
 	pkgTxn bool,
+	log io.Writer,
 	onFail func(error),
 	sinkErr func() error,
 	emit func(contract.Event),
 ) platform.CommandRunner {
 	return containedCommandRunner{
-		e: e, l: l, rec: rec, pkgTxn: pkgTxn,
+		e: e, l: l, rec: rec, pkgTxn: pkgTxn, log: log,
 		onFail: onFail, sinkErr: sinkErr, emit: emit,
 	}
 }
 
-func (t *tx) containedRunner(pkgTxn bool) platform.CommandRunner {
+func (t *tx) containedRunner(pkgTxn bool) containedCommandRunner {
 	return containedCommandRunner{
 		e: t.e, l: t.l, rec: t.rec, pkgTxn: pkgTxn,
-		onFail: t.fail, sinkErr: t.sinkErr, emit: t.Emit, mu: &t.mu,
+		onFail: t.fail, sinkErr: t.sinkErr, emit: t.Emit, mu: &t.mu, log: t.log,
 	}
 }
 
 func (r containedCommandRunner) Run(ctx context.Context, spec platform.ExecSpec) (platform.ExecResult, error) {
+	if r.lock != nil {
+		r.lock.Lock()
+		defer r.lock.Unlock()
+	}
 	if len(spec.Argv) == 0 {
 		return platform.ExecResult{}, platform.ErrCommandEmpty
 	}
@@ -598,7 +604,7 @@ func (r containedCommandRunner) Run(ctx context.Context, spec platform.ExecSpec)
 		}
 	}
 	var outBuf, errBuf platform.SyncBuffer
-	res, err := r.e.runContained(ctx, r.l, r.rec, r.mu, spec.Argv, spec.Env, spec.Dir, 0, r.pkgTxn, &outBuf, &errBuf, r.onFail, r.sinkErr, r.emit)
+	res, err := r.e.runContained(ctx, r.l, r.rec, r.mu, spec.Argv, spec.Env, spec.Dir, 0, r.pkgTxn, &outBuf, &errBuf, r.onFail, r.sinkErr, r.emit, r.log)
 	return platform.ExecResult{
 		ExitCode: res.ExitCode,
 		Stdout:   outBuf.String(),
@@ -612,6 +618,9 @@ func (r containedCommandRunner) Run(ctx context.Context, spec platform.ExecSpec)
 // after the launch acknowledgement. A package-manager transaction runs with
 // a context that neither cancel nor its timeout can end.
 func (t *tx) Run(ctx context.Context, c contract.Command) (contract.CommandResult, error) {
+	if t.e.isClient() && c.PackageTransaction {
+		return contract.CommandResult{}, ErrClientScope
+	}
 	for _, k := range c.EnvKeys {
 		if !t.env[k] {
 			return contract.CommandResult{}, &contract.UndeclaredTargetError{Kind: contract.TargetEnvKey, Target: k}
@@ -631,7 +640,7 @@ func (t *tx) Run(ctx context.Context, c contract.Command) (contract.CommandResul
 	if err := t.sinkErr(); err != nil {
 		return contract.CommandResult{}, err
 	}
-	return t.e.runContained(ctx, t.l, t.rec, &t.mu, c.Argv, t.toolEnv(c.EnvKeys), c.Dir, c.Timeout, c.PackageTransaction, t.e.opts.ToolLog, nil, t.fail, t.sinkErr, t.Emit)
+	return t.e.runContained(ctx, t.l, t.rec, &t.mu, c.Argv, t.toolEnv(c.EnvKeys), c.Dir, c.Timeout, c.PackageTransaction, nil, nil, t.fail, t.sinkErr, t.Emit, t.log)
 }
 
 func (e *Engine) nextCmdSeq(rec *Record, mu *sync.Mutex) int {
@@ -670,6 +679,7 @@ func (e *Engine) runContained(
 	onFail func(error),
 	sinkErr func() error,
 	emit func(contract.Event),
+	log io.Writer,
 ) (contract.CommandResult, error) {
 	bk := context.WithoutCancel(ctx)
 	seq := e.nextCmdSeq(rec, mu)
@@ -695,15 +705,37 @@ func (e *Engine) runContained(
 	if emit != nil {
 		emit(contract.Event{Kind: contract.EventCommand, Data: map[contract.DataKey]string{contract.DataArgv0: argv[0]}})
 	}
+	var stdoutLog, stderrLog *redact.Writer
+	if log != nil {
+		shared := &commandLog{dst: log}
+		stdoutLog, stderrLog = redact.NewWriter(shared), redact.NewWriter(shared)
+		output, stderr = commandOutput(output, stdoutLog), commandOutput(stderr, stderrLog)
+	}
 	res, err := e.opts.Containment.Run(runCtx, platform.LaunchSpec{
 		Name: name, Scope: e.opts.Scope, Argv: argv, Env: env, Dir: dir,
 		PackageTransaction: pkgTxn, Output: output, Stderr: stderr,
 	}, func(ack platform.LaunchAck) error {
 		// The supervisor waits at its gate until this is durable.
 		sup = ack.Supervisor
-		return e.setRecordCommand(bk, l, rec, mu, &CommandRecord{Name: name, PackageTransaction: pkgTxn, Supervisor: sup})
+		if err := e.setRecordCommand(bk, l, rec, mu, &CommandRecord{Name: name, PackageTransaction: pkgTxn, Supervisor: sup}); err != nil {
+			return err
+		}
+		e.fault(PointLaunchAck)
+		return nil
 	})
+	if stdoutLog != nil {
+		if logErr := errors.Join(stdoutLog.Close(), stderrLog.Close()); logErr != nil {
+			logErr = fmt.Errorf("%w: %w", ErrToolLog, logErr)
+			if onFail != nil {
+				onFail(logErr)
+			}
+			err = errors.Join(err, logErr)
+		}
+	}
 	e.fault(PointCommandDone)
+	if err != nil && pkgTxn {
+		err = fmt.Errorf("%w: %w", errPackageCommand, err)
+	}
 	if err != nil {
 		err = fmt.Errorf("run %s: %w", argv[0], err)
 	}
@@ -740,11 +772,21 @@ func (e *Engine) runContained(
 	return res, err
 }
 
+// commandOutput preserves the raw stream only for in-process state providers.
+func commandOutput(raw, log io.Writer) io.Writer {
+	if raw == nil {
+		return log
+	}
+	return io.MultiWriter(raw, log)
+}
+
 func (t *tx) fail(err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.failed == nil {
 		t.failed = err
+	} else if errors.Is(err, ErrEmptinessUnknown) && !errors.Is(t.failed, ErrEmptinessUnknown) {
+		t.failed = errors.Join(t.failed, err)
 	}
 }
 
@@ -769,7 +811,10 @@ func (t *tx) Emit(ev contract.Event) {
 	}
 	ev.RunID, ev.Unit = t.m.RunID, t.desc.Unit
 	if ev.Step == "" {
-		ev.Step = contract.StepApply
+		ev.Step = t.rec.Step
+		if ev.Step == "" {
+			ev.Step = contract.StepApply
+		}
 	}
 	ev = t.e.deliver(ev)
 	t.mu.Lock()
@@ -843,4 +888,118 @@ func (t *tx) UserGroup(ctx context.Context, want contract.UserGroupState) error 
 // Check is not provided yet.
 func (t *tx) Check(_ context.Context, c contract.CheckSpec) (contract.CheckResult, error) {
 	return contract.CheckResult{Name: c.Name}, fmt.Errorf("%w: Check", ErrUnsupported)
+}
+
+// RecordCreatedFile durably records a file proven created via a no-replace
+// operation in the run's backup manifest so rollback and crash recovery only
+// ever unlink that exact file identity. When tempName is non-empty, rollback
+// also tracks that staging link in the same parent directory across a crash
+// between Linkat and temp cleanup without weakening foreign-link protection (B6, M9).
+func (t *tx) RecordCreatedFile(ctx context.Context, path, tempName string, parentDev, parentIno, fileDev, fileIno uint64, size int64, sum contract.Digest) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("record created file %q: %w", path, err)
+	}
+	clean := filepath.Clean(path)
+	if !filepath.IsAbs(clean) {
+		return fmt.Errorf("%w: created file path %q must be absolute", ErrInvalidOptions, path)
+	}
+	if !validCreatedTempName(tempName, filepath.Base(clean)) {
+		return fmt.Errorf("%w: invalid created file temp name %q", ErrInvalidOptions, tempName)
+	}
+	if isPackageDBPath(clean) {
+		return fmt.Errorf("%w: %q", ErrPackageDBPath, clean)
+	}
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
+	if err := t.sinkErr(); err != nil {
+		return err
+	}
+	en := ManifestEntry{
+		Path:      clean,
+		Kind:      KindCreated,
+		ParentDev: parentDev,
+		ParentIno: parentIno,
+		FileDev:   fileDev,
+		FileIno:   fileIno,
+		Size:      size,
+		Digest:    sum,
+		TempName:  tempName,
+	}
+	replaced := false
+	for i := range t.m.Entries {
+		if t.m.Entries[i].Path == clean && t.m.Entries[i].Kind == KindCreated {
+			t.m.Entries[i] = en
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		t.m.Entries = append(t.m.Entries, en)
+	}
+	dir := t.e.backupDir(t.m.RunID)
+	return t.e.writeJSON(filepath.Join(dir, manifestFile), t.m)
+}
+
+// UnrecordCreatedFile removes a previously recorded KindCreated entry from the
+// manifest when a no-replace link lost a race (EEXIST) and did not create path.
+func (t *tx) UnrecordCreatedFile(ctx context.Context, path string, fileDev, fileIno uint64) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("unrecord created file %q: %w", path, err)
+	}
+	clean := filepath.Clean(path)
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
+	filtered := t.m.Entries[:0]
+	changed := false
+	for _, en := range t.m.Entries {
+		if en.Path == clean && en.Kind == KindCreated && en.FileDev == fileDev && en.FileIno == fileIno {
+			changed = true
+			continue
+		}
+		filtered = append(filtered, en)
+	}
+	t.m.Entries = filtered
+	if !changed {
+		return nil
+	}
+	dir := t.e.backupDir(t.m.RunID)
+	return t.e.writeJSON(filepath.Join(dir, manifestFile), t.m)
+}
+
+// CompletedSteps returns a copy of the durable completed step names recorded on
+// the active journal record (SPC-001 lines 192-198).
+func (t *tx) CompletedSteps() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Clone(t.rec.CompletedSteps)
+}
+
+// CompleteStep durably appends step to the journal record's completed steps
+// under the journal lock so an interrupted revert resumes at the first
+// incomplete step (SPC-001 lines 192-198).
+func (t *tx) CompleteStep(ctx context.Context, step string) error {
+	if step == "" {
+		return nil
+	}
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
+	if err := t.sinkErr(); err != nil {
+		return err
+	}
+	t.mu.Lock()
+	if slices.Contains(t.rec.CompletedSteps, step) {
+		t.mu.Unlock()
+		return nil
+	}
+	t.rec.CompletedSteps = append(t.rec.CompletedSteps, step)
+	snap := *t.rec
+	snap.CompletedSteps = slices.Clone(t.rec.CompletedSteps)
+	t.mu.Unlock()
+	bk := context.WithoutCancel(ctx)
+	if err := t.l.withJournal(bk, func() error { return t.e.writeRecord(&snap) }); err != nil {
+		t.fail(err)
+		return err
+	}
+	t.e.fault(PointMutation)
+	return nil
 }

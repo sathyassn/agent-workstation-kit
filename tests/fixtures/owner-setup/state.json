@@ -1,0 +1,12 @@
+{
+  "signed_in": true,
+  "admin": true,
+  "default_branch": "main",
+  "actions": {"enabled": true, "allowed_actions": "selected", "sha_pinning_required": false},
+  "environments": [],
+  "keys": [],
+  "secrets": [],
+  "variables": [],
+  "ruleset": null,
+  "runs": []
+}

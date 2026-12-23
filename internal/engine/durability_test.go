@@ -101,6 +101,7 @@ func TestBackupIsDurableBeforeIntent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	seedInternalAccountBaseline(t, journal)
 	if err := e.Apply(context.Background(), oneFileUnit{path: "/etc/x.conf"}, contract.Plan{ID: "p", Unit: contract.UnitShell, Digest: "d"}); err != nil {
 		t.Fatal(err)
 	}

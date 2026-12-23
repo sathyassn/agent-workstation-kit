@@ -1,0 +1,23 @@
+Plan for lab-ws-01
+
+Stage baseline (runs as root)
+  baseline  1 change
+    create   /etc/sysctl.d/60-agent-workstation.conf  [low risk]
+Stage remote (runs as root)
+  ssh  1 change
+    replace  /etc/ssh/sshd_config.d/50-kit.conf  [high risk]
+  firewall  1 change
+    set      ufw:allow 2222/tcp  [medium risk]
+    blocked by: ssh
+Stage agent (runs as this account)
+  no units
+
+Risks
+  [high risk]  ssh: replace /etc/ssh/sshd_config.d/50-kit.conf
+  cannot undo  ssh: host keys rotated
+  [medium risk]  firewall: set ufw:allow 2222/tcp
+
+Non-default values
+  ssh  network.ssh.port
+
+3 units, 3 changes, 1 high risk. Nothing changes until you approve this plan.

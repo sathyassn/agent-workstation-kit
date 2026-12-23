@@ -20,25 +20,27 @@ file it touches and writes a receipt; --revert restores exactly what the
 receipt lists.
 
 Reserve-based sizing is the default (read at run time):
-  Memory reserve = fixed part (8 GiB desktop, 2 GiB headless) + 2% of RAM
-  MemoryMax      = RAM - reserve (refused below 2 GiB)
+  Memory reserve = fixed part (16 GiB desktop >= 32 GiB RAM, 8 GiB smaller desktop, 2 GiB headless) + 2% of RAM
+  MemoryMax      = RAM - reserve for user-<uid>.slice (refused below 2 GiB); 85% for agent-work.slice; 75% for orca_agents.slice
   MemoryHigh     = MemoryMax - min(10% of MemoryMax, 8 GiB)
-  MemorySwapMax  = min(25% of (disk swap + planned zram, or active swap), 8 GiB); 0 with no swap
-  CPUWeight      = 50 on agent.slice (app.slice and session.slice keep 100)
+  MemorySwapMax  = min(10% of swap, 1 GiB) on disk-only swap; min(25% of swap, 8 GiB) with zram; 0 with no swap
+  Desktop shield = MemoryLow=2G + ManagedOOMPreference=omit on user session.slice and agent-desktop.slice (propagated via user.slice, user-<uid>.slice, user@<uid>.service)
+  CPUWeight      = 50 on agent.slice and orca_agents.slice (app.slice and session.slice keep 100)
   CPUQuota       = (cores - clamp(ceil(cores * 0.05), 2, 4)) * 100%
 
 Options and explicit overrides (whole numbers: at most six digits, no
 leading zeros):
   --reserve-fixed-gib N      Override the fixed RAM reserve in GiB (positive number)
   --measure                  Show 1.5x the memory in use outside agent work; informational, never applied
-  --cpu-weight N             CPUWeight for agent.slice, 1..10000 (default 50)
+  --cpu-weight N             CPUWeight for agent.slice and orca_agents.slice, 1..10000 (default 50)
   --reserve-cores N          Override reserved CPU cores for CPUQuota (0..1024)
   --memory-high-percent N    Explicit override: MemoryHigh as % of RAM (10..90)
   --memory-max-percent N     Explicit override: MemoryMax as % of RAM (20..95)
   --allow-small-reserve      Accept a --memory-max-percent that leaves less than the reserve or 2 GiB
   --swap-max-percent N       Explicit override: MemorySwapMax as % of RAM (0..50)
   --memory-reserve-percent N Explicit override: reserve as % of RAM (5..50)
-  --oomd-pressure-percent N  ManagedOOMMemoryPressureLimit for the slice (default 60)
+  --oomd-pressure-percent N  ManagedOOMMemoryPressureLimit for agent slices (default 50)
+  --protect-desktop-uid UID  Protect desktop user-<UID>.slice (MemoryMin=4G, MemoryLow=8G, omit oomd, CPUWeight=200)
   --swappiness auto|keep|N   auto: 100 with zram, 10 with disk swap only (default auto)
   --zram-percent N           zram size as a share of RAM; 0 leaves zram alone (default 0)
   --tmp auto|disk|keep       auto: disk-backed /tmp when tmp.mount makes it tmpfs (default auto)
@@ -61,7 +63,8 @@ memory_high_percent=''
 memory_max_percent=''
 swap_max_percent=''
 allow_small_reserve=false
-oomd_pressure_percent=60
+oomd_pressure_percent=50
+protect_desktop_uid=''
 swappiness_mode=auto
 zram_percent=0
 tmp_mode=auto
@@ -81,6 +84,7 @@ while (($#)); do
     --allow-small-reserve) allow_small_reserve=true; shift ;;
     --swap-max-percent) need_value "$@"; swap_max_percent=$2; shift 2 ;;
     --oomd-pressure-percent) need_value "$@"; oomd_pressure_percent=$2; shift 2 ;;
+    --protect-desktop-uid) need_value "$@"; protect_desktop_uid=$2; shift 2 ;;
     --swappiness) need_value "$@"; swappiness_mode=$2; shift 2 ;;
     --zram-percent) need_value "$@"; zram_percent=$2; shift 2 ;;
     --tmp) need_value "$@"; tmp_mode=$2; shift 2 ;;
@@ -121,6 +125,7 @@ fi
 [[ -z "$cpu_weight" ]] || check_int cpu_weight --cpu-weight 1 10000
 [[ -z "$reserve_cores" ]] || check_int reserve_cores --reserve-cores 0 1024
 check_int oomd_pressure_percent --oomd-pressure-percent 10 99
+[[ -z "$protect_desktop_uid" ]] || check_int protect_desktop_uid --protect-desktop-uid 1 999999
 check_int zram_percent --zram-percent 0 100
 case "$swappiness_mode" in
   auto|keep) ;;
@@ -130,6 +135,9 @@ case "$tmp_mode" in auto|disk|keep) ;; *) die '--tmp must be auto, disk or keep.
 id "$agent_account" >/dev/null 2>&1 || die "Unknown account: $agent_account"
 uid=$(id -u "$agent_account")
 [[ "$uid" =~ ^[0-9]+$ ]] || die "Cannot read the UID of $agent_account."
+if [[ -n "$protect_desktop_uid" && "$protect_desktop_uid" == "$uid" ]]; then
+  die "--protect-desktop-uid ($protect_desktop_uid) must not match the agent account UID ($uid)."
+fi
 
 # Unprivileged fixture tests point every host path at a fixture tree. Root
 # never honours it: common.sh re-runs root with an empty environment, and this
@@ -166,16 +174,36 @@ stop_point() {
 
 slice_name=agent-work.slice
 slice_path=/etc/systemd/user/$slice_name
+work_slice_dropin_dir=/etc/systemd/user/agent-work.slice.d
+work_slice_dropin_path=$work_slice_dropin_dir/50-agent-workstation.conf
 parent_slice_dir=/etc/systemd/user/agent.slice.d
 parent_slice_path=$parent_slice_dir/50-agent-workstation-kit.conf
+orca_slice_dir=/etc/systemd/user/orca_agents.slice.d
+orca_slice_path=$orca_slice_dir/50-agent-workstation.conf
+session_slice_dir=/etc/systemd/user/session.slice.d
+session_slice_path=$session_slice_dir/50-agent-workstation.conf
+agent_desktop_slice_dir=/etc/systemd/user/agent-desktop.slice.d
+agent_desktop_slice_path=$agent_desktop_slice_dir/50-agent-workstation.conf
+oomd_conf_dir=/etc/systemd/oomd.conf.d
+oomd_conf_path=$oomd_conf_dir/50-agent-workstation.conf
 sysctl_path=/etc/sysctl.d/60-agent-workstation-swap.conf
 zram_path=/etc/systemd/zram-generator.conf
 tmp_mask_path=/etc/systemd/system/tmp.mount
-# The same ceiling on the agent's whole user-<uid>.slice holds everything the
+# The outer ceiling on the agent's whole user-<uid>.slice holds everything the
 # account runs outside agent-work.slice too: its user manager, Orca and other
-# user services, and shells. Only root can change this system-level drop-in.
+# user services, and shells. Only root can change these system-level drop-ins.
+user_root_slice_dir=/etc/systemd/system/user.slice.d
+user_root_slice_path=$user_root_slice_dir/50-agent-workstation.conf
 user_slice_dropin=/etc/systemd/system/user-$uid.slice.d/50-agent-workstation.conf
+user_service_dropin_dir=/etc/systemd/system/user@$uid.service.d
+user_service_dropin_path=$user_service_dropin_dir/50-agent-workstation.conf
 legacy_dropin=/etc/systemd/system/user-$uid.slice.d/50-agent-fleet.conf
+desktop_protect_dir=''
+desktop_protect_path=''
+if [[ -n "$protect_desktop_uid" ]]; then
+  desktop_protect_dir=/etc/systemd/system/user-$protect_desktop_uid.slice.d
+  desktop_protect_path=$desktop_protect_dir/50-desktop-protect.conf
+fi
 state_parent=/var/lib/agent-workstation-kit
 lock_file=$state_parent/resource-policy.lock
 state_dir=$state_parent/resource-policy
@@ -357,7 +385,7 @@ trap 'rm -rf "$work_dir"' EXIT
 # Receipts from an earlier receipt version or formula version are refused.
 # ---------------------------------------------------------------------------
 current_receipt_version=2
-current_formula_version=2
+current_formula_version=3
 earlier_receipt_msg="This host's resource policy was applied by an earlier version. Revert it with the version that applied it, then apply again."
 declare -A r_input=() r_reading=() r_value=()
 declare -A step_kind=() step_path=() step_action=() step_backup=() step_installed=() step_done=() step_undone=()
@@ -679,12 +707,13 @@ esac
 # policy without a revert and a new review.
 # ---------------------------------------------------------------------------
 input_keys=(reserve_fixed_gib memory_reserve_percent memory_high_percent memory_max_percent swap_max_percent
-  cpu_weight reserve_cores oomd_pressure_percent swappiness zram_percent tmp allow_small_reserve)
+  cpu_weight reserve_cores oomd_pressure_percent protect_desktop_uid swappiness zram_percent tmp allow_small_reserve)
 declare -A inputs=(
   [reserve_fixed_gib]=${reserve_fixed_gib:--} [memory_reserve_percent]=${memory_reserve_percent:--}
   [memory_high_percent]=${memory_high_percent:--} [memory_max_percent]=${memory_max_percent:--}
   [swap_max_percent]=${swap_max_percent:--} [cpu_weight]=${cpu_weight:--} [reserve_cores]=${reserve_cores:--}
-  [oomd_pressure_percent]=$oomd_pressure_percent [swappiness]=$swappiness_mode [zram_percent]=$zram_percent
+  [oomd_pressure_percent]=$oomd_pressure_percent [protect_desktop_uid]=${protect_desktop_uid:--}
+  [swappiness]=$swappiness_mode [zram_percent]=$zram_percent
   [tmp]=$tmp_mode [allow_small_reserve]=$allow_small_reserve
 )
 if [[ "$APPLY_CHANGES" == true && ( -e "$(host_path "$lock_file")" || -L "$(host_path "$lock_file")" ) ]]; then
@@ -740,7 +769,13 @@ if [[ -e "$(host_path "$receipt")" ]]; then
 fi
 
 role_default_gib=2
-[[ "$role_label" != desktop ]] || role_default_gib=8
+if [[ "$role_label" == desktop ]]; then
+  if ((total_kib >= 32 * 1024 * 1024)); then
+    role_default_gib=16
+  else
+    role_default_gib=8
+  fi
+fi
 role_default_kib=$((role_default_gib * 1024 * 1024))
 tasks_max=$(calculate_tasks_max "$total_kib")
 
@@ -806,13 +841,23 @@ if ((zram_planned_kib > 0)); then
 else
   swap_basis_kib=$swap_total_kib
 fi
+swap_disk_only=false
+if ((zram_planned_kib == 0 && zram_swap_kib == 0 && disk_swap_kib > 0)); then
+  swap_disk_only=true
+fi
 if [[ -n "$swap_max_percent" ]]; then
   swap_max=$((total_kib * swap_max_percent / 100))
   swap_max_derivation="${swap_max_percent}% of $(gib "$total_kib") RAM (override: --swap-max-percent)"
+  if [[ "$swap_disk_only" == true ]] && ((swap_max > 1048576)); then
+    warn "--swap-max-percent ${swap_max_percent} sets MemorySwapMax=$(gib "$swap_max") above the 1 GiB disk-only swap guardrail; validate-host.sh will fail unless zram is enabled."
+  fi
+elif [[ "$swap_disk_only" == true ]]; then
+  swap_max=$(calculate_swap_max_kib "$swap_basis_kib" disk)
+  swap_max_derivation="min(10% of $(gib "$swap_total_kib") disk swap, 1 GiB)"
 else
   swap_max=$(calculate_swap_max_kib "$swap_basis_kib")
   if ((swap_basis_kib == 0)); then
-    swap_max_derivation='no swap configured (formula: min(25% of swap, 8 GiB))'
+    swap_max_derivation='no swap configured (formula: min(10% of disk swap, 1 GiB) or min(25% of zram swap, 8 GiB))'
   elif ((zram_planned_kib > 0 && zram_swap_kib > 0)); then
     swap_max_derivation="min(25% of ($(gib "$disk_swap_kib") disk swap + $(gib "$zram_planned_kib") planned zram at ${zram_percent}% of RAM, replacing $(gib "$zram_swap_kib") active zram), 8 GiB)"
   elif ((zram_planned_kib > 0)); then
@@ -821,6 +866,21 @@ else
     swap_max_derivation="min(25% of $(gib "$swap_total_kib") swap, 8 GiB)"
   fi
 fi
+
+# Ordered ceilings: orca_agents.slice (75%) < agent-work.slice (85%) < user-<uid>.slice (100%).
+work_memory_max=$((memory_max * 85 / 100))
+orca_memory_max=$((memory_max * 75 / 100))
+if [[ -n "$memory_high_percent" ]]; then
+  work_memory_high=$((memory_high * 85 / 100))
+  orca_memory_high=$((memory_high * 75 / 100))
+else
+  work_memory_high=$(calculate_memory_high_kib "$work_memory_max") || die 'Cannot calculate agent-work.slice MemoryHigh.'
+  orca_memory_high=$(calculate_memory_high_kib "$orca_memory_max") || die 'Cannot calculate orca_agents.slice MemoryHigh.'
+fi
+work_swap_max=$swap_max
+orca_swap_max=$swap_max
+orca_tasks_max=$tasks_max
+((orca_tasks_max <= 4096)) || orca_tasks_max=4096
 
 if [[ -n "$cpu_weight" ]]; then
   cpu_weight_value=$cpu_weight
@@ -891,11 +951,27 @@ if [[ "$mask_tmp" == true && -L "$(host_path "$tmp_mask_path")" ]]; then
   mask_tmp=false
 fi
 
-for path in "$parent_slice_dir" "$parent_slice_path" "$slice_path" "$sysctl_path" "$zram_path" "$user_slice_dropin" "${oomd_vendor_dropins[@]}"; do
+for path in "$parent_slice_dir" "$parent_slice_path" "$work_slice_dropin_dir" "$work_slice_dropin_path" \
+  "$orca_slice_dir" "$orca_slice_path" "$session_slice_dir" "$session_slice_path" \
+  "$agent_desktop_slice_dir" "$agent_desktop_slice_path" "$oomd_conf_dir" "$oomd_conf_path" \
+  "$slice_path" "$sysctl_path" "$zram_path" "$user_root_slice_dir" "$user_root_slice_path" \
+  "$user_slice_dropin" "$user_service_dropin_dir" "$user_service_dropin_path" \
+  "${oomd_vendor_dropins[@]}"; do
   [[ ! -L "$(host_path "$path")" ]] || die "$path is a symbolic link; review it by hand."
 done
-[[ ! -e "$(host_path "$parent_slice_dir")" || -d "$(host_path "$parent_slice_dir")" ]] ||
-  die "$parent_slice_dir exists and is not a directory; review it by hand."
+if [[ -n "$desktop_protect_path" ]]; then
+  for path in "$desktop_protect_dir" "$desktop_protect_path"; do
+    [[ ! -L "$(host_path "$path")" ]] || die "$path is a symbolic link; review it by hand."
+  done
+  [[ ! -e "$(host_path "$desktop_protect_dir")" || -d "$(host_path "$desktop_protect_dir")" ]] ||
+    die "$desktop_protect_dir exists and is not a directory; review it by hand."
+fi
+for dir_path in "$parent_slice_dir" "$work_slice_dropin_dir" "$orca_slice_dir" \
+  "$session_slice_dir" "$agent_desktop_slice_dir" "$oomd_conf_dir" \
+  "$user_root_slice_dir" "$user_service_dropin_dir"; do
+  [[ ! -e "$(host_path "$dir_path")" || -d "$(host_path "$dir_path")" ]] ||
+    die "$dir_path exists and is not a directory; review it by hand."
+done
 
 # ---------------------------------------------------------------------------
 # Render the desired files.
@@ -920,23 +996,88 @@ ConditionUser=$agent_account
 [Slice]
 CPUQuota=${cpu_quota_percent}%
 TasksMax=$tasks_max
+MemoryHigh=${work_memory_high}K
+MemoryMax=${work_memory_max}K
+MemorySwapMax=${work_swap_max}K
+EOF
+if [[ "$oomd_available" == true ]]; then
+  printf '%s\n' 'ManagedOOMMemoryPressure=kill' "ManagedOOMMemoryPressureLimit=${oomd_pressure_percent}%" 'ManagedOOMSwap=kill' >>"$work_dir/slice"
+fi
+cat >"$work_dir/work-slice-dropin" <<EOF
+# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.
+[Slice]
+MemoryHigh=${work_memory_high}K
+MemoryMax=${work_memory_max}K
+MemorySwapMax=${work_swap_max}K
+EOF
+if [[ "$oomd_available" == true ]]; then
+  printf '%s\n' 'ManagedOOMMemoryPressure=kill' "ManagedOOMMemoryPressureLimit=${oomd_pressure_percent}%" 'ManagedOOMSwap=kill' >>"$work_dir/work-slice-dropin"
+fi
+cat >"$work_dir/orca-slice" <<EOF
+# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.
+[Slice]
+CPUWeight=$cpu_weight_value
+TasksMax=$orca_tasks_max
+MemoryHigh=${orca_memory_high}K
+MemoryMax=${orca_memory_max}K
+MemorySwapMax=${orca_swap_max}K
+EOF
+if [[ "$oomd_available" == true ]]; then
+  printf '%s\n' 'ManagedOOMMemoryPressure=kill' "ManagedOOMMemoryPressureLimit=${oomd_pressure_percent}%" 'ManagedOOMSwap=kill' >>"$work_dir/orca-slice"
+fi
+cat >"$work_dir/session-slice" <<'EOF'
+# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.
+[Slice]
+MemoryLow=2G
+ManagedOOMPreference=omit
+EOF
+cat >"$work_dir/agent-desktop-slice" <<'EOF'
+# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.
+[Slice]
+MemoryLow=2G
+ManagedOOMPreference=omit
+EOF
+cat >"$work_dir/user-root-slice" <<'EOF'
+# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.
+[Slice]
+MemoryLow=2G
+EOF
+cat >"$work_dir/user-slice" <<EOF
+# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.
+# The whole account of $agent_account, not only agent-work.slice.
+# ManagedOOM* is intentionally omitted here: systemd-oomd ignores ManagedOOMPreference=omit
+# across the system/user ownership boundary, so oomd kill rules stay confined to user slices.
+[Slice]
+CPUQuota=${cpu_quota_percent}%
+TasksMax=$tasks_max
+MemoryLow=2G
 MemoryHigh=${memory_high}K
 MemoryMax=${memory_max}K
 MemorySwapMax=${swap_max}K
 EOF
 if [[ "$oomd_available" == true ]]; then
-  printf '%s\n' 'ManagedOOMMemoryPressure=kill' "ManagedOOMMemoryPressureLimit=${oomd_pressure_percent}%" >>"$work_dir/slice"
-fi
-cat >"$work_dir/user-slice" <<EOF
+  cat >"$work_dir/oomd-conf" <<'EOF'
 # Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.
-# The whole account of $agent_account, not only agent-work.slice.
-[Slice]
-CPUQuota=${cpu_quota_percent}%
-TasksMax=$tasks_max
-MemoryHigh=${memory_high}K
-MemoryMax=${memory_max}K
-MemorySwapMax=${swap_max}K
+[OOM]
+DefaultMemoryPressureDurationSec=10s
+SwapUsedLimit=50%
 EOF
+fi
+cat >"$work_dir/user-service" <<'EOF'
+# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.
+[Service]
+MemoryLow=2G
+EOF
+if [[ -n "$desktop_protect_path" ]]; then
+  cat >"$work_dir/desktop-protect" <<'EOF'
+# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.
+[Slice]
+MemoryMin=4G
+MemoryLow=8G
+ManagedOOMPreference=omit
+CPUWeight=200
+EOF
+fi
 if [[ -n "$swappiness" ]]; then
   printf '%s\n' '# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.' \
     "vm.swappiness = $swappiness" >"$work_dir/sysctl"
@@ -950,7 +1091,7 @@ for index in "${!oomd_vendor_dropins[@]}"; do
   section=Slice
   [[ "${oomd_vendor_dropins[index]}" == */user@.service.d/* ]] && section=Service
   printf '%s\n' '# Managed by agent-workstation-kit apply-resource-policy-linux.sh; undo with --revert.' \
-    '# Replaces the vendor oomd default so oomd acts only on agent-work.slice.' \
+    '# Replaces the vendor oomd default so oomd acts only on agent slices.' \
     "[$section]" 'ManagedOOMMemoryPressure=auto' 'ManagedOOMSwap=auto' >"$work_dir/oomd-$index"
 done
 
@@ -965,13 +1106,23 @@ plan_file() {
   fi
 }
 plan_file "$parent_slice_path" "$work_dir/parent-slice"
+plan_file "$work_slice_dropin_path" "$work_dir/work-slice-dropin"
+plan_file "$orca_slice_path" "$work_dir/orca-slice"
+plan_file "$session_slice_path" "$work_dir/session-slice"
+plan_file "$agent_desktop_slice_path" "$work_dir/agent-desktop-slice"
 plan_file "$slice_path" "$work_dir/slice"
+plan_file "$oomd_conf_path" "$work_dir/oomd-conf"
 plan_file "$sysctl_path" "$work_dir/sysctl"
 plan_file "$zram_path" "$work_dir/zram"
 for index in "${!oomd_vendor_dropins[@]}"; do
   plan_file "${oomd_vendor_dropins[index]}" "$work_dir/oomd-$index"
 done
+plan_file "$user_root_slice_path" "$work_dir/user-root-slice"
 plan_file "$user_slice_dropin" "$work_dir/user-slice"
+plan_file "$user_service_dropin_path" "$work_dir/user-service"
+if [[ -n "$desktop_protect_path" ]]; then
+  plan_file "$desktop_protect_path" "$work_dir/desktop-protect"
+fi
 [[ "$mask_tmp" == true ]] && changes+=("mask|$tmp_mask_path|created|-")
 [[ -n "$swappiness" && "$swappiness" != "$current_swappiness" ]] && changes+=("sysctl|vm.swappiness|$current_swappiness|$swappiness")
 [[ -e "$(host_path "/var/lib/systemd/linger/$agent_account")" ]] || changes+=("linger|$agent_account|enabled|-")
@@ -1002,14 +1153,16 @@ cat <<EOF
   MemoryMax:          $(gib "$memory_max") = ${memory_max_derivation}
   MemoryHigh:         $(gib "$memory_high") = ${memory_high_derivation}
   MemorySwapMax:      $(gib "$swap_max") = ${swap_max_derivation}
+  Ordered ceilings:   orca_agents.slice ($(gib "$orca_memory_high") / $(gib "$orca_memory_max")) < agent-work.slice ($(gib "$work_memory_high") / $(gib "$work_memory_max")) < user-${uid}.slice ($(gib "$memory_high") / $(gib "$memory_max"))
   Outside the slice:  $(gib $((total_kib - memory_max))) (${reserve_note})
+  User desktop shield: session.slice and agent-desktop.slice (MemoryLow=2G, ManagedOOMPreference=omit)
   CPUWeight:          ${cpu_weight_value} on agent.slice (${cpu_weight_source})
   CPUQuota:           ${cpu_quota_percent}% = ${cpu_quota_derivation}
   TasksMax:           $tasks_max (formula: clamp(RAM GiB x 128, 4096, 16384))
 EOF
 if [[ "$oomd_available" == true ]]; then
-  printf '  oomd:               kill in the slice above %s%% memory pressure\n' "$oomd_pressure_percent"
-  printf '  oomd scope:         agent-work.slice only; overrides %s vendor default drop-in(s)\n' "${#oomd_vendor_dropins[@]}"
+  printf '  oomd:               kill in agent slices above %s%% memory pressure and on swap\n' "$oomd_pressure_percent"
+  printf '  oomd scope:         agent-work.slice and orca_agents.slice (user workload slices only; user-%s.slice excluded); overrides %s vendor default drop-in(s)\n' "$uid" "${#oomd_vendor_dropins[@]}"
   printf '\n  Current oomd settings (systemctl cat, ManagedOOM lines):\n'
   { systemctl cat -- "user@$uid.service" -.slice 2>/dev/null | grep -E '^# /|ManagedOOM' ||
       printf '(no ManagedOOM settings found)\n'; } | sed 's/^/    /'
@@ -1018,6 +1171,9 @@ if [[ "$oomd_available" == true ]]; then
   printf '\n'
 else
   printf '  oomd:               unavailable; MemoryHigh throttles and MemoryMax runs the kernel OOM killer inside the slice only\n'
+fi
+if [[ -n "$protect_desktop_uid" ]]; then
+  printf '  Desktop protection: user-%s.slice (MemoryMin=4G, MemoryLow=8G, ManagedOOMPreference=omit, CPUWeight=200)\n' "$protect_desktop_uid"
 fi
 printf '  vm.swappiness:      %s\n' "${swappiness:-unchanged ($current_swappiness)}"
 printf '  zram:               %s\n' "$( ((zram_percent > 0)) && printf 'zram0 at %s%% of RAM from the next boot' "$zram_percent" || printf 'unchanged')"

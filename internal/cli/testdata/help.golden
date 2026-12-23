@@ -21,6 +21,7 @@ Commands:
   explain          Explain a unit or a configuration field
   next             Show the next action for the conductor
   plan             Show the resolved setup plan
+  restore-points   List recorded restore points
   resume           Resume an interrupted run
   revert           Revert to a restore point or to the baseline
   setup            Run setup by stage (previews unless --apply is given)
@@ -34,6 +35,7 @@ Configuration commands:
 
 Unit commands (wskit UNIT VERB):
   accounts         The accounts unit (identity)
+  agent-placement  The agent-placement unit (ops)
   agent-settings   The agent-settings unit (agent)
   agentctl         The agentctl unit (system)
   audit-agent      The audit-agent unit (ops)

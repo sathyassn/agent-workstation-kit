@@ -17,6 +17,8 @@ import (
 
 	wskit "github.com/sathyassn/agent-workstation-kit"
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/ui"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/catalog"
 )
 
@@ -146,6 +148,7 @@ func TestExitCodesMatchSPC001(t *testing.T) {
 		{name: "drift", err: NewError(ClassDrift, errors.New("x")), want: contract.ExitDriftFound},
 		{name: "cancelled", err: NewError(ClassCancelled, context.Canceled), want: contract.ExitCancelled},
 		{name: "wrapped drift", err: errors.Join(errors.New("ctx"), NewError(ClassDrift, errors.New("x"))), want: contract.ExitDriftFound},
+		{name: "engine drift", err: rootStepError(engine.ErrDriftFound), want: contract.ExitDriftFound},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -193,7 +196,7 @@ func TestExecuteExitCodes(t *testing.T) {
 		{name: "version has no JSON form", args: []string{cmdVersion, "--json"}, code: contract.ExitRefused, class: ClassUsage},
 		{name: "stub top-level", args: []string{contract.VerbStatus.String()}, code: contract.ExitRefused, class: ClassNotImplemented},
 		{name: "stub unit verb", args: []string{contract.UnitShell.String(), contract.VerbApply.String(), "--apply"}, code: contract.ExitRefused, class: ClassNotImplemented},
-		{name: "stub doctor unit verb", args: []string{contract.VerbDoctor.String(), contract.VerbVerify.String()}, code: contract.ExitRefused, class: ClassNotImplemented},
+		{name: "stub doctor unit verb", args: []string{contract.VerbDoctor.String(), contract.VerbExplain.String()}, code: contract.ExitRefused, class: ClassNotImplemented},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -222,25 +225,34 @@ func TestExecuteExitCodes(t *testing.T) {
 	}
 }
 
-func compileSchema(t *testing.T, name string) *jsonschema.Schema { //nolint:unparam // reusable for future CLI JSON schemas
+func compileSchema(t *testing.T, name string) *jsonschema.Schema {
 	t.Helper()
-	raw, err := fs.ReadFile(wskit.SchemaFS(), "schema/json/"+name+".schema.json")
+	entries, err := fs.ReadDir(wskit.SchemaFS(), "schema/json")
 	if err != nil {
-		t.Fatalf("read schema: %v", err)
-	}
-	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
-	if err != nil {
-		t.Fatalf("parse schema: %v", err)
+		t.Fatalf("read schema dir: %v", err)
 	}
 	c := jsonschema.NewCompiler()
 	c.DefaultDraft(jsonschema.Draft2020)
-	url := "https://example.invalid/" + name + ".schema.json"
-	if err := c.AddResource(url, doc); err != nil {
-		t.Fatalf("add schema: %v", err)
+	const baseURL = "https://github.com/sathyassn/agent-workstation-kit/schema/json/"
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".schema.json") {
+			continue
+		}
+		raw, err := fs.ReadFile(wskit.SchemaFS(), "schema/json/"+entry.Name())
+		if err != nil {
+			t.Fatalf("read schema %s: %v", entry.Name(), err)
+		}
+		doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("parse schema %s: %v", entry.Name(), err)
+		}
+		if err := c.AddResource(baseURL+entry.Name(), doc); err != nil {
+			t.Fatalf("add schema %s: %v", entry.Name(), err)
+		}
 	}
-	s, err := c.Compile(url)
+	s, err := c.Compile(baseURL + name + ".schema.json")
 	if err != nil {
-		t.Fatalf("compile schema: %v", err)
+		t.Fatalf("compile schema %s: %v", name, err)
 	}
 	return s
 }
@@ -546,5 +558,39 @@ func TestIsTerminalFalseWithoutTerminal(t *testing.T) {
 	}
 	if isTerminal(&bytes.Buffer{}) {
 		t.Error("a buffer reported as a terminal")
+	}
+}
+
+func TestExecuteJSONWinsOverPlainEnvAndNoColorDisablesFang(t *testing.T) {
+	t.Parallel()
+
+	schema := compileSchema(t, "error")
+	var out, errOut bytes.Buffer
+	err := Execute(context.Background(), []string{"--json", "bogus"}, Options{
+		Stdin:  strings.NewReader(""),
+		Stdout: &out,
+		Stderr: &errOut,
+		Getenv: func(k string) string {
+			if k == envPlain {
+				return envPlainOn
+			}
+			return ""
+		},
+		Version: testVersion,
+	})
+	if ExitCodeFor(err) != contract.ExitRefused || errOut.Len() != 0 {
+		t.Fatalf("--json with WSKIT_PLAIN=1: err=%v stderr=%q", err, errOut.String())
+	}
+	validateJSON(t, schema, out.Bytes())
+
+	// EnvNoColour disables colour, animation and prompts even when both streams are terminals.
+	prof := resolveOutputProfile(outputFlags{}, func(k string) string {
+		if k == ui.EnvNoColour {
+			return "1"
+		}
+		return ""
+	}, true, true)
+	if prof.Mode != ModeTUI || !prof.Accessibility.NoColour || prof.Accessibility.Colour || prof.Accessibility.Animation || prof.Accessibility.Prompts {
+		t.Fatalf("resolveOutputProfile(NO_COLOR=1) = %+v, want ModeTUI with NoColour=true and Colour/Animation/Prompts=false", prof) //nolint:misspell // standard env var name
 	}
 }

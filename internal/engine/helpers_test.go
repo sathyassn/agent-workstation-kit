@@ -27,6 +27,13 @@ const (
 
 var errNotRestored = errors.New("apply started from a state that was not restored")
 
+func requireFaultInjection(t *testing.T) {
+	t.Helper()
+	if !engine.FaultInjectionEnabledForTest {
+		t.Skip("requires -tags faultinject")
+	}
+}
+
 func ptr(s string) *string { return &s }
 
 // originalState is the machine before any apply; appliedState after one.
@@ -51,9 +58,9 @@ func appliedState() map[string]*string {
 // world is one test machine: a test root, a journal, a host lock, a fake
 // process table and a fake containment.
 type world struct {
-	dir, root, journal, hostLock string
-	table                        *platformtest.ProcessTable
-	cont                         *platformtest.Containment
+	dir, root, journal, hostLock, pubDir string
+	table                                *platformtest.ProcessTable
+	cont                                 *platformtest.Containment
 }
 
 func newWorld(t *testing.T) *world {
@@ -76,7 +83,8 @@ func worldAt(dir string) *world {
 	table := platformtest.NewProcessTable(bootA)
 	return &world{
 		dir: dir, root: filepath.Join(dir, "root"), journal: filepath.Join(dir, "journal"),
-		hostLock: filepath.Join(dir, "host.lock"), table: table, cont: platformtest.NewContainment(table),
+		hostLock: filepath.Join(dir, "host.lock"), pubDir: filepath.Join(dir, "public"),
+		table: table, cont: platformtest.NewContainment(table),
 	}
 }
 
@@ -112,7 +120,7 @@ func (w *world) engine(t testing.TB, mod ...func(*engine.Options)) (*engine.Engi
 	t.Helper()
 	self := w.table.Spawn()
 	o := engine.Options{
-		JournalDir: w.journal, HostLock: w.hostLock, Root: w.root, Scope: contract.ScopeUser,
+		JournalDir: w.journal, HostLock: w.hostLock, Root: w.root, PublicExportDir: w.pubDir, Scope: contract.ScopeUser,
 		Containment: w.cont, Inspector: w.table.Inspector(self),
 		Grace: 50 * time.Millisecond, KillWait: 50 * time.Millisecond, LockPoll: time.Millisecond,
 		LookupEnv: func(string) (string, bool) { return "", false },
@@ -120,11 +128,85 @@ func (w *world) engine(t testing.TB, mod ...func(*engine.Options)) (*engine.Engi
 	for _, m := range mod {
 		m(&o)
 	}
+	if o.PublicExportDir == w.pubDir {
+		seedPublicBaselineReceipt(t, w.dir)
+	}
 	e, err := engine.New(o)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if o.Scope == contract.ScopeUser && o.JournalDir == w.journal {
+		seedAccountBaseline(t, o.JournalDir)
+	}
 	return e, self
+}
+
+func seedPublicBaselineReceipt(t testing.TB, baseDir string) {
+	t.Helper()
+	root, err := os.OpenRoot(baseDir)
+	if err != nil {
+		t.Fatalf("open root %s: %v", baseDir, err)
+	}
+	defer func() { _ = root.Close() }()
+	if err := root.MkdirAll("public", 0o750); err != nil {
+		t.Fatalf("mkdir public under %s: %v", baseDir, err)
+	}
+	relPath := filepath.Join("public", engine.BaselineReceiptFile)
+	if _, err := root.Stat(relPath); err == nil {
+		return
+	}
+	dig, err := engine.StateDigest(contract.StateView{})
+	if err != nil {
+		t.Fatalf("StateDigest: %v", err)
+	}
+	rec := contract.BaselineReceiptExport{
+		Version:     engine.BaselineRecordVersion,
+		Unit:        contract.UnitBaseline,
+		Label:       contract.BaselineLabelPreKit,
+		StateDigest: dig,
+		CapturedAt:  time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC),
+		Outcome:     contract.OutcomeVerified,
+	}
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal public receipt: %v", err)
+	}
+	if err := root.WriteFile(relPath, append(data, '\n'), 0o600); err != nil {
+		t.Fatalf("write public receipt %s: %v", filepath.Join(baseDir, relPath), err)
+	}
+}
+
+func seedAccountBaseline(t testing.TB, journalDir string) {
+	t.Helper()
+	root, err := os.OpenRoot(journalDir)
+	if err != nil {
+		t.Fatalf("open root %s: %v", journalDir, err)
+	}
+	defer func() { _ = root.Close() }()
+	if _, err := root.Stat(engine.BaselineRecordFile); err == nil {
+		return
+	}
+	view := contract.StateView{}
+	dig, err := engine.StateDigest(view)
+	if err != nil {
+		t.Fatalf("StateDigest: %v", err)
+	}
+	rec := contract.BaselineRecord{
+		Version:     engine.BaselineRecordVersion,
+		Label:       contract.BaselineLabelPreKit,
+		Scope:       contract.ScopeUser,
+		CapturedAt:  time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC),
+		Coverage:    contract.BaselineCoverage(),
+		StateDigest: dig,
+		State:       view,
+	}
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal baseline: %v", err)
+	}
+	if err := root.WriteFile(engine.BaselineRecordFile, append(data, '\n'), 0o600); err != nil {
+		t.Fatalf("write baseline %s: %v", filepath.Join(journalDir, engine.BaselineRecordFile), err)
+	}
 }
 
 func (w *world) record(t testing.TB) *engine.Record {
@@ -375,10 +457,52 @@ func runCrashing(fn func()) (crashed bool) {
 // dead, and returns the dead executor's identity.
 func (w *world) abandon(t *testing.T, p engine.Point, u contract.Unit) platform.ProcessIdentity {
 	t.Helper()
+	requireFaultInjection(t)
 	e, self := w.engine(t, func(o *engine.Options) { o.Fault = crashAt(p) })
 	if !runCrashing(func() { _ = e.Apply(context.Background(), u, testPlan()) }) {
 		t.Fatalf("apply did not reach %s", p)
 	}
 	w.table.Kill(self)
 	return self
+}
+
+const faultHostFile = "fault-hostname.json"
+
+func faultHostnameProvider(t *testing.T, w *world) contract.StateProvider {
+	t.Helper()
+	runner, err := platformtest.NewFileHostnameRunner(filepath.Join(w.dir, faultHostFile), platformtest.HostnameState{
+		Static:        testOrigHostname,
+		Pretty:        "Lab Fault Orig",
+		Transient:     testOrigHostname,
+		LocalHostName: testOrigHostname,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.wireHostnameRunner(runner)
+	return newHostnameProvider(runner)
+}
+
+// assertFinished checks the end state every run must reach: the unit
+// applied, the record idle, a verified receipt for the last run, and no
+// temporary files. When a fault-hostname fixture was seeded in w.dir, it also
+// verifies the applied hostname state.
+func assertFinished(t *testing.T, w *world, what string) {
+	t.Helper()
+	w.assertState(t, appliedState(), what)
+	w.assertNoTemps(t)
+	if _, err := os.Stat(filepath.Join(w.dir, faultHostFile)); err == nil {
+		hostProv := faultHostnameProvider(t, w)
+		gotHost, err := hostProv.Read(context.Background(), platform.HostnameKeyStatic)
+		if err != nil || gotHost.Value != testAppliedHostname {
+			t.Fatalf("%s: hostname = %+v, %v; want %q", what, gotHost, err, testAppliedHostname)
+		}
+	}
+	rec := w.record(t)
+	if rec == nil || rec.Status != engine.StatusIdle {
+		t.Fatalf("%s: record = %+v, want idle", what, rec)
+	}
+	if r := w.receipt(t, rec.RunID); r == nil || r.Outcome != contract.OutcomeVerified {
+		t.Fatalf("%s: receipt for %s = %+v, want verified", what, rec.RunID, r)
+	}
 }

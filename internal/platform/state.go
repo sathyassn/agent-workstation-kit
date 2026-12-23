@@ -50,6 +50,19 @@ const (
 	HostnameKeyLocal contract.StateKey = "hostname.localname"
 )
 
+// State keys for the Linux GNOME gsettings provider (contract.ProviderGSettings).
+const (
+	// GSettingsKeyNotificationsShowInLockScreen controls
+	// org.gnome.desktop.notifications show-in-lock-screen.
+	GSettingsKeyNotificationsShowInLockScreen contract.StateKey = "gsettings.gnome.notifications.show-in-lock-screen"
+	// GSettingsKeyNotificationsSettingsDaemonEnable controls
+	// org.gnome.desktop.notifications.application:/org/gnome/desktop/notifications/application/gnome-settings-daemon/ enable.
+	GSettingsKeyNotificationsSettingsDaemonEnable contract.StateKey = "gsettings.gnome.notifications.gnome-settings-daemon.enable"
+
+	gsettingsBoolTrue  = "true"
+	gsettingsBoolFalse = "false"
+)
+
 const (
 	maxHostnameLen       = 253
 	maxHostnameLabelLen  = 63
@@ -182,6 +195,16 @@ func ValidateHostnamePretty(s string) error {
 		if r < 0x20 || r == 0x7f {
 			return fmt.Errorf("%w: pretty hostname contains control character U+%04X", ErrInvalidStateValue, r)
 		}
+	}
+	return nil
+}
+
+// ValidateGSettingsBool checks that s is an exact GSettings boolean literal
+// ("true" or "false").
+func ValidateGSettingsBool(s string) error {
+	if s != gsettingsBoolTrue && s != gsettingsBoolFalse {
+		return fmt.Errorf("%w: gsettings boolean %q must be %q or %q",
+			ErrInvalidStateValue, s, gsettingsBoolTrue, gsettingsBoolFalse)
 	}
 	return nil
 }

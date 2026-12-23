@@ -5,11 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 )
 
 func TestEnsureBlock(t *testing.T) {
@@ -77,7 +81,7 @@ func TestLockOrderHostThenJournal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &Engine{opts: Options{JournalDir: dir, HostLock: filepath.Join(dir, "host.lock"), LockPoll: time.Millisecond}}
+	e := &Engine{opts: Options{JournalDir: dir, LockPoll: time.Millisecond}, executionLock: filepath.Join(dir, "host.lock")}
 	l := &locks{e: e}
 	err = l.withJournal(context.Background(), func() error { return l.takeHost(context.Background()) })
 	if !errors.Is(err, ErrLockOrder) {
@@ -196,5 +200,97 @@ func TestManifestRoundTripsNonUTF8XattrName(t *testing.T) {
 	}
 	if !bytes.Equal(out.Entries[0].Xattrs[0].Value, rawVal) {
 		t.Fatalf("round-tripped xattr value = %x, want %x", out.Entries[0].Xattrs[0].Value, rawVal)
+	}
+}
+
+func TestOpenStepLogToleratesRestrictiveUmask(t *testing.T) {
+	// Not parallel: unix.Umask is process-wide.
+	for _, tc := range []struct {
+		name  string
+		umask int
+		run   contract.RunID
+	}{
+		{name: "0277", umask: 0o277, run: "rumask0277"},
+		{name: "0477", umask: 0o477, run: "rumask0477"},
+		{name: "0777", umask: 0o777, run: "rumask0777"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Fresh journal dir without pre-creating logs/ so mkdirDurableAt
+			// must restore mode 0700 on the newly created unreadable dir too.
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := &Engine{opts: Options{JournalDir: dir}}
+
+			oldMask := unix.Umask(tc.umask)
+			defer unix.Umask(oldMask)
+
+			f, err := e.openStepLog(tc.run, contract.StepApply, false)
+			if err != nil {
+				t.Fatalf("openStepLog(create) under umask %04o = %v", tc.umask, err)
+			}
+			if _, err := f.WriteString("first\n"); err != nil {
+				_ = f.Close()
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			dirSt, err := os.Stat(filepath.Join(dir, logsDir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dirSt.Mode().Perm() != 0o700 {
+				t.Fatalf("logs dir mode = %v, want 0700", dirSt.Mode().Perm())
+			}
+			st, err := os.Stat(e.logPath(tc.run, contract.StepApply))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Mode().Perm() != 0o600 {
+				t.Fatalf("apply log mode = %v, want 0600", st.Mode().Perm())
+			}
+
+			// Appending to the existing step log and creating a new revert log
+			// with appendExisting=true must both succeed with mode 0600.
+			for _, step := range []contract.StepID{contract.StepApply, contract.StepRevert} {
+				af, err := e.openStepLog(tc.run, step, true)
+				if err != nil {
+					t.Fatalf("openStepLog(%s, append) under umask %04o = %v", step, tc.umask, err)
+				}
+				if err := af.Close(); err != nil {
+					t.Fatal(err)
+				}
+				st, err := os.Stat(e.logPath(tc.run, step))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if st.Mode().Perm() != 0o600 {
+					t.Fatalf("%s log mode = %v, want 0600", step, st.Mode().Perm())
+				}
+			}
+		})
+	}
+
+	// Overly permissive pre-existing log must still be refused.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, logsDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{opts: Options{JournalDir: dir}}
+	badRun := contract.RunID("rumaskbad")
+	badPath := e.logPath(badRun, contract.StepApply)
+	if err := os.WriteFile(badPath, []byte("x"), 0o644); err != nil { //nolint:gosec // testing 0644 refusal
+		t.Fatal(err)
+	}
+	if err := os.Chmod(badPath, 0o644); err != nil { //nolint:gosec // testing 0644 refusal
+		t.Fatal(err)
+	}
+	if _, err := e.openStepLog(badRun, contract.StepApply, true); !errors.Is(err, platform.ErrUnsafeDir) {
+		t.Fatalf("openStepLog on 0644 file = %v, want ErrUnsafeDir", err)
 	}
 }

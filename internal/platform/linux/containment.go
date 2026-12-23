@@ -15,12 +15,14 @@ import (
 )
 
 const (
-	flagUser       = "--user"
-	scopePrefix    = "wskit-run-"
-	scopeSuffix    = ".scope"
-	defaultRunUser = "/run/user"
-	supervisorPath = "PATH=/usr/sbin:/usr/bin:/sbin:/bin"
-	activeInactive = "inactive"
+	flagUser                 = "--user"
+	scopePrefix              = "wskit-run-"
+	scopeSuffix              = ".scope"
+	defaultRunUser           = "/run/user"
+	supervisorPath           = "PATH=/usr/sbin:/usr/bin:/sbin:/bin"
+	activeInactive           = "inactive"
+	envXDGRuntimeDir         = "XDG_RUNTIME_DIR"
+	envDBusSessionBusAddress = "DBUS_SESSION_BUS_ADDRESS"
 )
 
 // Binaries are the absolute paths the adapter executes. Nothing is looked
@@ -98,11 +100,7 @@ func (c *Containment) bin() Binaries {
 }
 
 func (c *Containment) runtimeDir() string {
-	root := c.RunUserRoot
-	if root == "" {
-		root = defaultRunUser
-	}
-	return filepath.Join(root, strconv.Itoa(c.UID))
+	return canonicalRuntimeDir(c.RunUserRoot, c.UID)
 }
 
 // supervisorEnv is the whole environment systemd-run and systemctl get: a
@@ -252,7 +250,7 @@ func (c *Containment) launchEnv(user bool, tool []string) []string {
 	pinned := map[string]bool{}
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
-		pinned[k] = user && (k == "XDG_RUNTIME_DIR" || k == "DBUS_SESSION_BUS_ADDRESS")
+		pinned[k] = user && (k == envXDGRuntimeDir || k == envDBusSessionBusAddress)
 	}
 	env := make([]string, 0, len(base)+len(tool))
 	seen := map[string]bool{}
@@ -273,31 +271,16 @@ func (c *Containment) launchEnv(user bool, tool []string) []string {
 	return env
 }
 
-// hasUserManager checks for the user manager's bus in /run/user/<uid>: the
-// folder and the socket must be owned by that uid and the folder must not be
-// writable by others. The caller's XDG_RUNTIME_DIR is never trusted.
+// hasUserManager checks for a live user manager bus in /run/user/<uid>: the
+// folder and the socket must be owned by that uid, the folder must not be
+// writable by others, and the bus socket must have an active listener. The
+// caller's XDG_RUNTIME_DIR is never trusted.
 func (c *Containment) hasUserManager(ctx context.Context) bool {
 	if c.UserManager != nil {
 		return c.UserManager(ctx)
 	}
 	dir := c.runtimeDir()
-	for _, p := range []string{dir, filepath.Join(dir, "bus")} {
-		info, err := os.Lstat(p)
-		if err != nil {
-			return false
-		}
-		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || int(st.Uid) != c.UID {
-			return false
-		}
-		if p == dir && (!info.IsDir() || info.Mode().Perm()&0o022 != 0) {
-			return false
-		}
-		if p != dir && info.Mode()&os.ModeSocket == 0 {
-			return false
-		}
-	}
-	return true
+	return checkOwnedPrivateDir(dir, c.UID) && checkLiveOwnedSocket(ctx, filepath.Join(dir, "bus"), c.UID)
 }
 
 // SystemdRunArgv is the systemd-run command line that starts command in the

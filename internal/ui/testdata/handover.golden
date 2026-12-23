@@ -1,0 +1,13 @@
++------------------------------------------------------------------------------+
+| HAND-OVER (open)                                                             |
+| Machine:  the target workstation                                             |
+| Account:  the admin account                                                  |
+| Step:     Approve the device in the tailnet admin console                    |
+| Why:      Device approval is a sign-in step the kit never performs           |
+| Undo:     Remove the device in the admin console                             |
+| The kit does not continue past this step until the verify command passes.    |
++------------------------------------------------------------------------------+
+Command:
+  Admin console > Machines > lab-ws-01 > Approve
+Verify:
+  wskit mesh-vpn verify

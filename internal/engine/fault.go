@@ -14,6 +14,8 @@ const (
 	PointAtomicRenamed Point = "atomic.renamed"
 	// PointBackupEntry: one declared path is backed up.
 	PointBackupEntry Point = "backup.entry"
+	// PointManifest: the complete backup and its manifest are durable.
+	PointManifest Point = "backup.manifest"
 	// PointIntent: the apply record is durable; nothing is changed yet.
 	PointIntent Point = "intent.written"
 	// PointMutation: one target change is durable.
@@ -26,6 +28,8 @@ const (
 	PointStateWrite Point = "tx.state-write"
 	// PointLaunch: the containment name is durable; the tool is not started.
 	PointLaunch Point = "tx.launch"
+	// PointLaunchAck: the supervisor's identity is durable and its gate is held.
+	PointLaunchAck Point = "tx.launch-ack"
 	// PointCommandDone: a tool has ended.
 	PointCommandDone Point = "tx.command-done"
 	// PointCommandEmptied: a tool's containment is proven empty and the
@@ -55,6 +59,23 @@ const (
 	// PointRecoverLocked: the recoverer holds the execution locks and has
 	// re-read the record.
 	PointRecoverLocked Point = "recover.locked"
+	// PointRevertIntent: the revert record is durable; no undo step has run.
+	PointRevertIntent Point = "revert.intent"
+	// PointRevertStepStart: the pre-undo backup for one revert step is
+	// durable, before the undo runs.
+	PointRevertStepStart Point = "revert.step.start"
+	// PointRevertStepUndo: one revert step's unit Undo and manifest replay
+	// have finished, before its UndoReceipt is written.
+	PointRevertStepUndo Point = "revert.step.undo"
+	// PointRevertStepReceipt: one revert step's UndoReceipt is durable,
+	// before Completed and unit-index are updated.
+	PointRevertStepReceipt Point = "revert.step.receipt"
+	// PointRevertStepDone: one revert step is recorded in Completed and
+	// dependants are marked stale.
+	PointRevertStepDone Point = "revert.step.done"
+	// PointRevertReceipt: the RevertReceipt is durable; the revert record
+	// still says reverting.
+	PointRevertReceipt Point = "revert.receipt"
 )
 
 // FaultFunc is called at every Point. The release build passes nil.

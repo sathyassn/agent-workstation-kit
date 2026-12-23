@@ -15,8 +15,12 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine"
 	"github.com/sathyassn/agent-workstation-kit/internal/ui"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/agentsettings"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/catalog"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/doctor"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/indexing"
 	"github.com/sathyassn/agent-workstation-kit/internal/version"
 )
 
@@ -77,6 +81,43 @@ type Options struct {
 	// ResolveRootStep loads the staged preview and unit for a root apply.
 	// A nil result leaves the request to the command's normal implementation.
 	ResolveRootStep func(context.Context, RootSelection) (*RootStep, error)
+	// ResolveRestorePoints loads restore points for `wskit restore-points`.
+	// When nil, the command reads directly from --journal or the default state folder.
+	ResolveRestorePoints func(ctx context.Context, journalDir string) (engine.RestorePointsExport, error)
+	// ResolveRevert loads the engine, resolver and options for `wskit revert --to`.
+	ResolveRevert func(context.Context, RevertSelection) (*RevertTarget, error)
+	// ResolveResume loads the engine, resolver and options for `wskit resume`.
+	ResolveResume func(context.Context, ResumeSelection) (*ResumeTarget, error)
+	// ResolveUnmanage loads the engine, resolver and options for `wskit unmanage UNIT`.
+	ResolveUnmanage func(context.Context, UnmanageSelection) (*UnmanageTarget, error)
+	// ResolveAdopt loads the engine, resolver and options for `wskit adopt UNIT`.
+	ResolveAdopt func(context.Context, AdoptSelection) (*AdoptTarget, error)
+	// ResolveRootRevertStep loads the staged revert preview and unit for an
+	// approved root revert (SPC-001 lines 177-198, 326-340, 520).
+	ResolveRootRevertStep func(context.Context, RootSelection) (*RootRevertStep, error)
+	// OpenRootEngine opens the root-scope engine used to stage and execute
+	// approved root indexing reverts from the CLI (H15).
+	OpenRootEngine func(context.Context, *indexing.Unit) (*engine.Engine, error)
+	// IndexingOptions configures the indexing unit used by `wskit indexing` commands.
+	IndexingOptions indexing.Options
+	// CrashCheck configures the Linux /var/crash doctor check. Zero values
+	// inspect /var/crash on runtime.GOOS.
+	CrashCheck doctor.CrashCheckOptions
+	// AgentSettingsProvider overrides the GNOME notification provider used by
+	// wskit agent-settings. Nil uses linux.NewGSettingsProvider wired to Getenv.
+	AgentSettingsProvider agentsettings.NotificationProvider
+	// AgentSettingsOS overrides runtime.GOOS for wskit agent-settings. Empty
+	// uses runtime.GOOS.
+	AgentSettingsOS string
+	// AgentSettingsGeteuid overrides os.Geteuid for wskit agent-settings. Nil
+	// uses os.Geteuid.
+	AgentSettingsGeteuid func() int
+	// AgentSettingsEngine overrides the user-scope engine constructor for
+	// wskit agent-settings apply. Nil constructs a real Linux user engine.
+	AgentSettingsEngine func(agentsettings.NotificationProvider) (*engine.Engine, error)
+	// AgentPlacement overrides runtime hooks for the agent-placement unit in
+	// tests. Nil uses real OS defaults.
+	AgentPlacement  *AgentPlacementHooks
 	checkExecutable func() error
 }
 
@@ -192,33 +233,33 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 	root.SetArgs(args)
 	root.Long += exitStatusHelp()
 
-	flags := outputFlagsFor(opts, args)
-	mode := ui.SelectMode(flags.json, flags.plain, opts.Getenv, isTerminal(opts.Stdout), isTerminal(opts.Stderr))
+	profile := resolveOutputProfile(outputFlagsFor(opts, args), opts.Getenv, isTerminal(opts.Stdout), isTerminal(opts.Stderr))
 	if err := opts.checkExecutable(); err != nil {
 		refusal := NewError(ClassNotStagedRoot, err)
-		if mode == ui.ModeTUI {
-			mode = ui.ModePlain
+		refusalProfile := profile
+		if refusalProfile.Mode == ModeTUI {
+			refusalProfile.Mode = ModePlain
 		}
-		out := ui.NewRenderer(mode, opts.Stdout, opts.Stderr)
-		if werr := out.WriteError(ToCLIError(refusal), programName+": "+refusal.Error()); werr != nil {
+		if werr := writeError(refusalProfile, opts, refusal); werr != nil {
 			return errors.Join(refusal, werr)
 		}
 		return refusal
 	}
-	if mode == ui.ModeTUI {
+	useFang := profile.Mode == ModeTUI && profile.Accessibility.Colour
+	if useFang {
 		// fang styles help and errors and prints the error itself. Signals
 		// stay with the caller, so they reach the engine's one cancel path.
 		return classify(fang.Execute(ctx, root,
 			fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage(),
 			fang.WithErrorHandler(func(w io.Writer, styles fang.Styles, err error) {
-				if !errors.Is(err, errNextReported) {
+				if !isAlreadyReported(err) {
 					fang.DefaultErrorHandler(w, styles, err)
 				}
 			})))
 	}
 
 	var helpErr error
-	if mode == ui.ModeJSON {
+	if profile.Mode == ModeJSON {
 		// Cobra's help callback cannot return an error. Capture the refusal
 		// here so help follows the same result path as command errors.
 		root.SetHelpFunc(func(cmd *cobra.Command, _ []string) {
@@ -245,15 +286,32 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 	if err == nil {
 		err = helpErr
 	}
-	if err == nil || errors.Is(err, errNextReported) {
+	if err == nil || isAlreadyReported(err) {
 		return err
 	}
-
-	out := ui.NewRenderer(mode, opts.Stdout, opts.Stderr)
-	if werr := out.WriteError(ToCLIError(err), programName+": "+err.Error()); werr != nil {
+	if werr := writeError(profile, opts, err); werr != nil {
 		return errors.Join(err, werr)
 	}
 	return err
+}
+
+// writeError reports err through internal/ui: versioned JSON on standard
+// output in JSON mode, or one plain line on standard error otherwise.
+func writeError(profile ui.Profile, opts Options, err error) error {
+	feOpts := ui.Options{
+		Profile:     profile,
+		Stdout:      opts.Stdout,
+		Stderr:      opts.Stderr,
+		ProgramName: programName,
+	}
+	fe, ferr := ui.New(feOpts)
+	if ferr != nil {
+		return fmt.Errorf("create ui frontend: %w", ferr)
+	}
+	if werr := fe.RenderError(ToCLIError(err)); werr != nil {
+		return fmt.Errorf("write error: %w", werr)
+	}
+	return nil
 }
 
 func exitStatusHelp() string {
@@ -333,16 +391,21 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 	setup := newStubCommand(contract.CmdSetup.String(), "Run setup by stage (previews unless --apply is given)")
 	all := setup.Flags().Bool(flagAll, false, "run every stage in order")
 	units := addUnitFlag(setup)
-	setup.Flags().String(flagPlanFile, "", "use an exported setup plan")
+	planFile := setup.Flags().String(flagPlanFile, "", "use an exported setup plan")
+	setupStub := setup.RunE
+	setup.RunE = runE(func(cmd *cobra.Command, args []string) error {
+		if !*all && flags.stage.stage == "" && len(units.units) == 1 && units.units[0] == contract.UnitAgentPlacement {
+			return runAgentPlacementApply(cmd, opts, flags, "", *planFile)
+		}
+		return setupStub(cmd, args)
+	})
 	wireRootApply(setup, opts, flags, func() RootSelection {
 		return RootSelection{Stage: flags.stage.stage, Units: units.units, All: *all, Config: flags.config}
 	})
 
-	resume := newStubCommand(contract.VerbResume.String(), "Resume an interrupted run")
-	resume.Flags().Bool(flagRestore, false, "finish restoring the interrupted step without reapplying it")
-
-	revert := newStubCommand(contract.VerbRevert.String(), "Revert to a restore point or to the baseline")
-	revert.Flags().String(flagTo, "", "the restore point or baseline to revert to")
+	resume := newResumeCommand(opts, flags)
+	restorePoints := newRestorePointsCommand(opts, flags)
+	revert := newRevertCommand(opts, flags)
 
 	disarm := newStubCommand(contract.VerbDisarm.String(), "Disarm an armed dead-man timer")
 	disarm.Flags().String(flagRun, "", "the run ID whose timer to disarm")
@@ -355,16 +418,17 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 
 	return []*cobra.Command{
 		plan,
-		newStubCommand(contract.VerbExplain.String(), "Explain a unit or a configuration field"),
+		newExplainCommand(flags),
 		newStubCommand(contract.VerbStatus.String(), "Show the recorded status of every unit"),
 		newNextCommand(opts, flags),
-		newStubCommand(contract.VerbDoctor.String(), "Check the machine's health"),
+		newDoctorCommand(opts, flags),
 		setup,
+		restorePoints,
 		resume,
 		revert,
 		disarm,
-		newStubCommand(contract.VerbAdopt.String(), "Adopt existing machine state into a unit"),
-		newStubCommand(contract.VerbUnmanage.String(), "Stop managing a unit and keep its files"),
+		newAdoptCommand(opts, flags),
+		newUnmanageCommand(opts, flags),
 		config,
 		interview,
 		migrate,
@@ -390,14 +454,36 @@ func addUnitCommands(root *cobra.Command, opts Options, flags *sharedFlags) {
 			unit.GroupID = groupUnits
 			root.AddCommand(unit)
 		}
+		if entry.ID == contract.UnitAgentSettings {
+			wireAgentSettingsUnit(unit, opts, flags)
+			continue
+		}
+		if entry.ID == contract.UnitAgentPlacement {
+			wireAgentPlacementUnit(unit, opts, flags)
+			continue
+		}
 		for _, v := range unitVerbs() {
 			cmd := newStubCommand(v.String(), fmt.Sprintf("%s the %s unit", v, name))
+			if entry.ID == contract.UnitDoctor && v == contract.VerbVerify {
+				cmd.Args = cobra.NoArgs
+				cmd.RunE = runE(func(cmd *cobra.Command, _ []string) error {
+					return runDoctorCheck(cmd, opts, flags)
+				})
+			}
 			if v == contract.VerbApply {
 				wireRootApply(cmd, opts, flags, func() RootSelection {
 					return RootSelection{Units: []contract.UnitID{entry.ID}, Config: flags.config}
 				})
 			}
+			if v == contract.VerbRevert {
+				wireRootRevert(cmd, opts, flags, func() RootSelection {
+					return RootSelection{Units: []contract.UnitID{entry.ID}, Config: flags.config, ApprovePlan: flags.approvePlan}
+				})
+			}
 			unit.AddCommand(cmd)
+		}
+		if entry.ID == contract.UnitIndexing {
+			wireIndexingUnitCommands(unit, opts, flags)
 		}
 	}
 }

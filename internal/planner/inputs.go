@@ -20,6 +20,35 @@ const (
 	EncryptionWarn     EncryptionPolicy = "warn"
 )
 
+// AgentPlacementConfig holds optional agent-placement settings in a planning
+// configuration file.
+type AgentPlacementConfig struct {
+	ShellHook *bool    `toml:"shell_hook"`
+	Launchers []string `toml:"launchers"`
+}
+
+// AgentPlacementSettings holds the resolved agent-placement settings persisted
+// in a workflow plan so exported plans display and apply identically.
+type AgentPlacementSettings struct {
+	ShellHook         bool     `json:"shell_hook"`
+	ShellHookExplicit bool     `json:"shell_hook_explicit,omitempty"`
+	Launchers         []string `json:"launchers,omitempty"`
+}
+
+func (c AgentPlacementConfig) resolve(topology contract.Topology) *AgentPlacementSettings {
+	s := &AgentPlacementSettings{
+		ShellHook: topology == contract.TopologySeparate,
+	}
+	if c.ShellHook != nil {
+		s.ShellHook = *c.ShellHook
+		s.ShellHookExplicit = true
+	}
+	if len(c.Launchers) > 0 {
+		s.Launchers = slices.Clone(c.Launchers)
+	}
+	return s
+}
+
 // Config contains the planning inputs used before the layered profile loader
 // is available. An unset value takes its default from the presets.
 type Config struct {
@@ -28,11 +57,12 @@ type Config struct {
 	Topology          contract.Topology
 	Add               []contract.UnitID
 	Remove            []contract.UnitID
-	AlwaysOnServices  *bool            `toml:"always_on_services"`
-	RoamingFirewall   *bool            `toml:"roaming_firewall"`
-	RemoteAccess      *bool            `toml:"remote_access"`
-	DiskEncryption    EncryptionPolicy `toml:"disk_encryption"`
-	SleepAwareBackups *bool            `toml:"sleep_aware_backups"`
+	AlwaysOnServices  *bool                `toml:"always_on_services"`
+	RoamingFirewall   *bool                `toml:"roaming_firewall"`
+	RemoteAccess      *bool                `toml:"remote_access"`
+	DiskEncryption    EncryptionPolicy     `toml:"disk_encryption"`
+	SleepAwareBackups *bool                `toml:"sleep_aware_backups"`
+	AgentPlacement    AgentPlacementConfig `toml:"agent_placement"`
 	Accounts          AccountNames
 	digest            contract.Digest
 }
@@ -109,6 +139,13 @@ func (c Config) validate(s Selectors) error {
 				return fmt.Errorf("%w: unknown unit %q", ErrInput, id)
 			}
 		}
+	}
+	seenLaunchers := make(map[string]bool, len(c.AgentPlacement.Launchers))
+	for _, launcher := range c.AgentPlacement.Launchers {
+		if !printableReason(launcher) || seenLaunchers[launcher] {
+			return fmt.Errorf("%w: invalid or duplicate agent-placement launcher %q", ErrInput, launcher)
+		}
+		seenLaunchers[launcher] = true
 	}
 	return nil
 }

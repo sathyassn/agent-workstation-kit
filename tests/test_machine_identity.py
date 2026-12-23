@@ -8,7 +8,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from collections.abc import Iterator
+from contextlib import contextmanager, redirect_stderr
 from pathlib import Path
 from unittest import mock
 
@@ -20,6 +21,14 @@ assert SPEC and SPEC.loader
 machine_identity = importlib.util.module_from_spec(SPEC)
 sys.modules["machine_identity"] = machine_identity
 SPEC.loader.exec_module(machine_identity)
+
+
+@contextmanager
+def local_console() -> Iterator[None]:
+    """Stand in for a local console, whatever session really runs the tests."""
+    with mock.patch.dict(machine_identity.os.environ, {}, clear=True), \
+         mock.patch.object(machine_identity, "remote_login_ancestor_detected", return_value=False):
+        yield
 
 
 class MachineIdentityTests(unittest.TestCase):
@@ -152,19 +161,23 @@ class MachineIdentityTests(unittest.TestCase):
 
     def test_missing_platform_command_fails_before_install(self) -> None:
         argv = self.apply_command()
-        with mock.patch.object(sys, "argv", argv), \
+        stderr = io.StringIO()
+        with local_console(), \
+             mock.patch.object(sys, "argv", argv), \
              mock.patch.object(machine_identity.os, "geteuid", return_value=0), \
              mock.patch.object(machine_identity, "actual_platform", return_value="linux"), \
              mock.patch.object(machine_identity.shutil, "which", return_value=None), \
-             mock.patch.object(machine_identity, "atomic_install") as install:
+             mock.patch.object(machine_identity, "atomic_install") as install, redirect_stderr(stderr):
             self.assertEqual(2, machine_identity.main())
             install.assert_not_called()
+        self.assertIn("required command is unavailable: hostnamectl", stderr.getvalue())
 
     def test_manifest_survives_os_naming_failure(self) -> None:
         argv = self.apply_command()
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "identity" / "identity.toml"
-            with mock.patch.object(sys, "argv", argv), \
+            with local_console(), \
+                 mock.patch.object(sys, "argv", argv), \
                  mock.patch.dict(machine_identity.TARGETS, {"linux": target}), \
                  mock.patch.object(machine_identity.os, "geteuid", return_value=0), \
                  mock.patch.object(machine_identity.os, "chown"), \
@@ -179,7 +192,8 @@ class MachineIdentityTests(unittest.TestCase):
     def test_install_failure_does_not_claim_a_record_exists(self) -> None:
         argv = self.apply_command()
         stderr = io.StringIO()
-        with mock.patch.object(sys, "argv", argv), \
+        with local_console(), \
+             mock.patch.object(sys, "argv", argv), \
              mock.patch.object(machine_identity.os, "geteuid", return_value=0), \
              mock.patch.object(machine_identity, "actual_platform", return_value="linux"), \
              mock.patch.object(machine_identity.shutil, "which", return_value="/usr/bin/hostnamectl"), \
@@ -201,7 +215,8 @@ class MachineIdentityTests(unittest.TestCase):
     def test_linux_hosts_conflict_blocks_apply_before_install(self) -> None:
         argv = self.apply_command()
         stderr = io.StringIO()
-        with mock.patch.object(sys, "argv", argv), \
+        with local_console(), \
+             mock.patch.object(sys, "argv", argv), \
              mock.patch.object(machine_identity.os, "geteuid", return_value=0), \
              mock.patch.object(machine_identity, "actual_platform", return_value="linux"), \
              mock.patch.object(machine_identity.shutil, "which", return_value="/usr/bin/hostnamectl"), \
@@ -239,7 +254,8 @@ class MachineIdentityTests(unittest.TestCase):
         argv = self.apply_command()
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "identity" / "identity.toml"
-            with mock.patch.object(sys, "argv", argv), \
+            with local_console(), \
+                 mock.patch.object(sys, "argv", argv), \
                  mock.patch.dict(machine_identity.TARGETS, {"linux": target}), \
                  mock.patch.object(machine_identity.os, "geteuid", return_value=0), \
                  mock.patch.object(machine_identity.os, "chown"), \

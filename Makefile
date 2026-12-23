@@ -3,7 +3,7 @@ PYTHON ?= python3
 BASH_BIN ?= bash
 IDENTITY_SOURCE ?= $(if $(filter true,$(GITHUB_ACTIONS)),ci,local)
 
-.PHONY: bash-check check ci-check git-discipline-check go-check go-release-check public-check public-draft-check repo-check repo-ci-check repo-non-privacy-check skill-check shell-check stage-wskit-release unit-check unit-non-privacy-check unit-public-scan-check python-check
+.PHONY: bash-check changelog-assemble changelog-check check ci-check git-discipline-check go-check go-release-check go-test-core go-test-faultinject go-test-faultinject-core go-test-faultinject-crash go-test-units public-check public-draft-check repo-check repo-ci-check repo-non-privacy-check skill-check shell-check stage-wskit-release unit-check unit-non-privacy-check unit-public-scan-check python-check
 
 check: bash-check shell-check python-check unit-check skill-check repo-check git-discipline-check public-draft-check
 
@@ -23,8 +23,36 @@ public-draft-check:
 
 go-check:
 	go test ./...
-	go test -race -tags faultinject ./internal/engine/...
-	@$(MAKE) --no-print-directory go-release-check
+	@$(MAKE) --no-print-directory go-test-faultinject go-release-check
+
+# The race tests run as two parts that together cover `go list ./...`
+# exactly: go-test-units runs $(GO_UNITS_PACKAGES), and go-test-core runs
+# every other package, taken as the set difference of the two lists, so a
+# new package always lands in one part.
+GO_UNITS_PACKAGES := ./internal/units/...
+go-test-core:
+	@all="$$(go list ./...)" || exit 1; \
+	units="$$(go list $(GO_UNITS_PACKAGES))" || exit 1; \
+	core="$$(printf '%s\n' "$$all" | grep -vxF -e "$$units")" || \
+		{ echo "go-test-core: no packages outside $(GO_UNITS_PACKAGES)" >&2; exit 1; }; \
+	echo "go test -race: $$(printf '%s\n' "$$core" | wc -l | tr -d ' ') packages outside $(GO_UNITS_PACKAGES)"; \
+	go test -race $$core
+
+go-test-units:
+	go test -race $(GO_UNITS_PACKAGES)
+
+# The tagged engine tests run as two parts. go-test-faultinject-crash runs the
+# three crash sweeps with -run, and go-test-faultinject-core runs everything
+# else with -skip and the same pattern, so every top-level test runs in exactly
+# one part.
+GO_FAULTINJECT_CRASH_TESTS := ^(TestKillDuringRecoveryRecovers|TestClientFaultSweep|TestKillAtEveryApplyBoundaryRecovers)$$
+go-test-faultinject: go-test-faultinject-core go-test-faultinject-crash
+
+go-test-faultinject-core:
+	go test -race -tags faultinject -skip '$(GO_FAULTINJECT_CRASH_TESTS)' ./internal/engine/...
+
+go-test-faultinject-crash:
+	go test -race -tags faultinject -run '$(GO_FAULTINJECT_CRASH_TESTS)' ./internal/engine/...
 
 # The release binary check. It fails when the test is missing, so deleting it
 # cannot leave the gate passing on the helper tests alone. The explicit -run
@@ -62,14 +90,14 @@ bash-check:
 	fi
 
 shell-check: bash-check
-	@for file in scripts/*.sh scripts/agent-work-shell scripts/lib/*.sh agentctl/* .codeflow/git-hooks/*; do \
+	@for file in scripts/*.sh scripts/agent-work-shell scripts/run-bounded scripts/lib/*.sh agentctl/* .codeflow/git-hooks/*; do \
 		[ -f "$$file" ] || continue; \
 		case "$$file" in *.md|*.yaml) continue ;; esac; \
 		"$(BASH_BIN)" -n "$$file"; \
 	done
 	@if command -v shellcheck >/dev/null 2>&1; then \
 		set --; \
-		for file in scripts/*.sh scripts/agent-work-shell scripts/lib/*.sh agentctl/* .codeflow/git-hooks/*; do \
+		for file in scripts/*.sh scripts/agent-work-shell scripts/run-bounded scripts/lib/*.sh agentctl/* .codeflow/git-hooks/*; do \
 			[ -f "$$file" ] || continue; \
 			set -- "$$@" "$$file"; \
 		done; \
@@ -85,22 +113,32 @@ skill-check:
 	@$(PYTHON) tests/check_skill.py
 
 unit-non-privacy-check: bash-check
-	@$(PYTHON) -B -c 'import os, pathlib, sys, unittest; tdir = os.path.abspath("tests"); sys.path.insert(0, tdir); loader = unittest.TestLoader(); suite = unittest.TestSuite(loader.discover(tdir, pattern=p.name, top_level_dir=tdir) for p in sorted(pathlib.Path(tdir).glob("test_*.py")) if not p.name.startswith("test_public_")); res = unittest.TextTestRunner().run(suite); sys.exit(0 if res.wasSuccessful() and res.testsRun > 0 else 1)'
+	@$(PYTHON) -B tests/run_unit_tests.py < /dev/null
 	@"$(BASH_BIN)" tests/test_shell_behaviour.sh
 	@"$(BASH_BIN)" tests/test_resource_policy.sh
+	@"$(BASH_BIN)" tests/test_guardrails_phase1.sh
+	@$(SHELL) tests/test_bootstrap.sh
 
 unit-public-scan-check:
 	@$(PYTHON) -B -m unittest discover -s tests -t tests -p 'test_public_*.py'
 
 unit-check: unit-non-privacy-check unit-public-scan-check
 
-repo-non-privacy-check:
+repo-non-privacy-check: changelog-check
 	@$(PYTHON) tests/check_repository.py --skip-privacy-checks
 	@$(PYTHON) tests/catalog_tables.py
 
-repo-check:
+repo-check: changelog-check
 	@$(PYTHON) tests/check_repository.py
 	@$(PYTHON) tests/catalog_tables.py
+
+changelog-check:
+	@$(PYTHON) scripts/assemble_changelog.py --check
+
+# Release step: make changelog-assemble VERSION=X.Y.Z DATE=YYYY-MM-DD
+# previews; add APPLY=1 to write CHANGELOG.md and delete the fragments.
+changelog-assemble:
+	@$(PYTHON) scripts/assemble_changelog.py --version "$(VERSION)" --date "$(DATE)" $(if $(filter 1,$(APPLY)),--apply)
 
 git-discipline-check:
 	@$(PYTHON) scripts/check_git_discipline.py policy

@@ -27,6 +27,13 @@ cannot be inspected. This check is independent of `SSH_CONNECTION`, which
 ## Resource policy
 
 Start with observation. Measure idle OS use and realistic peak workloads before enforcing ceilings.
+Run the read-only probe with `scripts/resource-assessment.sh [--account NAME]`.
+On macOS it reports `ram_total_bytes` and `swap_total`, `swap_used` and
+`swap_free` with the `M` (MiB) suffix from macOS for swap. On either platform,
+`--account NAME` reports `account_process_count`, `account_rss_kib` and
+`account_cpu_percent` for processes with that account's effective UID. RSS and
+CPU are sums of the per-process values from `ps`. Failed readings show
+`unavailable` and the probe continues.
 
 Use systemd/cgroup controls in this order:
 
@@ -113,10 +120,10 @@ An agent manager such as Orca starts each terminal in its own pty slice,
 `systemd-run --user --scope --slice=agent-work.slice` around the account's
 login shell (`$SHELL -l`), so the terminal and every agent started in it move
 under the ceiling. It runs the shell directly when it is already inside the
-slice or the policy is not installed. When it cannot start the scope (no user
-bus, or a scope error), it prints a one-line warning on standard error and
-runs the plain shell, so a terminal never closes immediately; `validate-host.sh`
-then reports that terminal's agents as outside the slice.
+slice or the policy is not installed. If the scope probe fails, the wrapper
+warns and opens a plain shell. If the probe succeeds but the subsequent scope
+start fails, the terminal can close. Check that each new terminal opens and
+that its shell runs in the slice before starting work.
 
 Set it as the agent manager's terminal shell, in the agent account:
 
@@ -128,6 +135,46 @@ Set it as the agent manager's terminal shell, in the agent account:
   with `cat /proc/self/cgroup` that the path contains `/agent-work.slice/`.
 - Another agent manager: set its terminal shell or shell command to the same
   path, then make the same check.
+
+For a launch path that uses its own terminal-worker user service, install a
+drop-in on the unit you observed on the host. Use it for a service whose jobs
+inherit its cgroup. Keep `agent-work-shell` for Orca terminals launched in
+separate PTY scopes. Leave the Orca server outside the slice so it remains
+available if oomd kills work in the slice.
+
+On Linux, run the first command from the agent account's session with the
+resource policy installed. Substitute the actual worker unit for
+`terminal-worker.service`. Run the second command after approving the preview.
+
+```bash
+/opt/agent-workstation-kit/scripts/configure-agent-work-service-linux.sh terminal-worker.service
+/opt/agent-workstation-kit/scripts/configure-agent-work-service-linux.sh terminal-worker.service --apply
+```
+
+Apply adds `[Service]` and `Slice=agent-work.slice` in
+`$XDG_CONFIG_HOME/systemd/user/terminal-worker.service.d/50-agent-workstation-kit.conf`
+(`XDG_CONFIG_HOME` defaults to `~/.config`) and reloads the user manager.
+Drain the worker's existing jobs before restarting the service. A person runs
+the audit from the staged kit, substituting the agent account and the host's
+NoMachine port.
+
+```bash
+sudo /bin/bash /opt/agent-workstation-kit/scripts/validate-host.sh ACCOUNT 4000 terminal-worker.service
+```
+
+The third argument checks that the user manager loaded the drop-in and that
+the running unit is in `agent-work.slice`. Existing terminals keep their
+placement until restarted. Start with one or two terminals under normal load.
+Use `cat /proc/PID/cgroup` to confirm the path contains `/agent-work.slice/`
+for a fresh terminal, a resumed session and a representative job from each
+launch path. Stop starting new work if a terminal fails the placement check,
+a session is lost, or oomd kills a worker.
+
+To undo the service change, drain its jobs, remove the drop-in if apply created
+it, reload with `systemctl --user daemon-reload`, and restart the worker. If
+you changed Orca's terminal shell, restore the previous `terminalDefaultShell`
+value or remove the setting if it was absent. Check placement in a fresh
+terminal after restoring it.
 
 **Slice naming.** systemd places a slice in the tree by its name: each dash
 marks a level, so `foo-bar.slice` is a child of `foo.slice`
@@ -144,16 +191,16 @@ and source (formula or explicit override) before apply.
 
 | Change | Setting | Default | When it takes effect |
 |---|---|---|---|
-| Memory reserve | `fixed + 2% of RAM` (never below the fixed part); fixed part is 8 GiB when `graphical.target` or a display manager is active, 2 GiB headless, or `--reserve-fixed-gib` | 8 GiB desktop or 2 GiB headless + 2% of RAM | Preview |
-| Memory ceiling | `MemoryMax = RAM - reserve` (refuses when below 2 GiB); `MemoryHigh = MemoryMax - min(10% of MemoryMax, 8 GiB)` | Reserve-based formula | New and restarted work in the slice |
-| Swap for agent work | `MemorySwapMax = min(25% of total swap, 8 GiB)`, where total swap is disk swap plus the planned zram when `--zram-percent` is set (replacing any existing zram size rather than adding to it), or active swap otherwise; `0` when there is none | Formula from `/proc/swaps` and `--zram-percent` | Same |
-| CPU controls | `CPUWeight=50` in `/etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf` (omits `ConditionUser=`, so it applies to every user's `agent.slice`; `app.slice` and `session.slice` keep 100); `reserved = clamp(ceil(cores * 0.05), 2, 4)`, lowered on 1 or 2 CPUs so agent work keeps one core, and `CPUQuota = (cores - reserved) * 100%` on `agent-work.slice` | Formula from `/proc/cpuinfo` | Same |
-| systemd-oomd | Enabled; kills in the slice above the pressure limit (states `enabled`, `enabled-runtime`, `static` and `alias` count as enabled) | 60% | At once |
-| oomd scope | Overrides each vendor oomd drop-in for `user@.service` and `-.slice` with `ManagedOOM...=auto`, so oomd acts only on `agent-work.slice` | | At once |
+| Memory reserve | `fixed + 2% of RAM` (never below the fixed part); fixed part is 16 GiB on desktop hosts with at least 32 GiB RAM, 8 GiB on smaller desktop hosts, 2 GiB headless, or `--reserve-fixed-gib` | 16 GiB desktop (>= 32 GiB RAM), 8 GiB smaller desktop, or 2 GiB headless + 2% of RAM | Preview |
+| Memory ceiling | `MemoryMax = RAM - reserve` on `user-UID.slice` (refuses when below 2 GiB), 85% of that ceiling on `agent-work.slice`, and 75% on `orca_agents.slice`; `MemoryHigh = MemoryMax - min(10% of MemoryMax, 8 GiB)` per slice | Reserve-based formula (formula v3) | New and restarted work in the slice |
+| Swap for agent work | `MemorySwapMax = min(10% of disk swap, 1 GiB)` on disk-only swap; `min(25% of total swap, 8 GiB)` with zram, where total swap is disk swap plus the planned zram when `--zram-percent` is set (replacing any existing zram size rather than adding to it), or active swap otherwise; `0` when there is none | Formula from `/proc/swaps` and `--zram-percent` | Same |
+| CPU controls | `CPUWeight=50` in `/etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf` and `orca_agents.slice` (omits `ConditionUser=` on `agent.slice`, so it applies to every user's `agent.slice`; `app.slice` and `session.slice` keep 100); `reserved = clamp(ceil(cores * 0.05), 2, 4)`, lowered on 1 or 2 CPUs so agent work keeps one core, and `CPUQuota = (cores - reserved) * 100%` on `agent-work.slice` | Formula from `/proc/cpuinfo` | Same |
+| systemd-oomd | Enabled; kills in `agent-work.slice` and `orca_agents.slice` above the pressure limit and on swap, with `/etc/systemd/oomd.conf.d/50-agent-workstation.conf` (`DefaultMemoryPressureDurationSec=10s`, `SwapUsedLimit=50%`) when `systemd-oomd` is installed (states `enabled`, `enabled-runtime`, `static` and `alias` count as enabled) | 50% | At once |
+| oomd scope | Overrides each vendor oomd drop-in for `user@.service` and `-.slice` with `ManagedOOM...=auto`, so oomd acts only on user workload slices (`agent-work.slice` and `orca_agents.slice`; `user-UID.slice` omits `ManagedOOM*`) | | At once |
 | Swappiness | `vm.swappiness`: 100 with zram, 10 with disk swap only, unchanged with no swap | auto | At once |
 | zram | `/etc/systemd/zram-generator.conf` at a share of RAM; needs `systemd-zram-generator` | off (0) | Next boot |
 | `/tmp` | Masks the packaged `tmp.mount` when it makes `/tmp` a RAM-backed tmpfs | auto | Next boot |
-| Old policy | Removes the earlier `user-UID.slice` drop-in | | At once |
+| Desktop shield | Protects user `session.slice` and `agent-desktop.slice` (`MemoryLow=2G`, `ManagedOOMPreference=omit`, propagated through `user.slice`, `user-UID.slice`, and `user@UID.service`); optional `--protect-desktop-uid UID` shields a separate desktop user slice (`MemoryMin=4G`, `MemoryLow=8G`, `ManagedOOMPreference=omit`, `CPUWeight=200`); refuses legacy `50-agent-fleet.conf` | Enabled (user); optional multi-user | At once |
 | Lingering | `loginctl enable-linger` so the user manager runs at boot | | At once |
 
 Reserve-based sizing is the default: it reserves what the OS and desktop need
@@ -179,8 +226,11 @@ Flags for tuning or explicit overrides:
   2 GiB, outside agent work is refused unless `--allow-small-reserve` is
   given. The preview then labels the reserve "overridden" and says when it was
   accepted below the reserve.
-- Other policy flags: `--oomd-pressure-percent N`, `--swappiness auto|keep|N`,
-  `--zram-percent N`, `--tmp auto|disk|keep`.
+- Other policy flags: `--oomd-pressure-percent N` (default 50),
+  `--protect-desktop-uid UID` (shields a separate desktop `user-<UID>.slice`
+  with `MemoryMin=4G`, `MemoryLow=8G`, `ManagedOOMPreference=omit`, and
+  `CPUWeight=200`), `--swappiness auto|keep|N`, `--zram-percent N`,
+  `--tmp auto|disk|keep`.
 
 The `resources` phase of a plan uses the reserve-based formula by default and
 passes `--reserve-fixed-gib`, `--reserve-cores`, `--cpu-weight`, or
@@ -230,11 +280,12 @@ and records every change (files, directories created by this apply such as
 oomd service) in `receipt.tsv` there. Each newly created state folder
 (`/var/lib/agent-workstation-kit`, `resource-policy`, `backups/` and
 `installed/`) and its parent are flushed to disk before the first policy file
-is written. The receipt also keeps the formula version, the approved inputs
-(every flag), the readings the values came from (RAM, active swap, active
-zram, planned zram, cores, host role) and every value written. A receipt from
-an earlier version or formula is refused without migration; revert it with the
-version that applied it, then apply again. A repeat apply with the same inputs
+is written. The receipt also keeps the formula version (currently formula v3),
+the approved inputs (every flag), the readings the values came from (RAM,
+active swap, active zram, planned zram, cores, host role) and every value
+written. Formula v3 refuses any receipt from an earlier receipt version or
+formula version without migration; revert it with the version that applied it,
+then apply again. A repeat apply with the same inputs
 reuses those readings and changes nothing, even when the host now reads a
 different amount of memory or swap; it says which reading changed. Different
 inputs are refused until you revert. The phase verifier derives the expected

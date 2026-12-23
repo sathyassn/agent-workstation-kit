@@ -1,0 +1,53 @@
+# MCP server catalog (EPC-012, ADR 0005 sections 2e and 10).
+# Every stdio server is pinned to an exact SemVer version; chat-account
+# connectors are off by default in coding-agent sessions.
+
+schema_version = 1
+
+[[mcp_server]]
+id = "context7"
+kind = "coding"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@upstash/context7-mcp@1.0.21"]
+version = "1.0.21"
+default_enabled = false
+requires_signin = false
+source = "https://github.com/upstash/context7"
+purpose = "Up-to-date library documentation lookup for coding agents"
+
+[[mcp_server]]
+id = "playwright"
+kind = "coding"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@playwright/mcp@0.0.28"]
+version = "0.0.28"
+default_enabled = false
+requires_signin = false
+source = "https://github.com/microsoft/playwright-mcp"
+purpose = "Browser automation and UI verification for coding agents"
+
+[[mcp_server]]
+id = "github"
+kind = "coding"
+transport = "http"
+url = "https://api.githubcopilot.com/mcp/"
+version = "1.0.0"
+default_enabled = false
+requires_signin = true
+signin_note = "Sign in to GitHub MCP through the agent client OAuth flow; never store raw PATs in config files."
+source = "https://github.com/github/github-mcp-server"
+purpose = "GitHub repository, issue, and pull-request access"
+
+[[mcp_server]]
+id = "chat-workspace"
+kind = "chat-connector"
+transport = "http"
+url = "https://mcp.example.com/chat"
+version = "1.0.0"
+default_enabled = false
+requires_signin = true
+signin_note = "Complete OAuth sign-in in the interactive session only when explicitly opted in."
+source = "https://modelcontextprotocol.io/specification"
+purpose = "Chat-account workspace connector (off by default in coding-agent sessions)"

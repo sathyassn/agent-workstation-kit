@@ -1,0 +1,19 @@
+Setting up lab-ws-01
+
+  done    baseline
+  running ssh apply
+  waiting mesh-vpn
+  failed  firewall apply
+
+Recent
+  baseline: create /etc/sysctl.d/60-agent-workstation.conf
+  warning port 2222 is not the default
+  mesh-vpn: Approve the device in the tailnet admin console
+  failed  ufw exited 1
+  40 output lines kept in the log
+
+Waiting for a person
+  Approve the device in the tailnet admin console
+
+1 warning
+Press ctrl+c to cancel after the current step.

@@ -1,8 +1,7 @@
-// Package browsertunnel manages the SSH client entries and the Linux
-// workstation's browser hook setting.
 package browsertunnel
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -14,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 
 	"golang.org/x/sys/unix"
 
@@ -299,9 +299,29 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 	return r, contextError(ctx)
 }
 
-// Status reports whether the requested settings are already in place.
+// Status reports whether the requested settings are already in place and
+// distinguishes first installs from drift on existing managed state.
 func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
-	s := contract.Status{Unit: u.ID()}
+	return u.StatusWithReceipt(ctx, nil)
+}
+
+// StatusWithReceipt reports live status using the last verified receipt when
+// available so first installs are not misreported as drift while manual
+// changes to managed files or blocks are detected.
+func (u *Unit) StatusWithReceipt(ctx context.Context, last *contract.Receipt) (contract.Status, error) {
+	return u.StatusWithReceiptBackup(ctx, last, nil)
+}
+
+// StatusWithReceiptBackup reports live status using the last verified receipt
+// and its verified backups so removal or re-addition of a previously verified
+// managed block in a shared file is detected as drift without misclassifying
+// fresh installs, intentional disables or foreign edits.
+func (u *Unit) StatusWithReceiptBackup(
+	ctx context.Context,
+	last *contract.Receipt,
+	readBackup func(ctx context.Context, run contract.RunID, path string) ([]byte, error),
+) (contract.Status, error) {
+	s := contract.Status{Unit: u.ID(), LastReceipt: last}
 	edits, err := u.edits(ctx)
 	if err != nil {
 		return s, err
@@ -310,10 +330,193 @@ func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
 	for _, e := range edits {
 		if e.change.Action != contract.ActionNone {
 			s.Applied = false
-			s.Drift = append(s.Drift, e.change.Target)
 		}
 	}
+	var verifiedHost, verifiedSSH, verifiedHook *contract.AppliedChange
+	var fallbackRun contract.RunID
+	if last != nil && last.Outcome == contract.OutcomeVerified && last.Unit == u.ID() {
+		fallbackRun = last.RunID
+		for i := range last.Changes {
+			ch := last.Changes[i]
+			switch ch.Target {
+			case u.hostFile:
+				verifiedHost = &ch
+			case u.sshConfig:
+				verifiedSSH = &ch
+			case u.zshenv:
+				verifiedHook = &ch
+			}
+		}
+	}
+	addDrift := func(target string) {
+		if !slices.Contains(s.Drift, target) {
+			s.Drift = append(s.Drift, target)
+		}
+	}
+	if len(u.hosts) > 0 {
+		hostBefore, err := readFile(ctx, u.hostFile)
+		if err != nil {
+			return s, err
+		}
+		sshBefore, err := readFile(ctx, u.sshConfig)
+		if err != nil {
+			return s, err
+		}
+		incRegion, err := includeBlock().find(sshBefore)
+		if err != nil {
+			return s, err
+		}
+		if verifiedHost != nil {
+			if verifiedHost.Action == contract.ActionRemove {
+				if hostBefore != nil {
+					addDrift(u.hostFile)
+				}
+			} else if verifiedHost.After != "" && digest(hostBefore) != verifiedHost.After {
+				addDrift(u.hostFile)
+			}
+		}
+		verifiedSSHState, err := verifiedBlockState(ctx, includeBlock(), verifiedSSH, fallbackRun, readBackup)
+		if err != nil {
+			return s, err
+		}
+		if (verifiedSSHState == blockEnabled && !incRegion.present()) ||
+			(verifiedSSHState == blockDisabled && incRegion.present()) {
+			addDrift(u.sshConfig)
+		}
+		hostsInstalled := hostBefore != nil || incRegion.present()
+		if hostsInstalled {
+			if hostBefore == nil {
+				addDrift(u.hostFile)
+			} else if verifiedHost == nil {
+				hosts, err := readHosts(hostBefore)
+				if err != nil {
+					return s, err
+				}
+				for _, ch := range u.hosts {
+					if ch.Action == HostSet {
+						if existing, ok := hosts[ch.Alias]; ok && existing != ch.HostName {
+							addDrift(u.hostFile)
+						}
+					}
+				}
+			}
+			if !incRegion.present() {
+				addDrift(u.sshConfig)
+			} else {
+				canonicalSSH, err := includeBlock().edit(sshBefore, true)
+				if err != nil {
+					return s, err
+				}
+				if !bytes.Equal(canonicalSSH, sshBefore) {
+					addDrift(u.sshConfig)
+				}
+			}
+		}
+	}
+	if u.os == linuxOS && u.hook != HookUnchanged {
+		zshenvBefore, err := readFile(ctx, u.zshenv)
+		if err != nil {
+			return s, err
+		}
+		hookRegion, err := hookBlock().find(zshenvBefore)
+		if err != nil {
+			return s, err
+		}
+		verifiedHookState, err := verifiedBlockState(ctx, hookBlock(), verifiedHook, fallbackRun, readBackup)
+		if err != nil {
+			return s, err
+		}
+		if hookRegion.present() {
+			if verifiedHookState == blockDisabled {
+				addDrift(u.zshenv)
+			} else {
+				canonicalZsh, err := hookBlock().edit(zshenvBefore, true)
+				if err != nil {
+					return s, err
+				}
+				if !bytes.Equal(canonicalZsh, zshenvBefore) {
+					addDrift(u.zshenv)
+				}
+			}
+		} else if verifiedHookState == blockEnabled {
+			addDrift(u.zshenv)
+		}
+	}
+	if len(s.Drift) > 0 {
+		s.Applied = false
+	}
 	return s, nil
+}
+
+type blockState uint8
+
+const (
+	blockUnknown blockState = iota
+	blockEnabled
+	blockDisabled
+)
+
+func verifiedBlockState(
+	ctx context.Context,
+	b managedBlock,
+	ch *contract.AppliedChange,
+	fallbackRun contract.RunID,
+	readBackup func(ctx context.Context, run contract.RunID, path string) ([]byte, error),
+) (blockState, error) {
+	if ch == nil {
+		return blockUnknown, nil
+	}
+	switch ch.Action {
+	case contract.ActionCreate:
+		return blockEnabled, nil
+	case contract.ActionRemove:
+		return blockDisabled, nil
+	case contract.ActionReplace:
+		if readBackup == nil {
+			return blockUnknown, nil
+		}
+		runID := backupRunID(ch.Backup, ch.Target, fallbackRun)
+		if runID == "" {
+			return blockUnknown, fmt.Errorf("%w: missing backup run for %q", ErrConfig, ch.Target)
+		}
+		backup, err := readBackup(ctx, runID, ch.Target)
+		if err != nil {
+			return blockUnknown, fmt.Errorf("read verified backup for %q: %w", ch.Target, err)
+		}
+		if digest(backup) != ch.Before {
+			return blockUnknown, fmt.Errorf("%w: backup for %q differs from the receipt", ErrDrift, ch.Target)
+		}
+		enabled, err := b.edit(backup, true)
+		if err != nil {
+			return blockUnknown, err
+		}
+		if digest(enabled) == ch.After {
+			return blockEnabled, nil
+		}
+		disabled, err := b.edit(backup, false)
+		if err != nil {
+			return blockUnknown, err
+		}
+		if digest(disabled) == ch.After {
+			return blockDisabled, nil
+		}
+		// Any verified replacement that does not match the block-removed image
+		// left a managed block in place (for example, a prior template body or
+		// a revert that restored an earlier managed block).
+		if ch.After != "" {
+			return blockEnabled, nil
+		}
+		return blockUnknown, nil
+	default:
+		return blockUnknown, nil
+	}
+}
+
+func backupRunID(ref contract.BackupRef, target string, fallback contract.RunID) contract.RunID {
+	if run, path, ok := strings.Cut(string(ref), ":"); ok && run != "" && path == target {
+		return contract.RunID(run)
+	}
+	return fallback
 }
 
 func contextError(ctx context.Context) error {

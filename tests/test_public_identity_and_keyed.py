@@ -467,7 +467,30 @@ class LocalIdentityFailClosedTests(unittest.TestCase):
                 "scutil_localhost_error": ({"scutil --get LocalHostName": subprocess.CompletedProcess(["scutil"], 1, "", "err")}, {}),
                 "scutil_localhost_empty": ({"scutil --get LocalHostName": subprocess.CompletedProcess(["scutil"], 0, "  \n", "")}, {}),
                 "scutil_hostname_timeout": ({"scutil --get HostName": subprocess.TimeoutExpired(["scutil"], 5)}, {}),
-                "scutil_hostname_missing_bin": ({"scutil --get HostName": FileNotFoundError("scutil")}, {}),
+                "scutil_hostname_missing_bin": (
+                    {"scutil --get HostName": FileNotFoundError("scutil")},
+                    {"is_executable": lambda _path: False},
+                ),
+                # The /usr/sbin/scutil fallback is judged exactly like scutil on
+                # PATH: absent, failing or missing again still fails closed.
+                "scutil_computer_missing_everywhere": (
+                    {"scutil --get ComputerName": FileNotFoundError("scutil")},
+                    {"is_executable": lambda _path: False},
+                ),
+                "scutil_computer_fallback_error": (
+                    {
+                        "scutil --get ComputerName": FileNotFoundError("scutil"),
+                        "/usr/sbin/scutil --get ComputerName": subprocess.CompletedProcess(["scutil"], 1, "", "err"),
+                    },
+                    {"is_executable": lambda path: path == "/usr/sbin/scutil"},
+                ),
+                "scutil_hostname_fallback_vanished": (
+                    {
+                        "scutil --get HostName": FileNotFoundError("scutil"),
+                        "/usr/sbin/scutil --get HostName": FileNotFoundError("/usr/sbin/scutil"),
+                    },
+                    {"is_executable": lambda path: path == "/usr/sbin/scutil"},
+                ),
             },
         }
 
@@ -486,6 +509,64 @@ class LocalIdentityFailClosedTests(unittest.TestCase):
                     kwargs.update(kw_overrides)
                     with self.assertRaises(ident.IdentityCollectionError):
                         ident.collect_local_identity(ROOT, **kwargs)
+
+    def test_macos_scutil_falls_back_to_usr_sbin_when_path_lacks_it(self) -> None:
+        ident = self._identity_mod()
+        base = self._base_runner("darwin", {})
+        seen: list[list[str]] = []
+
+        def run_cmd(cmd, *, cwd=None, timeout=5.0):
+            seen.append(list(cmd))
+            if cmd[0] == "scutil":
+                raise FileNotFoundError("scutil")
+            if cmd[0] == ident.MACOS_SCUTIL_BIN:
+                return base(["scutil", *cmd[1:]], cwd=cwd, timeout=timeout)
+            return base(cmd, cwd=cwd, timeout=timeout)
+
+        ident.collect_local_identity(
+            ROOT,
+            normalize_fn=scan.normalize_text,
+            platform_name="darwin",
+            run_cmd=run_cmd,
+            get_pwuid=lambda _uid: _fake_pwuid(join("zora", "dev"), join("Zora", " ", "Vance")),
+            get_login=lambda: join("zora", "dev"),
+            get_hostname=lambda: join("nordic", "-box-1"),
+            which=lambda _bin: None,
+            is_executable=lambda path: path == ident.MACOS_SCUTIL_BIN,
+        )
+        for key in ("ComputerName", "LocalHostName", "HostName"):
+            self.assertIn(["scutil", "--get", key], seen)
+            self.assertIn([ident.MACOS_SCUTIL_BIN, "--get", key], seen)
+
+    def test_macos_scutil_on_path_that_fails_to_run_never_falls_back(self) -> None:
+        ident = self._identity_mod()
+        base = self._base_runner("darwin", {})
+        fallback_calls: list[list[str]] = []
+
+        def run_cmd(cmd, *, cwd=None, timeout=5.0):
+            if cmd[0] == "scutil":
+                # PATH resolves scutil, but running it fails with ENOENT (for
+                # example a dangling link or a missing interpreter).
+                raise FileNotFoundError("scutil")
+            if cmd[0] == ident.MACOS_SCUTIL_BIN:
+                fallback_calls.append(list(cmd))
+                return base(["scutil", *cmd[1:]], cwd=cwd, timeout=timeout)
+            return base(cmd, cwd=cwd, timeout=timeout)
+
+        with self.assertRaises(ident.IdentityCollectionError) as raised:
+            ident.collect_local_identity(
+                ROOT,
+                normalize_fn=scan.normalize_text,
+                platform_name="darwin",
+                run_cmd=run_cmd,
+                get_pwuid=lambda _uid: _fake_pwuid(join("zora", "dev"), join("Zora", " ", "Vance")),
+                get_login=lambda: join("zora", "dev"),
+                get_hostname=lambda: join("nordic", "-box-1"),
+                which=lambda name: "/usr/local/bin/scutil" if name == "scutil" else None,
+                is_executable=lambda path: path == ident.MACOS_SCUTIL_BIN,
+            )
+        self.assertIn("scutil ComputerName", str(raised.exception))
+        self.assertEqual([], fallback_calls)
 
     def test_uninstalled_tailscale_is_reported_as_absent_and_passes(self) -> None:
         ident = self._identity_mod()
@@ -548,6 +629,7 @@ class CIIdentityAndTamperTests(unittest.TestCase):
             shutil.copyfile(ROOT / "tests/check_public_release.py", root / "tests/check_public_release.py")
             shutil.copyfile(ROOT / "tests/public_scan_identity.py", root / "tests/public_scan_identity.py")
             shutil.copyfile(ROOT / "tests/public_scan_keyed.py", root / "tests/public_scan_keyed.py")
+            shutil.copyfile(ROOT / "tests/public_scan_person_name.py", root / "tests/public_scan_person_name.py")
             write_scan_configs(root)
             git(root, "init", "-q", "-b", "main")
             (root / "README.md").write_text("clean base\n", encoding="utf-8")
@@ -708,6 +790,7 @@ class CIIdentityAndTamperTests(unittest.TestCase):
                 shutil.copyfile(ROOT / "tests/check_public_release.py", root / "tests/check_public_release.py")
                 shutil.copyfile(ROOT / "tests/public_scan_identity.py", root / "tests/public_scan_identity.py")
                 shutil.copyfile(ROOT / "tests/public_scan_keyed.py", root / "tests/public_scan_keyed.py")
+                shutil.copyfile(ROOT / "tests/public_scan_person_name.py", root / "tests/public_scan_person_name.py")
                 write_scan_configs(root)
                 git(root, "init", "-q", "-b", "main")
                 (root / "README.md").write_text("clean\n", encoding="utf-8")
@@ -1175,6 +1258,7 @@ class CommitHookDocsAndContributorJourneyTests(unittest.TestCase):
                 shutil.copyfile(ROOT / "tests/check_public_release.py", repo / "tests/check_public_release.py")
                 shutil.copyfile(ROOT / "tests/public_scan_identity.py", repo / "tests/public_scan_identity.py")
                 shutil.copyfile(ROOT / "tests/public_scan_keyed.py", repo / "tests/public_scan_keyed.py")
+                shutil.copyfile(ROOT / "tests/public_scan_person_name.py", repo / "tests/public_scan_person_name.py")
                 # Isolate account (pwd/getlogin) and socket.gethostname in the temp repo copy
                 # so macOS/Linux CI runner hostnames or account names never pollute the journey.
                 ident_stub = (
@@ -1709,6 +1793,7 @@ class Round1ReviewRegressionTests(unittest.TestCase):
             shutil.copyfile(ROOT / "tests/check_public_release.py", root / "tests/check_public_release.py")
             shutil.copyfile(ROOT / "tests/public_scan_identity.py", root / "tests/public_scan_identity.py")
             shutil.copyfile(ROOT / "tests/public_scan_keyed.py", root / "tests/public_scan_keyed.py")
+            shutil.copyfile(ROOT / "tests/public_scan_person_name.py", root / "tests/public_scan_person_name.py")
             write_scan_configs(root)
 
             # Initialize git repo with NO local/global git user.name or user.email (like GitHub Actions runners).

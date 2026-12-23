@@ -1,0 +1,70 @@
+=== Before the workflow PR merges ===
+Preview before-merge for acme/example
+Workflow pin: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+Would create read-only deploy key fixture-workflow
+Would create secret FIXTURE_SIGNING_MATERIAL
+Would create secret FIXTURE_SECOND
+Would create variable FIXTURE_CHANNEL
+Would require full commit SHAs for GitHub Actions
+Would create environment Release / test
+Preview complete. Rerun before-merge with --apply to make these changes.
+$ owner-setup.sh before-merge --apply
+Apply before-merge for acme/example
+Workflow pin: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+Public key file for fixture-workflow: Applied: create read-only deploy key fixture-workflow
+Fake gh prompt for secret FIXTURE_SIGNING_MATERIAL
+Applied: create secret FIXTURE_SIGNING_MATERIAL
+Fake gh prompt for secret FIXTURE_SECOND
+Applied: create secret FIXTURE_SECOND
+Fake gh prompt for variable FIXTURE_CHANNEL
+Applied: create variable FIXTURE_CHANNEL
+Applied: require full commit SHAs for GitHub Actions
+Applied: create environment Release / test
+
+$ owner-setup.sh before-merge --apply (repeat)
+Apply before-merge for acme/example
+Workflow pin: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+No changes needed.
+
+=== Simulated merge and first completed default-branch runs ===
+$ owner-setup.sh after-workflows
+Preview after-workflows for acme/example
+Found on main: repository-validation
+Found on main: secret-scan
+Not seen in the last 2 push runs on main: macos-host-lock. Rerun after-workflows after this check appears.
+Found on main: public-scan / result
+Would require the observed checks and code-owner review on main
+Preview complete. Rerun after-workflows with --apply to make these changes.
+
+$ owner-setup.sh after-workflows --apply
+Apply after-workflows for acme/example
+Found on main: repository-validation
+Found on main: secret-scan
+Not seen in the last 2 push runs on main: macos-host-lock. Rerun after-workflows after this check appears.
+Found on main: public-scan / result
+Applied: require the observed checks and code-owner review on main
+
+$ owner-setup.sh after-workflows --apply (repeat)
+Apply after-workflows for acme/example
+Found on main: repository-validation
+Found on main: secret-scan
+Not seen in the last 2 push runs on main: macos-host-lock. Rerun after-workflows after this check appears.
+Found on main: public-scan / result
+No changes needed.
+
+=== The remaining policy check runs on the default branch ===
+$ owner-setup.sh after-workflows --apply
+Apply after-workflows for acme/example
+Found on main: repository-validation
+Found on main: secret-scan
+Found on main: macos-host-lock
+Found on main: public-scan / result
+Applied: require the observed checks and code-owner review on main
+
+$ owner-setup.sh after-workflows --apply (repeat)
+Apply after-workflows for acme/example
+Found on main: repository-validation
+Found on main: secret-scan
+Found on main: macos-host-lock
+Found on main: public-scan / result
+No changes needed.

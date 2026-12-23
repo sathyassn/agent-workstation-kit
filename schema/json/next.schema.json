@@ -69,6 +69,7 @@
         "browser-tunnel",
         "workspace",
         "resource-limits",
+        "agent-placement",
         "indexing",
         "snapshots",
         "doctor",

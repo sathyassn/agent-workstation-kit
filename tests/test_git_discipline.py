@@ -176,8 +176,89 @@ class GitDisciplineTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+# Variables that point git at another repository, index, object store or
+# config. An inherited value (from a hook, a worktree or a sandbox) would
+# make a fixture git call act outside the fixture, so the fixture drops them.
+GIT_REPOSITORY_SELECTORS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+)
+
+
+def isolate_git_environment(environ: dict[str, str]) -> None:
+    """Drop inherited git selectors from environ and pin fixture git config.
+
+    Also drops the GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n> pairs that
+    GIT_CONFIG_COUNT selects, then keeps git off the operator's global and
+    system config and off any terminal prompt.
+    """
+    for name in list(environ):
+        if name in GIT_REPOSITORY_SELECTORS or name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            del environ[name]
+    environ["GIT_CONFIG_GLOBAL"] = os.devnull
+    environ["GIT_CONFIG_NOSYSTEM"] = "1"
+    environ["GIT_TERMINAL_PROMPT"] = "0"
+
+
+class GitEnvironmentIsolationTests(unittest.TestCase):
+    def test_isolation_drops_every_inherited_selector(self) -> None:
+        environ = {name: "/elsewhere" for name in GIT_REPOSITORY_SELECTORS}
+        environ.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.bare", "GIT_CONFIG_VALUE_0": "true"})
+        environ["PATH"] = "/usr/bin:/bin"
+        isolate_git_environment(environ)
+        self.assertEqual(
+            environ,
+            {
+                "PATH": "/usr/bin:/bin",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_TERMINAL_PROMPT": "0",
+            },
+        )
+
+    def test_fixture_ignores_an_inherited_repository_selector(self) -> None:
+        with tempfile.TemporaryDirectory() as elsewhere:
+            inherited = {
+                "GIT_DIR": str(Path(elsewhere) / "not-a-repo"),
+                "GIT_WORK_TREE": elsewhere,
+                "GIT_INDEX_FILE": str(Path(elsewhere) / "index"),
+                "GIT_CONFIG_PARAMETERS": "'core.bare'='true'",
+            }
+            with mock.patch.dict(os.environ, inherited):
+                case = GitDisciplineIntegrationTests("test_pre_push_skips_commits_the_destination_already_holds")
+                case.setUp()
+                try:
+                    top = case._git("rev-parse", "--show-toplevel").strip()
+                    self.assertEqual(Path(top).resolve(), case.repo.resolve())
+                    self.assertEqual(case._git("rev-parse", "HEAD").strip(), case.base)
+                finally:
+                    case.tearDown()
+                    case.doCleanups()
+                self.assertEqual(os.environ.get("GIT_DIR"), inherited["GIT_DIR"])
+            self.assertEqual(list(Path(elsewhere).iterdir()), [])
+
+
 class GitDisciplineIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
+        # Real git runs here, with the kit hooks. Keep it off the operator's
+        # global and system git config (signing, credential helpers,
+        # fsmonitor and the like), off any inherited repository selector and
+        # off any terminal prompt, so a fixture commit or push acts only on
+        # the fixture and can never wait on a passphrase or a person. The
+        # whole environment is restored on cleanup.
+        isolated = mock.patch.dict(os.environ)
+        isolated.start()
+        self.addCleanup(isolated.stop)
+        isolate_git_environment(os.environ)
         self.tempdir = tempfile.TemporaryDirectory()
         self.repo = Path(self.tempdir.name)
         self.original_root = discipline.ROOT
@@ -205,6 +286,8 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
             check=True,
             capture_output=True,
             text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=120,
         )
         return result.stdout
 

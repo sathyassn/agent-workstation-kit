@@ -26,6 +26,9 @@ const (
 	scutilComputerName  = "ComputerName"
 	scutilLocalHostName = "LocalHostName"
 	errUnknownScutilKey = "unknown scutil key\n"
+	envKeyPath          = "PATH"
+	envKeyLang          = "LANG"
+	errTooFewArgs       = "too few arguments\n"
 )
 
 // ErrUnexpectedInvocation reports a fake runner receiving a non-absolute
@@ -122,9 +125,9 @@ func checkMinimalToolEnv(env []string) error {
 			return fmt.Errorf("%w: malformed env entry %q", ErrUnexpectedInvocation, kv)
 		}
 		switch k {
-		case "PATH":
+		case envKeyPath:
 			hasPath = true
-		case "LANG":
+		case envKeyLang:
 			hasLang = true
 		default:
 			return fmt.Errorf("%w: unexpected env key %q", ErrUnexpectedInvocation, k)
@@ -143,7 +146,7 @@ func (r *HostnameRunner) Run(ctx context.Context, spec platform.ExecSpec) (platf
 		return platform.ExecResult{}, fmt.Errorf("fake hostname runner: %w", err)
 	}
 	if len(spec.Argv) < 2 {
-		return platform.ExecResult{ExitCode: 2, Stderr: "too few arguments\n"}, nil
+		return platform.ExecResult{ExitCode: 2, Stderr: errTooFewArgs}, nil
 	}
 	if err := checkMinimalToolEnv(spec.Env); err != nil {
 		return platform.ExecResult{}, err

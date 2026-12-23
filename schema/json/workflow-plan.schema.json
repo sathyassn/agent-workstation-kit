@@ -152,6 +152,29 @@
         }
       }
     },
+    "agent_placement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "shell_hook"
+      ],
+      "properties": {
+        "shell_hook": {
+          "type": "boolean"
+        },
+        "shell_hook_explicit": {
+          "type": "boolean"
+        },
+        "launchers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        }
+      }
+    },
     "accounts": {
       "type": "object",
       "additionalProperties": false,

@@ -158,6 +158,20 @@ func TestCheckGoModulesRejects(t *testing.T) {
 			},
 			want: "go.sum line 5 is malformed",
 		},
+		{
+			name: "python package with non-sha256 sum",
+			mutate: func(t *testing.T, f *fixture) {
+				f.tools += "\n[[tool]]\nid = \"pypkg\"\nkind = \"python-package\"\npackage = \"pypkg\"\nversion = \"1.2.3\"\nsum = \"md5:deadbeef\"\nsource = \"https://pypi.org/project/pypkg/1.2.3/\"\nlicence = \"MIT\"\nlast_review = \"2026-12-09\"\nnext_review = \"2027-06-09\"\npurpose = \"test\"\n"
+			},
+			want: `python-package "pypkg" has no valid sha256 sum`,
+		},
+		{
+			name: "python package with non-exact version",
+			mutate: func(t *testing.T, f *fixture) {
+				f.tools += "\n[[tool]]\nid = \"pypkg\"\nkind = \"python-package\"\npackage = \"pypkg\"\nversion = \">=1.2\"\nsum = \"sha256:" + strings.Repeat("a", 64) + "\"\nsource = \"https://pypi.org/project/pypkg/\"\nlicence = \"MIT\"\nlast_review = \"2026-12-09\"\nnext_review = \"2027-06-09\"\npurpose = \"test\"\n"
+			},
+			want: `python-package "pypkg" has non-exact version ">=1.2"`,
+		},
 	}
 
 	for _, tc := range cases {

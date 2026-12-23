@@ -105,10 +105,76 @@ status the accounts unit
 verify the accounts unit
 
 .SS wskit adopt
-\fBwskit adopt\fR
+\fBwskit adopt UNIT [flags]\fR
 
 .PP
 Adopt existing machine state into a unit
+
+.PP
+\fB--fleet-config string\fR
+
+.PP
+fleet configuration file (triggers draft-and-stop)
+
+.PP
+\fB--journal string\fR
+
+.PP
+use this journal directory
+
+.SS wskit agent-placement
+\fBwskit agent-placement\fR
+
+.PP
+The agent-placement unit (ops)
+
+.PP
+\fB--topology string\fR
+
+.PP
+select single or separate accounts
+
+.SS wskit agent-placement apply
+\fBwskit agent-placement apply\fR
+
+.PP
+apply the agent-placement unit
+
+.SS wskit agent-placement explain
+\fBwskit agent-placement explain\fR
+
+.PP
+explain the agent-placement unit
+
+.SS wskit agent-placement plan
+\fBwskit agent-placement plan\fR
+
+.PP
+plan the agent-placement unit
+
+.SS wskit agent-placement revert
+\fBwskit agent-placement revert\fR
+
+.PP
+revert the agent-placement unit
+
+.SS wskit agent-placement status
+\fBwskit agent-placement status\fR
+
+.PP
+status the agent-placement unit
+
+.SS wskit agent-placement verify
+\fBwskit agent-placement verify [flags]\fR
+
+.PP
+verify the agent-placement unit
+
+.PP
+\fB--move\fR
+
+.PP
+move listed running agent processes into the agent-work ceiling
 
 .SS wskit agent-settings
 \fBwskit agent-settings\fR
@@ -465,7 +531,7 @@ status the doctor unit
 verify the doctor unit
 
 .SS wskit explain
-\fBwskit explain\fR
+\fBwskit explain [subject]\fR
 
 .PP
 Explain a unit or a configuration field
@@ -601,10 +667,22 @@ revert the indexing unit
 status the indexing unit
 
 .SS wskit indexing verify
-\fBwskit indexing verify\fR
+\fBwskit indexing verify [flags]\fR
 
 .PP
 verify the indexing unit
+
+.PP
+\fB--control-dir string\fR
+
+.PP
+indexed control directory for Spotlight probe readiness
+
+.PP
+\fB--workspace string\fR
+
+.PP
+verify Spotlight exclusion on a workspace directory (AC-6 hand-over probe)
 
 .SS wskit interview
 \fBwskit interview\fR
@@ -966,11 +1044,29 @@ status the resource-limits unit
 .PP
 verify the resource-limits unit
 
+.SS wskit restore-points
+\fBwskit restore-points [flags]\fR
+
+.PP
+List recorded restore points
+
+.PP
+\fB--journal string\fR
+
+.PP
+read restore points from this journal directory
+
 .SS wskit resume
 \fBwskit resume [flags]\fR
 
 .PP
 Resume an interrupted run
+
+.PP
+\fB--journal string\fR
+
+.PP
+use this journal directory
 
 .PP
 \fB--restore-only\fR
@@ -983,6 +1079,18 @@ finish restoring the interrupted step without reapplying it
 
 .PP
 Revert to a restore point or to the baseline
+
+.PP
+\fB--drift string\fR
+
+.PP
+how to handle drifted targets: stop, keep or overwrite
+
+.PP
+\fB--journal string\fR
+
+.PP
+use this journal directory
 
 .PP
 \fB--to string\fR
@@ -1231,10 +1339,22 @@ status the tools unit
 verify the tools unit
 
 .SS wskit unmanage
-\fBwskit unmanage\fR
+\fBwskit unmanage UNIT [flags]\fR
 
 .PP
 Stop managing a unit and keep its files
+
+.PP
+\fB--journal string\fR
+
+.PP
+use this journal directory
+
+.PP
+\fB--reason string\fR
+
+.PP
+reason for removing active management of this unit
 
 .SS wskit version
 \fBwskit version\fR

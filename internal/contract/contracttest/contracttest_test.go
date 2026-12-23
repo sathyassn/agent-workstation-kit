@@ -1037,6 +1037,47 @@ func (b *perCallLockTx) SetState(ctx context.Context, p contract.StateProvider, 
 	return nil
 }
 
+func TestGatedStateProviderSignalsAfterSnapshot(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := newGatedStateProvider(contract.State{Value: initialHostname})
+	if _, err := p.Snapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{})
+	resume := make(chan struct{})
+	secondCtx := &probeContext{
+		Context: ctx,
+		onErr: func() {
+			close(started)
+			<-resume
+		},
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Snapshot(secondCtx)
+		done <- err
+	}()
+
+	<-started
+	select {
+	case <-p.second:
+		t.Error("second snapshot was signalled before it captured state")
+	default:
+	}
+	close(resume)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.second:
+	default:
+		t.Error("second snapshot completed without signalling")
+	}
+}
+
 func TestSerializedCheckRejectsPerCallLock(t *testing.T) {
 	t.Parallel()
 
@@ -1079,6 +1120,205 @@ func TestSerializedCheckRejectsPerCallLock(t *testing.T) {
 		})
 		if !rep.hasErrorContaining("must hold one lock") {
 			t.Fatalf("expected the serialisation failure, got %v", rep.errors)
+		}
+	})
+}
+
+func TestGatedStateProviderSignalsAfterSnapshotRead(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	initial := contract.State{Value: initialHostname}
+	p := newGatedStateProvider(initial)
+
+	// First call takes its Snapshot and pauses inside Write before mutating state.
+	if _, err := p.Snapshot(ctx); err != nil {
+		t.Fatalf("first Snapshot failed: %v", err)
+	}
+	writeErrCh := make(chan error, 1)
+	go func() {
+		writeErrCh <- p.Write(ctx, declaredState, contract.State{Value: "value-a"})
+	}()
+	select {
+	case <-p.paused:
+	case <-time.After(serialGateTimeout):
+		t.Fatal("first Write never paused")
+	}
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(p.release) })
+	}
+	var writeOnce sync.Once
+	var writeErr error
+	waitWrite := func() error {
+		writeOnce.Do(func() { writeErr = <-writeErrCh })
+		return writeErr
+	}
+	defer func() {
+		release()
+		_ = waitWrite()
+	}()
+
+	// Hold the inner provider mutex so the second Snapshot pauses after entering
+	// FakeStateProvider.Snapshot (past ctx.Err) and before reading provider state.
+	p.FakeStateProvider.mu.Lock()
+	var unlockOnce sync.Once
+	unlock := func() {
+		unlockOnce.Do(func() { p.FakeStateProvider.mu.Unlock() })
+	}
+	defer unlock()
+
+	inInnerSnap := make(chan struct{})
+	snapCtx := &probeContext{
+		Context: ctx,
+		onErr:   func() { close(inInnerSnap) },
+	}
+	type snapResult struct {
+		snap contract.Snapshot
+		err  error
+	}
+	snapCh := make(chan snapResult, 1)
+	go func() {
+		s, err := p.Snapshot(snapCtx)
+		snapCh <- snapResult{snap: s, err: err}
+	}()
+	var snapOnce sync.Once
+	var snapRes snapResult
+	waitSnap := func() snapResult {
+		snapOnce.Do(func() { snapRes = <-snapCh })
+		return snapRes
+	}
+	defer func() {
+		unlock()
+		release()
+		_ = waitSnap()
+	}()
+
+	select {
+	case <-inInnerSnap:
+	case <-time.After(serialGateTimeout):
+		t.Fatal("second Snapshot did not enter FakeStateProvider.Snapshot")
+	}
+
+	// p.second must not fire before the second Snapshot has read provider state;
+	// otherwise checkSetStateSerialized releases the first Write, which can race
+	// ahead of the second Snapshot read and let the pre-image check pass.
+	select {
+	case <-p.second:
+		t.Fatal("gatedStateProvider signalled second Snapshot before FakeStateProvider.Snapshot read state")
+	default:
+	}
+
+	// Allow the second Snapshot to finish reading state, then verify it signals
+	// p.second and captured the pre-write value even after Write is released.
+	unlock()
+
+	select {
+	case <-p.second:
+	case <-time.After(serialGateTimeout):
+		t.Fatal("gatedStateProvider did not signal second Snapshot after read completed")
+	}
+
+	release()
+
+	res := waitSnap()
+	if res.err != nil {
+		t.Fatalf("second Snapshot failed: %v", res.err)
+	}
+	if err := waitWrite(); err != nil {
+		t.Fatalf("first Write failed: %v", err)
+	}
+
+	// Restore the second snapshot into a fresh provider to verify it captured
+	// the pre-write initial value rather than "value-a".
+	probe := NewFakeStateProvider(contract.ProviderHostname, nil)
+	if err := probe.Restore(ctx, res.snap); err != nil {
+		t.Fatalf("Restore of second snapshot failed: %v", err)
+	}
+	got, err := probe.Read(ctx, declaredState)
+	if err != nil {
+		t.Fatalf("Read restored second snapshot failed: %v", err)
+	}
+	if got != initial {
+		t.Fatalf("second Snapshot captured %+v, want pre-write value %+v", got, initial)
+	}
+}
+
+func TestGatedStateProviderSnapshotsBeforeSignallingSecond(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	initial := contract.State{Value: initialHostname}
+	updated := contract.State{Value: "value-a"}
+
+	t.Run("second is not signalled before underlying Snapshot starts", func(t *testing.T) {
+		t.Parallel()
+		p := newGatedStateProvider(initial)
+		if _, err := p.Snapshot(ctx); err != nil {
+			t.Fatalf("first Snapshot failed: %v", err)
+		}
+
+		signalledEarly := false
+		probeCtx := &probeContext{
+			Context: ctx,
+			onErr: func() {
+				select {
+				case <-p.second:
+					signalledEarly = true
+				default:
+				}
+			},
+		}
+		if _, err := p.Snapshot(probeCtx); err != nil {
+			t.Fatalf("second Snapshot failed: %v", err)
+		}
+		if signalledEarly {
+			t.Fatal("p.second was signalled before FakeStateProvider.Snapshot ran")
+		}
+		select {
+		case <-p.second:
+		default:
+			t.Fatal("p.second was not signalled after second Snapshot completed")
+		}
+	})
+
+	t.Run("Write triggered by second signal cannot race into second Snapshot", func(t *testing.T) {
+		t.Parallel()
+		for range 50 {
+			p := newGatedStateProvider(initial)
+			if _, err := p.Snapshot(ctx); err != nil {
+				t.Fatalf("first Snapshot failed: %v", err)
+			}
+
+			ready := make(chan struct{})
+			writeDone := make(chan error, 1)
+			go func() {
+				close(ready)
+				<-p.second
+				writeDone <- p.FakeStateProvider.Write(ctx, declaredState, updated)
+			}()
+			<-ready
+
+			snap, err := p.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("second Snapshot failed: %v", err)
+			}
+			if err := <-writeDone; err != nil {
+				t.Fatalf("Write after second signal failed: %v", err)
+			}
+
+			verify := NewFakeStateProvider(contract.ProviderHostname, nil)
+			if err := verify.Restore(ctx, snap); err != nil {
+				t.Fatalf("Restore second snapshot failed: %v", err)
+			}
+			got, err := verify.Read(ctx, declaredState)
+			if err != nil {
+				t.Fatalf("Read restored snapshot failed: %v", err)
+			}
+			if got != initial {
+				t.Fatalf("second Snapshot captured %+v after p.second triggered a Write, want %+v", got, initial)
+			}
 		}
 	})
 }

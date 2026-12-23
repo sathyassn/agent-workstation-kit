@@ -5,9 +5,9 @@ All notable changes to this project are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a minor
 version may change interfaces while live-machine evidence is incorporated.
 
-Every pull request that changes behaviour adds one short bullet per change under
-`[Unreleased]`, in the matching group, linked to the pull request. The release
-step is in [docs/maintenance/releasing.md](docs/maintenance/releasing.md).
+Do not add entries here in a pull request. Each one adds its own file under
+[changelog.d/](changelog.d/README.md), and the release moves those entries here:
+see [docs/maintenance/releasing.md](docs/maintenance/releasing.md).
 
 ## [Unreleased]
 

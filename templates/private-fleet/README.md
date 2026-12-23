@@ -40,6 +40,7 @@ organization's approved asset, vault or evidence system.
 
 ```text
 private-fleet/
+├── AGENTS.md                agent instructions; points at the kit's recipes
 ├── kit.lock                 exact compatible toolkit version
 ├── .gitignore               excludes the local allocation lock
 ├── machines/                one <hostname>.toml profile per machine

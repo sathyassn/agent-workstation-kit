@@ -17,6 +17,8 @@ sequence.
 | Plan, run and resume the setup of a host | [Automated and resumable setup](runbooks/resumable-setup.md) |
 | Set up a Mac | [Day-zero macOS](runbooks/day-zero-macos.md) |
 | Configure an already prepared host | [Linux setup](02-linux-setup.md) or [macOS setup](03-macos-setup.md) |
+| Converge an existing host onto `wskit` (`wskit` 1.0.0+) | [Converge an existing host](runbooks/converge-existing-host.md) |
+| Migrate a private fleet from frozen scripts to `wskit` (`wskit` 1.0.0+) | [Fleet migration guide](fleet-migration.md) |
 | Create or change a machine profile | [Profile onboarding](01a-onboarding-profile.md) |
 | Operate, validate, or troubleshoot a host | [Validation and operations](09-validation-and-operations.md) |
 | Contribute to the toolkit | [Contributing guide](../CONTRIBUTING.md) |
@@ -72,20 +74,39 @@ restating changing product choices, field definitions, or operating rules.
 | Required decisions and optional-tool interview | [Planning worksheet](01-planning.md) |
 | Profile workflow and private-fleet boundary | [Profile onboarding](01a-onboarding-profile.md) |
 | Every TOML field and allowed value | [Profile field reference](01b-profile-field-reference.md) |
+| Schema 4 generated configuration reference (`wskit config explain`) | [Configuration schema reference](reference/config-schema.md) |
 | Linux configuration phases | [Linux setup](02-linux-setup.md) |
 | macOS configuration phases | [macOS setup](03-macos-setup.md) |
 | Local users, privileges, and `agentctl` | [Accounts and access](04-accounts-and-access.md) |
+| Hostnames and Linux `/etc/hosts` loopback | [Machine identity unit](machine-identity.md) |
+| Narrow `agentctl` sudoers unit | [Agentctl unit](agentctl.md) |
+| Rootless containers and agent workloads | [Workloads unit](workloads.md) |
+| Local account topologies and safe archives | [Accounts unit](accounts.md) |
 | Installed developer tools | [Development tooling](05-tooling.md) |
 | Pinned language runtimes (`mise`) | [Runtimes unit](runtimes.md) |
 | Exact-pinned OS packages and S5 masks | [Packages unit](packages.md) |
+| Shell baseline, managed `.zshrc` block, and `CLAUDECODE` guard | [Shell unit](shell.md) |
+| Workspace layout and repositories | [Workspace unit](workspace.md) |
+| Catalog-driven MCP servers (`mcp` unit) | [MCP unit](mcp.md) |
+| Agent CLI settings, trust sync, and placeholders (`wskit agent-settings`) | [Agent-settings unit](agent-settings.md) |
+| macOS development-volume indexing | [Indexing unit](units/indexing.md) |
 | GitHub, GitLab, Atlassian, and model identities | [Agent and provider identities](06-agent-and-source-control-identities.md) |
 | Host security and resource controls | [Security and resource controls](07-security-and-resources.md) |
+| Agent work inside the ceiling from any terminal or app | [Agent placement unit](agent-placement.md) |
 | Hardened SSH drop-in and S5 release | [SSH unit](ssh.md) |
+| Mesh VPN daemon and hand-over sign-in | [Mesh VPN unit](mesh-vpn.md) |
+| Filesystem snapshots at baseline and stable points | [Snapshots unit](snapshots.md) |
+| Firewall unit (UFW, Avahi mDNS, macOS Application Firewall) | [Firewall unit](firewall.md) |
+| Agent-account audit and stable gate | [Audit-agent unit](audit-agent.md) |
 | Network, remote desktop, KVM, and file movement | [Network, remote access, and files](08-network-remote-access-and-files.md) |
+| Browser tunnel unit (loopback remote sign-in) | [Browser tunnel unit](browser-tunnel.md) |
+| Remote desktop unit (NoMachine & Screen Sharing) | [Remote desktop unit](remote-desktop.md) |
 | Acceptance, burn-in, and maintenance | [Validation and operations](09-validation-and-operations.md) |
+| Host doctor, drift checks, and reboot plan (`wskit doctor`) | [Doctor unit](doctor.md) |
 | Human/script/setup-agent boundaries | [Responsibility matrix](10-human-script-agent-matrix.md) |
 | Vendor claims and research dates | [Primary-source register](11-primary-sources.md) |
 | Inventory, migrations, canaries, and cohorts | [Fleet rollout and change management](12-fleet-rollout-and-change-management.md) |
+| Migrating a private fleet to `wskit` (`wskit` 1.0.0+) | [Fleet migration guide](fleet-migration.md) |
 | Publication and production gates | [Production and public-release checklist](13-public-release-checklist.md) |
 | Product purpose, users and non-goals | [Product](product.md) |
 | What the kit does, by capability | [Capabilities](capabilities.md) |
@@ -99,6 +120,7 @@ restating changing product choices, field definitions, or operating rules.
 
 | Task | Runbook |
 |---|---|
+| Install the pinned Go binary as the setup user | [Bootstrap `wskit`](runbooks/bootstrap-wskit.md) |
 | Start and hand off a Linux host | [Day-zero Linux](runbooks/day-zero-linux.md) |
 | Start and hand off a Mac | [Day-zero macOS](runbooks/day-zero-macos.md) |
 | Draft a handoff and check readiness for a fleet machine | [Guided fleet setup](runbooks/guided-fleet-setup.md) |
@@ -111,6 +133,7 @@ restating changing product choices, field definitions, or operating rules.
 | Move a Linux host's agents to one named agent account | [Agent account switch](runbooks/agent-account-switch-linux.md) |
 | Let sandboxed agent seats run a few Orca CLI calls | [orca-seat-cli](runbooks/orca-seat-cli.md) |
 | Migrate legacy profiles | [Pre-v2 migration](runbooks/migrate-v1-to-v2.md) or [schema 2 to 3](runbooks/migrate-v2-to-v3.md) |
+| Converge an existing host onto `wskit` (`wskit` 1.0.0+) | [Converge an existing host](runbooks/converge-existing-host.md) |
 
 ## Maintaining the kit
 

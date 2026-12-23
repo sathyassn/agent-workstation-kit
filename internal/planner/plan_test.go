@@ -324,6 +324,34 @@ func TestTopologyRolesAndCapabilityGaps(t *testing.T) {
 	}
 }
 
+// TSK-046 AC-1 and AC-6: the standard tier selects agent placement; plan
+// states the macOS gap, and in the single topology offers the shell hook
+// with the reason it is off.
+func TestAgentPlacementGaps(t *testing.T) {
+	t.Parallel()
+	const (
+		macGap    = "macOS has no group memory ceiling. Agent placement sets the utility QoS and nice 5 only."
+		singleGap = "The shell hook is off by default because your own shells share this account."
+	)
+	hasGap := func(p Plan, prefix string) bool {
+		return slices.ContainsFunc(p.Gaps, func(g Gap) bool {
+			return g.Unit == contract.UnitAgentPlacement && strings.HasPrefix(g.Reason, prefix)
+		})
+	}
+	mac := build(t, Config{}, Selectors{Platform: "macos-26"})
+	if findUnit(t, mac, contract.UnitAgentPlacement).Outcome != nil {
+		t.Fatal("the standard tier does not select agent-placement")
+	}
+	if !hasGap(mac, macGap) || !hasGap(mac, singleGap) {
+		t.Fatalf("macOS single-account gaps: %+v", mac.Gaps)
+	}
+	linux := build(t, Config{Topology: contract.TopologySeparate, Accounts: AccountNames{Setup: "operator", Agent: "agent"}},
+		Selectors{Platform: "ubuntu-26.04"})
+	if hasGap(linux, macGap) || hasGap(linux, singleGap) {
+		t.Fatalf("Linux dedicated-account plan states placement gaps: %+v", linux.Gaps)
+	}
+}
+
 func TestExportDigest(t *testing.T) {
 	t.Parallel()
 	a, err := ReadConfig([]byte("tier = 'minimal'\n"))
@@ -437,5 +465,104 @@ func TestSeparatePackageOwnerCannotBeAgent(t *testing.T) {
 	}}, Selectors{Platform: "macos-26"})
 	if !errors.Is(err, ErrInput) {
 		t.Fatalf("agent can run package-owner duties: %v", err)
+	}
+}
+
+func TestIndexingDefaultOnAllTiersAndOptOut(t *testing.T) {
+	t.Parallel()
+	s := Selectors{Platform: "macos-26"}
+	for _, purpose := range []Purpose{Developer, AgentHost} {
+		for _, tier := range []Tier{Minimal, Standard, Full} {
+			t.Run(string(purpose)+"/"+string(tier), func(t *testing.T) {
+				p := build(t, Config{Purpose: purpose, Tier: tier}, s)
+				u := findUnit(t, p, contract.UnitIndexing)
+				if u.Outcome != nil {
+					t.Fatalf("indexing should be selected by default for %s/%s on macOS, got outcome=%v reason=%q", purpose, tier, *u.Outcome, u.Reason)
+				}
+				if !strings.Contains(u.Reason, "registry/presets.toml") || !strings.Contains(strings.ToLower(u.Reason), "spotlight") {
+					t.Fatalf("indexing unit Reason = %q, want default reason and source", u.Reason)
+				}
+				optedOut := build(t, Config{Purpose: purpose, Tier: tier, Remove: []contract.UnitID{contract.UnitIndexing}}, s)
+				ou := findUnit(t, optedOut, contract.UnitIndexing)
+				if ou.Outcome == nil || *ou.Outcome != contract.OutcomeSkipped {
+					t.Fatalf("indexing opt-out for %s/%s was not skipped: %+v", purpose, tier, ou)
+				}
+			})
+		}
+	}
+}
+
+func TestAgentPlacementSettingsPersistAndValidate(t *testing.T) {
+	t.Parallel()
+	s := Selectors{Platform: "ubuntu-24.04"}
+
+	// Default single-account plan persists resolved default shell_hook=false.
+	defSingle := build(t, Config{Topology: contract.TopologySingle}, s)
+	if defSingle.AgentPlacement == nil || defSingle.AgentPlacement.ShellHook || defSingle.AgentPlacement.ShellHookExplicit || len(defSingle.AgentPlacement.Launchers) != 0 {
+		t.Fatalf("default single AgentPlacement = %+v", defSingle.AgentPlacement)
+	}
+	if cfg := defSingle.AgentPlacementConfig(); cfg.ShellHook != nil || len(cfg.Launchers) != 0 {
+		t.Fatalf("default single AgentPlacementConfig = %+v", cfg)
+	}
+
+	// Explicit overrides persist, bind to the digest, and round-trip through JSON Decode.
+	on := true
+	explicit := build(t, Config{
+		Topology: contract.TopologySingle,
+		AgentPlacement: AgentPlacementConfig{
+			ShellHook: &on,
+			Launchers: []string{"sync.service"},
+		},
+	}, s)
+	if explicit.Digest == defSingle.Digest {
+		t.Fatal("explicit agent-placement settings did not change plan digest")
+	}
+	if explicit.AgentPlacement == nil || !explicit.AgentPlacement.ShellHook || !explicit.AgentPlacement.ShellHookExplicit ||
+		!slices.Equal(explicit.AgentPlacement.Launchers, []string{"sync.service"}) {
+		t.Fatalf("explicit AgentPlacement = %+v", explicit.AgentPlacement)
+	}
+	raw, err := json.Marshal(explicit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := Decode(raw)
+	if err != nil {
+		t.Fatalf("decode explicit plan: %v", err)
+	}
+	gotCfg := decoded.AgentPlacementConfig()
+	if gotCfg.ShellHook == nil || !*gotCfg.ShellHook || !slices.Equal(gotCfg.Launchers, []string{"sync.service"}) {
+		t.Fatalf("decoded AgentPlacementConfig = %+v", gotCfg)
+	}
+
+	// Explicit shell_hook=false on separate topology also persists.
+	off := false
+	sepOff := build(t, Config{
+		Topology:       contract.TopologySeparate,
+		AgentPlacement: AgentPlacementConfig{ShellHook: &off},
+	}, s)
+	if sepOff.AgentPlacement == nil || sepOff.AgentPlacement.ShellHook || !sepOff.AgentPlacement.ShellHookExplicit {
+		t.Fatalf("separate explicit off AgentPlacement = %+v", sepOff.AgentPlacement)
+	}
+
+	// Tampered non-explicit shell_hook disagreeing with topology is rejected on Decode.
+	bad := defSingle
+	bad.AgentPlacement = &AgentPlacementSettings{ShellHook: true, ShellHookExplicit: false}
+	bad.Digest, err = bad.digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRaw, err := json.Marshal(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(badRaw); !errors.Is(err, ErrInput) {
+		t.Fatalf("tampered default shell_hook accepted: %v", err)
+	}
+
+	// Duplicate launchers are rejected at build time.
+	if _, err := Build(t.Context(), Config{
+		AgentPlacement: AgentPlacementConfig{Launchers: []string{"sync.service", "sync.service"}},
+	}, s); !errors.Is(err, ErrInput) {
+		t.Fatalf("duplicate launchers accepted: %v", err)
 	}
 }

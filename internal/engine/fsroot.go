@@ -40,7 +40,16 @@ func openDir(abs string) (*os.File, error) {
 // crossing any walked component whose (dev, ino) matches a resolved
 // package-database directory.
 func (e *Engine) openTargetDir(abs string) (*os.File, error) {
-	d, err := platform.OpenDirNoFollowFunc(abs, e.checkPackageDBFD)
+	check := e.checkPackageDBFD
+	if e.isClient() {
+		check = func(fd int, path string) error {
+			if err := e.checkClientDir(fd, path); err != nil {
+				return err
+			}
+			return e.checkPackageDBFD(fd, path)
+		}
+	}
+	d, err := platform.OpenDirNoFollowFunc(abs, check)
 	if err != nil {
 		return nil, fmt.Errorf("walk: %w", err)
 	}
@@ -49,8 +58,9 @@ func (e *Engine) openTargetDir(abs string) (*os.File, error) {
 
 // parent is an open folder and a name inside it.
 type parent struct {
-	dir  *os.File
-	name string
+	dir         *os.File
+	name        string
+	accountOnly bool
 }
 
 func openParent(abs string) (parent, error) {
@@ -66,6 +76,11 @@ func openParent(abs string) (parent, error) {
 }
 
 func (e *Engine) openParent(abs string) (parent, error) {
+	if e.isClient() {
+		if err := e.checkClientPath(abs); err != nil {
+			return parent{}, err
+		}
+	}
 	d, name := filepath.Split(abs)
 	if name == "" {
 		return parent{}, fmt.Errorf("%w: %q has no final name", ErrPathLink, abs)
@@ -74,7 +89,7 @@ func (e *Engine) openParent(abs string) (parent, error) {
 	if err != nil {
 		return parent{}, err
 	}
-	return parent{dir: dir, name: name}, nil
+	return parent{dir: dir, name: name, accountOnly: e.isClient()}, nil
 }
 
 func (p parent) close()       { _ = p.dir.Close() }
@@ -90,6 +105,9 @@ func (p parent) lstat() (unix.Stat_t, error) {
 			return st, fmt.Errorf("stat %q: %w", p.path(), fs.ErrNotExist)
 		}
 		return st, fmt.Errorf("stat %q: %w", p.path(), err)
+	}
+	if p.accountOnly && int(st.Uid) != os.Geteuid() {
+		return st, fmt.Errorf("%w: %q belongs to another account", ErrClientScope, p.path())
 	}
 	return st, nil
 }

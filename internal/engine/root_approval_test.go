@@ -27,8 +27,10 @@ const (
 
 type rootTestUnit struct {
 	oneFileUnit
-	check func(contract.Plan) error
-	calls int
+	check  func(contract.Plan) error
+	status func() (contract.Status, error)
+	verify func()
+	calls  int
 }
 
 func (*rootTestUnit) ID() contract.UnitID { return contract.UnitBaseline }
@@ -54,6 +56,20 @@ func (u *rootTestUnit) CheckPreconditions(_ context.Context, p contract.Plan) er
 func (u *rootTestUnit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error {
 	u.calls++
 	return tx.WriteFile(ctx, u.path, p.StagedInputs.Files[rootTestInput], 0o600, contract.Owner{UID: os.Getuid(), GID: os.Getgid()})
+}
+
+func (u *rootTestUnit) Status(context.Context) (contract.Status, error) {
+	if u.status != nil {
+		return u.status()
+	}
+	return contract.Status{Unit: u.ID()}, nil
+}
+
+func (u *rootTestUnit) Verify(ctx context.Context, p contract.Plan) (contract.Result, error) {
+	if u.verify != nil {
+		u.verify()
+	}
+	return u.oneFileUnit.Verify(ctx, p)
 }
 
 func rootTestEngine(t *testing.T) (*Engine, *rootTestUnit, contract.Plan) {
@@ -329,10 +345,8 @@ func TestRootResumeUsesOnlyApprovedInputs(t *testing.T) {
 			t.Parallel()
 			e, u, p := rootTestEngine(t)
 			interrupt := errors.New("interrupted")
-			e.opts.Fault = func(point Point) {
-				if point == PointApplied {
-					panic(interrupt)
-				}
+			u.verify = func() {
+				panic(interrupt)
 			}
 			func() {
 				defer func() {
@@ -343,7 +357,7 @@ func TestRootResumeUsesOnlyApprovedInputs(t *testing.T) {
 				}()
 				_ = e.ApplyRoot(t.Context(), u, p, ApprovalPhrase(p.Digest))
 			}()
-			e.opts.Fault = func(Point) {}
+			u.verify = nil
 			rec, err := e.readRecord()
 			if err != nil || rec == nil || rec.RootApproval == nil {
 				t.Fatalf("interrupted apply did not retain approval (%v)", err)
@@ -384,5 +398,77 @@ func TestRootResumeUsesOnlyApprovedInputs(t *testing.T) {
 				t.Fatalf("reapply did not preserve the original approval (%v)", err)
 			}
 		})
+	}
+}
+
+func TestApplyRootWithDriftChoices(t *testing.T) {
+	t.Parallel()
+	e, u, p := rootTestEngine(t)
+	ctx := t.Context()
+	phrase := ApprovalPhrase(p.Digest)
+	const driftDetail = "managed root setting changed"
+	u.status = func() (contract.Status, error) {
+		return contract.Status{Unit: u.ID(), Drift: []string{driftDetail}}, nil
+	}
+
+	// ApplyWithDrift must still refuse root-scope units without root admission.
+	if err := e.ApplyWithDrift(ctx, u, p, DriftReapply); !errors.Is(err, ErrRootApprovalRequired) {
+		t.Fatalf("ApplyWithDrift on root unit = %v, want ErrRootApprovalRequired", err)
+	}
+
+	// Invalid drift choice fails fast with ErrDriftChoice.
+	if err := e.ApplyRootWithDrift(ctx, u, p, phrase, DriftChoice("bogus")); !errors.Is(err, ErrDriftChoice) || ExitCode(err) != contract.ExitRefused {
+		t.Fatalf("ApplyRootWithDrift(bogus) = %v (exit %d), want ErrDriftChoice", err, ExitCode(err))
+	}
+
+	// A drift choice must never bypass approval phrase verification.
+	if err := e.ApplyRootWithDrift(ctx, u, p, "declined", DriftReapply); !errors.Is(err, ErrRootApprovalRequired) || ExitCode(err) != contract.ExitPersonMustAct {
+		t.Fatalf("ApplyRootWithDrift(declined, re-apply) = %v (exit %d), want ErrRootApprovalRequired", err, ExitCode(err))
+	}
+
+	// Approved ApplyRoot without a drift choice refuses with ErrDriftFound.
+	if err := e.ApplyRoot(ctx, u, p, phrase); !errors.Is(err, ErrDriftFound) || ExitCode(err) != contract.ExitDriftFound {
+		t.Fatalf("ApplyRoot with drift = %v (exit %d), want ErrDriftFound", err, ExitCode(err))
+	}
+
+	// Adopt returns ErrAdoptPending without mutating the target.
+	if err := e.ApplyRootWithDrift(ctx, u, p, phrase, DriftAdopt); !errors.Is(err, ErrAdoptPending) || !errors.Is(err, ErrDriftFound) {
+		t.Fatalf("ApplyRootWithDrift(adopt) = %v, want ErrAdoptPending wrapping ErrDriftFound", err)
+	}
+
+	// Ignore records the accepted drift and leaves target and receipts untouched.
+	if err := e.ApplyRootWithDrift(ctx, u, p, phrase, DriftIgnore); err != nil {
+		t.Fatalf("ApplyRootWithDrift(ignore) = %v, want nil", err)
+	}
+	if u.calls != 0 {
+		t.Fatalf("Apply calls before re-apply = %d, want 0", u.calls)
+	}
+	if data, err := os.ReadFile(e.real(rootTestTarget)); err != nil || string(data) != rootTestBefore {
+		t.Fatalf("target changed on ignore: %q (%v)", data, err)
+	}
+	if rec, err := e.readRecord(); err != nil || rec != nil {
+		t.Fatalf("record written on ignore: %+v (%v)", rec, err)
+	}
+	accepted, err := filepath.Glob(filepath.Join(e.opts.JournalDir, "accepted-drift", "*.json"))
+	if err != nil || len(accepted) != 1 {
+		t.Fatalf("accepted-drift files = %v, %v", accepted, err)
+	}
+	if data, err := readFileAt(accepted[0]); err != nil || !bytes.Contains(data, []byte(driftDetail)) {
+		t.Fatalf("accepted-drift missing detail: %q (%v)", data, err)
+	}
+
+	// Approved re-apply reconciles the drifted root target and records root approval.
+	if err := e.ApplyRootWithDrift(ctx, u, p, phrase, DriftReapply); err != nil {
+		t.Fatalf("ApplyRootWithDrift(re-apply) = %v, want nil", err)
+	}
+	if u.calls != 1 {
+		t.Fatalf("Apply calls after re-apply = %d, want 1", u.calls)
+	}
+	if data, err := os.ReadFile(e.real(rootTestTarget)); err != nil || string(data) != rootTestAfter {
+		t.Fatalf("target after re-apply = %q, want %q (%v)", data, rootTestAfter, err)
+	}
+	rec, err := e.readRecord()
+	if err != nil || rec == nil || rec.Status != StatusIdle || rec.RootApproval == nil || rec.RootApproval.FleetCommit != rootTestCommit {
+		t.Fatalf("record after root re-apply = %+v (%v)", rec, err)
 	}
 }

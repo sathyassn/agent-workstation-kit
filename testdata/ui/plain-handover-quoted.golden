@@ -1,0 +1,9 @@
+HAND-OVER
+  Status:   open
+  Machine:  acme-ws-001
+  Account:  admin-01
+  Step:     Run root setup with a spaced profile path
+  Command:  sudo /opt/agent-workstation-kit/bin/wskit setup --config '/etc/agent kit/acme'\''s profile.toml' --note '$(id);true'
+  Why:      Root changes with spaces and shell characters must copy cleanly.
+  Verify:   wskit status --config '/etc/agent kit/acme'\''s profile.toml' --json
+  Probe:    wskit next --config '/etc/agent kit/acme'\''s profile.toml' --json

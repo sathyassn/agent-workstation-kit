@@ -1,0 +1,7 @@
+PLAN ssh (plan-acme-ws-001-ssh-001)
+  Digest:       0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  Outcome:      pending
+  Non-defaults: network.ssh.port
+  Changes:
+    - replace /etc/ssh/sshd_config.d/50-agent-workstation-kit.conf (risk: high)
+    - create /etc/ssh/sshd_config.d/90-lab.conf (risk: low)

@@ -5,13 +5,18 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
+	"github.com/sathyassn/agent-workstation-kit/internal/redact"
 )
 
 // Sentinel errors. They are for errors.Is and are never reassigned.
 var (
 	// ErrRootApprovalRequired reports a root step waiting for the operator.
 	ErrRootApprovalRequired = errors.New("root approval required")
-	errRootUserScope        = errors.New("root cannot run user-scope units. Run as the target user")
+	// ErrHandoverPending reports a deferred unit step whose kit-side work
+	// completed and whose human hand-over awaits operator action and
+	// verification (exit 3, without rolling back kit-side changes).
+	ErrHandoverPending = errors.New("human hand-over pending verification")
+	errRootUserScope   = errors.New("root cannot run user-scope units. Run as the target user")
 	// ErrRootInputsChanged reports a staged input or precondition that no longer matches.
 	ErrRootInputsChanged = errors.New("root plan inputs or preconditions changed")
 	// ErrActiveExecutor reports that the journal's record belongs to an
@@ -40,6 +45,8 @@ var (
 	// ErrEventLog reports that an event could not be written, so the step
 	// fails closed (SPC-001 "Events").
 	ErrEventLog = errors.New("event log write failed")
+	// ErrToolLog reports failure to write a private step log.
+	ErrToolLog = errors.New("step log write failed")
 	// ErrUnsupported reports a Tx operation this engine does not provide
 	// yet. Declared-target checks still run first.
 	ErrUnsupported = errors.New("operation not supported by this engine")
@@ -104,8 +111,79 @@ var (
 	ErrLockOrder = errors.New("host lock requested while holding the journal lock")
 	// ErrInvalidOptions reports engine options that cannot work.
 	ErrInvalidOptions = errors.New("invalid engine options")
+	// ErrClientScope reports an operation outside the client account's file scope.
+	ErrClientScope = errors.New("operation outside client scope")
 	// ErrUnitMismatch reports a plan or description for another unit.
 	ErrUnitMismatch = errors.New("plan or description names another unit")
+	// ErrBaselineRequired reports a machine-changing unit or scope (root scopes
+	// other than baseline and doctor, plus macOS packages-user) attempted before
+	// the root baseline receipt is present in the public export (ADR 0005 s.5).
+	ErrBaselineRequired = errors.New("root baseline receipt required in public export before changing machine state")
+	// ErrBaselineExists reports an attempt to overwrite an existing baseline.
+	ErrBaselineExists = errors.New("baseline already exists and cannot be overwritten")
+	// ErrBaselineImmutable reports an attempt to revert or delete the baseline
+	// outside the documented uninstall.
+	ErrBaselineImmutable = errors.New("baseline is immutable and cannot be reverted")
+	// ErrInvalidStateView reports a malformed or inconsistent StateView.
+	ErrInvalidStateView = errors.New("invalid state view")
+	// ErrInvalidClosure reports a malformed protected-access closure.
+	ErrInvalidClosure = errors.New("invalid protected-access closure")
+	// ErrMatchFailed reports a match-digest verification with unexplained
+	// differences.
+	ErrMatchFailed = errors.New("match digest check failed")
+	// ErrInvalidPoint reports a malformed restore point ID or record.
+	ErrInvalidPoint = errors.New("invalid restore point")
+	// ErrPointNotFound reports a requested restore point or alias that does
+	// not exist.
+	ErrPointNotFound = errors.New("restore point not found")
+	// ErrPointUnreachable reports a target restore point that cannot be reached
+	// by reverting (for example a point newer than current state or whose
+	// recorded receipts are no longer applied).
+	ErrPointUnreachable = errors.New("restore point cannot be reached by revert")
+	// ErrPointExists reports an attempt to record a restore point whose ID
+	// already exists.
+	ErrPointExists = errors.New("restore point already exists")
+	// ErrPointInUse reports an attempt to retire a restore point that is
+	// currently targeted by an unfinished revert.
+	ErrPointInUse = errors.New("restore point is referenced by an unfinished revert")
+	// ErrStaleDependant reports an applied unit or dependency marked stale
+	// that must be re-verified before apply or resume continues.
+	ErrStaleDependant = errors.New("stale dependant must be re-verified before apply")
+	// ErrHasDependants reports a single-unit revert refused because other
+	// applied units depend on it; use revert --to POINT instead.
+	ErrHasDependants = errors.New("other applied units depend on this unit; use revert --to")
+	// ErrSafeguardRequired reports a revert step refused because its required
+	// safeguard (dead-man timer for SSH/firewall, or home archive for account
+	// removal) is not ready yet.
+	ErrSafeguardRequired = errors.New("revert refused without required safeguard")
+	// ErrProtectedAccessBroken reports an undo step that attempted to remove
+	// or alter an item in the protected-access closure.
+	ErrProtectedAccessBroken = errors.New("revert would break protected-access closure")
+	// ErrDebNotFound reports a kept .deb package required for a downgrade
+	// that is missing from the cache.
+	ErrDebNotFound = errors.New("kept deb package not found")
+	// ErrDebMismatch reports a kept .deb package whose content digest does
+	// not match its recorded digest.
+	ErrDebMismatch = errors.New("kept deb package digest mismatch")
+	// ErrRevertFailed reports a revert step that failed.
+	ErrRevertFailed = errors.New("revert failed")
+	// ErrUnitNotManaged reports an unmanage request for a unit that is not
+	// currently actively managed in this journal.
+	ErrUnitNotManaged = errors.New("unit is not actively managed in this journal")
+	// ErrUnitAlreadyUnmanaged reports an unmanage request for a unit that
+	// already has an active tombstone in this journal.
+	ErrUnitAlreadyUnmanaged = errors.New("unit is already unmanaged")
+	// ErrUnitUnmanaged reports an apply request for a unit that is unmanaged
+	// (tombstoned); the operator must run `wskit adopt` to bring it back under
+	// active management first.
+	ErrUnitUnmanaged = errors.New("unit is unmanaged; run adopt before apply")
+	// ErrAdoptDrafted reports that adopt for a root unit or fleet config
+	// drafted the proposed change and stopped for operator approval or fleet
+	// review (ADR 0005 section 2e, TSK-025 AC-3). Exit 3.
+	ErrAdoptDrafted = errors.New("adopt drafted change and stopped for approval")
+	// ErrDraftNotFound reports an adopt approval attempt whose matching draft
+	// does not exist or no longer matches the plan digest.
+	ErrDraftNotFound = errors.New("adopt draft not found or digest mismatch")
 )
 
 // ExitCode maps an engine error to the process exit code (SPC-001 "Exit
@@ -114,9 +192,13 @@ func ExitCode(err error) contract.ExitCode {
 	switch {
 	case err == nil:
 		return contract.ExitDone
+	case errors.Is(err, ErrDriftFound):
+		return contract.ExitDriftFound
 	case errors.Is(err, ErrCancelled):
 		return contract.ExitCancelled
-	case errors.Is(err, ErrRootApprovalRequired):
+	case errors.Is(err, ErrRootApprovalRequired),
+		errors.Is(err, ErrAdoptDrafted),
+		errors.Is(err, ErrHandoverPending):
 		return contract.ExitPersonMustAct
 	case errors.Is(err, ErrActiveExecutor),
 		errors.Is(err, ErrRecoveryClaimed),
@@ -126,10 +208,16 @@ func ExitCode(err error) contract.ExitCode {
 		errors.Is(err, ErrBackupMismatch),
 		errors.Is(err, ErrRestoreMismatch),
 		errors.Is(err, ErrRestoreValidation),
+		errors.Is(err, ErrPointInUse),
+		errors.Is(err, ErrStaleDependant),
+		errors.Is(err, ErrProtectedAccessBroken),
+		errors.Is(err, ErrDebMismatch),
 		errors.Is(err, platform.ErrContainmentNotEmpty),
 		errors.Is(err, platform.ErrSupervisorState):
 		return contract.ExitRecoveryBlocks
-	case errors.Is(err, contract.ErrUndeclaredTarget),
+	case errors.Is(err, ErrDriftChoice),
+		errors.Is(err, contract.ErrUndeclaredTarget),
+		errors.Is(err, ErrClientScope),
 		errors.Is(err, errRootUserScope),
 		errors.Is(err, ErrRootInputsChanged),
 		errors.Is(err, ErrPackageDBPath),
@@ -138,9 +226,37 @@ func ExitCode(err error) contract.ExitCode {
 		errors.Is(err, ErrHardLinkTarget),
 		errors.Is(err, ErrProtectedMetadata),
 		errors.Is(err, ErrUnregisteredProvider),
+		errors.Is(err, ErrBaselineRequired),
+		errors.Is(err, ErrBaselineExists),
+		errors.Is(err, ErrBaselineImmutable),
+		errors.Is(err, ErrInvalidStateView),
+		errors.Is(err, ErrInvalidClosure),
+		errors.Is(err, ErrInvalidPoint),
+		errors.Is(err, ErrPointNotFound),
+		errors.Is(err, ErrPointUnreachable),
+		errors.Is(err, ErrPointExists),
+		errors.Is(err, ErrHasDependants),
+		errors.Is(err, ErrSafeguardRequired),
+		errors.Is(err, ErrDebNotFound),
+		errors.Is(err, ErrUnitNotManaged),
+		errors.Is(err, ErrUnitAlreadyUnmanaged),
+		errors.Is(err, ErrUnitUnmanaged),
+		errors.Is(err, ErrDraftNotFound),
 		errors.Is(err, platform.ErrForbiddenEnv):
 		return contract.ExitRefused
 	default:
 		return contract.ExitFailed
+	}
+}
+
+// Keep typed errors available to callers while masking the default display.
+type redactedError struct{ cause error }
+
+func (e redactedError) Error() string { return redact.String(e.cause.Error()) }
+func (e redactedError) Unwrap() error { return e.cause }
+
+func redactReturnedError(err *error) {
+	if *err != nil {
+		*err = redactedError{cause: *err}
 	}
 }

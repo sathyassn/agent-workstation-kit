@@ -86,6 +86,7 @@ func TestDarwinSIPProtectedXattrsNeverWedgeRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		seedInternalAccountBaseline(t, e.opts.JournalDir)
 		err = e.Apply(context.Background(), failingWriteUnit{path: target, fail: true}, contract.Plan{ID: "p", Unit: contract.UnitShell, Digest: "d"})
 		if !errors.Is(err, ErrApplyFailed) || ExitCode(err) == contract.ExitRecoveryBlocks {
 			t.Fatalf("Apply err = %v (exit %d), want clean ErrApplyFailed (never exit 4)", err, ExitCode(err))
@@ -131,6 +132,7 @@ func TestDarwinSIPProtectedXattrsNeverWedgeRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		seedInternalAccountBaseline(t, e.opts.JournalDir)
 		err = e.Apply(context.Background(), failingWriteUnit{path: target, fail: true}, contract.Plan{ID: "p", Unit: contract.UnitShell, Digest: "d"})
 		if !errors.Is(err, ErrProtectedMetadata) || ExitCode(err) != contract.ExitRefused {
 			t.Fatalf("Apply err = %v (exit %d), want ErrProtectedMetadata (exit 2)", err, ExitCode(err))
@@ -193,6 +195,7 @@ func TestDarwinMACLDropSurfacedInEventsAndReceiptWithoutBlocking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	seedInternalAccountBaseline(t, e.opts.JournalDir)
 	if err := e.Apply(context.Background(), failingWriteUnit{path: target, fail: false}, contract.Plan{ID: "p", Unit: contract.UnitShell, Digest: "d"}); err != nil {
 		t.Fatalf("Apply on file with com.apple.macl failed: %v", err)
 	}
@@ -281,6 +284,7 @@ func TestBackupWarningsAndTxEventsHaveUniqueIncreasingSeqInRealSink(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
+	seedInternalAccountBaseline(t, e.opts.JournalDir)
 	unit := failingWriteUnit{path: target, fail: false}
 	plan, err := e.Plan(context.Background(), unit, contract.Inputs{})
 	if err != nil {

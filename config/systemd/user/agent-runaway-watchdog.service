@@ -1,0 +1,19 @@
+[Unit]
+Description=Cross-platform 4-dimension active runaway process watchdog (user-level, zero sudo)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/lib/agent-workstation-kit/agent-runaway-watchdog.py --uid %U --role worker --enforce --interval 3 --log-file %h/.local/state/agent-workstation-kit/watchdog/kills.jsonl
+Restart=on-failure
+RestartSec=5
+MemoryMax=128M
+CPUQuota=10%
+TasksMax=32
+NoNewPrivileges=yes
+PrivateTmp=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

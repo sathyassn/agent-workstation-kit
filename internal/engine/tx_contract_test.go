@@ -339,6 +339,7 @@ func TestUnsupportedFilesystemRecordsMetadataAbsent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	seedInternalAccountBaseline(t, e.opts.JournalDir)
 	u := failingWriteUnit{path: target, fail: true}
 	err = e.Apply(context.Background(), u, contract.Plan{ID: "p", Unit: contract.UnitShell, Digest: "d"})
 	if !errors.Is(err, ErrApplyFailed) {
@@ -421,6 +422,7 @@ func TestRestoreFailsClosedOnMetadataMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	seedInternalAccountBaseline(t, e.opts.JournalDir)
 	err = e.Apply(context.Background(), failingWriteUnit{path: target, fail: true}, contract.Plan{ID: "p", Unit: contract.UnitShell, Digest: "d"})
 	if !errors.Is(err, ErrRestoreFailed) || !errors.Is(err, ErrRestoreMismatch) || ExitCode(err) != contract.ExitRecoveryBlocks {
 		t.Fatalf("err = %v (exit %d), want ErrRestoreFailed + ErrRestoreMismatch and exit 4", err, ExitCode(err))
@@ -517,6 +519,7 @@ func TestPackageDBGuardRefusesSameDevInoAlias(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	seedInternalAccountBaseline(t, e.opts.JournalDir)
 	err = e.Apply(context.Background(), failingWriteUnit{path: target, fail: false}, contract.Plan{ID: "p", Unit: contract.UnitShell, Digest: "d"})
 	if !errors.Is(err, ErrPackageDBPath) || ExitCode(err) != contract.ExitRefused {
 		t.Fatalf("Apply on bind-mount/alias package-DB path = %v (exit %d), want ErrPackageDBPath (exit 2)", err, ExitCode(err))
@@ -562,6 +565,7 @@ func TestBackupRefusesLstatFstatMismatchAndUsesOpenedFD(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		seedInternalAccountBaseline(t, e.opts.JournalDir)
 		err = e.Apply(context.Background(), failingWriteUnit{path: target, fail: false}, contract.Plan{ID: "p", Unit: contract.UnitShell, Digest: "d"})
 		if !errors.Is(err, ErrTargetChanged) || ExitCode(err) != contract.ExitRefused {
 			t.Fatalf("Apply err = %v (exit %d), want ErrTargetChanged (exit 2)", err, ExitCode(err))
@@ -602,6 +606,7 @@ func TestBackupRefusesLstatFstatMismatchAndUsesOpenedFD(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		seedInternalAccountBaseline(t, e.opts.JournalDir)
 		err = e.Apply(context.Background(), failingWriteUnit{path: target, fail: false}, contract.Plan{ID: "p", Unit: contract.UnitShell, Digest: "d"})
 		if !errors.Is(err, ErrTargetChanged) || ExitCode(err) != contract.ExitRefused {
 			t.Fatalf("Apply err = %v (exit %d), want ErrTargetChanged (exit 2)", err, ExitCode(err))
@@ -638,6 +643,7 @@ func TestBackupRefusesLstatFstatMismatchAndUsesOpenedFD(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		seedInternalAccountBaseline(t, e.opts.JournalDir)
 		err = e.Apply(context.Background(), failingWriteUnit{path: target, fail: false}, contract.Plan{ID: "p", Unit: contract.UnitShell, Digest: "d"})
 		if err != nil {
 			t.Fatalf("Apply: %v", err)
@@ -714,6 +720,7 @@ func TestNonUTF8XattrNameRoundTripsThroughBackupAndRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	seedInternalAccountBaseline(t, e.opts.JournalDir)
 	err = e.Apply(context.Background(), failingWriteUnit{path: target, fail: true}, contract.Plan{ID: "p", Unit: contract.UnitShell, Digest: "d"})
 	if !errors.Is(err, ErrApplyFailed) {
 		t.Fatalf("Apply err = %v, want ErrApplyFailed after lossless restore", err)
@@ -809,6 +816,7 @@ func TestPackageDBGuardRefusesSubfolderAndHardLinkTarget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		seedInternalAccountBaseline(t, e.opts.JournalDir)
 		err = e.Apply(context.Background(), failingWriteUnit{path: target, fail: false}, contract.Plan{ID: "p", Unit: contract.UnitShell, Digest: "d"})
 		if !errors.Is(err, ErrHardLinkTarget) || ExitCode(err) != contract.ExitRefused {
 			t.Fatalf("Apply on hard-linked file = %v (exit %d), want ErrHardLinkTarget (exit 2)", err, ExitCode(err))
@@ -856,6 +864,7 @@ func TestBackupRefusesSwappedFIFOWithoutBlocking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	seedInternalAccountBaseline(t, e.opts.JournalDir)
 	done := make(chan error, 1)
 	go func() {
 		done <- e.Apply(context.Background(), failingWriteUnit{path: target, fail: false}, contract.Plan{ID: "p", Unit: contract.UnitShell, Digest: "d"})
@@ -925,7 +934,7 @@ func TestContainedStateRunnerSeparatesStdoutAndStderrInternal(t *testing.T) {
 	}
 	rec := &Record{Status: StatusApplying, RunID: "rstdoutsep", Unit: contract.UnitMachineIdentity, Scope: contract.ScopeUser}
 	l := &locks{e: e}
-	runner := e.containedStateRunner(l, rec, false, nil, nil, nil)
+	runner := e.containedStateRunner(l, rec, false, nil, nil, nil, nil)
 	res, err := runner.Run(ctx, platform.ExecSpec{
 		Argv: []string{"/usr/sbin/scutil", "--get", "HostName"},
 		Env:  []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C"},
@@ -1217,6 +1226,7 @@ func TestPackageDBScanUnprivilegedRecordsUnreadableSubdir(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := "/non-pkgdb-alias/archive.deb"
+	seedInternalAccountBaseline(t, e.opts.JournalDir)
 	err = e.Apply(context.Background(), failingWriteUnit{path: target, fail: false}, contract.Plan{ID: "p", Unit: contract.UnitShell, Digest: "d"})
 	if !errors.Is(err, ErrPackageDBPath) || ExitCode(err) != contract.ExitRefused {
 		t.Fatalf("Apply under aliased unreadable subdir = %v (exit %d), want ErrPackageDBPath (exit 2)", err, ExitCode(err))

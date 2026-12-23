@@ -1,0 +1,10 @@
+HAND-OVER
+  Status:   open
+  Machine:  acme-ws-001
+  Account:  admin-01
+  Step:     Enrol mesh VPN and verify SSH access from a second device
+  Command:  sudo /opt/agent-workstation-kit/bin/wskit setup --stage remote --apply --approve-plan SHORT-DIGEST
+  Why:      Root remote-access changes require typed approval and a live second session.
+  Verify:   wskit status --json
+  Undo:     Run sudo /opt/agent-workstation-kit/bin/wskit ssh revert --apply
+  Probe:    wskit next --json

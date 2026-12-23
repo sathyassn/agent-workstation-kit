@@ -1,0 +1,14 @@
+Status of lab-ws-01
+
+baseline
+  applied     baseline             last verified 2026-12-01 09:30Z
+remote
+  drift       ssh                  last verified 2026-12-01 09:30Z
+      drift: /etc/ssh/sshd_config.d/50-kit.conf changed
+  not applied firewall             never run
+agent
+  no units
+
+2 of 3 units applied, 1 with drift.
+
+Next: wskit ssh plan

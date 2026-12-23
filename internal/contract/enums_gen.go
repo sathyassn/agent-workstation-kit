@@ -64,6 +64,8 @@ const (
 	UnitWorkspace UnitID = "workspace"
 	// UnitResourceLimits is the "resource-limits" UnitID.
 	UnitResourceLimits UnitID = "resource-limits"
+	// UnitAgentPlacement is the "agent-placement" UnitID.
+	UnitAgentPlacement UnitID = "agent-placement"
 	// UnitIndexing is the "indexing" UnitID.
 	UnitIndexing UnitID = "indexing"
 	// UnitSnapshots is the "snapshots" UnitID.
@@ -80,7 +82,7 @@ func (u UnitID) String() string { return string(u) }
 // Valid reports whether u is a known UnitID value.
 func (u UnitID) Valid() bool {
 	switch u {
-	case UnitBaseline, UnitPackagesUser, UnitPackages, UnitMachineIdentity, UnitAccounts, UnitAgentctl, UnitWorkloads, UnitFirewall, UnitSSH, UnitMeshVPN, UnitRemoteDesktop, UnitVPN, UnitShell, UnitGitIdentity, UnitRuntimes, UnitTools, UnitAgentSettings, UnitMCP, UnitBrowserTunnel, UnitWorkspace, UnitResourceLimits, UnitIndexing, UnitSnapshots, UnitDoctor, UnitAuditAgent:
+	case UnitBaseline, UnitPackagesUser, UnitPackages, UnitMachineIdentity, UnitAccounts, UnitAgentctl, UnitWorkloads, UnitFirewall, UnitSSH, UnitMeshVPN, UnitRemoteDesktop, UnitVPN, UnitShell, UnitGitIdentity, UnitRuntimes, UnitTools, UnitAgentSettings, UnitMCP, UnitBrowserTunnel, UnitWorkspace, UnitResourceLimits, UnitAgentPlacement, UnitIndexing, UnitSnapshots, UnitDoctor, UnitAuditAgent:
 		return true
 	default:
 		return false
@@ -133,6 +135,7 @@ func AllUnitIDs() []UnitID {
 		UnitBrowserTunnel,
 		UnitWorkspace,
 		UnitResourceLimits,
+		UnitAgentPlacement,
 		UnitIndexing,
 		UnitSnapshots,
 		UnitDoctor,

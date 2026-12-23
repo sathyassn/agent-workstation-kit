@@ -15,6 +15,7 @@ pilot interactively before reusing its profile elsewhere.
 5. [Accounts and remote access](#phase-4-accounts-and-access)
 6. [User tooling and agents](#phase-5-user-space-tooling-and-agents)
 7. [Controls and validation](#phase-6-controls-and-validation)
+8. [Desktop notifications and crash reporting](#desktop-notifications-and-crash-reporting)
 
 ## Phase 0: human-only installation
 
@@ -187,6 +188,29 @@ Apply the balanced resource policy only after measuring the node. Run browser, c
 
 Use the [resumable setup plan](runbooks/resumable-setup.md) to bind approvals
 and checkpoint evidence to the target and exact plan before phase applies.
+
+## Desktop notifications and crash reporting
+
+### Non-root GNOME desktop notification settings
+
+On Ubuntu Desktop workstations, the agent desktop account suppresses noisy lock-screen and settings-daemon banners through non-root user-level `gsettings` via `wskit agent-settings plan` and `wskit agent-settings apply --apply` (`internal/cli/agent_settings.go`, `internal/units/agentsettings/gnome_notifications.go`, `internal/platform/linux/gsettings.go`):
+
+- `org.gnome.desktop.notifications` `show-in-lock-screen` = `false`
+- `org.gnome.desktop.notifications.application:/org/gnome/desktop/notifications/application/gnome-settings-daemon/` `enable` = `false`
+
+The unit runs only as the non-root desktop user (never as root), previews changes without side effects by default, checks writability before mutating keys, detects drift on `wskit agent-settings verify` and `wskit agent-settings status`, applies idempotently through state transactions, and reverts via `wskit agent-settings revert --apply` to the prior recorded value (or GNOME's default `true`). On headless Linux hosts without an active GNOME desktop session, user D-Bus bus, initialised dconf runtime state, `gsettings`, or the GNOME notification schemas, and on non-Linux hosts, it skips cleanly without error or filesystem side effects.
+
+### Keep apport enabled and monitor `/var/crash`
+
+Do not disable Ubuntu `apport` crash collection on Linux workstations. Keeping `apport` enabled preserves crash reports when genuine OS, desktop, or runtime crashes happen, so faults can be diagnosed instead of disappearing silently.
+
+Instead, run the read-only doctor crash-report check through `wskit doctor` (or `scripts/setup-workstation.sh doctor`, `internal/units/doctor/crash.go`), which scans `/var/crash` for regular `*.crash` files without reading or modifying them. If any regular `.crash` file is present, the check exits non-zero and raises an alarm naming every quoted `.crash` filename on a single line so a crash backlog cannot accumulate unnoticed. Missing `/var/crash` directories and non-Linux hosts skip cleanly.
+
+### Gate and test runner clean-exit rule on Linux
+
+Every gate, Git hook, validator, and test runner on Linux must report expected failures with a clean diagnostic message on standard error and a non-zero exit code, never an uncaught Python or runtime traceback.
+
+For eligible crashes (such as packaged executables and supported runtime faults), Ubuntu `apport` can intercept uncaught Python exceptions and native crashes, write a `/var/crash/*.crash` report, and trigger desktop "System program problem detected" internal error prompts. Catch expected validation failures, missing prerequisites, policy refusals, and failed checks explicitly so they exit non-zero cleanly without generating avoidable crash reports.
 
 ## Installer and native-driver qualification
 
