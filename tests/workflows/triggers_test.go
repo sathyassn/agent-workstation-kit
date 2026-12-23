@@ -14,6 +14,7 @@ import (
 var (
 	triggerKey    = regexp.MustCompile(`^  [a-z_]+:`)
 	triggerEntry  = regexp.MustCompile(`^  ([a-z_]+):(?:\n    branches:(?: \[([^\n]+)\]|((?:\n      - [^\n]+)+)))?$`)
+	scheduleEntry = regexp.MustCompile(`^  schedule:\n    - cron: "[0-9]+ [0-9]+ \* \* \*"$`)
 	branchItem    = regexp.MustCompile(`(?m)^      - (.+)$`)
 	jobHeader     = regexp.MustCompile(`(?m)^  ([a-z0-9_-]+):\n`)
 	jobHeaderLine = regexp.MustCompile(`^  [a-z0-9_-]+:$`)
@@ -22,25 +23,18 @@ var (
 	jobKey = regexp.MustCompile(`^    (name|runs-on|timeout-minutes|strategy|steps|if|needs|permissions|env|` +
 		`continue-on-error|concurrency|environment|defaults|outputs|services|container):(?: (.*))?$`)
 	// A job's strategy may only be the shape this test models: fail-fast and
-	// a plain os list, or the one macos-scope expression. Anything else
-	// (include or exclude in any spelling, flow style, anchors, other
-	// expressions) could change which jobs GitHub reports, so the test refuses
-	// it instead of parsing it.
+	// a plain os list. Anything else (include or exclude in any spelling, flow
+	// style, anchors, expressions) could change which jobs GitHub reports, so
+	// the test refuses it instead of parsing it.
 	strategyLine = regexp.MustCompile(`^(?:      fail-fast: (?:true|false)|      matrix:|        os:|          - [A-Za-z0-9._-]+)$`)
 	osItem       = regexp.MustCompile(`^          - ([A-Za-z0-9._-]+)$`)
-	// scopedOS drops macOS only when macos-scope says 'false'; the full list is
-	// the fallback for a skipped or failed macos-scope.
-	scopedOS = regexp.MustCompile(`^        os: \$\{\{ fromJSON\(needs\.macos-scope\.outputs\.([a-z_]+) == 'false' ` +
-		`&& '\["ubuntu-24\.04"\]' \|\| '\["ubuntu-24\.04", "macos-latest"\]'\) \}\}$`)
 )
 
 // job is what the test reads from one job: its keys with their inline
-// values, the full os list of its strategy (nil when it has none), and the
-// macos-scope output that can drop macOS on a pull request, if any.
+// values, and the full os list of its strategy (nil when it has none).
 type job struct {
-	keys  map[string]string
-	os    []string
-	scope string
+	keys map[string]string
+	os   []string
 }
 
 // parseJob reads a job body. It fails on any key line jobKey does not
@@ -72,11 +66,6 @@ func parseJob(t *testing.T, filename, jobID, body string) job {
 		for _, inner := range lines[i+1:] {
 			if !strings.HasPrefix(inner, "      ") {
 				break
-			}
-			if scoped := scopedOS.FindStringSubmatch(inner); scoped != nil {
-				j.scope = scoped[1]
-				j.os = append(j.os, "ubuntu-24.04", "macos-latest")
-				continue
 			}
 			if !strategyLine.MatchString(inner) {
 				t.Fatalf("%s: job %s has an unsupported strategy line %q", filename, jobID, inner)
@@ -149,6 +138,13 @@ func TestTriggerMatrix(t *testing.T) {
 			}
 			triggers := map[string][]string{}
 			for _, entry := range entries {
+				if scheduleEntry.MatchString(entry) {
+					if _, seen := triggers["schedule"]; seen {
+						t.Fatal(`duplicate trigger "schedule"`)
+					}
+					triggers["schedule"] = nil
+					continue
+				}
 				match := triggerEntry.FindStringSubmatch(entry)
 				if match == nil {
 					t.Fatalf("unrecognised trigger entry:\n%s", entry)
@@ -176,6 +172,7 @@ func TestTriggerMatrix(t *testing.T) {
 			want := map[string][]string{
 				"pull_request":      {"main"},
 				"push":              {"main"},
+				"schedule":          nil,
 				"workflow_dispatch": nil,
 			}
 			if len(triggers) != len(want) {
@@ -205,9 +202,9 @@ func TestReportedJobNames(t *testing.T) {
 			"Go (ubuntu-24.04)",
 			"Go fault injection (macos-latest)",
 			"Go fault injection (ubuntu-24.04)",
-			"Go macOS scope",
 			"Go root staging (macos-latest)",
 			"Go root staging (ubuntu-24.04)",
+			"Go short checks",
 		},
 	}
 	for filename, want := range expected {

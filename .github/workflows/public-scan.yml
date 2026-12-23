@@ -1,7 +1,8 @@
 # public-scan: authoritative deterministic privacy and identity scan from the trusted base.
 #
 # Runs on `pull_request_target` (for pull requests targeting any branch) and
-# pushes to `main`.
+# pushes to `main`, on Linux only. Every night, and by hand on `main`, it runs on
+# Linux and macOS.
 # - On `pull_request_target`, checks out the pull request's exact target base
 #   commit (`github.event.pull_request.base.sha`, validated as an ancestor of
 #   `refs/heads/<base.ref>`) so a PR targeting an older or non-default branch
@@ -10,6 +11,8 @@
 #   (`github.event.before`) to supply the scanner, modes, exemptions, binary
 #   exceptions, and identity helpers, and scans `before..github.sha` as git data
 #   only (failing closed if `before` is zero on any non-root commit).
+# - At night and by hand, scans the present tree of `main` with the scanner of
+#   that same commit.
 # - One-time bootstrap rule: a trusted base scanner predating `--identity-source`
 #   is accepted ONLY on the single pinned push to `refs/heads/main` whose
 #   `github.event.before` is `85f4b9eccbf5fb4a62599beeb32a4cd4cd6961d4` (the
@@ -19,17 +22,22 @@
 #   branches must be rebased onto `main` first.
 #
 # No secret is required, so fork and same-repository pull requests run the exact
-# same blocking checks on both Linux and macOS.
+# same blocking checks.
 #
 # Both platform jobs (`scan-linux` and `scan-macos`) emit positive verification
 # outputs only when `tests/check_public_release.py` exits 0 and prints both
 # `PUBLIC_SCAN_VERIFIED=1` and `PUBLIC_SCAN_IDENTITY_VERIFIED=1`. The required
 # status check is `public-scan / result` (the exact job `name:` published to
-# GitHub Checks), which always runs and fails closed unless BOTH Linux and macOS
-# succeeded and emitted `scan_verified=true` and `identity_verified=true`.
+# GitHub Checks), which always runs and fails closed unless Linux succeeded and
+# emitted `scan_verified=true` and `identity_verified=true`. It demands the same
+# of macOS, except on a pull request or a push, where `scan-macos` does not run
+# and reports `skipped`.
 name: public-scan
 
 on:
+  schedule:
+    - cron: "47 6 * * *"
+  workflow_dispatch:
   pull_request_target:
     types: [opened, synchronize, reopened, edited]
   push:
@@ -89,6 +97,20 @@ jobs:
             echo "mode=range" >> "$GITHUB_OUTPUT"
             echo "base=$BASE_SHA" >> "$GITHUB_OUTPUT"
             echo "head=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            # Night and manual runs have no earlier commit to start from, so they
+            # read the whole tree of main with main's own scanner.
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "::error::night and manual scans run on main only"
+              exit 1
+            fi
+            checked_out=$(git rev-parse HEAD)
+            if [ "$checked_out" != "$PUSH_HEAD" ]; then
+              echo "::error::checked-out commit does not match the main commit of this run"
+              exit 1
+            fi
+            echo "mode=tree" >> "$GITHUB_OUTPUT"
+            echo "head=$PUSH_HEAD" >> "$GITHUB_OUTPUT"
           else
             if [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
               checked_out=$(git rev-parse HEAD)
@@ -186,6 +208,7 @@ jobs:
 
   scan-macos:
     name: public scan (macos-latest)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 10
     outputs:
@@ -230,6 +253,20 @@ jobs:
             echo "mode=range" >> "$GITHUB_OUTPUT"
             echo "base=$BASE_SHA" >> "$GITHUB_OUTPUT"
             echo "head=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            # Night and manual runs have no earlier commit to start from, so they
+            # read the whole tree of main with main's own scanner.
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "::error::night and manual scans run on main only"
+              exit 1
+            fi
+            checked_out=$(git rev-parse HEAD)
+            if [ "$checked_out" != "$PUSH_HEAD" ]; then
+              echo "::error::checked-out commit does not match the main commit of this run"
+              exit 1
+            fi
+            echo "mode=tree" >> "$GITHUB_OUTPUT"
+            echo "head=$PUSH_HEAD" >> "$GITHUB_OUTPUT"
           else
             if [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
               checked_out=$(git rev-parse HEAD)
@@ -349,6 +386,17 @@ jobs:
           if [ "$LINUX_RESULT" != "success" ] || [ "$LINUX_VERIFIED" != "true" ]; then
             echo "::error::Linux public scan did not complete with verification (result=$LINUX_RESULT verified=$LINUX_VERIFIED identity=$LINUX_IDENTITY_VERIFIED)"
             exit 1
+          fi
+          # On a pull request and a push the macOS scan does not run by design, so
+          # `skipped` is accepted there. A macOS scan that failed, was cancelled or
+          # never started is not, and every other event needs both scans.
+          if [ "$MACOS_RESULT" = "skipped" ] && { [ "${EVENT_NAME:-}" = "pull_request_target" ] || [ "${EVENT_NAME:-}" = "push" ]; }; then
+            if [ "$LINUX_IDENTITY_VERIFIED" != "true" ]; then
+              echo "::error::Linux identity scan did not complete with verification (identity=$LINUX_IDENTITY_VERIFIED)"
+              exit 1
+            fi
+            echo "Deterministic public and identity scan verified on Linux. The macOS scan runs every night, not here."
+            exit 0
           fi
           if [ "$MACOS_RESULT" != "success" ] || [ "$MACOS_VERIFIED" != "true" ]; then
             echo "::error::macOS public scan did not complete with verification (result=$MACOS_RESULT verified=$MACOS_VERIFIED identity=$MACOS_IDENTITY_VERIFIED)"

@@ -2,11 +2,15 @@ package workflows
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
+
+// nightOnly is the condition of every long job: it runs at night and by hand,
+// not on a pull request or a push.
+const nightOnly = "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'"
 
 // jobBody returns the lines of one job, without blank and comment lines.
 func jobBody(t *testing.T, filename, jobID string) string {
@@ -71,128 +75,55 @@ func TestConcurrencyKeepsMainRuns(t *testing.T) {
 	}
 }
 
-// TestOptionalMacOSJobsFollowScope checks which jobs may drop macOS on a pull
-// request, and that a skipped or failed macos-scope still runs them in full.
-func TestOptionalMacOSJobsFollowScope(t *testing.T) {
-	for jobID, scope := range map[string]string{
-		"go-check":        "",
-		"fault-injection": "fault_injection",
-		"root-staging":    "root_staging",
+// TestLongJobsRunOnlyAtNight lists every job of the three workflows, so a new
+// job must be placed here, and checks which ones a pull request or a push runs.
+func TestLongJobsRunOnlyAtNight(t *testing.T) {
+	const always = ""
+	for filename, conditions := range map[string]map[string]string{
+		"ci.yml": {
+			"repository-validation": always,
+			"secret-scan":           always,
+			"linux-public-scan":     always,
+			"macos-host-lock":       nightOnly,
+			"macos-public-scan":     nightOnly,
+		},
+		"go.yml": {
+			"go-short":        always,
+			"go-check":        nightOnly,
+			"fault-injection": nightOnly,
+			"root-staging":    nightOnly,
+		},
+		"public-scan.yml": {
+			"scan-linux": always,
+			"scan-macos": nightOnly,
+			"result":     "always()",
+		},
 	} {
-		j := parseJob(t, "go.yml", jobID, jobBody(t, "go.yml", jobID))
-		if j.scope != scope {
-			t.Errorf("%s: scope = %q, want %q", jobID, j.scope, scope)
+		headers := jobHeader.FindAllStringSubmatch(workflowSection(t, filename, "jobs")+"\n", -1)
+		if len(headers) != len(conditions) {
+			t.Errorf("%s: found %d jobs, want %d", filename, len(headers), len(conditions))
 		}
-		needs, condition := "", ""
-		if scope != "" {
-			needs, condition = "macos-scope", "${{ !cancelled() }}"
-		}
-		if j.keys["needs"] != needs || j.keys["if"] != condition {
-			t.Errorf("%s: needs = %q, if = %q, want %q and %q", jobID, j.keys["needs"], j.keys["if"], needs, condition)
-		}
-	}
-
-	body := jobBody(t, "go.yml", "macos-scope")
-	j := parseJob(t, "go.yml", "macos-scope", body)
-	if got := j.keys["if"]; got != "github.event_name == 'pull_request'" {
-		t.Errorf("macos-scope: if = %q, want pull requests only", got)
-	}
-	for _, output := range []string{"fault_injection", "root_staging"} {
-		line := "      " + output + ": ${{ steps.scope.outputs." + output + " }}\n"
-		if !strings.Contains(body, line) {
-			t.Errorf("macos-scope: missing output line %q", line)
+		for _, header := range headers {
+			jobID := header[1]
+			want, known := conditions[jobID]
+			if !known {
+				t.Errorf("%s: job %s is not placed in this test", filename, jobID)
+				continue
+			}
+			j := parseJob(t, filename, jobID, jobBody(t, filename, jobID))
+			if got := j.keys["if"]; got != want {
+				t.Errorf("%s: job %s: if = %q, want %q", filename, jobID, got, want)
+			}
+			onMac := slices.Contains(j.os, "macos-latest") || strings.HasPrefix(j.keys["runs-on"], "macos-")
+			if onMac && want != nightOnly {
+				t.Errorf("%s: job %s uses a macOS runner on a pull request", filename, jobID)
+			}
 		}
 	}
 
-	// The required macOS check never depends on the scope.
+	// The required check keeps its name: the job ID, with no name of its own.
 	lock := parseJob(t, "ci.yml", "macos-host-lock", jobBody(t, "ci.yml", "macos-host-lock"))
-	if lock.keys["runs-on"] != "macos-latest" || lock.keys["if"] != "" || lock.keys["needs"] != "" {
-		t.Errorf("macos-host-lock must run on macOS for every event, got %v", lock.keys)
-	}
-}
-
-// scopeScript returns the script of the macos-scope step.
-func scopeScript(t *testing.T) string {
-	t.Helper()
-	_, script, ok := strings.Cut(jobBody(t, "go.yml", "macos-scope"), "        run: |\n")
-	if !ok {
-		t.Fatal("macos-scope has no run block")
-	}
-	return script
-}
-
-// TestMacOSScopeScript runs the workflow's own script on a merge commit, as a
-// pull request run sees it.
-func TestMacOSScopeScript(t *testing.T) {
-	script := scopeScript(t)
-	const both = "fault_injection=true\nroot_staging=true\n"
-	const neither = "fault_injection=false\nroot_staging=false\n"
-	for name, tc := range map[string]struct {
-		changed string
-		noBase  bool
-		want    string
-	}{
-		"docs only":           {changed: "docs/guide.md", want: neither},
-		"another unit":        {changed: "internal/units/vpn/unit.go", want: neither},
-		"engine":              {changed: "internal/engine/engine.go", want: both},
-		"platform":            {changed: "internal/platform/darwin/job.go", want: both},
-		"dependencies":        {changed: "go.sum", want: both},
-		"this workflow":       {changed: ".github/workflows/go.yml", want: both},
-		"lint configuration":  {changed: ".golangci.yml", want: "fault_injection=true\nroot_staging=false\n"},
-		"root admission":      {changed: "internal/cli/root_admission.go", want: "fault_injection=false\nroot_staging=true\n"},
-		"event schema":        {changed: "schema/json/event.schema.json", want: "fault_injection=true\nroot_staging=false\n"},
-		"version":             {changed: "internal/version/version.go", want: "fault_injection=false\nroot_staging=true\n"},
-		"git error keeps all": {changed: "docs/guide.md", noBase: true, want: both},
-	} {
-		t.Run(name, func(t *testing.T) {
-			repo := t.TempDir()
-			output := filepath.Join(t.TempDir(), "output")
-			run := func(command string, args ...string) {
-				t.Helper()
-				cmd := exec.CommandContext(t.Context(), command, args...) //nolint:gosec // fixed test commands
-				cmd.Dir = repo
-				cmd.Env = []string{
-					"PATH=" + os.Getenv("PATH"), "HOME=" + repo, "GITHUB_OUTPUT=" + output,
-					"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull,
-					"GIT_AUTHOR_NAME=fixture", "GIT_AUTHOR_EMAIL=fixture@example.invalid",
-					"GIT_COMMITTER_NAME=fixture", "GIT_COMMITTER_EMAIL=fixture@example.invalid",
-				}
-				out, err := cmd.CombinedOutput()
-				if err != nil {
-					t.Fatalf("%s %q: %v\n%s", command, args, err, out)
-				}
-				t.Logf("%s: %s", command, out)
-			}
-			commit := func(path string) {
-				t.Helper()
-				full := filepath.Join(repo, path)
-				if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(full, []byte(path+"\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				run("git", "add", "--", path)
-				run("git", "commit", "--quiet", "--message", "change "+path)
-			}
-			run("git", "init", "--quiet", "--initial-branch=base")
-			commit("README.md")
-			if !tc.noBase {
-				run("git", "checkout", "--quiet", "-b", "change")
-				commit(tc.changed)
-				run("git", "checkout", "--quiet", "base")
-				// A change that only the base has must not count.
-				commit("internal/engine/base_only.go")
-				run("git", "merge", "--quiet", "--no-ff", "--no-edit", "change")
-			}
-			run("bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script)
-			got, err := os.ReadFile(output) //nolint:gosec // path in the test's own folder
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(got) != tc.want {
-				t.Fatalf("outputs =\n%s\nwant\n%s", got, tc.want)
-			}
-		})
+	if _, named := lock.keys["name"]; named || lock.keys["runs-on"] != "macos-latest" || lock.keys["needs"] != "" {
+		t.Errorf("macos-host-lock must keep its name and its macOS runner, got %v", lock.keys)
 	}
 }

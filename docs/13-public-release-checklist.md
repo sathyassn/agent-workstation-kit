@@ -113,8 +113,8 @@ run hosted CI -> protect main -> delete bootstrap branch
 3. Create `refs/heads/main` at the same commit with the GitHub API and make it
    the default branch. Confirm the two commit IDs are identical.
 4. Preview and apply `before-merge` from the reviewed checkout. Wait for the
-   push workflow runs on `main` (manual dispatch is unavailable for
-   `public-scan.yml` and ignored by `after-workflows`; if no push run fired
+   push workflow runs on `main` (`public-scan.yml` can be started by hand on
+   `main`, but `after-workflows` ignores manual runs; if no push run fired
    when creating `refs/heads/main`, trigger one with a push to `main`), then
    preview and apply `after-workflows` once their default-branch checks appear.
    Confirm the four release-policy checks.
@@ -387,7 +387,9 @@ Hash-bound binary exceptions live in `tests/public_scan_binary_exceptions.json`:
 
 - `.github/workflows/public-scan.yml` is the sole authoritative CI privacy
   gate. It runs on `pull_request_target` (targeting any branch) and pushes to
-  `main` across both `ubuntu-24.04` and `macos-latest` with no secret. On pull
+  `main` on `ubuntu-24.04`, and every night and by hand on `ubuntu-24.04` and
+  `macos-latest`, with no secret. The night and manual runs scan the
+  present tree of `main` with the scanner of that same commit. On pull
   requests it checks out the pull request's exact target base commit
   (`github.event.pull_request.base.sha`, verified against `refs/heads/<base.ref>`)
   so a PR targeting an older or non-default branch cannot inherit exemptions
@@ -410,8 +412,8 @@ Hash-bound binary exceptions live in `tests/public_scan_binary_exceptions.json`:
   `--identity-source`. Every other event (including any pull request into an
   older branch, any different `before` SHA, or any failed probe) fails closed;
   older branches must be rebased onto `main` first. On every subsequent pull
-  request and push, the trusted base supports `--identity-source` and both
-  platform jobs and `public-scan / result` strictly require both
+  request and push, the trusted base supports `--identity-source` and every
+  platform job that runs and `public-scan / result` strictly require both
   `PUBLIC_SCAN_VERIFIED=1` and `PUBLIC_SCAN_IDENTITY_VERIFIED=1`. Live GitHub test pull requests verifying
   AC-3 (a PR that weakens the identity check and still fails) and AC-4 (a PR
   whose commit author name appears in a changed file and fails with only file,
@@ -424,17 +426,22 @@ Hash-bound binary exceptions live in `tests/public_scan_binary_exceptions.json`:
   aggregator job publishes the exact GitHub check context
   `public-scan / result` (via `name: public-scan / result`) and fails closed
   unless both Linux and macOS succeeded and reported both verification outputs.
+  On a pull request and a push the macOS scan does not run by design: there the
+  aggregator accepts it only as `skipped`, and still needs the Linux scan with
+  both outputs. A Linux scan that failed, was cancelled or never started fails.
 - For pull requests, `.github/workflows/ci.yml` runs only when the target
   branch is `main`. Its required jobs (`repository-validation`,
   `secret-scan`, `macos-host-lock`) run no head-controlled privacy or
   public-release scan steps (`repository-validation` runs `make repo-ci-check`,
   which runs only non-privacy unit tests via `unit-non-privacy-check` and
   `check_repository.py --skip-privacy-checks`, omitting `public-draft-check` and
-  `test_public_*.py`). The separate `linux-public-scan` and `macos-public-scan`
-  jobs in `.github/workflows/ci.yml` execute pull-request head code
-  (`tests/check_public_release.py --identity-source ci` and `test_public_*.py`)
-  and are non-authoritative self-tests only: no required privacy or identity
-  verdict comes from `.github/workflows/ci.yml`.
+  `test_public_*.py`). The separate `linux-public-scan` job in
+  `.github/workflows/ci.yml` executes pull-request head code
+  (`tests/check_public_release.py --identity-source ci` and `test_public_*.py`).
+  `macos-public-scan` runs the same steps every night on `main`, and by hand on
+  the chosen branch, not on a pull request. Both are non-authoritative
+  self-tests only: no required privacy or identity verdict comes from
+  `.github/workflows/ci.yml`.
 - Require `public-scan / result` on `main`, next to the existing required
   checks. Repository protection setup must fail closed if `public-scan / result`
   is absent rather than silently skipping it. Enforcement of code-owner review

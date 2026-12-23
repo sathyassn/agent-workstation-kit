@@ -116,6 +116,9 @@
       "enabled": true,
       "runner": "custom",
       "modes": {
+        "quick": {
+          "command": "go tool govulncheck ./..."
+        },
         "full": {
           "command": "go tool govulncheck ./..."
         }

@@ -1546,6 +1546,35 @@ class Round2ReviewRegressionTests(unittest.TestCase):
             ("macos_failed_with_marker_fails", {"LINUX_RESULT": "success", "LINUX_VERIFIED": "true", "LINUX_IDENTITY_VERIFIED": "true", "MACOS_RESULT": "failure", "MACOS_VERIFIED": "true", "MACOS_IDENTITY_VERIFIED": "true"}, 1),
             ("macos_skipped_fails", {"LINUX_RESULT": "success", "LINUX_VERIFIED": "true", "LINUX_IDENTITY_VERIFIED": "true", "MACOS_RESULT": "skipped", "MACOS_VERIFIED": "", "MACOS_IDENTITY_VERIFIED": ""}, 1),
         )
+        # On a pull request and a push the macOS scan does not run by design. Only
+        # its `skipped` is accepted there, and only with a verified Linux scan.
+        good_linux = {"LINUX_RESULT": "success", "LINUX_VERIFIED": "true", "LINUX_IDENTITY_VERIFIED": "true"}
+        no_macos = {"MACOS_RESULT": "skipped", "MACOS_VERIFIED": "", "MACOS_IDENTITY_VERIFIED": ""}
+        for event in ("pull_request_target", "push"):
+            base = {"EVENT_NAME": event, **good_linux, **no_macos}
+            cases += ((f"{event}_without_macos_passes", base, 0),)
+            for result in ("failure", "cancelled", "skipped", ""):
+                cases += (
+                    (f"{event}_linux_{result or 'never_started'}_fails", {**base, "LINUX_RESULT": result, "LINUX_VERIFIED": "", "LINUX_IDENTITY_VERIFIED": ""}, 1),
+                    (f"{event}_linux_{result or 'never_started'}_with_markers_fails", {**base, "LINUX_RESULT": result}, 1),
+                )
+            for result in ("failure", "cancelled", ""):
+                cases += ((f"{event}_macos_{result or 'never_started'}_fails", {**base, "MACOS_RESULT": result}, 1),)
+            cases += (
+                (f"{event}_linux_scan_marker_missing_fails", {**base, "LINUX_VERIFIED": ""}, 1),
+                (f"{event}_linux_identity_missing_fails", {**base, "LINUX_IDENTITY_VERIFIED": ""}, 1),
+                (f"{event}_linux_identity_bootstrap_fails", {**base, "LINUX_IDENTITY_VERIFIED": "bootstrap"}, 1),
+            )
+        # At night, by hand and on an event the script does not know, both scans count.
+        for event in ("schedule", "workflow_dispatch", "merge_group"):
+            base = {"EVENT_NAME": event, **good_linux}
+            both = {**base, "MACOS_RESULT": "success", "MACOS_VERIFIED": "true", "MACOS_IDENTITY_VERIFIED": "true"}
+            cases += (
+                (f"{event}_both_passes", both, 0),
+                (f"{event}_macos_skipped_fails", {**base, **no_macos}, 1),
+                (f"{event}_macos_cancelled_fails", {**both, "MACOS_RESULT": "cancelled"}, 1),
+                (f"{event}_linux_cancelled_fails", {**both, "LINUX_RESULT": "cancelled"}, 1),
+            )
         for name, env_vars, expected_rc in cases:
             with self.subTest(case=name):
                 proc = subprocess.run(

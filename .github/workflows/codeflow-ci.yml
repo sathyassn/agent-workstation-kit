@@ -17,7 +17,10 @@
 # A project that needs its own toolchain for the gate commits
 # .codeflow/ci-setup.sh; the gates job sources it just before `codeflow test`.
 # The secret scan reads only the commits a pull request or push brings; the
-# weekly and manual runs read the full history.
+# night and manual runs read the full history.
+#
+# Project edit: the gates job runs the quick test on a pull request and a push,
+# and the full test at night and by hand.
 #
 # The commit, branch and PR-body standards run in codeflow-policy.yml on
 # `pull_request_target`, so a pull request cannot edit the job that judges it.
@@ -27,10 +30,10 @@ on:
   pull_request:
   push:
     branches: [main, master]
-  # The weekly and manual runs scan the full history of the default branch
+  # The night and manual runs scan the full history of the default branch
   # for secrets; a pull request or push scans only its own commits.
   schedule:
-    - cron: "37 5 * * 1"
+    - cron: "37 5 * * *"
   workflow_dispatch:
 
 permissions:
@@ -43,8 +46,8 @@ jobs:
   # a green run on the new image. Actions are on the node24 runtime.
   gates:
     name: codeflow gates
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -162,6 +165,8 @@ jobs:
       # exports reach the gate and a failing command fails the job. The
       # project owns the file; `codeflow update` never writes it.
       - name: codeflow test
+        env:
+          TEST_MODE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'full' || 'quick' }}
         run: |
           set -eu
           # The hook runs with the gate's authority, like this file, so it is
@@ -181,7 +186,7 @@ jobs:
             cd "$codeflow_root"
           fi
           codeflow_gated=1
-          "$codeflow_bin" test --strict
+          "$codeflow_bin" test --strict --mode "$TEST_MODE"
 
       - name: codeflow validate --docs
         run: codeflow validate --docs
