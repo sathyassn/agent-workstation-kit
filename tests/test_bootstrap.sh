@@ -1,5 +1,5 @@
 #!/bin/sh
-# Checks scripts/bootstrap.sh against signed test releases and a fake download.
+# Checks scripts/bootstrap.sh against test releases and a fake download.
 # Every check runs in its own empty home folder; nothing leaves the test folder.
 # Without arguments it runs every check; with check names it runs only those.
 # BOOTSTRAP_SH selects the shell that runs the installer (default /bin/sh).
@@ -13,7 +13,6 @@ trap 'exit 1' HUP INT TERM
 pinned=$(sed -n 's/^tag=//p' "$root/scripts/bootstrap.sh")
 older=v0.9.0
 newer=v99.0.0-alpha.1
-key=$fixture/release-key.pub
 
 mkdir "$fixture/bin" "$fixture/homes" "$fixture/releases"
 export BOOTSTRAP_ASSETS="$fixture/releases" BOOTSTRAP_REQUESTS="$fixture/requests"
@@ -70,16 +69,6 @@ if ! command -v shasum >/dev/null; then
     chmod +x "$fixture/bin/shasum"
 fi
 
-ssh-keygen -q -t ed25519 -N '' -f "$fixture/release-key"
-ssh-keygen -q -t ed25519 -N '' -f "$fixture/other-key"
-
-# sign KEY NAMESPACE-TAG RELEASE-TAG
-sign() {
-    rm -f "$BOOTSTRAP_ASSETS/$3/SHA256SUMS.sig"
-    ssh-keygen -Y sign -f "$1" -n "wskit-release-$2" "$BOOTSTRAP_ASSETS/$3/SHA256SUMS" \
-        > "$fixture/sign-output" 2>&1
-}
-
 sums() {
     (cd "$BOOTSTRAP_ASSETS/$1" && sha256sum wskit-* > SHA256SUMS)
 }
@@ -96,7 +85,6 @@ EOF
         } > "$BOOTSTRAP_ASSETS/$1/wskit-$target"
     done
     sums "$1"
-    sign "$fixture/release-key" "$1" "$1"
 }
 
 # A copy of the installer that pins another tag stands in for another release.
@@ -162,113 +150,122 @@ release "$newer"
 preview_changes_nothing() {
     before=$(tree)
     installs "$pinned"
-    grep -F 'Would verify and install wskit-linux-amd64' "$fixture/output" >/dev/null || fail 'no preview'
+    grep -F "Would download wskit-linux-amd64 from $pinned, check its SHA-256" "$fixture/output" >/dev/null || fail 'no preview'
     test "$(tree)" = "$before" || fail 'the preview changed the home folder'
     test ! -e "$BOOTSTRAP_REQUESTS" || fail 'the preview downloaded a file'
 }
 
 wrong_system_is_refused() {
-    (BOOTSTRAP_OS=FreeBSD refuses 'unsupported OS FreeBSD' "$pinned" --apply "$key")
-    (BOOTSTRAP_CPU=riscv64 refuses 'unsupported CPU riscv64 on Linux' "$pinned" --apply "$key")
+    (BOOTSTRAP_OS=FreeBSD refuses 'unsupported OS FreeBSD' "$pinned" --apply)
+    (BOOTSTRAP_CPU=riscv64 refuses 'unsupported CPU riscv64 on Linux' "$pinned" --apply)
     (BOOTSTRAP_OS=Darwin BOOTSTRAP_CPU=x86_64 \
-        refuses 'unsupported CPU x86_64 on Darwin' "$pinned" --apply "$key")
+        refuses 'unsupported CPU x86_64 on Darwin' "$pinned" --apply)
     test ! -e "$BOOTSTRAP_REQUESTS" || fail 'a refused system downloaded a file'
 }
 
 wrong_use_is_refused() {
-    (BOOTSTRAP_UID=0 refuses 'without root privileges' "$pinned" --apply "$key")
-    refuses 'use --help for usage' "$pinned" --apply
-    refuses 'use --help for usage' "$pinned" --unknown "$key"
-    refuses 'provide a trusted public release key file' "$pinned" --apply "$fixture/missing-key.pub"
+    (BOOTSTRAP_UID=0 refuses 'without root privileges' "$pinned" --apply)
+    refuses 'use --help for usage' "$pinned" --unknown
+    refuses 'use --help for usage' "$pinned" version --apply
     test ! -e "$BOOTSTRAP_REQUESTS" || fail 'a refused call downloaded a file'
 }
 
-good_files_install() {
-    installs "$pinned" --apply "$key"
+help_names_the_check() {
+    installs "$pinned" --help
+    grep -F 'bootstrap.sh --apply [wskit arguments...]' "$fixture/output" >/dev/null || fail 'no usage'
+    grep -F "wskit $pinned" "$fixture/output" >/dev/null || fail 'the help does not name the release'
+    grep -F 'SHA256SUMS' "$fixture/output" >/dev/null || fail 'the help does not name the check'
+}
+
+right_checksum_installs() {
+    installs "$pinned" --apply
+    test "$(cat "$BOOTSTRAP_REQUESTS")" = "$(printf '%s\n' SHA256SUMS wskit-linux-amd64)" \
+        || fail 'the installer asked for other files'
     called "linux-amd64 $pinned" --help
     same "$(asset "$pinned")" "$HOME/$wskit"
     test -x "$HOME/$wskit"
     test -z "$(find "$HOME" -name '.wskit.*')" || fail 'a work folder was left behind'
-    installs "$pinned" --apply "$key" version
+    installs "$pinned" --apply version
     called "linux-amd64 $pinned" version
 }
 
 each_system_gets_its_program() {
-    (BOOTSTRAP_CPU=aarch64 installs "$pinned" --apply "$key" plan --plain)
+    (BOOTSTRAP_CPU=aarch64 installs "$pinned" --apply plan --plain)
     called "linux-arm64 $pinned" plan --plain
     rm -rf "$HOME/.local"
-    (BOOTSTRAP_OS=Darwin BOOTSTRAP_CPU=arm64 installs "$pinned" --apply "$key" 'one argument')
+    (BOOTSTRAP_OS=Darwin BOOTSTRAP_CPU=arm64 installs "$pinned" --apply 'one argument')
     called "darwin-arm64 $pinned" 'one argument'
     same "$BOOTSTRAP_ASSETS/$pinned/wskit-darwin-arm64" "$HOME/$wskit"
 }
 
 changed_file_is_refused() {
     printf '\n' >> "$(asset "$pinned")"
-    refuses 'SHA-256 mismatch for wskit-linux-amd64' "$pinned" --apply "$key"
+    refuses 'SHA-256 mismatch for wskit-linux-amd64' "$pinned" --apply
 }
 
-changed_checksum_list_is_refused() {
-    printf '\n' >> "$BOOTSTRAP_ASSETS/$pinned/SHA256SUMS"
-    refuses 'signature verification failed' "$pinned" --apply "$key"
-    test "$(cat "$BOOTSTRAP_REQUESTS")" = "$(printf '%s\n' SHA256SUMS SHA256SUMS.sig)" \
-        || fail 'the program was downloaded before the signature was checked'
+wrong_checksum_is_refused() {
+    # The list of another release names the same files with other checksums.
+    cp "$BOOTSTRAP_ASSETS/$older/SHA256SUMS" "$BOOTSTRAP_ASSETS/$pinned/SHA256SUMS"
+    refuses 'SHA-256 mismatch for wskit-linux-amd64' "$pinned" --apply
 }
 
-wrong_signature_is_refused() {
-    sign "$fixture/other-key" "$pinned" "$pinned"
-    refuses 'signature verification failed' "$pinned" --apply "$key"
-    # A signature of the right key for another release does not count.
-    sign "$fixture/release-key" "$older" "$pinned"
-    refuses 'signature verification failed' "$pinned" --apply "$key"
+missing_checksum_list_is_refused() {
+    rm "$BOOTSTRAP_ASSETS/$pinned/SHA256SUMS"
+    refuses 'download failed for SHA256SUMS' "$pinned" --apply
+    : > "$BOOTSTRAP_ASSETS/$pinned/SHA256SUMS"
+    refuses 'expected one SHA-256 entry for wskit-linux-amd64' "$pinned" --apply
+    test "$(sort -u "$BOOTSTRAP_REQUESTS")" = SHA256SUMS \
+        || fail 'the program was downloaded without a checksum to compare'
 }
 
-missing_signature_is_refused() {
-    : > "$BOOTSTRAP_ASSETS/$pinned/SHA256SUMS.sig"
-    refuses 'signature verification failed' "$pinned" --apply "$key"
-    rm "$BOOTSTRAP_ASSETS/$pinned/SHA256SUMS.sig"
-    refuses 'download failed for SHA256SUMS.sig' "$pinned" --apply "$key"
-}
-
-missing_checksum_is_refused() {
+missing_or_bad_entry_is_refused() {
     manifest=$BOOTSTRAP_ASSETS/$pinned/SHA256SUMS
     cp "$manifest" "$fixture/manifest"
     grep -v 'wskit-linux-amd64$' "$fixture/manifest" > "$manifest"
-    sign "$fixture/release-key" "$pinned" "$pinned"
-    refuses 'expected one SHA-256 entry for wskit-linux-amd64' "$pinned" --apply "$key"
+    refuses 'expected one SHA-256 entry for wskit-linux-amd64' "$pinned" --apply
+    printf 'abc  wskit-linux-amd64\n' > "$manifest"
+    refuses 'expected one SHA-256 entry for wskit-linux-amd64' "$pinned" --apply
+}
+
+two_entries_are_refused() {
+    manifest=$BOOTSTRAP_ASSETS/$pinned/SHA256SUMS
+    # The same entry twice, then a second entry with another checksum.
+    cp "$manifest" "$fixture/manifest"
     cat "$fixture/manifest" "$fixture/manifest" > "$manifest"
-    sign "$fixture/release-key" "$pinned" "$pinned"
-    refuses 'expected one SHA-256 entry for wskit-linux-amd64' "$pinned" --apply "$key"
-    rm "$manifest"
-    refuses 'download failed for SHA256SUMS' "$pinned" --apply "$key"
+    refuses 'expected one SHA-256 entry for wskit-linux-amd64' "$pinned" --apply
+    cat "$fixture/manifest" "$BOOTSTRAP_ASSETS/$older/SHA256SUMS" > "$manifest"
+    refuses 'expected one SHA-256 entry for wskit-linux-amd64' "$pinned" --apply
 }
 
 cut_download_is_refused() {
     (BOOTSTRAP_CUT=wskit-linux-amd64:18 \
-        refuses 'download failed for wskit-linux-amd64' "$pinned" --apply "$key")
+        refuses 'download failed for wskit-linux-amd64' "$pinned" --apply)
     (BOOTSTRAP_CUT=wskit-linux-amd64:0 \
-        refuses 'SHA-256 mismatch for wskit-linux-amd64' "$pinned" --apply "$key")
-    (BOOTSTRAP_CUT=SHA256SUMS:0 refuses 'signature verification failed' "$pinned" --apply "$key")
+        refuses 'SHA-256 mismatch for wskit-linux-amd64' "$pinned" --apply)
+    (BOOTSTRAP_CUT=SHA256SUMS:18 refuses 'download failed for SHA256SUMS' "$pinned" --apply)
+    (BOOTSTRAP_CUT=SHA256SUMS:0 \
+        refuses 'expected one SHA-256 entry for wskit-linux-amd64' "$pinned" --apply)
 }
 
 stopped_download_leaves_nothing() {
-    (BOOTSTRAP_STOP=wskit-linux-amd64 refuses '' "$pinned" --apply "$key")
+    (BOOTSTRAP_STOP=wskit-linux-amd64 refuses 'stopped before it was finished' "$pinned" --apply)
 }
 
 older_version_is_replaced() {
-    installs "$older" --apply "$key"
+    installs "$older" --apply
     same "$(asset "$older")" "$HOME/$wskit"
-    installs "$pinned" --apply "$key" version
+    installs "$pinned" --apply version
     same "$(asset "$pinned")" "$HOME/$wskit"
     called "linux-amd64 $pinned" version
     grep -F "Replaced wskit $older with $pinned." "$fixture/output" >/dev/null || fail 'no report'
-    installs "$newer" --apply "$key"
+    installs "$newer" --apply
     same "$(asset "$newer")" "$HOME/$wskit"
     test -z "$(find "$HOME" -name '.wskit.*')" || fail 'a work folder was left behind'
 }
 
 newer_version_is_kept() {
-    installs "$newer" --apply "$key"
-    refuses "$newer is not older than $pinned" "$pinned" --apply "$key"
+    installs "$newer" --apply
+    refuses "$newer is not older than $pinned" "$pinned" --apply
 }
 
 versions_replace_in_order() {
@@ -276,9 +273,9 @@ versions_replace_in_order() {
     last=''
     for next in v1.0.0-alpha.2 v1.0.0-alpha.10 v1.0.0-beta.1 v1.0.0-rc.1 v1.0.0 v1.0.1-alpha.1 v1.2.0 v1.10.0; do
         release "$next"
-        installs "$next" --apply "$key"
+        installs "$next" --apply
         same "$(asset "$next")" "$HOME/$wskit"
-        if [ -n "$last" ]; then refuses "$next is not older than $last" "$last" --apply "$key"; fi
+        if [ -n "$last" ]; then refuses "$next is not older than $last" "$last" --apply; fi
         last=$next
     done
 }
@@ -287,51 +284,49 @@ file_of_somebody_else_is_kept() {
     mkdir -p "$HOME/.local/bin"
     printf '#!/bin/sh\necho mine\n' > "$HOME/$wskit"
     chmod 0755 "$HOME/$wskit"
-    refuses 'this script did not install it' "$pinned" --apply "$key"
+    refuses 'this script did not install it' "$pinned" --apply
     # A real release that somebody copied there by hand is theirs as well.
     cp "$(asset "$older")" "$HOME/$wskit"
-    refuses 'this script did not install it' "$pinned" --apply "$key"
+    refuses 'this script did not install it' "$pinned" --apply
 }
 
 changed_program_is_kept() {
-    installs "$older" --apply "$key"
+    installs "$older" --apply
     printf '# my change\n' >> "$HOME/$wskit"
-    refuses 'this script did not install it' "$pinned" --apply "$key"
+    refuses 'this script did not install it' "$pinned" --apply
 }
 
 link_and_folder_are_kept() {
-    installs "$older" --apply "$key"
+    installs "$older" --apply
     mv "$HOME/$wskit" "$HOME/elsewhere"
     ln -s "$HOME/elsewhere" "$HOME/$wskit"
-    refuses 'this script did not install it' "$pinned" --apply "$key"
+    refuses 'this script did not install it' "$pinned" --apply
     test -L "$HOME/$wskit" || fail 'the link was replaced'
     rm "$HOME/$wskit"
     mkdir "$HOME/$wskit"
-    refuses 'this script did not install it' "$pinned" --apply "$key"
+    refuses 'this script did not install it' "$pinned" --apply
 }
 
 old_version_stays_when_the_new_one_is_bad() {
-    installs "$older" --apply "$key"
+    installs "$older" --apply
     (BOOTSTRAP_CUT=wskit-linux-amd64:18 \
-        refuses 'download failed for wskit-linux-amd64' "$pinned" --apply "$key")
+        refuses 'download failed for wskit-linux-amd64' "$pinned" --apply)
     printf '\n' >> "$(asset "$pinned")"
-    refuses 'SHA-256 mismatch for wskit-linux-amd64' "$pinned" --apply "$key"
+    refuses 'SHA-256 mismatch for wskit-linux-amd64' "$pinned" --apply
     printf '#!/bin/sh\nexit 1\n' > "$(asset "$pinned")"
     sums "$pinned"
-    sign "$fixture/release-key" "$pinned" "$pinned"
-    refuses "wskit $pinned does not run here" "$pinned" --apply "$key"
+    refuses "wskit $pinned does not run here" "$pinned" --apply
     same "$(asset "$older")" "$HOME/$wskit"
 }
 
 program_that_does_not_run_is_not_installed() {
     printf '#!/bin/sh\nexit 1\n' > "$(asset "$pinned")"
     sums "$pinned"
-    sign "$fixture/release-key" "$pinned" "$pinned"
-    refuses "wskit $pinned does not run here" "$pinned" --apply "$key"
+    refuses "wskit $pinned does not run here" "$pinned" --apply
 }
 
 interrupted_replacement_can_be_repeated() {
-    installs "$older" --apply "$key"
+    installs "$older" --apply
     # Kill the installer at the moment it would replace the program.
     cat > "$fixture/bin/mv" <<'EOF'
 #!/bin/sh
@@ -341,20 +336,21 @@ exec /bin/mv "$@"
 EOF
     chmod +x "$fixture/bin/mv"
     # The shell reports the kill on its error output, which is expected here.
-    if { bootstrap "$pinned" --apply "$key"; } 2>/dev/null; then
+    if { bootstrap "$pinned" --apply; } 2>/dev/null; then
         fail 'the kill did not stop the installer'
     fi
     rm "$fixture/bin/mv"
     same "$(asset "$older")" "$HOME/$wskit"
-    installs "$pinned" --apply "$key"
+    installs "$pinned" --apply
     same "$(asset "$pinned")" "$HOME/$wskit"
 }
 
 if [ "$#" -eq 0 ]; then
-    set -- preview_changes_nothing wrong_system_is_refused wrong_use_is_refused \
-        good_files_install each_system_gets_its_program \
-        changed_file_is_refused changed_checksum_list_is_refused wrong_signature_is_refused \
-        missing_signature_is_refused missing_checksum_is_refused cut_download_is_refused \
+    set -- preview_changes_nothing help_names_the_check \
+        wrong_system_is_refused wrong_use_is_refused \
+        right_checksum_installs each_system_gets_its_program \
+        changed_file_is_refused wrong_checksum_is_refused missing_checksum_list_is_refused \
+        missing_or_bad_entry_is_refused two_entries_are_refused cut_download_is_refused \
         stopped_download_leaves_nothing \
         older_version_is_replaced newer_version_is_kept versions_replace_in_order \
         file_of_somebody_else_is_kept changed_program_is_kept link_and_folder_are_kept \

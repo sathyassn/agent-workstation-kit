@@ -11,7 +11,10 @@ die() {
 
 if [ "${1:-}" = --help ]; then
     printf '%s\n' 'Usage: bootstrap.sh' \
-        '       bootstrap.sh --apply RELEASE_KEY.pub [wskit arguments...]'
+        '       bootstrap.sh --apply [wskit arguments...]' \
+        "Without --apply it only shows what it would do. With --apply it downloads wskit $tag" \
+        'and its SHA256SUMS file from GitHub over https, and installs nothing if the SHA-256' \
+        'does not match.'
     exit 0
 fi
 
@@ -31,29 +34,23 @@ case "${HOME:-}" in
 esac
 
 if [ "$#" -eq 0 ]; then
-    printf 'Would verify and install %s from %s at %s/wskit and run it.\n' \
+    printf 'Would download %s from %s, check its SHA-256, install it at %s/wskit and run it.\n' \
         "$asset" "$tag" "$bin_dir"
     printf '%s\n' 'An older wskit is replaced only if this script installed it. Any other file there is kept, and the script stops.'
-    printf '%s\n' 'To apply, run bootstrap.sh --apply RELEASE_KEY.pub [wskit arguments...] as the setup user.'
+    printf '%s\n' 'To apply, run bootstrap.sh --apply [wskit arguments...] as the setup user.'
     exit 0
 fi
 
-if [ "$1" != --apply ] || [ "$#" -lt 2 ]; then
-    die 'use --help for usage'
-fi
+[ "$1" = --apply ] || die 'use --help for usage'
+shift
 uid=$(id -u)
 [ "$uid" -ne 0 ] || die 'run this as the setup user without root privileges'
-release_key=$2
-shift 2
-if [ ! -f "$release_key" ] || [ ! -r "$release_key" ]; then
-    die 'provide a trusted public release key file'
-fi
 
 case "$os" in
     Linux) checksum_tool=sha256sum ;;
     Darwin) checksum_tool=shasum ;;
 esac
-for tool in curl ssh-keygen "$checksum_tool"; do
+for tool in curl "$checksum_tool"; do
     command -v "$tool" >/dev/null || die "required tool missing: $tool"
 done
 
@@ -73,7 +70,7 @@ cleanup() {
     [ "$had_local" = yes ] || rmdir "$HOME/.local" 2>/dev/null || :
 }
 trap cleanup EXIT
-trap 'exit 1' HUP INT TERM
+trap 'die "stopped before it was finished"' HUP INT TERM
 
 umask 077
 mkdir -p "$bin_dir"
@@ -112,14 +109,7 @@ older() {
         }'
 }
 
-awk 'NR == 1 && NF >= 2 { print "wskit-release", $1, $2; found = 1 }
-     END { if (!found) exit 1 }' < "$release_key" > "$work/allowed_signers" \
-    || die 'expected an OpenSSH public release key'
 download SHA256SUMS
-download SHA256SUMS.sig
-ssh-keygen -Y verify -f "$work/allowed_signers" -I wskit-release -n "wskit-release-$tag" \
-    -s "$work/SHA256SUMS.sig" < "$work/SHA256SUMS" || die 'release signature verification failed'
-
 expected=$(LC_ALL=C awk -v asset="$asset" '
     $2 == asset { count++; digest = $1 }
     END {
