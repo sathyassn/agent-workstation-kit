@@ -207,13 +207,13 @@ run the undo again.
 
 ### Changed
 
-- Run the repository and Go CI workflows only for pull requests targeting `main`, pushes to `main`, and manual dispatches; a Go test (`tests/workflows/`) checks those triggers and the reported job names.
+- Run the repository and Go CI workflows only for pull requests targeting `main`, pushes to `main`, a nightly run and manual dispatches; a Go test (`tests/workflows/`) checks those triggers and the reported job names.
 - Versions: the Python `0.2.0-rc` line is frozen and never released as a final 0.2.0; the Go `wskit` releases as `1.0.0-alpha.N`, `-beta.N`, `-rc.N`, then `1.0.0` (`docs/maintenance/releasing.md`).
 - `.codeflow/policy.json` sets `git.security_review` and `git.dep_audit` to `warn`, as CodeFlow 3.1.1 writes them for the full tier, so the CI security review stops failing closed on a missing key.
 - The branch policy allows the `codeflow/` prefix, so CodeFlow can publish its ID registry branch (`codeflow/registry`).
 - The pre-push hook skips the full `make ci-check` gate for a push that only fast-forwards `codeflow/registry` with commits that add or edit `ids/<KIND>/<n>.toml` files; any other ref, delete, new branch, merge commit or other path still runs the gate, and the commit-range privacy scan still runs on those commits.
 - The repository scan allows two exact sandbox wildcards only inside CodeFlow's own folders, and skips link checks there. CodeFlow's model-evaluation skill is left out until its eval case IDs stop matching CodeFlow's own secret scan.
-- Keep hosted macOS runners free for `main`: every push to `main` gets its own `CI` and `Go CI` concurrency group, so a later push or manual run no longer cancels it, and `Go fault injection (macos-latest)` and `Go root staging (macos-latest)` run on a pull request only when it changes the paths they test (TSK-1059).
+- Keep hosted macOS runners free for `main`: every push to `main` gets its own `CI` and `Go CI` concurrency group, so a later push or manual run no longer cancels it (TSK-1059). The long Go checks and every macOS job run at night and by hand, not on a pull request or a push.
 - A pull request records its changelog entry in its own file under `changelog.d/` instead of editing `CHANGELOG.md`, so open pull requests no longer conflict there. `make repo-check` now fails when a pull request that is not a release adds an entry to `CHANGELOG.md`, and when a release leaves fragments behind (TSK-1060).
 - `scripts/bootstrap.sh` replaces an older `wskit` that it installed itself. It keeps a file that somebody else put there or changed, never goes back to an older version, and keeps the old program when the new one does not match its checksum or does not run (TSK-006).
 - `wskit plan` shows `indexing` on macOS as skipped, "Not available in this version", because `wskit indexing plan` and `wskit indexing apply` are not wired yet. `wskit indexing explain`, `verify`, `status` and `revert` work, and `docs/units/indexing.md` lists all six. Export a new plan: exports made before this change are refused because `registry/capabilities.toml` changed (TSK-1062).
