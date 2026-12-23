@@ -85,7 +85,8 @@ Use a positive integer `N` without leading zeroes.
 
 ## Release pull request
 
-For `1.0.0-alpha.1`, use a branch such as `chore/release-1.0.0-alpha.1`.
+For `1.0.0-alpha.1`, use a branch such as `chore/release-alpha-1`; the commit
+hook refuses dots in a branch name.
 
 1. Preview the release section, then write it:
 

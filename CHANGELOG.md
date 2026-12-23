@@ -265,7 +265,10 @@ run the undo again.
 
 ### Upgrade notes
 
-- The scripts keep working as in `0.2.0-rc.7` and now report `1.0.0-alpha.1`. A private fleet that moves to this version changes its `kit.lock` to `1.0.0-alpha.1` in a reviewed pull request.
+- The scripts still set up a workstation, with the repairs listed above, and now report `1.0.0-alpha.1`. A private fleet that moves to this version changes its `kit.lock` to `1.0.0-alpha.1` in a reviewed pull request.
+- Export the execution plan for `setup-workstation.sh` again, then preview and approve the new plan ID.
+- Setup replaces a `.zshrc` only when it is the unchanged template of `0.2.0-rc.7` and you approved the preview. It keeps a copy as `.zshrc.v0.2.0-rc.7`. To undo, move the copy back.
+- If you built `wskit` from the source before, export its plans again and read `status` in the JSON of `wskit doctor`: `"ok": null` means not checked.
 
 ## [0.2.0-rc.7] - 2026-11-20
 
