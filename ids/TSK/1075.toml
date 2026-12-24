@@ -1,0 +1,11 @@
+id = "TSK-1075"
+uid = "4567a576-2792-428b-ba1b-20fd75d3ff34"
+kind = "TSK"
+title = "The changelog follows the shared changelog standard, back to the first release candidate"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-24T16:45:13Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
