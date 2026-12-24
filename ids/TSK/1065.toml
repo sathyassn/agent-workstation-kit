@@ -1,0 +1,11 @@
+id = "TSK-1065"
+uid = "432537a2-1111-413c-9320-c9dd77ff343e"
+kind = "TSK"
+title = "Accept a machine whose name stays private"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-24T16:43:52Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
