@@ -1,0 +1,11 @@
+id = "TSK-1076"
+uid = "c9a6f887-3e97-4060-9441-fefeb499be09"
+kind = "TSK"
+title = "Set up the Git name, languages, tools and project folders of a user account, resume after a break and undo it"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-24T16:45:21Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
