@@ -1,0 +1,11 @@
+id = "TSK-1073"
+uid = "dc2ac78b-fa7e-4782-b726-7d9b113ecc4e"
+kind = "TSK"
+title = "Prove the whole path of a new Mac mini from the first to the last step"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-24T16:44:56Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
