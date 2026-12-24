@@ -1,0 +1,11 @@
+id = "TSK-1070"
+uid = "ba1cdf55-96f8-414c-8ad7-64fb5eaeacb7"
+kind = "TSK"
+title = "Install Orca on a Mac, start it at sign-in and check its terminals"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-24T16:44:33Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
