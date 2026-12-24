@@ -1,0 +1,11 @@
+id = "TSK-1072"
+uid = "3bc5e714-8047-4d13-9b25-2be8a8c4301c"
+kind = "TSK"
+title = "Bring a Mac back after a power cut, and check beforehand that it will work"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-24T16:44:49Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
