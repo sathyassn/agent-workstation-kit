@@ -1,0 +1,11 @@
+id = "TSK-1066"
+uid = "d97e0481-bb1e-4a0e-9256-4d227be6c57f"
+kind = "TSK"
+title = "Check and set up a wireless link that saves power"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-24T16:44:00Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
