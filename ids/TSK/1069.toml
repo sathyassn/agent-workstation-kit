@@ -1,0 +1,11 @@
+id = "TSK-1069"
+uid = "f30d79da-733e-4e1f-92e3-89ebbffbb768"
+kind = "TSK"
+title = "Run a repository's own full test and keep the result"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-24T16:44:25Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
