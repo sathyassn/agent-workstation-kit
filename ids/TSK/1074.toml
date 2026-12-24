@@ -1,0 +1,11 @@
+id = "TSK-1074"
+uid = "4953d7e6-b84e-4508-bc7c-771f55414436"
+kind = "TSK"
+title = "Back up a Mac and test a restore"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-24T16:45:05Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
