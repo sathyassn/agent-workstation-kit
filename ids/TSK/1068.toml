@@ -1,0 +1,11 @@
+id = "TSK-1068"
+uid = "03c18428-6b39-4a74-a561-4294395c008e"
+kind = "TSK"
+title = "Hold back heavy jobs on a Mac when memory is short"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-24T16:44:16Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
