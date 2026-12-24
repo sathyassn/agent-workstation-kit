@@ -1,0 +1,11 @@
+id = "TSK-1071"
+uid = "16a11df6-59b2-42a1-8e9e-65d238cc97cc"
+kind = "TSK"
+title = "Set and check power and sleep on a Mac"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-24T16:44:41Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
