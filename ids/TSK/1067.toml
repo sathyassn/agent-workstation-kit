@@ -1,0 +1,11 @@
+id = "TSK-1067"
+uid = "f62a0ddf-c877-41bb-bc0a-76148de0d9bd"
+kind = "TSK"
+title = 'The starter of a coding agent names a slow keyring instead of "not signed in"'
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-24T16:44:08Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
