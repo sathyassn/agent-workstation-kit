@@ -125,13 +125,14 @@ practice, relayed by the supervisor and approved as a process change.
   repository checks, secret scans, the public-safety scan, `go vet`, lint,
   `govulncheck`, the package audit and `go test ./...`. The commit, branch and
   pull request text rules run on a pull request only; on a push,
-  `commit standards` checks only the CodeFlow ID registry. The long ones run
-  every night and by hand: every macOS job, the race and fault-injection tests,
-  root staging, the release check and the full CodeFlow gate.
+  `commit standards` checks only the CodeFlow ID registry. The long ones run on
+  Linux every night and by hand: the race and fault-injection tests, root
+  staging, the release check and the full CodeFlow gate. The macOS jobs run
+  only by hand; see [Mac checks](#mac-checks).
 - The public-safety scan reads every single commit and its message on Linux
-  only, on pull requests and pushes. On macOS it reads the present content of
-  `main`, at night and by hand.
-- `macos-host-lock` is a required check that runs only at night and by hand. On
+  only, on pull requests and pushes. At night it reads the present content of
+  `main` on Linux, and by hand on Linux and macOS.
+- `macos-host-lock` is a required check that runs only by hand. On
   a pull request GitHub shows it as skipped and counts it as passed. That mark
   does not mean that the macOS check ran. A job skipped by its own `if` does
   not hold a pull request; a workflow that never starts does, so `ci.yml` keeps
@@ -154,6 +155,47 @@ practice, relayed by the supervisor and approved as a process change.
 - CodeFlow is pinned to the released 3.1.1, with its release digests in
   `.codeflow/project.toml`. A move to a later release is a pull request of
   its own.
+
+## Mac checks
+
+GitHub often has no free Mac, and then cancels a job that never started. So the
+macOS jobs start only by hand. The full test, `codeflow test --mode full`, runs on
+our own Mac before each release, on the exact version. It covers most of what
+these jobs check:
+
+| Mac check on GitHub | Workflow | Full test on our own Mac |
+|---|---|---|
+| `Go (macos-latest)` | `go.yml` | Covered, except reading the staged manual |
+| `Go fault injection (macos-latest)` | `go.yml` | Covered |
+| `Go root staging (macos-latest)` | `go.yml` | Not covered: the staged binary as root |
+| `macos-host-lock` | `ci.yml` | Not covered: the host lock as root, and the owner setup with the Bash 3.2 of macOS |
+| `macos-public-scan` | `ci.yml` | Covered |
+| `public scan (macos-latest)` | `public-scan.yml` | Covered |
+
+What the full test does not cover is shown only by a manual run in which that
+check passed.
+
+To start the Mac checks by hand, a person with write access opens **Actions** on
+GitHub, chooses `CI`, `Go CI` or `public-scan`, and then **Run workflow** on
+`main`. Or, in a terminal:
+
+```bash
+gh workflow run ci.yml --ref main
+gh workflow run go.yml --ref main
+gh workflow run public-scan.yml --ref main
+```
+
+The job "Mac checks of ..." writes the result of each Mac check to the summary of
+the run:
+
+- **passed:** the job ran on a Mac and succeeded.
+- **not run:** the job never got a Mac, or GitHub skipped it. This is not a pass,
+  and it does not mean that the code has a fault. In a manual run the job "Mac
+  checks of ..." is then red. Start the run again later.
+- **failed, did not finish** or **unknown:** read the log of that job.
+
+A night run starts no macOS job. Its summary lists each Mac check as not run, and
+the run is green when the Linux checks passed.
 
 ## Public identifiers
 

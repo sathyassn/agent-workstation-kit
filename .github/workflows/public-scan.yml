@@ -1,8 +1,8 @@
 # public-scan: authoritative deterministic privacy and identity scan from the trusted base.
 #
 # Runs on `pull_request_target` (for pull requests targeting any branch) and
-# pushes to `main`, on Linux only. Every night, and by hand on `main`, it runs on
-# Linux and macOS.
+# pushes to `main`, and every night, on Linux only. By hand on `main` it runs on
+# Linux and macOS. GitHub often has no free Mac, so no macOS job starts at night.
 # - On `pull_request_target`, checks out the pull request's exact target base
 #   commit (`github.event.pull_request.base.sha`, validated as an ancestor of
 #   `refs/heads/<base.ref>`) so a PR targeting an older or non-default branch
@@ -30,8 +30,9 @@
 # status check is `public-scan / result` (the exact job `name:` published to
 # GitHub Checks), which always runs and fails closed unless Linux succeeded and
 # emitted `scan_verified=true` and `identity_verified=true`. It demands the same
-# of macOS, except on a pull request or a push, where `scan-macos` does not run
-# and reports `skipped`.
+# of macOS, except on a pull request, on a push and at night, where `scan-macos`
+# does not run and reports `skipped`. In a night run and a manual run,
+# `mac-checks` says in the summary what became of `scan-macos`.
 name: public-scan
 
 on:
@@ -208,7 +209,7 @@ jobs:
 
   scan-macos:
     name: public scan (macos-latest)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 10
     outputs:
@@ -387,19 +388,19 @@ jobs:
             echo "::error::Linux public scan did not complete with verification (result=$LINUX_RESULT verified=$LINUX_VERIFIED identity=$LINUX_IDENTITY_VERIFIED)"
             exit 1
           fi
-          # On a pull request and a push the macOS scan does not run by design, so
-          # `skipped` is accepted there. A macOS scan that failed, was cancelled or
-          # never started is not, and every other event needs both scans.
-          if [ "$MACOS_RESULT" = "skipped" ] && { [ "${EVENT_NAME:-}" = "pull_request_target" ] || [ "${EVENT_NAME:-}" = "push" ]; }; then
+          # On a pull request, on a push and at night the macOS scan does not run by
+          # design, so `skipped` is accepted there. A macOS scan that failed, was
+          # cancelled or never started is not, and every other event needs both scans.
+          if [ "$MACOS_RESULT" = "skipped" ] && { [ "${EVENT_NAME:-}" = "pull_request_target" ] || [ "${EVENT_NAME:-}" = "push" ] || [ "${EVENT_NAME:-}" = "schedule" ]; }; then
             if [ "$LINUX_IDENTITY_VERIFIED" != "true" ]; then
               echo "::error::Linux identity scan did not complete with verification (identity=$LINUX_IDENTITY_VERIFIED)"
               exit 1
             fi
-            echo "Deterministic public and identity scan verified on Linux. The macOS scan runs every night, not here."
+            echo "Deterministic public and identity scan verified on Linux. macOS: not run. That scan runs only by hand, so this result says nothing about macOS." | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
             exit 0
           fi
           if [ "$MACOS_RESULT" != "success" ] || [ "$MACOS_VERIFIED" != "true" ]; then
-            echo "::error::macOS public scan did not complete with verification (result=$MACOS_RESULT verified=$MACOS_VERIFIED identity=$MACOS_IDENTITY_VERIFIED)"
+            echo "::error::macOS public scan did not complete with verification (result=$MACOS_RESULT verified=$MACOS_VERIFIED identity=$MACOS_IDENTITY_VERIFIED). In a manual run, the job 'Mac checks of public-scan' says whether it got a Mac."
             exit 1
           fi
           if [ "$LINUX_IDENTITY_VERIFIED" = "true" ] && [ "$MACOS_IDENTITY_VERIFIED" = "true" ]; then
@@ -410,3 +411,38 @@ jobs:
             echo "::error::Identity scan verification failed or mismatched (event=${EVENT_NAME:-} ref=${GITHUB_REF:-} linux=$LINUX_IDENTITY_VERIFIED macos=$MACOS_IDENTITY_VERIFIED)"
             exit 1
           fi
+
+  mac-checks:
+    # Says which Mac checks did not run. A manual run fails here unless every
+    # Mac check passed.
+    name: Mac checks of public-scan
+    needs: [scan-macos]
+    if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Say what became of the Mac checks
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          # Each Mac job of this file, and what the full test on our own Mac
+          # shows of it.
+          MAC_CHECKS: |
+            public scan (macos-latest) | covered
+        run: |
+          set -euo pipefail
+          jobs="$RUNNER_TEMP/jobs.json"
+          : > "$jobs"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            gh api --paginate --jq '.jobs[]' "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > "$jobs" ||
+              echo "::warning::GitHub did not return the list of jobs of this run"
+          fi
+          python3 -I -B tests/report_mac_checks.py "$jobs" | tee -a "$GITHUB_STEP_SUMMARY"

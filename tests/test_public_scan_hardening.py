@@ -1546,11 +1546,12 @@ class Round2ReviewRegressionTests(unittest.TestCase):
             ("macos_failed_with_marker_fails", {"LINUX_RESULT": "success", "LINUX_VERIFIED": "true", "LINUX_IDENTITY_VERIFIED": "true", "MACOS_RESULT": "failure", "MACOS_VERIFIED": "true", "MACOS_IDENTITY_VERIFIED": "true"}, 1),
             ("macos_skipped_fails", {"LINUX_RESULT": "success", "LINUX_VERIFIED": "true", "LINUX_IDENTITY_VERIFIED": "true", "MACOS_RESULT": "skipped", "MACOS_VERIFIED": "", "MACOS_IDENTITY_VERIFIED": ""}, 1),
         )
-        # On a pull request and a push the macOS scan does not run by design. Only
-        # its `skipped` is accepted there, and only with a verified Linux scan.
+        # On a pull request, on a push and at night the macOS scan does not run by
+        # design. Only its `skipped` is accepted there, and only with a verified
+        # Linux scan.
         good_linux = {"LINUX_RESULT": "success", "LINUX_VERIFIED": "true", "LINUX_IDENTITY_VERIFIED": "true"}
         no_macos = {"MACOS_RESULT": "skipped", "MACOS_VERIFIED": "", "MACOS_IDENTITY_VERIFIED": ""}
-        for event in ("pull_request_target", "push"):
+        for event in ("pull_request_target", "push", "schedule"):
             base = {"EVENT_NAME": event, **good_linux, **no_macos}
             cases += ((f"{event}_without_macos_passes", base, 0),)
             for result in ("failure", "cancelled", "skipped", ""):
@@ -1565,8 +1566,8 @@ class Round2ReviewRegressionTests(unittest.TestCase):
                 (f"{event}_linux_identity_missing_fails", {**base, "LINUX_IDENTITY_VERIFIED": ""}, 1),
                 (f"{event}_linux_identity_bootstrap_fails", {**base, "LINUX_IDENTITY_VERIFIED": "bootstrap"}, 1),
             )
-        # At night, by hand and on an event the script does not know, both scans count.
-        for event in ("schedule", "workflow_dispatch", "merge_group"):
+        # By hand and on an event the script does not know, both scans count.
+        for event in ("workflow_dispatch", "merge_group"):
             base = {"EVENT_NAME": event, **good_linux}
             both = {**base, "MACOS_RESULT": "success", "MACOS_VERIFIED": "true", "MACOS_IDENTITY_VERIFIED": "true"}
             cases += (
@@ -1585,6 +1586,9 @@ class Round2ReviewRegressionTests(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(expected_rc, proc.returncode, proc.stdout + proc.stderr)
+                # A pass without a macOS scan says so, and no other result does.
+                without_macos = expected_rc == 0 and env_vars["MACOS_RESULT"] == "skipped"
+                self.assertEqual(without_macos, "macOS: not run." in proc.stdout, proc.stdout)
 
         # Also prove check_public_release.py emits PUBLIC_SCAN_VERIFIED=1 ONLY on clean pass.
         leak = join("jdoe", "@", "acme-corp", ".com")

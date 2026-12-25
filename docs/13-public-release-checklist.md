@@ -387,10 +387,10 @@ Hash-bound binary exceptions live in `tests/public_scan_binary_exceptions.json`:
 
 - `.github/workflows/public-scan.yml` is the sole authoritative CI privacy
   gate. It runs on `pull_request_target` (targeting any branch) and pushes to
-  `main` on `ubuntu-24.04`, and every night and by hand on `ubuntu-24.04` and
-  `macos-latest`, with no secret. The night and manual runs scan the
-  present tree of `main` with the scanner of that same commit. So only the
-  Linux job scans every single commit and its message, on pull requests and
+  `main` on `ubuntu-24.04`, every night on `ubuntu-24.04`, and by hand on
+  `ubuntu-24.04` and `macos-latest`, with no secret. The night and manual runs
+  scan the present tree of `main` with the scanner of that same commit. So only
+  the Linux job scans every single commit and its message, on pull requests and
   pushes. No hosted macOS run does that: a fault in the scan of commits that
   shows only on macOS would not be seen in this workflow. On pull
   requests it checks out the pull request's exact target base commit
@@ -429,9 +429,10 @@ Hash-bound binary exceptions live in `tests/public_scan_binary_exceptions.json`:
   aggregator job publishes the exact GitHub check context
   `public-scan / result` (via `name: public-scan / result`) and fails closed
   unless both Linux and macOS succeeded and reported both verification outputs.
-  On a pull request and a push the macOS scan does not run by design: there the
-  aggregator accepts it only as `skipped`, and still needs the Linux scan with
-  both outputs. A Linux scan that failed, was cancelled or never started fails.
+  On a pull request, on a push and at night the macOS scan does not run by design:
+  there the aggregator accepts it only as `skipped`, says "macOS: not run", and
+  still needs the Linux scan with both outputs. A Linux scan that failed, was
+  cancelled or never started fails.
 - For pull requests, `.github/workflows/ci.yml` runs only when the target
   branch is `main`. Its required jobs (`repository-validation`,
   `secret-scan`, `macos-host-lock`) run no head-controlled privacy or
@@ -441,8 +442,8 @@ Hash-bound binary exceptions live in `tests/public_scan_binary_exceptions.json`:
   `test_public_*.py`). The separate `linux-public-scan` job in
   `.github/workflows/ci.yml` executes pull-request head code
   (`tests/check_public_release.py --identity-source ci` and `test_public_*.py`).
-  `macos-public-scan` runs the same steps every night on `main`, and by hand on
-  the chosen branch, not on a pull request. Both are non-authoritative
+  `macos-public-scan` runs the same steps only by hand, on the chosen branch,
+  not on a pull request and not at night. Both are non-authoritative
   self-tests only: no required privacy or identity verdict comes from
   `.github/workflows/ci.yml`.
 - Require `public-scan / result` on `main`, next to the existing required
