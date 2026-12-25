@@ -4,8 +4,9 @@
 # authoritative base-revision privacy verdict comes solely from
 # `.github/workflows/public-scan.yml` (`public-scan / result`).
 #
-# The two macOS jobs run every night and by hand, not on a pull request or a
-# push. `macos-host-lock` is a required check: on a pull request it is skipped,
+# The two macOS jobs run only by hand, because GitHub often has no free Mac. In
+# a night run and a manual run, `mac-checks` says in the summary what became of
+# them. `macos-host-lock` is a required check: on a pull request it is skipped,
 # and GitHub counts a skipped check as passed. That mark does not mean that the
 # macOS check ran.
 name: CI
@@ -47,7 +48,7 @@ jobs:
       - name: Say which required check did not run here
         if: github.event_name == 'pull_request' || github.event_name == 'push'
         run: |
-          echo "macos-host-lock did not run here: it runs every night and by hand. Its skipped mark is not a passed macOS check." | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "macos-host-lock did not run here: it runs only by hand. Its skipped mark is not a passed macOS check." | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Run non-privacy repository gate
         env:
@@ -123,9 +124,9 @@ jobs:
           fi
 
   macos-host-lock:
-    # Required check. It runs at night and by hand; a skipped mark on a pull
-    # request is not a passed macOS check.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Required check. It runs only by hand; a skipped mark on a pull request is
+    # not a passed macOS check.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 10
     steps:
@@ -171,7 +172,7 @@ jobs:
     # Non-authoritative head-code self-test on macOS; authoritative privacy
     # verdict is `public-scan / result` in `.github/workflows/public-scan.yml`.
     name: macos-public-scan (non-authoritative head self-test)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 10
     steps:
@@ -194,3 +195,39 @@ jobs:
           printf '%s\n' "$out"
           test "$status" -eq 0
           printf '%s\n' "$out" | grep -Eq '^Ran [1-9][0-9]* tests? in '
+
+  mac-checks:
+    # Says which Mac checks did not run. A manual run fails here unless every
+    # Mac check passed.
+    name: Mac checks of CI
+    needs: [macos-host-lock, macos-public-scan]
+    if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Say what became of the Mac checks
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          # Each Mac job of this file, and what the full test on our own Mac
+          # shows of it.
+          MAC_CHECKS: |
+            macos-host-lock | not covered: the host lock as root, and the owner setup with the Bash 3.2 of macOS
+            macos-public-scan (non-authoritative head self-test) | covered
+        run: |
+          set -euo pipefail
+          jobs="$RUNNER_TEMP/jobs.json"
+          : > "$jobs"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            gh api --paginate --jq '.jobs[]' "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > "$jobs" ||
+              echo "::warning::GitHub did not return the list of jobs of this run"
+          fi
+          python3 -I -B tests/report_mac_checks.py "$jobs" | tee -a "$GITHUB_STEP_SUMMARY"

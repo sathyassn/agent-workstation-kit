@@ -1,6 +1,8 @@
 # Pull requests and pushes to main run only the short checks. The long ones
-# (race tests, release check, fault injection, root staging, everything on
-# macOS) run every night and by hand.
+# (race tests, release check, fault injection, root staging) run on Linux every
+# night, and on Linux and macOS by hand. GitHub often has no free Mac, so no
+# macOS job starts at night. In a night run and a manual run, `mac-checks` says
+# in the summary what became of the macOS jobs.
 name: Go CI
 
 on:
@@ -85,9 +87,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-24.04
-          - macos-latest
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04", "macos-latest"]' || '["ubuntu-24.04"]') }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -182,9 +182,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-24.04
-          - macos-latest
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04", "macos-latest"]' || '["ubuntu-24.04"]') }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -227,9 +225,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-24.04
-          - macos-latest
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04", "macos-latest"]' || '["ubuntu-24.04"]') }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -272,3 +268,40 @@ jobs:
             expect_refusal "$stage"
             sudo chmod -N "$stage"
           fi
+
+  mac-checks:
+    # Says which Mac checks did not run. A manual run fails here unless every
+    # Mac check passed.
+    name: Mac checks of Go CI
+    needs: [go-check, fault-injection, root-staging]
+    if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Say what became of the Mac checks
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          # Each Mac job of this file, and what the full test on our own Mac
+          # shows of it.
+          MAC_CHECKS: |
+            Go (macos-latest) | covered, except reading the staged manual
+            Go fault injection (macos-latest) | covered
+            Go root staging (macos-latest) | not covered: the staged binary as root
+        run: |
+          set -euo pipefail
+          jobs="$RUNNER_TEMP/jobs.json"
+          : > "$jobs"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            gh api --paginate --jq '.jobs[]' "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > "$jobs" ||
+              echo "::warning::GitHub did not return the list of jobs of this run"
+          fi
+          python3 -I -B tests/report_mac_checks.py "$jobs" | tee -a "$GITHUB_STEP_SUMMARY"

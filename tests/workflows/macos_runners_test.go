@@ -3,14 +3,28 @@ package workflows
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 )
 
-// nightOnly is the condition of every long job: it runs at night and by hand,
-// not on a pull request or a push.
-const nightOnly = "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'"
+const (
+	// nightAndByHand is the condition of every long job: it does not run on a
+	// pull request or a push.
+	nightAndByHand = "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'"
+	// byHand is the condition of every job that runs on macOS alone.
+	byHand = "github.event_name == 'workflow_dispatch'"
+	// macReport is the condition of the job that says what became of the Mac
+	// jobs. It also runs when one of them failed or was cancelled.
+	macReport    = "always() && (" + nightAndByHand + ")"
+	macReportJob = "mac-checks"
+)
+
+var (
+	runsOnLine = regexp.MustCompile(`^    runs-on: (?:ubuntu-24\.04|macos-latest|\$\{\{ matrix\.os \}\})$`)
+	macCheck   = regexp.MustCompile(`(?m)^            (.+?) \| .+$`)
+)
 
 // jobBody returns the lines of one job, without blank and comment lines.
 func jobBody(t *testing.T, filename, jobID string) string {
@@ -76,7 +90,8 @@ func TestConcurrencyKeepsMainRuns(t *testing.T) {
 }
 
 // TestLongJobsRunOnlyAtNight lists every job of the three workflows, so a new
-// job must be placed here, and checks which ones a pull request or a push runs.
+// job must be placed here, and checks which ones a pull request, a push or the
+// clock runs.
 func TestLongJobsRunOnlyAtNight(t *testing.T) {
 	const always = ""
 	for filename, conditions := range map[string]map[string]string{
@@ -84,19 +99,22 @@ func TestLongJobsRunOnlyAtNight(t *testing.T) {
 			"repository-validation": always,
 			"secret-scan":           always,
 			"linux-public-scan":     always,
-			"macos-host-lock":       nightOnly,
-			"macos-public-scan":     nightOnly,
+			"macos-host-lock":       byHand,
+			"macos-public-scan":     byHand,
+			macReportJob:            macReport,
 		},
 		"go.yml": {
 			"go-short":        always,
-			"go-check":        nightOnly,
-			"fault-injection": nightOnly,
-			"root-staging":    nightOnly,
+			"go-check":        nightAndByHand,
+			"fault-injection": nightAndByHand,
+			"root-staging":    nightAndByHand,
+			macReportJob:      macReport,
 		},
 		"public-scan.yml": {
 			"scan-linux": always,
-			"scan-macos": nightOnly,
+			"scan-macos": byHand,
 			"result":     "always()",
+			macReportJob: macReport,
 		},
 	} {
 		headers := jobHeader.FindAllStringSubmatch(workflowSection(t, filename, "jobs")+"\n", -1)
@@ -114,10 +132,6 @@ func TestLongJobsRunOnlyAtNight(t *testing.T) {
 			if got := j.keys["if"]; got != want {
 				t.Errorf("%s: job %s: if = %q, want %q", filename, jobID, got, want)
 			}
-			onMac := slices.Contains(j.os, "macos-latest") || strings.HasPrefix(j.keys["runs-on"], "macos-")
-			if onMac && want != nightOnly {
-				t.Errorf("%s: job %s uses a macOS runner on a pull request", filename, jobID)
-			}
 		}
 	}
 
@@ -125,5 +139,80 @@ func TestLongJobsRunOnlyAtNight(t *testing.T) {
 	lock := parseJob(t, "ci.yml", "macos-host-lock", jobBody(t, "ci.yml", "macos-host-lock"))
 	if _, named := lock.keys["name"]; named || lock.keys["runs-on"] != "macos-latest" || lock.keys["needs"] != "" {
 		t.Errorf("macos-host-lock must keep its name and its macOS runner, got %v", lock.keys)
+	}
+}
+
+// TestMacJobsStartOnlyByHand reads every workflow. GitHub often has no free
+// Mac, so a Mac job starts only by hand, and the job mac-checks of the same
+// file names each one in the summary of a night run and a manual run. What that
+// job says is tested in tests/test_report_mac_checks.py.
+func TestMacJobsStartOnlyByHand(t *testing.T) {
+	paths, err := filepath.Glob(filepath.Join("..", "..", ".github", "workflows", "*.y*ml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	withMac := 0
+	for _, path := range paths {
+		filename := filepath.Base(path)
+		jobs := workflowSection(t, filename, "jobs")
+		for _, line := range strings.Split(jobs, "\n") {
+			// A runner in another spelling, or a job from another file, could
+			// be a Mac that this test does not see.
+			if strings.Contains(line, "runs-on") && !runsOnLine.MatchString(line) {
+				t.Errorf("%s: unsupported runner line %q", filename, line)
+			}
+			if strings.HasPrefix(line, "    uses:") {
+				t.Errorf("%s: a job from another workflow file is not supported: %q", filename, line)
+			}
+		}
+		if !strings.Contains(jobs, "macos-") {
+			continue
+		}
+		withMac++
+		// GitHub would show a Mac job that ran and failed as a success.
+		if strings.Contains(jobs, "continue-on-error") {
+			t.Errorf("%s: continue-on-error can hide a failed Mac job", filename)
+		}
+
+		var ids, names []string
+		for _, header := range jobHeader.FindAllStringSubmatch(jobs, -1) {
+			jobID := header[1]
+			j := parseJob(t, filename, jobID, jobBody(t, filename, jobID))
+			onMac := j.keys["runs-on"] == "macos-latest"
+			if !onMac && !slices.Contains(j.os, "macos-latest") {
+				continue
+			}
+			if j.keys["if"] != byHand && (onMac || !j.macByHand) {
+				t.Errorf("%s: Mac job %s can start without a person: if = %q", filename, jobID, j.keys["if"])
+			}
+			name := jobID
+			if named, ok := j.keys["name"]; ok {
+				name = strings.ReplaceAll(named, "${{ matrix.os }}", "macos-latest")
+			}
+			ids = append(ids, jobID)
+			names = append(names, name)
+		}
+
+		body := jobBody(t, filename, macReportJob)
+		report := parseJob(t, filename, macReportJob, body)
+		if report.keys["if"] != macReport || report.keys["runs-on"] != "ubuntu-24.04" {
+			t.Errorf("%s: %s must run on Linux in every night run and manual run, got %v", filename, macReportJob, report.keys)
+		}
+		if want := "[" + strings.Join(ids, ", ") + "]"; report.keys["needs"] != want {
+			t.Errorf("%s: %s needs %s, want every Mac job: %s", filename, macReportJob, report.keys["needs"], want)
+		}
+		if !strings.Contains(body, "\n          python3 -I -B tests/report_mac_checks.py \"$jobs\" | tee -a \"$GITHUB_STEP_SUMMARY\"") {
+			t.Errorf("%s: %s does not write its report to the summary", filename, macReportJob)
+		}
+		var reported []string
+		for _, line := range macCheck.FindAllStringSubmatch(body, -1) {
+			reported = append(reported, line[1])
+		}
+		if !slices.Equal(reported, names) {
+			t.Errorf("%s: %s reports %q, want every Mac job: %q", filename, macReportJob, reported, names)
+		}
+	}
+	if withMac != 3 {
+		t.Errorf("found %d workflows with a Mac job, want 3", withMac)
 	}
 }

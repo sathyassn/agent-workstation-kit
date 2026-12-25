@@ -23,18 +23,24 @@ var (
 	jobKey = regexp.MustCompile(`^    (name|runs-on|timeout-minutes|strategy|steps|if|needs|permissions|env|` +
 		`continue-on-error|concurrency|environment|defaults|outputs|services|container):(?: (.*))?$`)
 	// A job's strategy may only be the shape this test models: fail-fast and
-	// a plain os list. Anything else (include or exclude in any spelling, flow
-	// style, anchors, expressions) could change which jobs GitHub reports, so
-	// the test refuses it instead of parsing it.
+	// a plain os list or macByHandOS. Anything else (include or exclude in any
+	// spelling, flow style, anchors, other expressions) could change which jobs
+	// GitHub reports, so the test refuses it instead of parsing it.
 	strategyLine = regexp.MustCompile(`^(?:      fail-fast: (?:true|false)|      matrix:|        os:|          - [A-Za-z0-9._-]+)$`)
 	osItem       = regexp.MustCompile(`^          - ([A-Za-z0-9._-]+)$`)
 )
 
-// job is what the test reads from one job: its keys with their inline
-// values, and the full os list of its strategy (nil when it has none).
+// macByHandOS is the one expression an os list may be: Linux and macOS in a
+// manual run, Linux alone on every other event.
+const macByHandOS = `        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04", "macos-latest"]' || '["ubuntu-24.04"]') }}`
+
+// job is what the test reads from one job: its keys with their inline values,
+// the full os list of its strategy in a manual run (nil when it has none), and
+// whether the macOS runner is in that list only in a manual run.
 type job struct {
-	keys map[string]string
-	os   []string
+	keys      map[string]string
+	os        []string
+	macByHand bool
 }
 
 // parseJob reads a job body. It fails on any key line jobKey does not
@@ -66,6 +72,11 @@ func parseJob(t *testing.T, filename, jobID, body string) job {
 		for _, inner := range lines[i+1:] {
 			if !strings.HasPrefix(inner, "      ") {
 				break
+			}
+			if inner == macByHandOS {
+				j.os = append(j.os, "ubuntu-24.04", "macos-latest")
+				j.macByHand = true
+				continue
 			}
 			if !strategyLine.MatchString(inner) {
 				t.Fatalf("%s: job %s has an unsupported strategy line %q", filename, jobID, inner)
@@ -191,6 +202,7 @@ func TestTriggerMatrix(t *testing.T) {
 func TestReportedJobNames(t *testing.T) {
 	expected := map[string][]string{
 		"ci.yml": {
+			"Mac checks of CI",
 			"linux-public-scan (non-authoritative head self-test)",
 			"macos-host-lock",
 			"macos-public-scan (non-authoritative head self-test)",
@@ -205,6 +217,7 @@ func TestReportedJobNames(t *testing.T) {
 			"Go root staging (macos-latest)",
 			"Go root staging (ubuntu-24.04)",
 			"Go short checks",
+			"Mac checks of Go CI",
 		},
 	}
 	for filename, want := range expected {
