@@ -1,0 +1,11 @@
+id = "TSK-1077"
+uid = "4e5cdb72-8a99-4c82-9e7e-597e6099ea7c"
+kind = "TSK"
+title = "Show a Mac check that got no machine as not run"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-25T11:36:08Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
