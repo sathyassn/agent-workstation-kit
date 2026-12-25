@@ -1,0 +1,11 @@
+id = "TSK-1078"
+uid = "0179272d-250f-4fd7-a0d5-ddca8040525a"
+kind = "TSK"
+title = "Safety timer: put a change back when nobody confirms it"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-25T21:12:26Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
