@@ -1,0 +1,11 @@
+id = "TSK-1080"
+uid = "33e09062-67d7-49e6-ab15-eca81c2c1dc3"
+kind = "TSK"
+title = "Repair what can still lose files"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-26T22:23:10Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
