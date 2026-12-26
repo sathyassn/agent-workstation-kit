@@ -1,0 +1,11 @@
+id = "TSK-1079"
+uid = "5675cb89-46b7-4a37-b274-f7489e5f01d2"
+kind = "TSK"
+title = "Claude Code compacts at half of its window and keeps its chats 90 days"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-26T22:14:35Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
