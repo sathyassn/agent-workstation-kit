@@ -66,10 +66,23 @@ func (i *engineTxInspector) SetState(ctx context.Context, p contract.StateProvid
 		if i.e.opts.Providers == nil {
 			i.e.opts.Providers = map[contract.StateProviderName]contract.StateProvider{}
 		}
+		fresh := !sameProvider(i.e.opts.Providers[p.Name()], p)
 		i.e.opts.Providers[p.Name()] = p
 		i.e.provMu.Unlock()
+		if fresh {
+			i.forgetSettings()
+		}
 	}
 	return i.tx.SetState(ctx, p, key, want)
+}
+
+// forgetSettings starts the record of settings anew. The contract checks change
+// a key outside the transaction: each brings its own provider, and some restore
+// a backup themselves. The engine rightly refuses to write over such a change.
+func (i *engineTxInspector) forgetSettings() {
+	i.after.mu.Lock()
+	defer i.after.mu.Unlock()
+	i.after.rec.Settings = nil
 }
 
 func (i *engineTxInspector) Service(ctx context.Context, want contract.ServiceState) error {
@@ -119,6 +132,7 @@ func (i *engineTxInspector) Changes() []contract.AppliedChange {
 }
 
 func (i *engineTxInspector) Backup(ref contract.BackupRef) ([]byte, bool) {
+	i.forgetSettings()
 	i.stubMu.Lock()
 	if data, ok := i.stubBackups[ref]; ok {
 		i.stubMu.Unlock()
@@ -200,7 +214,10 @@ func newContractTestEngineTx(t *testing.T, desc contract.Description) *engineTxI
 	table := platformtest.NewProcessTable("boot-contract")
 	cont := platformtest.NewContainment(table)
 	pkgs := &platformNotFoundProvider{
-		FakeStateProvider: contracttest.NewFakeStateProvider(contract.ProviderPackages, map[contract.StateKey]contract.State{}),
+		// A package that is not installed has that as its value.
+		FakeStateProvider: contracttest.NewFakeStateProvider(contract.ProviderPackages, map[contract.StateKey]contract.State{
+			"package:zsh": {Value: `{"name":"zsh","present":false}`},
+		}),
 	}
 	providers := map[contract.StateProviderName]contract.StateProvider{
 		contract.ProviderPackages: pkgs,
@@ -256,13 +273,19 @@ func TestEngineTxPassesContractTests(t *testing.T) {
 	})
 }
 
+// failingWriteAndRestoreProvider reports an error for every write. Only the
+// first one takes effect, so the value from before cannot be written back.
 type failingWriteAndRestoreProvider struct {
 	*contracttest.FakeStateProvider
 	writeErr   error
 	restoreErr error
+	writes     int
 }
 
 func (p *failingWriteAndRestoreProvider) Write(ctx context.Context, key contract.StateKey, want contract.State) error {
+	if p.writes++; p.writes > 1 {
+		return p.writeErr
+	}
 	if err := p.FakeStateProvider.Write(ctx, key, want); err != nil {
 		return err
 	}
@@ -273,32 +296,36 @@ func (p *failingWriteAndRestoreProvider) Restore(_ context.Context, _ contract.S
 	return p.restoreErr
 }
 
+// TestEngineTxSetStateReportsRestoreFailure: after a failed write a root run
+// restores the snapshot, and a user run writes only this key back. Either way a
+// failure of that is reported with the failed write.
 func TestEngineTxSetStateReportsRestoreFailure(t *testing.T) {
 	key := contract.StateKey("hostname.static")
-	desc := contract.Description{
-		Unit:           contract.UnitMachineIdentity,
-		Scope:          contract.ScopeRoot,
-		OwnedStateKeys: []contract.StateKey{key},
-	}
-	insp := newContractTestEngineTx(t, desc)
 	wantWriteErr := errors.New("injected write error")
 	wantRestoreErr := errors.New("injected restore error")
-	p := &failingWriteAndRestoreProvider{
-		FakeStateProvider: contracttest.NewFakeStateProvider(contract.ProviderHostname, map[contract.StateKey]contract.State{
-			key: {Value: "lab-ws-01"},
-		}),
-		writeErr:   wantWriteErr,
-		restoreErr: wantRestoreErr,
-	}
-
-	err := insp.SetState(context.Background(), p, key, contract.State{Value: "lab-ws-02"})
-	for _, want := range []error{wantWriteErr, ErrStateRestoreFailed, wantRestoreErr} {
-		if !errors.Is(err, want) {
-			t.Errorf("SetState err = %v, want %v", err, want)
-		}
-	}
-	if n := len(insp.Changes()); n != 0 {
-		t.Fatalf("recorded %d receipt rows for a failed Write, want 0", n)
+	for scope, wantCause := range map[contract.Scope]error{contract.ScopeRoot: wantRestoreErr, contract.ScopeUser: errNotTaken} {
+		t.Run(string(scope), func(t *testing.T) {
+			insp := newContractTestEngineTx(t, contract.Description{
+				Unit: contract.UnitMachineIdentity, Scope: scope, OwnedStateKeys: []contract.StateKey{key},
+			})
+			insp.e.opts.Scope = scope
+			p := &failingWriteAndRestoreProvider{
+				FakeStateProvider: contracttest.NewFakeStateProvider(contract.ProviderHostname, map[contract.StateKey]contract.State{
+					key: {Value: "lab-ws-01"},
+				}),
+				writeErr:   wantWriteErr,
+				restoreErr: wantRestoreErr,
+			}
+			err := insp.SetState(context.Background(), p, key, contract.State{Value: "lab-ws-02"})
+			for _, want := range []error{wantWriteErr, ErrStateRestoreFailed, wantCause} {
+				if !errors.Is(err, want) {
+					t.Errorf("SetState err = %v, want %v", err, want)
+				}
+			}
+			if n := len(insp.Changes()); n != 0 {
+				t.Fatalf("recorded %d receipt rows for a failed Write, want 0", n)
+			}
+		})
 	}
 }
 
@@ -372,13 +399,32 @@ func TestUnsupportedFilesystemRecordsMetadataAbsent(t *testing.T) {
 // dropMetaOnApplyOps captures real metadata on backup, drops it on Apply so
 // restore verification observes a metadata mismatch and fails closed (exit 4).
 type dropMetaOnApplyOps struct {
+	t        *testing.T
 	captured FileMetadata
-	reads    int
+	// original is the first file that is read, the only one with metadata. It
+	// stays open until the test ends. Otherwise a file system such as ext4 can
+	// give its inode number to the restored file, which then passes for it.
+	original *os.File
 }
 
-func (d *dropMetaOnApplyOps) Read(_ *os.File) (FileMetadata, error) {
-	d.reads++
-	if d.reads == 1 {
+func (d *dropMetaOnApplyOps) Read(f *os.File) (FileMetadata, error) {
+	if d.original == nil {
+		fd, err := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+		if err != nil {
+			return FileMetadata{}, err
+		}
+		d.original = os.NewFile(uintptr(fd), f.Name())
+		d.t.Cleanup(func() { _ = d.original.Close() })
+	}
+	first, err := d.original.Stat()
+	if err != nil {
+		return FileMetadata{}, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return FileMetadata{}, err
+	}
+	if os.SameFile(first, info) {
 		return d.captured, nil
 	}
 	return FileMetadata{
@@ -404,6 +450,7 @@ func TestRestoreFailsClosedOnMetadataMismatch(t *testing.T) {
 	}
 	table := platformtest.NewProcessTable("boot-mismatch")
 	ops := &dropMetaOnApplyOps{
+		t: t,
 		captured: FileMetadata{
 			XattrsStatus: MetadataCaptured,
 			Xattrs:       []XattrEntry{{Name: []byte("user.expected"), Value: []byte("v1")}},

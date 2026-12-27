@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stand-in for git in a test home, for the part tools. It answers only the question
+# for the lines of Git LFS: with the names in "git-knows", with status 1 when that file
+# is missing, and with status 3 when "git-is-broken" is there.
+[ "$1" = config ] || exit 64
+[ ! -f "$HOME/git-is-broken" ] || exit 3
+[ -f "$HOME/git-knows" ] || exit 1
+cat "$HOME/git-knows"

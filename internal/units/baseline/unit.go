@@ -193,7 +193,23 @@ type Options struct {
 	Host Host
 	// Now is the clock; nil uses time.Now.
 	Now func() time.Time
+	// Journal says what the journal of the kit holds about the baseline. It is asked
+	// only when one of the two files is missing. nil is JournalNothing.
+	Journal func(ctx context.Context) (JournalState, error)
 }
+
+// JournalState is what the journal of the kit holds about the baseline.
+type JournalState int
+
+// Journal states.
+const (
+	// JournalNothing: no finished apply, or its undo is done.
+	JournalNothing JournalState = iota
+	// JournalOpen: a change of an administrator part was interrupted.
+	JournalOpen
+	// JournalApplied: an apply has finished.
+	JournalApplied
+)
 
 type planBundle struct {
 	createBaseline bool
@@ -218,10 +234,12 @@ type Unit struct {
 	collector         Collector
 	host              Host
 	now               func() time.Time
+	journal           func(context.Context) (JournalState, error)
 
 	mu    sync.Mutex
 	plans map[contract.PlanID]planBundle
 	order []contract.PlanID
+	undo  *approvedUndo
 }
 
 var _ contract.Unit = (*Unit)(nil)
@@ -270,6 +288,7 @@ func New(opts Options) (*Unit, error) {
 		collector:         opts.Collector,
 		host:              host,
 		now:               nowFn,
+		journal:           opts.Journal,
 		plans:             make(map[contract.PlanID]planBundle),
 	}, nil
 }
@@ -293,9 +312,18 @@ func (u *Unit) Describe(ctx context.Context) (contract.Description, error) {
 		Capabilities:   []contract.Capability{},
 		OwnedPaths:     owned,
 		OwnedStateKeys: []contract.StateKey{},
-		Irreversible:   []string{irreversibleNote},
+		Irreversible:   u.irreversible(),
 		DeclaredEnv:    []string{},
 	}, nil
+}
+
+// irreversible lists what undo cannot do. The baseline of an account has no
+// undo; the administrator baseline has one.
+func (u *Unit) irreversible() []string {
+	if u.scope == contract.ScopeRoot {
+		return []string{}
+	}
+	return []string{irreversibleNote}
 }
 
 // Plan inspects whether an immutable baseline already exists. If absent, it
@@ -332,7 +360,7 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		baseDigest     contract.Digest
 		createBaseline bool
 		nonDefaults    = []contract.ConfigKey{}
-		cannotUndo     = []string{irreversibleNote}
+		cannotUndo     = u.irreversible()
 	)
 
 	if baseState.Exists {
@@ -347,6 +375,14 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 			cannotUndo = append(cannotUndo, asFoundPreviewNotice)
 		}
 	} else {
+		if recState.Exists {
+			if lone, err := u.LoneFile(ctx); err != nil {
+				return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+			} else if lone != nil {
+				return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), lone)
+			}
+			return contract.Plan{}, fmt.Errorf("plan %s: %w: the files changed during the plan", u.ID(), ErrPlanDrifted)
+		}
 		forceAsFound := in.Config[ConfigKeyAsFound] == configTrueValue
 		if forceAsFound {
 			nonDefaults = append(nonDefaults, ConfigKeyAsFound)
@@ -620,13 +656,14 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 	return contract.Result{Unit: u.ID(), Outcome: outcome, Checks: checks}, nil
 }
 
-// Revert refuses to delete or overwrite the baseline; removing kit state and
-// baselines is part of the documented uninstall (ADR 0005 section 5 and 9).
-func (u *Unit) Revert(ctx context.Context, _ contract.Tx, _ contract.Receipt) error {
+// Revert removes the root baseline and its public receipt, but only for an undo
+// that CheckRevertPreconditions admitted under the engine's locks. Every other
+// call is refused.
+func (u *Unit) Revert(ctx context.Context, tx contract.Tx, _ contract.Receipt) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("revert %s: %w", u.ID(), err)
 	}
-	return fmt.Errorf("revert %s: %w", u.ID(), ErrBaselineImmutable)
+	return u.removeApproved(ctx, tx)
 }
 
 // Status reports whether a valid baseline record (and matching public receipt
@@ -634,6 +671,11 @@ func (u *Unit) Revert(ctx context.Context, _ contract.Tx, _ contract.Receipt) er
 func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
+	}
+	if lone, err := u.LoneFile(ctx); err != nil {
+		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
+	} else if lone != nil {
+		return contract.Status{Unit: u.ID(), Applied: false, Drift: []string{lone.Advice}}, nil
 	}
 	baseState, err := u.host.ReadFile(ctx, u.baselinePath)
 	if err != nil {

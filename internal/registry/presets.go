@@ -57,7 +57,6 @@ type PurposeSpec struct {
 
 // PresetDefaults holds the best-practice defaults tables in registry/presets.toml.
 type PresetDefaults struct {
-	Resources  map[string]any            `toml:"resources"`
 	FormFactor map[string]map[string]any `toml:"form_factor"`
 	Indexing   IndexingDefaults          `toml:"indexing"`
 	Firewall   FirewallDefaults          `toml:"firewall"`

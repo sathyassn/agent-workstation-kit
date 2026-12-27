@@ -152,8 +152,11 @@ func TestRootCLIRecordsMissingPrivilege(t *testing.T) {
 	opts := Options{
 		Stdout: &out, Stderr: &stderr,
 		ResolveRootStep: func(_ context.Context, selection RootSelection) (*RootStep, error) {
+			if selection.Purpose != RootApproved {
+				return nil, nil
+			}
 			calls++
-			if len(selection.Units) != 1 || selection.Units[0] != u.ID() {
+			if len(selection.Units) != 1 || selection.Units[0] != u.ID() || selection.ApprovePlan != "declined" {
 				t.Fatalf("unexpected selection: %+v", selection)
 			}
 			return &RootStep{Engine: e, Unit: u, Plan: contract.Plan{Unit: u.ID()}}, nil

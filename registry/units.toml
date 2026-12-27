@@ -223,12 +223,45 @@ epic = "EPC-010"
 milestone = "alpha"
 
 [[unit]]
+id = "runaway-watch"
+# Installs the watch for memory and disk in the agents' account. It needs only
+# the account itself, so it can be installed without the other units (TSK-1021).
+domain = "ops"
+stage = { linux = "-", macos = "agent" }
+privilege = { linux = "-", macos = "agent" }
+depends = { linux = [], macos = [] }
+epic = "EPC-010"
+milestone = "alpha"
+
+[[unit]]
+id = "orca"
+# Installs the Orca desktop app for one account on a Mac, starts it at
+# sign-in and checks its terminals. No preset selects it.
+domain = "agent"
+stage = { linux = "-", macos = "agent" }
+privilege = { linux = "-", macos = "agent" }
+depends = { linux = [], macos = ["agent-placement"] }
+epic = "EPC-013"
+milestone = "alpha"
+
+[[unit]]
 id = "indexing"
 domain = "system"
 stage = { linux = "-", macos = "resources" }
 privilege = { linux = "-", macos = "root" }
 depends = { linux = [], macos = ["baseline"] }
 epic = "EPC-033"
+milestone = "alpha"
+
+[[unit]]
+id = "power"
+# Keeps a Mac that stands in one place awake on wall power and makes it start
+# again after a power failure, only when always_on_services is on.
+domain = "ops"
+stage = { linux = "-", macos = "resources" }
+privilege = { linux = "-", macos = "root" }
+depends = { linux = [], macos = ["baseline"] }
+epic = "EPC-010"
 milestone = "alpha"
 
 [[unit]]

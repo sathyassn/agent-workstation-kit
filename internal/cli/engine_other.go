@@ -10,6 +10,12 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 )
 
-func newUserEngine(_, _, _ string) (*engine.Engine, error) {
+func userContainment(string) (engine.Containment, error) {
+	return nil, fmt.Errorf("%w: %s is not supported", platform.ErrUnsupported, runtime.GOOS)
+}
+
+func programStarter() engine.Containment { return nil }
+
+func userProcessInspector() (engine.ProcessInspector, error) {
 	return nil, fmt.Errorf("%w: %s is not supported", platform.ErrUnsupported, runtime.GOOS)
 }

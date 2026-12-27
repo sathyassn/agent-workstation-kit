@@ -162,6 +162,7 @@ func TestConfigTrustTrustSyncPlaceholdersAndProjectOverrideDetection(t *testing.
 		{"bad_grok_mode", map[contract.ConfigKey]string{agentsettings.ConfigKeyGrokMode: "unsafe"}},
 		{"bad_agy_mode", map[contract.ConfigKey]string{agentsettings.ConfigKeyAgyMode: "manual"}},
 	} {
+		tc.in[agentsettings.ConfigKeyLogin] = "agents-only"
 		if _, _, err := agentsettings.ParseConfig(tc.in); !errors.Is(err, agentsettings.ErrInvalidConfig) {
 			t.Fatalf("ParseConfig(%s) = %v, want ErrInvalidConfig", tc.name, err)
 		}
@@ -181,9 +182,9 @@ func TestConfigTrustTrustSyncPlaceholdersAndProjectOverrideDetection(t *testing.
 
 	// High 1: Codex config with pre-existing top-level approval_policy + [table] MUST replace/deduplicate
 	// top-level keys BEFORE the first [table], and Grok config with [ui] # comment MUST update in place!
-	defCfg, _, err := agentsettings.ParseConfig(nil)
+	defCfg, _, err := agentsettings.ParseConfig(agentsOnly().Config)
 	if err != nil {
-		t.Fatalf("ParseConfig(nil): %v", err)
+		t.Fatalf("ParseConfig(agents-only): %v", err)
 	}
 	codexRendered := string(agentsettings.RenderCodexConfig([]byte("approval_policy = \"on-request\"\nmodel = \"example-model\"\n\n[projects.\"/work/acme\"]\ntrust_level = \"trusted\"\n"), defCfg))
 	idxApproval := strings.Index(codexRendered, "approval_policy = \"never\"")
@@ -324,7 +325,7 @@ func TestMultiHomeApplyAgyEffectiveModeVerifyMissingDirBlockerAndInterruptedReve
 	}
 
 	// 0. Missing parent dirs: Plan MUST report explicit blockers (matching engine backupOne).
-	blockedPlan, err := eng.Plan(ctx, u, contract.Inputs{})
+	blockedPlan, err := eng.Plan(ctx, u, agentsOnly())
 	if err != nil {
 		t.Fatalf("eng.Plan(missing dirs): %v", err)
 	}
@@ -352,7 +353,7 @@ func TestMultiHomeApplyAgyEffectiveModeVerifyMissingDirBlockerAndInterruptedReve
 	}
 
 	// 1. Multi-home Plan + Apply via real engine.
-	plan, err := eng.Plan(ctx, u, contract.Inputs{})
+	plan, err := eng.Plan(ctx, u, agentsOnly())
 	if err != nil || len(plan.BlockedBy) != 0 {
 		t.Fatalf("eng.Plan(ready) = (%+v, %v), want 0 blockers", plan, err)
 	}
@@ -516,7 +517,7 @@ func TestMultiHomeApplyAgyEffectiveModeVerifyMissingDirBlockerAndInterruptedReve
 	if err := os.MkdirAll(filepath.Join(realTmp, "journal-agy-replace"), 0o700); err != nil {
 		t.Fatalf("mkdir journal-agy-replace: %v", err)
 	}
-	agyPlan, err := agyEng.Plan(ctx, agyUnit, contract.Inputs{})
+	agyPlan, err := agyEng.Plan(ctx, agyUnit, agentsOnly())
 	if err != nil {
 		t.Fatalf("agyEng.Plan: %v", err)
 	}

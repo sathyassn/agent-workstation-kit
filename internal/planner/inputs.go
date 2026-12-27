@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 )
@@ -27,12 +28,52 @@ type AgentPlacementConfig struct {
 	Launchers []string `toml:"launchers"`
 }
 
+// PowerConfig holds what a person confirms about power on this workstation.
+type PowerConfig struct {
+	// ColdStartConfirmed is the date, as YYYY-MM-DD, on which a person saw
+	// this Mac come back after its power was cut. Only a person writes it.
+	ColdStartConfirmed string `toml:"cold_start_confirmed"`
+}
+
+// Validate refuses a value that is not a date. It never fills in a date.
+func (c PowerConfig) Validate() error {
+	if c.ColdStartConfirmed == "" {
+		return nil
+	}
+	if _, err := time.Parse(time.DateOnly, c.ColdStartConfirmed); err != nil {
+		return fmt.Errorf("%w: power.cold_start_confirmed must be a date such as 2026-01-31", ErrInput)
+	}
+	return nil
+}
+
+// GitConfig holds who Git names in the commits of the account.
+type GitConfig struct {
+	Name  string `toml:"name"`
+	Email string `toml:"email"`
+}
+
+// WorkspaceConfig names the project folders of the account. Without Subdirs the
+// default ones are meant, and an empty list means none.
+type WorkspaceConfig struct {
+	Root    string   `toml:"root"`
+	Subdirs []string `toml:"subdirs"`
+}
+
 // AgentPlacementSettings holds the resolved agent-placement settings persisted
 // in a workflow plan so exported plans display and apply identically.
 type AgentPlacementSettings struct {
 	ShellHook         bool     `json:"shell_hook"`
 	ShellHookExplicit bool     `json:"shell_hook_explicit,omitempty"`
 	Launchers         []string `json:"launchers,omitempty"`
+}
+
+// RunawayWatchConfig holds optional runaway-watch limits in a planning
+// configuration file, in GiB. The unit checks the values.
+type RunawayWatchConfig struct {
+	Role               string   `toml:"role"`
+	ProgramMemoryGiB   *float64 `toml:"program_memory_gib"`
+	FreeMemoryFloorGiB *float64 `toml:"free_memory_floor_gib"`
+	FreeDiskFloorGiB   *float64 `toml:"free_disk_floor_gib"`
 }
 
 func (c AgentPlacementConfig) resolve(topology contract.Topology) *AgentPlacementSettings {
@@ -49,6 +90,22 @@ func (c AgentPlacementConfig) resolve(topology contract.Topology) *AgentPlacemen
 	return s
 }
 
+// OrcaConfig holds the settings of the orca unit in a planning configuration
+// file. An exported plan does not carry them; `wskit orca` reads the file.
+type OrcaConfig struct {
+	Version      string `toml:"version"`
+	SHA256       string `toml:"sha256"`
+	StartAtLogin *bool  `toml:"start_at_login"`
+}
+
+// AgentSettingsConfig holds the settings of the agent-settings unit in a
+// planning configuration file. An exported plan does not carry them;
+// `wskit agent-settings` reads the file and checks the value.
+type AgentSettingsConfig struct {
+	// LoginUsedBy says who uses the login: "agents-only" or "person".
+	LoginUsedBy string `toml:"login_used_by"`
+}
+
 // Config contains the planning inputs used before the layered profile loader
 // is available. An unset value takes its default from the presets.
 type Config struct {
@@ -63,8 +120,16 @@ type Config struct {
 	DiskEncryption    EncryptionPolicy     `toml:"disk_encryption"`
 	SleepAwareBackups *bool                `toml:"sleep_aware_backups"`
 	AgentPlacement    AgentPlacementConfig `toml:"agent_placement"`
+	Power             PowerConfig          `toml:"power"`
+	RunawayWatch      RunawayWatchConfig   `toml:"runaway_watch"`
+	Orca              OrcaConfig           `toml:"orca"`
+	AgentSettings     AgentSettingsConfig  `toml:"agent_settings"`
+	Git               GitConfig            `toml:"git"`
+	Workspace         WorkspaceConfig      `toml:"workspace"`
 	Accounts          AccountNames
 	digest            contract.Digest
+	// Options are the options of the parts, from ReadConfigWith.
+	Options map[contract.ConfigKey]string `toml:"-"`
 }
 
 // AccountNames supplies the account names for the selected topology.
@@ -139,6 +204,9 @@ func (c Config) validate(s Selectors) error {
 				return fmt.Errorf("%w: unknown unit %q", ErrInput, id)
 			}
 		}
+	}
+	if err := c.Power.Validate(); err != nil {
+		return err
 	}
 	seenLaunchers := make(map[string]bool, len(c.AgentPlacement.Launchers))
 	for _, launcher := range c.AgentPlacement.Launchers {

@@ -56,6 +56,9 @@ The GL.iNet remote-KVM product names and guides used in release candidate
 - [NoMachine Enterprise Desktop platforms and features](https://www.nomachine.com/enterprise/enterprise-desktop-products/enterprise-desktop)
 - [NoMachine trusted users and desktop sharing](https://kb.nomachine.com/DT04U00276)
 - [Apple FileVault guide](https://support.apple.com/en-ca/guide/mac-help/mh11785/mac)
+- [Apple introduction to FileVault for deployment](https://support.apple.com/guide/deployment/intro-to-filevault-dep82064ec40/web)
+- [Apple guide to managing FileVault, including unlocking over SSH](https://support.apple.com/guide/security/managing-filevault-sec8447f5049/web)
+- [Apple Energy settings on a desktop Mac](https://support.apple.com/guide/mac-help/change-energy-settings-mchlp1168/mac)
 - [Apple Remote Login guide](https://support.apple.com/en-lamr/guide/mac-help/mchlp1066/mac)
 - [Apple Screen Sharing guide](https://support.apple.com/en-au/guide/mac-help/-mh11848/mac)
 - [Apple Disk Utility APFS volumes guide](https://support.apple.com/guide/disk-utility/add-delete-or-erase-apfs-volumes-dskua9e6a110/mac)
@@ -72,6 +75,7 @@ The GL.iNet remote-KVM product names and guides used in release candidate
 - [systemd cgroup delegation](https://systemd.io/CGROUP_DELEGATION/)
 - [zram-generator](https://github.com/systemd/zram-generator)
 - [Linux vm sysctl (swappiness)](https://docs.kernel.org/admin-guide/sysctl/vm.html)
+- [Apple memory-pressure levels](https://developer.apple.com/documentation/dispatch/dispatch_source_type_memorypressure)
 - [Minisforum MS-S1 Max Canadian product](https://ca.minisforum.com/products/minisforum-ms-s1-max-64gb)
 - [Minisforum RTL8127 DKMS source](https://github.com/minisforum-repo/r8127-dkms)
 - [GL.iNet Comet X (`GL-RM4PE`) product page](https://www.gl-inet.com/products/gl-rm4pe/)
@@ -80,10 +84,13 @@ The GL.iNet remote-KVM product names and guides used in release candidate
 - [GL.iNet Comet PoE (`GL-RM1PE`) user guide](https://docs.gl-inet.com/kvm/en/user_guide/gl-rm1pe/)
 - [mise installation](https://mise.jdx.dev/installing-mise.html)
 - [mise lockfiles](https://mise.jdx.dev/dev-tools/mise-lock.html)
+- [Node.js release archives and their checksum lists](https://nodejs.org/dist/)
 - [Herdr installation](https://herdr.dev/docs/install/)
 - [Herdr releases](https://github.com/herdrdev/herdr/releases)
 - [Ghostty packages](https://ghostty.org/docs/install/binary)
 - [Google Workspace CLI project](https://github.com/googleworkspace/cli)
+- [Orca installation](https://orca.dev/docs/install), [releases](https://github.com/stablyai/orca/releases),
+  [settings](https://orca.dev/docs/settings) and [remote servers](https://orca.dev/docs/remote-servers)
 
 ## Source interpretation notes
 
@@ -94,9 +101,9 @@ The GL.iNet remote-KVM product names and guides used in release candidate
   not make it a prerequisite for Linux browser automation.
 - Prefer current Tailscale grants for a new deployment rather than starting with legacy ACL syntax.
 
-Automation sources checked 2026-11-19: [Homebrew inventory/install options](https://docs.brew.sh/Manpage),
-[mise official binary verification](https://mise.jdx.dev/installing-mise.html),
-and [OrbStack Docker context](https://docs.orbstack.dev/docker/). Mac account
+Automation sources checked 2026-11-19: [Homebrew inventory/install options](https://docs.brew.sh/Manpage)
+and [mise official binary verification](https://mise.jdx.dev/installing-mise.html).
+Checked 2026-12-24: [Colima commands and its Docker context](https://colima.run/docs/commands/). Mac account
 arguments and hidden password-prompt behavior were also checked against the
 local OS vendor's `sysadminctl -h`; fresh-host account/Secure Token behavior is
 still pending physical qualification. Grok's current installer uses authenticated

@@ -15,18 +15,20 @@ Usage:
   wskit [command]
 
 Commands:
-  adopt            Adopt existing machine state into a unit
+  adopt            Not available in this version
   disarm           Disarm an armed dead-man timer
-  doctor           Check for crash reports in /var/crash (Linux only)
+  doctor           Check every part of the kit and this machine (changes nothing)
   explain          Explain a unit or a configuration field
   next             Show the next action for the conductor
   plan             Show the resolved setup plan
+  repository-test  Run a repository's own full test and show the kept results
   restore-points   List recorded restore points
-  resume           Resume an interrupted run
-  revert           Revert to a restore point or to the baseline
+  resume           Name the saved copies of an interrupted run (does not put them back)
+  revert           Undo this account's changes, back to the baseline (--to stable only lists steps)
   setup            Run setup by stage (previews unless --apply is given)
   status           Show the recorded status of every unit
-  unmanage         Stop managing a unit and keep its files
+  tunnel           Finish the sign-in of a remote program in your own browser
+  unmanage         Not available in this version
 
 Configuration commands:
   config           Show, change and check layered configuration
@@ -47,10 +49,13 @@ Unit commands (wskit UNIT VERB):
   machine-identity The machine-identity unit (identity)
   mcp              The mcp unit (agent)
   mesh-vpn         The mesh-vpn unit (network)
+  orca             The orca unit (agent)
   packages         The packages unit (system)
   packages-user    The packages-user unit (system)
+  power            The power unit (ops)
   remote-desktop   The remote-desktop unit (remote)
   resource-limits  The resource-limits unit (ops)
+  runaway-watch    The runaway-watch unit (ops)
   runtimes         The runtimes unit (agent)
   shell            The shell unit (agent)
   snapshots        The snapshots unit (data)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -36,6 +37,9 @@ type ResumeOptions struct {
 	// ProtectedAccess is populated automatically from the persisted revert
 	// state.
 	MatchOptions MatchOptions
+	// approved, when set, reports whether r is the run that the approval is for.
+	// Resume asks under the journal lock, and leaves any other run alone.
+	approved func(r *Record) bool
 }
 
 // ResumeAction is what Resume did.
@@ -94,7 +98,7 @@ func (e *Engine) Resume(ctx context.Context, resolve Resolver, o ResumeOptions) 
 		return ResumeResult{}, fmt.Errorf("own identity: %w", err)
 	}
 	l := &locks{e: e}
-	rec, err := e.claim(ctx, l, self, o.RestoreOnly)
+	rec, err := e.claim(ctx, l, self, o)
 	if err != nil || rec == nil {
 		return ResumeResult{Action: ResumeNothing}, err
 	}
@@ -147,7 +151,7 @@ func (e *Engine) Resume(ctx context.Context, resolve Resolver, o ResumeOptions) 
 
 // claim reads the record and, if it is unfinished and abandoned, writes this
 // starter's claim. It returns nil when there is nothing to recover.
-func (e *Engine) claim(ctx context.Context, l *locks, self platform.ProcessIdentity, restoreOnly bool) (*Record, error) {
+func (e *Engine) claim(ctx context.Context, l *locks, self platform.ProcessIdentity, o ResumeOptions) (*Record, error) {
 	var rec *Record
 	err := l.withJournal(ctx, func() error {
 		if err := e.prepareJournal(); err != nil {
@@ -177,8 +181,22 @@ func (e *Engine) claim(ctx context.Context, l *locks, self platform.ProcessIdent
 				return fmt.Errorf("%w: run %s, claimant pid %d", ErrRecoveryClaimed, r.RunID, r.Claim.Claimant.PID)
 			}
 		}
+		if r.TakeBack {
+			return fmt.Errorf("%w: the safety timer takes run %s of %s back", ErrRecoveryPending, r.RunID, r.Unit)
+		}
+		if r.rootUnitRevert() {
+			// In doubt the way into the machine stays as it was before the undo.
+			if a, err := e.loadAfter(r.RunID); err != nil {
+				return err
+			} else if a != nil && a.Guarded {
+				return fmt.Errorf("%w: the undo of %s, run %s, has a safety timer, so it is taken back and not finished", ErrRecoveryPending, r.Unit, r.RunID)
+			}
+		}
+		if o.approved != nil && !o.approved(r) {
+			return fmt.Errorf("%w: another run, %s of %s, is open now", ErrApprovalChanged, r.RunID, r.Unit)
+		}
 		r.Claim = &Claim{RunID: r.RunID, Claimant: self, Expires: e.opts.Now().Add(e.opts.ClaimTTL).UTC()}
-		r.RestoreOnly = r.RestoreOnly || restoreOnly
+		r.RestoreOnly = r.RestoreOnly || o.RestoreOnly
 		if err := e.writeRecord(r); err != nil {
 			return err
 		}
@@ -318,7 +336,7 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 			}
 			return nil
 		}); err != nil {
-			return res, err
+			return res, e.notRecorded(rec, err)
 		}
 		return res, e.closeRecovery(bk, l, rec)
 	}
@@ -474,7 +492,8 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 				l.withJournal(bk, func() error { return e.writeRecord(rec) }))
 		}
 	}
-	// Re-verify any stale dependencies before reapplying (EPC-005 AC-3).
+	// Re-verify any stale dependencies before reapplying (EPC-005 AC-3). A mark of the
+	// unit itself waits for the check at the end of its own apply.
 	var staleDeps []contract.UnitID
 	var curIdx *unitIndex
 	if err := l.withJournal(ctx, func() error {
@@ -483,7 +502,8 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 		if ierr != nil {
 			return ierr
 		}
-		staleDeps = curIdx.staleBlockers(desc.Unit, desc.DependsOn, e.catalogGraph(""))
+		staleDeps = slices.DeleteFunc(curIdx.staleBlockers(desc.Unit, desc.DependsOn, e.catalogGraph("")),
+			func(id contract.UnitID) bool { return id == desc.Unit })
 		return nil
 	}); err != nil {
 		return res, err
@@ -491,6 +511,12 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 	if len(staleDeps) > 0 {
 		if _, err := e.reverifyUnitsLocked(ctx, l, self, curIdx, staleDeps, resolve); err != nil {
 			return res, fmt.Errorf("%w: re-verify before resume reapply: %w", ErrStaleDependant, err)
+		}
+		// A dependency that still waits keeps the apply out, as for every other apply.
+		if err := l.withJournal(ctx, func() error {
+			return e.checkStaleBlockersLocked(desc.Unit, desc.DependsOn)
+		}); err != nil {
+			return res, err
 		}
 	}
 	if err := e.runApply(ctx, l, self, u, desc, p, nil); err != nil {
@@ -503,7 +529,7 @@ func (e *Engine) recoverLocked(ctx context.Context, l *locks, self platform.Proc
 func (e *Engine) closeRecovery(ctx context.Context, l *locks, rec *Record) error {
 	rec.Status, rec.Claim = StatusIdle, nil
 	if err := l.withJournal(ctx, func() error { return e.writeRecord(rec) }); err != nil {
-		return err
+		return e.notRecorded(rec, err)
 	}
 	e.fault(PointIdle)
 	return nil
@@ -552,7 +578,10 @@ func (e *Engine) reapplyRoot(ctx context.Context, l *locks, self platform.Proces
 		if desc.Unit != rec.Unit || desc.Scope != contract.ScopeRoot {
 			return ErrRootInputsChanged
 		}
-		return nil
+		// A unit that this one needs and that still waits keeps the apply out, as for
+		// every other apply. The engine cannot check it here, because setting it again
+		// would need an approval of its own. A person checks it.
+		return e.checkStaleBlockersLocked(desc.Unit, desc.DependsOn)
 	})
 	if err != nil {
 		return errors.Join(err, e.dropClaim(context.WithoutCancel(ctx), l, rec.RunID, self))

@@ -57,6 +57,10 @@ AGENT_GROUP_SUFFIX = "-operators"
 GROUP_NAME_MAX = 31
 HOSTNAME = re.compile(r"^(?P<namespace>[a-z0-9]{2,8})-(?P<class>ws|mac|hv|vws|nas|mgmt|srv)-[0-9]{3}$")
 RELEASE_REF = re.compile(r"^[A-Za-z0-9._/-]+$")
+# `wskit repository-test` reads these; internal/schema/repository_tests.go has the same rules.
+REPOSITORY_ADDRESS = re.compile(r"[a-z0-9][a-z0-9.-]*(?:/[A-Za-z0-9_.~-]+)+")
+REPOSITORY_TEST = re.compile(r"[A-Za-z0-9_./][A-Za-z0-9_./:=,@%+-]*(?: [A-Za-z0-9_./:=,@%+-]+)*")
+REPOSITORY_TEST_LIMIT = re.compile(r"[1-9][0-9]{0,5}[smh]")
 
 TOP_LEVEL = {
     "schema_version", "profile", "state", "deployment", "machine", "accounts",
@@ -78,7 +82,10 @@ SECTION_KEYS = {
     "maintenance": {"timezone", "update_window", "owner"},
 }
 OPTIONAL_KEYS = {
-    "tooling": {"apt_packages", "brew_formulae", "brew_casks", "mise_version", "mise_sha256"},
+    "tooling": {
+        "apt_packages", "brew_formulae", "brew_casks", "mise_version", "mise_sha256",
+        "repository_tests", "repository_test_time_limits",
+    },
     "accounts": {"macos_provisioning"},
     # os_memory_reserve_gib is deprecated: still accepted, no longer used.
     "resources": {
@@ -87,6 +94,8 @@ OPTIONAL_KEYS = {
         "reserve_fixed_gib",
         "reserve_cores",
         "cpu_weight",
+        # Read by `wskit resource-limits run` on macOS; no phase uses it.
+        "heavy_jobs",
     },
 }
 for _section, _keys in OPTIONAL_KEYS.items():
@@ -192,6 +201,10 @@ def looks_like_credential(value: str) -> bool:
     return lowered.startswith(prefixes)
 
 
+def valid_repository_test(command: str) -> bool:
+    return REPOSITORY_TEST.fullmatch(command) is not None and not any(map(looks_like_credential, command.split(" ")))
+
+
 def valid_principal(value: Any) -> bool:
     return (
         isinstance(value, str)
@@ -264,6 +277,17 @@ def validate_profile(profile: dict[str, Any], *, ready: bool) -> list[Issue]:
             issues.append(Issue("tooling.mise_sha256", "requires the independently reviewed official platform binary SHA-256"))
         if machine["platform"] == "macos":
             issues.append(Issue("tooling.mise_version", "macOS baseline uses Homebrew mise; do not select a second installation method"))
+    address_rule = "must map a repository address such as github.com/acme/widgets (no scheme, no .git) to "
+    for key, valid, rule in (
+        ("repository_tests", valid_repository_test, "a command of plain words with one space between them; put quotes, variables, pipes or a secret in a script of the repository instead"),
+        ("repository_test_time_limits", REPOSITORY_TEST_LIMIT.fullmatch, "a whole number with s, m or h, for example 90m"),
+    ):
+        entries = tooling.get(key, {})
+        if not isinstance(entries, dict) or not all(
+            REPOSITORY_ADDRESS.fullmatch(address) and not address.endswith(".git") and isinstance(value, str) and valid(value)
+            for address, value in entries.items()
+        ):
+            issues.append(Issue(f"tooling.{key}", address_rule + rule))
     if "macos_provisioning" in accounts:
         if machine["platform"] != "macos" or not one_of(accounts["macos_provisioning"], {"local", "managed"}):
             issues.append(Issue("accounts.macos_provisioning", "requires macOS and local or managed selection"))
@@ -479,6 +503,10 @@ def validate_profile(profile: dict[str, Any], *, ready: bool) -> list[Issue]:
         value = resources["cpu_weight"]
         if type(value) is not int or not 1 <= value <= 10000:
             issues.append(Issue("resources.cpu_weight", "must be an integer from 1 through 10000"))
+    if "heavy_jobs" in resources:
+        value = resources["heavy_jobs"]
+        if type(value) is not int or not 1 <= value <= 64:
+            issues.append(Issue("resources.heavy_jobs", "must be an integer from 1 through 64"))
     if not isinstance(backup["retention_days"], int) or isinstance(backup["retention_days"], bool) or backup["retention_days"] < 1:
         issues.append(Issue("backup.retention_days", "must be a positive integer"))
     for path in ("maintenance.timezone", "maintenance.update_window", "maintenance.owner", "backup.target"):
@@ -588,7 +616,7 @@ def phase_for(
         return Phase(name, tuple(argv), False, "Run as the agent account; authentication is a separate human ceremony.")
     if name == "workloads":
         if machine["platform"] == "macos":
-            return Phase(name, (str(ROOT / "scripts/check-project-workloads.sh"), "--agent", accounts["agent"], "--start-orbstack", *suffix), False, "Run in the agent-owned session; verify OrbStack. The helper can install project-locked Playwright browsers and run a digest-pinned container smoke test.")
+            return Phase(name, (str(ROOT / "scripts/check-project-workloads.sh"), "--agent", accounts["agent"], "--start-colima", *suffix), False, "Run in the agent-owned session; start and verify Colima. The helper can install project-locked Playwright browsers and run a digest-pinned container smoke test.")
         return Phase(name, (str(ROOT / "scripts/install-workloads-linux.sh"), "--agent", accounts["agent"], *suffix), True, "Installs rootless containers, Chromium, Xvfb, and browser libraries.")
     if name == "resources":
         if machine["platform"] == "macos":

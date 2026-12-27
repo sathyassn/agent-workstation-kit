@@ -47,9 +47,9 @@ func home(t *testing.T) string {
 	return h
 }
 
-func resolveFor(t *testing.T, goos, h string) (string, error) {
+func resolveLinux(t *testing.T, h string) (string, error) {
 	t.Helper()
-	layout, err := orcaseat.LayoutFor(goos, h)
+	layout, err := orcaseat.LayoutFor("linux", h)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestResolveLinuxShim(t *testing.T) {
 	h := home(t)
 	shim := filepath.Join(h, ".config/orca/linux-orca-cli-shim/orca")
 	writeExec(t, shim, 0o755)
-	got, err := resolveFor(t, "linux", h)
+	got, err := resolveLinux(t, h)
 	if err != nil || got != shim {
 		t.Fatalf("Resolve = %q, %v; want %q", got, err, shim)
 	}
@@ -75,7 +75,7 @@ func TestResolveLinuxLauncherLink(t *testing.T) {
 	if err := os.Symlink(launcher, link); err != nil {
 		t.Fatal(err)
 	}
-	got, err := resolveFor(t, "linux", h)
+	got, err := resolveLinux(t, h)
 	if err != nil || got != launcher {
 		t.Fatalf("Resolve = %q, %v; want the launcher %q", got, err, launcher)
 	}
@@ -96,7 +96,7 @@ func TestResolveSkipsUntrustedShimForLauncher(t *testing.T) {
 	if err := os.Symlink(launcher, filepath.Join(h, ".local/bin/orca-ide")); err != nil {
 		t.Fatal(err)
 	}
-	got, err := resolveFor(t, "linux", h)
+	got, err := resolveLinux(t, h)
 	if err != nil || got != launcher {
 		t.Fatalf("Resolve = %q, %v; want the launcher", got, err)
 	}
@@ -164,7 +164,7 @@ func TestResolveRefusesUntrustedTargets(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := home(t)
 			tc.setup(t, h)
-			got, err := resolveFor(t, "linux", h)
+			got, err := resolveLinux(t, h)
 			if !errors.Is(err, orcaseat.ErrNoTrustedCLI) {
 				t.Fatalf("Resolve = %q, %v; want ErrNoTrustedCLI", got, err)
 			}
@@ -173,27 +173,42 @@ func TestResolveRefusesUntrustedTargets(t *testing.T) {
 }
 
 func TestResolveMacOSUserApplications(t *testing.T) {
-	skipIfSystemOrca(t)
 	h := home(t)
 	cli := filepath.Join(h, "Applications/Orca.app/Contents/Resources/bin/orca")
 	writeExec(t, cli, 0o755)
-	got, err := resolveFor(t, "darwin", h)
+	got, err := resolveMacOS(t, h)
 	if err != nil || got != cli {
 		t.Fatalf("Resolve = %q, %v; want %q", got, err, cli)
 	}
 }
 
-// skipIfSystemOrca skips a macOS layout test on a Mac with Orca installed in
-// /Applications, which the layout tries first.
-func skipIfSystemOrca(t *testing.T) {
+// resolveMacOS is resolveLinux for macOS, with an empty test folder in place of
+// /Applications. The layout tries that folder first, and this Mac can have Orca in
+// it. A link in /opt/homebrew/bin or /usr/local/bin that leads to the real folder is
+// then not trusted.
+func resolveMacOS(t *testing.T, h string) (string, error) {
 	t.Helper()
-	if _, err := os.Lstat("/Applications/Orca.app"); err == nil {
-		t.Skip("/Applications/Orca.app exists on this host")
+	const system = "/Applications/"
+	layout, err := orcaseat.LayoutFor("darwin", h)
+	if err != nil {
+		t.Fatal(err)
 	}
+	empty, replaced := t.TempDir(), 0
+	for _, paths := range [][]string{layout.Candidates, layout.TrustedDirs} {
+		for i, path := range paths {
+			if rest, ok := strings.CutPrefix(path, system); ok {
+				paths[i] = filepath.Join(empty, rest)
+				replaced++
+			}
+		}
+	}
+	if replaced != 2 {
+		t.Fatalf("the layout names %s %d times, want once as a candidate and once as a trusted folder", system, replaced)
+	}
+	return orcaseat.Resolve(layout, os.Getuid())
 }
 
 func TestResolveMacOSUnsafeBundleThroughLink(t *testing.T) {
-	skipIfSystemOrca(t)
 	h := home(t)
 	cli := filepath.Join(h, "Applications/Orca.app/Contents/Resources/bin/orca")
 	writeExec(t, cli, 0o755)
@@ -204,13 +219,12 @@ func TestResolveMacOSUnsafeBundleThroughLink(t *testing.T) {
 	if err := os.Chmod(cli, 0o775); err != nil { //nolint:gosec // test temp file made unsafe on purpose
 		t.Fatal(err)
 	}
-	if got, err := resolveFor(t, "darwin", h); !errors.Is(err, orcaseat.ErrNoTrustedCLI) {
+	if got, err := resolveMacOS(t, h); !errors.Is(err, orcaseat.ErrNoTrustedCLI) {
 		t.Fatalf("Resolve = %q, %v; want ErrNoTrustedCLI for a group-writable bundle CLI", got, err)
 	}
 }
 
 func TestResolveMacOSRefusesLinkOutsideBundle(t *testing.T) {
-	skipIfSystemOrca(t)
 	h := home(t)
 	evil := filepath.Join(h, "workspace/orca")
 	writeExec(t, evil, 0o755)
@@ -218,7 +232,7 @@ func TestResolveMacOSRefusesLinkOutsideBundle(t *testing.T) {
 	if err := os.Symlink(evil, filepath.Join(h, ".local/bin/orca")); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := resolveFor(t, "darwin", h); !errors.Is(err, orcaseat.ErrNoTrustedCLI) {
+	if got, err := resolveMacOS(t, h); !errors.Is(err, orcaseat.ErrNoTrustedCLI) {
 		t.Fatalf("Resolve = %q, %v; want ErrNoTrustedCLI", got, err)
 	}
 }

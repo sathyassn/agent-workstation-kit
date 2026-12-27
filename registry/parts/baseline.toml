@@ -1,0 +1,3 @@
+page = "docs/units/baseline.md"
+ubuntu = "Records the state of the machine before the first change as administrator."
+mac = "The same."

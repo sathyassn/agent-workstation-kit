@@ -96,6 +96,7 @@ const (
 	minPort          = 1
 	maxPort          = 65535
 	maxReserveFixed  = 1_000_000.0
+	maxHeavyJobs     = 64
 )
 
 func fieldName(k Key) string {
@@ -412,6 +413,12 @@ func validateToolingOptional(tooling, machine map[string]any) []Issue {
 				Path:    KeyToolingMiseVersion.String(),
 				Message: msgMacOSNoMisePin,
 			})
+		}
+	}
+
+	for _, key := range []Key{KeyToolingRepositoryTests, KeyToolingRepositoryTestTimeLimits} {
+		if raw, exists := tooling[fieldName(key)]; exists {
+			issues = append(issues, validateRepositoryTestField(key, raw)...)
 		}
 	}
 	return issues
@@ -970,6 +977,9 @@ func validateResources(resources map[string]any) []Issue {
 			})
 		}
 	}
+	if raw, exists := resources[fieldName(KeyResourcesHeavyJobs)]; exists {
+		issues = append(issues, validateIntRange(KeyResourcesHeavyJobs, raw, 1, maxHeavyJobs)...)
+	}
 	return issues
 }
 
@@ -1324,6 +1334,8 @@ func validateFieldConstraints(k Key, val any) []Issue {
 		if s, ok := val.(string); !ok || !miseSHA256Re.MatchString(s) {
 			return []Issue{{Path: k.String(), Message: msgMiseSHA256}}
 		}
+	case KeyToolingRepositoryTests, KeyToolingRepositoryTestTimeLimits:
+		return validateRepositoryTestField(k, val)
 	case KeySourceControlGitLabHost, KeySourceControlGitHubHost:
 		if h, ok := val.(string); !ok || h == "" || strings.Contains(h, urlScheme) || strings.Contains(h, pathSlash) {
 			return []Issue{{Path: k.String(), Message: msgHostnameNoURL}}
@@ -1350,6 +1362,8 @@ func validateFieldConstraints(k Key, val any) []Issue {
 		return validateIntRange(k, val, 0, 1024)
 	case KeyResourcesCPUWeight:
 		return validateIntRange(k, val, 1, 10000)
+	case KeyResourcesHeavyJobs:
+		return validateIntRange(k, val, 1, maxHeavyJobs)
 	case KeyBackupRetentionDays:
 		if days, ok := val.(int64); !ok || days < 1 {
 			return []Issue{{Path: k.String(), Message: msgPositiveInt}}

@@ -1,0 +1,4 @@
+page = "docs/packages.md"
+ubuntu = "Installs the missing programs of `config/packages.toml` with `apt`, in the versions that Ubuntu offers on that day. An undo leaves them installed. It needs the baseline."
+mac = "Does nothing. The programs come from Homebrew, with the part `packages-user`."
+not_proven = ["That the real `apt` installs the whole list and that remote login and the service of strongSwan stay off meanwhile. The automated tests use a stand-in for `apt`."]

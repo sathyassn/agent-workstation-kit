@@ -1005,7 +1005,9 @@ def verify_phase(plan, name, root):
             expected = probe(["git", "-C", str(home / ".antidote"), "rev-parse", ref + "^{commit}"])
             ok = current.returncode == expected.returncode == 0 and current.stdout.strip() == expected.stdout.strip() and all(same_file(root / source, home / target) for source, target in (("dotfiles/zshrc.managed", ".zshrc"), ("dotfiles/zsh_plugins.txt", ".zsh_plugins.txt")))
         elif name == "user-tooling":
-            tools = ["node", "python", "bun", "pnpm", "gh", "glab", "herdr", "codex", "claude"]
+            from mise_tools import tool_problems
+            # tool_problems starts claude by itself, because it also compares its answer.
+            tools = ["node", "python", "bun", "pnpm", "gh", "glab", "herdr", "codex"]
             if profile["tooling"]["gws"] == "install":
                 tools.append("gws")
             local_mise = Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".local/bin/mise"
@@ -1015,8 +1017,12 @@ def verify_phase(plan, name, root):
             if profile["tooling"]["gws"] == "install":
                 desired += b'\n# Optional profile-selected tool.\n"npm:@googleworkspace/cli" = "latest"\n'
             config = home / ".config/mise/config.toml"
-            ok = config.is_file() and config.read_bytes() == desired
-            ok = ok and all(probe([mise, "exec", "--", tool, "--version"]).returncode == 0 for tool in tools)
+            ok = config.is_file() and not config.is_symlink() and config.read_bytes() == desired
+            if ok:
+                problems = tool_problems(mise, config, home=home, programs=tools)
+                for problem in problems:
+                    print("REASON user-tooling: " + " ".join(problem.split()))
+                ok = not problems
             if "mise_sha256" in profile["tooling"]:
                 import hashlib
                 ok = ok and local_mise.is_file() and hashlib.sha256(local_mise.read_bytes()).hexdigest() == profile["tooling"]["mise_sha256"]

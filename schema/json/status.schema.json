@@ -31,9 +31,110 @@
     },
     "last_receipt": {
       "$ref": "#/$defs/receipt"
+    },
+    "not_known": {
+      "description": "What the command could not find out, with the way on. Only agent-placement writes it, when nothing says with which options it was applied last. The other fields then compare the files with the last apply, and applied does not cover what this text names.",
+      "type": "string",
+      "minLength": 1
+    },
+    "login": {
+      "$ref": "#/$defs/login"
+    },
+    "kept_copies": {
+      "description": "Copies of what files held when a command of the unit ended and do not hold now. An edit that a person made during the command is in one of them.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "copy"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "copy": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
     }
   },
   "$defs": {
+    "login": {
+      "description": "Who uses the login. Only agent-settings writes it. With answered false the question is open.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "answered"
+      ],
+      "properties": {
+        "answered": {
+          "type": "boolean"
+        },
+        "used_by": {
+          "type": "string",
+          "enum": [
+            "person",
+            "agents-only"
+          ]
+        },
+        "answer_problem": {
+          "description": "What is wrong with the file with the answer: no run of wskit recorded it, it is gone, or it stayed when its run was put back.",
+          "type": "string",
+          "minLength": 1
+        },
+        "left_out": {
+          "description": "Settings folders of agent programs that are not there, each with the reason.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "programs": {
+          "description": "What each agent program does before it runs a command. In a check, not-set says that nothing makes the program ask, or that the mode for agents is missing. not-managed says that wskit left the program alone, and file is then the file or the folder that is the reason.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "program",
+              "file",
+              "state",
+              "text"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "minLength": 1
+              },
+              "file": {
+                "type": "string",
+                "minLength": 1
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "asks",
+                  "not-set",
+                  "kept",
+                  "no-questions",
+                  "not-managed"
+                ]
+              },
+              "text": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    },
     "unit_id": {
       "type": "string",
       "enum": [
@@ -59,7 +160,10 @@
         "workspace",
         "resource-limits",
         "agent-placement",
+        "runaway-watch",
+        "orca",
         "indexing",
+        "power",
         "snapshots",
         "doctor",
         "audit-agent"

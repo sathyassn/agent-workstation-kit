@@ -17,10 +17,16 @@
     "schema_version": 1,
     "machine": "target workstation",
     "account": "setup-user",
-    "step": "Review the baseline preview.",
+    "step": "Read the preview of baseline. Then apply it with the approval value that it shows.",
     "command": {
-      "argv": [],
-      "display": "Stage a root-owned copy of the approved plan before applying. sudo /opt/agent-workstation-kit/bin/wskit setup --unit baseline --plan-file STAGED_PLAN_FILE --apply --approve-plan SHORT-DIGEST"
+      "argv": [
+        "sudo",
+        "/opt/agent-workstation-kit/bin/wskit",
+        "setup",
+        "--unit",
+        "baseline"
+      ],
+      "display": "sudo /opt/agent-workstation-kit/bin/wskit setup --unit baseline"
     },
     "why": "This unit requires the staged root executor and the operator's approval.",
     "verify": {

@@ -66,8 +66,14 @@ const (
 	UnitResourceLimits UnitID = "resource-limits"
 	// UnitAgentPlacement is the "agent-placement" UnitID.
 	UnitAgentPlacement UnitID = "agent-placement"
+	// UnitRunawayWatch is the "runaway-watch" UnitID.
+	UnitRunawayWatch UnitID = "runaway-watch"
+	// UnitOrca is the "orca" UnitID.
+	UnitOrca UnitID = "orca"
 	// UnitIndexing is the "indexing" UnitID.
 	UnitIndexing UnitID = "indexing"
+	// UnitPower is the "power" UnitID.
+	UnitPower UnitID = "power"
 	// UnitSnapshots is the "snapshots" UnitID.
 	UnitSnapshots UnitID = "snapshots"
 	// UnitDoctor is the "doctor" UnitID.
@@ -82,7 +88,7 @@ func (u UnitID) String() string { return string(u) }
 // Valid reports whether u is a known UnitID value.
 func (u UnitID) Valid() bool {
 	switch u {
-	case UnitBaseline, UnitPackagesUser, UnitPackages, UnitMachineIdentity, UnitAccounts, UnitAgentctl, UnitWorkloads, UnitFirewall, UnitSSH, UnitMeshVPN, UnitRemoteDesktop, UnitVPN, UnitShell, UnitGitIdentity, UnitRuntimes, UnitTools, UnitAgentSettings, UnitMCP, UnitBrowserTunnel, UnitWorkspace, UnitResourceLimits, UnitAgentPlacement, UnitIndexing, UnitSnapshots, UnitDoctor, UnitAuditAgent:
+	case UnitBaseline, UnitPackagesUser, UnitPackages, UnitMachineIdentity, UnitAccounts, UnitAgentctl, UnitWorkloads, UnitFirewall, UnitSSH, UnitMeshVPN, UnitRemoteDesktop, UnitVPN, UnitShell, UnitGitIdentity, UnitRuntimes, UnitTools, UnitAgentSettings, UnitMCP, UnitBrowserTunnel, UnitWorkspace, UnitResourceLimits, UnitAgentPlacement, UnitRunawayWatch, UnitOrca, UnitIndexing, UnitPower, UnitSnapshots, UnitDoctor, UnitAuditAgent:
 		return true
 	default:
 		return false
@@ -136,7 +142,10 @@ func AllUnitIDs() []UnitID {
 		UnitWorkspace,
 		UnitResourceLimits,
 		UnitAgentPlacement,
+		UnitRunawayWatch,
+		UnitOrca,
 		UnitIndexing,
+		UnitPower,
 		UnitSnapshots,
 		UnitDoctor,
 		UnitAuditAgent,

@@ -61,7 +61,6 @@ type presets struct {
 	Purposes       map[string]purposePreset `toml:"purpose"`
 	Defaults       struct {
 		FormFactor map[string]factorDefaults `toml:"form_factor"`
-		Resources  map[string]any
 		Indexing   map[string]any
 		Firewall   map[string]any
 	}

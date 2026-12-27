@@ -6,6 +6,12 @@ apt = [
   "git", "git-lfs", "gnome-keyring", "gnupg", "jq", "openssh-server", "python3", "rsync",
   "shellcheck", "tmux", "ufw", "unattended-upgrades", "unzip", "zip", "zsh", "htop"
 ]
+# Only `wskit` reads this, and only for a machine with the part vpn: strongSwan with
+# its service strongswan.service, the command swanctl, and the plugins for a sign-in:
+# eap-mschapv2 and xauth-generic (extauth), eap-identity (extra).
+[linux_vpn]
+apt = ["charon-systemd", "strongswan-swanctl", "libcharon-extauth-plugins", "libcharon-extra-plugins"]
 [macos]
-formulae = ["git", "git-lfs", "gh", "glab", "jq", "mise", "python@3.13", "shellcheck", "tmux", "zsh-completions"]
-casks = ["ghostty", "google-chrome", "visual-studio-code", "orbstack"]
+# Containers: colima with the docker command. OrbStack needs a paid licence for work.
+formulae = ["git", "git-lfs", "gh", "glab", "jq", "mise", "python@3.13", "shellcheck", "tmux", "zsh-completions", "colima", "docker"]
+casks = ["ghostty", "google-chrome", "visual-studio-code"]

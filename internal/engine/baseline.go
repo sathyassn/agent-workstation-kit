@@ -131,10 +131,21 @@ func (e *Engine) CheckBaselineGate(unit contract.UnitID, scope contract.Scope) e
 		}
 		rec, err := e.ReadPublicBaselineReceipt()
 		if err != nil {
-			return fmt.Errorf("%w: %s requires baseline scope first: %w", ErrBaselineRequired, unit, err)
+			return fmt.Errorf("%w: %s requires baseline scope first: %s: %w. The preview of the part baseline says what to do with this file",
+				ErrBaselineRequired, unit, filepath.Join(e.opts.PublicExportDir, BaselineReceiptFile), err)
 		}
 		if rec == nil || rec.Outcome != contract.OutcomeVerified {
 			return fmt.Errorf("%w: %s requires a verified root baseline receipt in %s", ErrBaselineRequired, unit, e.opts.PublicExportDir)
+		}
+		if e.opts.BaselineRecord == "" {
+			return nil
+		}
+		switch _, err := os.Lstat(e.opts.BaselineRecord); {
+		case errors.Is(err, fs.ErrNotExist):
+			return fmt.Errorf("%w: %s: the receipt is there, but its record %s is not. The preview of the part baseline says what to do",
+				ErrBaselineRequired, unit, e.opts.BaselineRecord)
+		case err != nil:
+			return fmt.Errorf("%w: %s: look at the baseline record: %w", ErrBaselineRequired, unit, err)
 		}
 		return nil
 	}

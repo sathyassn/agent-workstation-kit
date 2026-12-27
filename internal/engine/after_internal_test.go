@@ -2,9 +2,13 @@ package engine
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+
+	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 )
 
 // TestRestoreOneLink: a saved link comes back only over a state the run
@@ -35,10 +39,17 @@ func TestRestoreOneLink(t *testing.T) {
 			if err := tc.place(target); err != nil {
 				t.Fatal(err)
 			}
-			e := &Engine{opts: Options{Root: root}}
-			after := []ManifestEntry{{
+			e := &Engine{opts: Options{Root: root, JournalDir: filepath.Join(root, "journal")}}
+			m := &Manifest{RunID: "run", Unit: "unit"}
+			if err := os.MkdirAll(e.backupDir(m.RunID), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			after := e.newAfter(m)
+			if err := errors.Join(after.add(ManifestEntry{
 				Path: path, Kind: KindFile, Mode: 0o600, UID: os.Getuid(), GID: fileGID(t, target), Digest: digest(owned),
-			}}
+			}), after.place(path)); err != nil {
+				t.Fatal(err)
+			}
 			left, err := e.restoreOne(t.TempDir(), ManifestEntry{Path: path, Kind: KindSymlink, Link: "old"}, after)
 			if err != nil || (left != nil) != tc.left {
 				t.Fatalf("restoreOne = %+v, %v; want left = %v", left, err, tc.left)
@@ -64,16 +75,59 @@ func fileGID(t *testing.T, path string) int {
 	return int(st.Gid)
 }
 
-// TestFailedFolderSyncKeepsRename: a write whose folder sync fails has still
-// replaced the file. When a later write is announced and fails before its
-// rename, a restore must know the file as it is on disk.
-func TestFailedFolderSyncKeepsRename(t *testing.T) {
+// The order of the first writes decides only about files that the run wrote. The
+// first version of the record proves no order, and a damaged record is refused
+// before anybody asks for one.
+func TestEntriesInWriteOrder(t *testing.T) {
+	entries := func(names ...string) []ManifestEntry {
+		var out []ManifestEntry
+		for _, name := range names {
+			en := ManifestEntry{Path: "/" + name, Kind: KindFile}
+			if name == "made" {
+				en.Kind = KindCreated
+			}
+			out = append(out, en)
+		}
+		return out
+	}
+	wrote := func(names ...string) []fileAfter {
+		var out []fileAfter
+		for _, name := range names {
+			out = append(out, fileAfter{Path: "/" + name, States: []fileState{{Kind: KindFile}}})
+		}
+		return out
+	}
+	backup := entries("a", "b", "c", "d", "made")
+	for name, tc := range map[string]struct {
+		record runAfter
+		want   []ManifestEntry
+	}{
+		"all written":          {runAfter{Version: afterVersion, Files: wrote("c", "a", "d", "b")}, entries("c", "a", "d", "b", "made")},
+		"some written":         {runAfter{Version: afterVersion, Files: wrote("d", "made", "a")}, entries("d", "b", "c", "a", "made")},
+		"left, never written":  {runAfter{Version: afterVersion, Files: append(wrote("d", "b"), fileAfter{Path: "/a", Left: true})}, entries("a", "d", "c", "b", "made")},
+		"nothing written":      {runAfter{Version: afterVersion}, backup},
+		"the first version":    {runAfter{Version: afterVersionFirst, Files: wrote("c", "a", "d", "b")}, backup},
+		"a file not backed up": {runAfter{Version: afterVersion, Files: wrote("other", "b", "a")}, entries("b", "a", "c", "d", "made")},
+	} {
+		got := tc.record.inWriteOrder(backup)
+		if !slices.EqualFunc(got, tc.want, func(a, b ManifestEntry) bool { return a.Path == b.Path && a.Kind == b.Kind }) {
+			t.Errorf("%s: %+v, want %+v", name, got, tc.want)
+		}
+	}
+	if !slices.EqualFunc(backup, entries("a", "b", "c", "d", "made"), func(a, b ManifestEntry) bool { return a.Path == b.Path }) {
+		t.Error("the backup itself changed its order")
+	}
+}
+
+// TestFailedFolderSyncProvesNothing: a write whose folder sync fails has
+// replaced the file, but a power cut could take that back. It is not finished.
+func TestFailedFolderSyncProvesNothing(t *testing.T) {
 	const path = "/etc/file"
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := &Manifest{RunID: "run"}
+	m := &Manifest{RunID: "run", Unit: contract.UnitBrowserTunnel}
 	e := &Engine{opts: Options{Root: root, JournalDir: filepath.Join(root, "journal")}}
 	for _, dir := range []string{filepath.Join(root, "etc"), e.backupDir(m.RunID)} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -81,7 +135,7 @@ func TestFailedFolderSyncKeepsRename(t *testing.T) {
 		}
 	}
 	after := e.newAfter(m)
-	write := func(content string, breaks func(parent, *fileSpec)) error {
+	write := func(content string) error {
 		p, err := e.openParent(e.real(path))
 		if err != nil {
 			t.Fatal(err)
@@ -89,34 +143,131 @@ func TestFailedFolderSyncKeepsRename(t *testing.T) {
 		defer p.close()
 		spec := fileSpec{data: []byte(content), perm: 0o600}
 		after.track(&spec, path)
-		breaks(p, &spec)
 		return e.atomicWriteAt(p, spec)
 	}
-	refused := errors.New("refused before the rename")
-	if err := write("first\n", func(parent, *fileSpec) {}); err != nil {
+	proven := func(content string, want bool) {
+		t.Helper()
+		live, err := e.liveTarget(path)
+		if err != nil || live.Digest != digest([]byte(content)) {
+			t.Fatalf("file = %+v, %v; want %q", live, err, content)
+		}
+		stored, err := e.readAfter(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.owns(live) != want || stored.owns(live) != want {
+			t.Fatalf("%q proven: %t in memory, %t in the journal, want %t", content, after.owns(live), stored.owns(live), want)
+		}
+	}
+	if err := write("first\n"); err != nil {
 		t.Fatal(err)
 	}
-	if err := write("second\n", func(p parent, spec *fileSpec) {
-		// A closed folder cannot be synced.
-		renamed := spec.renamed
-		spec.renamed = func() {
-			renamed()
-			_ = p.dir.Close()
+	proven("first\n", true)
+	refused := errors.New("the folder cannot be synced")
+	e.opts.failSync = func(dir string) error {
+		if dir == filepath.Dir(e.real(path)) {
+			return refused
 		}
-	}); !errors.Is(err, os.ErrClosed) {
+		return nil
+	}
+	if err := write("second\n"); !errors.Is(err, refused) {
 		t.Fatalf("second write = %v, want a failed folder sync", err)
 	}
-	if err := write("third\n", func(_ parent, spec *fileSpec) {
-		spec.beforeRename = func() error { return refused }
-	}); !errors.Is(err, refused) {
-		t.Fatalf("third write = %v, want it refused before the rename", err)
+	proven("second\n", false)
+	e.opts.failSync = nil
+	if err := write("third\n"); err != nil {
+		t.Fatal(err)
 	}
-	live, err := e.liveTarget(path)
-	if err != nil || live.Digest != digest([]byte("second\n")) {
-		t.Fatalf("file = %+v, %v; want the second content", live, err)
+	proven("third\n", true)
+}
+
+// savingReader lets somebody save path by rename during the nth read of it.
+type savingReader struct {
+	osMetadataOps
+	path string
+	nth  int
+	save func()
+}
+
+func (r *savingReader) Read(f *os.File) (FileMetadata, error) {
+	meta, err := r.osMetadataOps.Read(f)
+	if f.Name() == r.path {
+		if r.nth--; r.nth == 0 {
+			r.save()
+		}
 	}
-	if !matchesAny(after.current(path), live) {
-		t.Fatalf("the run does not know its own file: %+v", after.current(path))
+	return meta, err
+}
+
+// TestSaveDuringTheRead: an editor saves by renaming a new file over the old
+// one. A read that began before still sees the old file, so what was read is
+// not what is at the path.
+func TestSaveDuringTheRead(t *testing.T) {
+	const path = "/etc/file"
+	before := map[string]ManifestEntry{
+		"removed":     {Path: path, Kind: KindAbsent},
+		"put back":    {Path: path, Kind: KindFile, Mode: 0o600, UID: os.Getuid(), Digest: digest([]byte("before\n")), Data: "0"},
+		"put back ln": {Path: path, Kind: KindSymlink, Link: "old"},
+	}
+	for name, en := range before {
+		// The restore of a run reads the target twice, an undo once.
+		for _, nth := range []int{0, 1, 2} {
+			if nth == 0 && en.Kind == KindSymlink {
+				continue // an undo has no links
+			}
+			t.Run(fmt.Sprintf("%s, read %d", name, nth), func(t *testing.T) {
+				root, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				target := filepath.Join(root, path)
+				e := &Engine{opts: Options{Root: root, JournalDir: filepath.Join(root, "journal")}}
+				m := &Manifest{RunID: "run", Unit: "unit"}
+				for _, dir := range []string{filepath.Dir(target), e.backupDir(m.RunID)} {
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				put := func(name, content string) {
+					if err := os.WriteFile(name, []byte(content), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				put(target, "kit\n")
+				put(filepath.Join(e.backupDir(m.RunID), "0"), "before\n")
+				en := en
+				en.GID = fileGID(t, target)
+				live, err := e.look(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				after := e.newAfter(m)
+				if err := errors.Join(after.add(live), after.place(path)); err != nil {
+					t.Fatal(err)
+				}
+				reader := &savingReader{path: target, nth: max(nth, 1), save: func() {
+					put(target+".new", "saved by a person\n")
+					if err := os.Rename(target+".new", target); err != nil {
+						t.Fatal(err)
+					}
+				}}
+				e.opts.metaOps = reader
+				if nth == 0 {
+					took, err := e.putExact(m.RunID, live, en, []byte("before\n"), nil)
+					if took || !errors.Is(err, errEditedMeanwhile) {
+						t.Errorf("putExact = %t, %v; want the file left", took, err)
+					}
+				} else if left, err := e.restoreOne(e.backupDir(m.RunID), en, after); err != nil || left == nil {
+					t.Errorf("restoreOne = %+v, %v; want the file left", left, err)
+				}
+				if reader.nth > 0 {
+					t.Fatal("nobody saved the file")
+				}
+				if data, err := os.ReadFile(target); err != nil || string(data) != "saved by a person\n" {
+					t.Fatalf("the saved file is lost: %q, %v", data, err)
+				}
+			})
+		}
 	}
 }
 
@@ -152,5 +303,30 @@ func TestExitCodeOfFilesLeft(t *testing.T) {
 	}
 	if (&FilesLeftError{}).orNil() != nil || (*FilesLeftError)(nil).orNil() != nil {
 		t.Error("an empty list is an error")
+	}
+}
+
+// Only an administrator changes the files of an administrator part, so every program
+// in a shown command has sudo. The commands of an account stay as they are.
+func TestCommandsForAdministratorsHaveSudo(t *testing.T) {
+	was := ManifestEntry{Path: "/etc/f", Kind: KindFile, Mode: 0o644}
+	odd := ManifestEntry{Path: "/etc/a && b", Kind: KindFile, Mode: 0o644}
+	for _, tc := range []struct {
+		en          ManifestEntry
+		saved, want string
+	}{
+		{ManifestEntry{Path: "/etc/a && b", Kind: KindAbsent}, "", "sudo rm '/etc/a && b'"},
+		{was, "/s", "sudo test -f '/s' && sudo rm -f '/etc/f' && sudo install -o 0 -g 0 -m 0644 '/s' '/etc/f'"},
+		{odd, "/s", `sudo sh -c 'test -f '\''/s'\'' && rm -f '\''/etc/a && b'\'' && install -o 0 -g 0 -m 0644 '\''/s'\'' '\''/etc/a && b'\'''`},
+		{ManifestEntry{Path: "/etc/link", Kind: KindSymlink}, "/s", ""},
+	} {
+		plain := commandBack(tc.en, tc.saved)
+		for scope, want := range map[contract.Scope]string{contract.ScopeRoot: tc.want, contract.ScopeUser: plain} {
+			left := &FilesLeftError{Files: []LeftFile{{Path: tc.en.Path, Saved: tc.saved, Command: plain}}}
+			left.forScope(scope)
+			if got := left.Files[0].Command; got != want {
+				t.Errorf("command for %s = %s\nwant %s", scope, got, want)
+			}
+		}
 	}
 }

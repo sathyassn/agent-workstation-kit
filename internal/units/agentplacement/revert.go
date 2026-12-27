@@ -1,7 +1,9 @@
 package agentplacement
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -31,34 +33,9 @@ func (u *Unit) RevertReceipts(ctx context.Context, tx contract.Tx, receipts []co
 		return ErrTx
 	}
 	startup := u.startupKinds()
-	// One target can be recorded multiple times across a run or across
-	// incremental applies (for example, wrapper create + mode set, or an
-	// apply followed by a repair or config update). Fold each target to its
-	// earliest runID/before and latest after.
-	type fold struct {
-		runID         contract.RunID
-		before, after contract.Digest
-	}
-	var order []string
-	folded := map[string]*fold{}
-	for _, r := range receipts {
-		if r.Unit != u.ID() || r.Outcome != contract.OutcomeVerified || r.RunID == "" {
-			return fmt.Errorf("%w: revert requires a verified agent-placement receipt", ErrConfig)
-		}
-		for _, ch := range r.Changes {
-			if path, attr, ok := strings.Cut(ch.Target, "#xattr:"); ok && attr != "" && !strings.ContainsRune(attr, '/') && u.known(path, startup) {
-				continue
-			}
-			if !u.known(ch.Target, startup) {
-				return fmt.Errorf("%w: receipt has an unknown file %q", ErrConfig, ch.Target)
-			}
-			if f, ok := folded[ch.Target]; ok {
-				f.after = ch.After
-				continue
-			}
-			folded[ch.Target] = &fold{runID: r.RunID, before: ch.Before, after: ch.After}
-			order = append(order, ch.Target)
-		}
+	order, folded, err := u.fold(receipts, startup)
+	if err != nil {
+		return err
 	}
 	var edits []fileEdit
 	for _, path := range slices.Backward(order) {
@@ -73,7 +50,7 @@ func (u *Unit) RevertReceipts(ctx context.Context, tx contract.Tx, receipts []co
 		kind, isStartup := startup[path]
 		edit, err := planEdit(ctx, path, func(cur []byte) ([]byte, error) {
 			if isStartup {
-				return revertBlock(cur, backup, hookBody(kind, u.wrapper()), f.after)
+				return revertBlock(cur, backup, hookBodies(kind, u.wrapper()), f.after, f.whole)
 			}
 			if digest(cur) != f.after {
 				return nil, fmt.Errorf("%w: %s differs from the receipt", ErrDrift, path)
@@ -86,6 +63,124 @@ func (u *Unit) RevertReceipts(ctx context.Context, tx contract.Tx, receipts []co
 		edits = append(edits, edit)
 	}
 	return u.applyEdits(ctx, tx, edits)
+}
+
+// fold is one target over all receipts of a revert.
+type fold struct {
+	runID         contract.RunID
+	before, after contract.Digest
+	// whole says that every run found the file exactly as the run before it had
+	// left it. Only then is the copy from before the first run the file without
+	// the changes of the kit.
+	whole bool
+}
+
+// fold brings the receipts down to one entry for each file, in the order of the
+// first change. One target can be recorded multiple times across a run or across
+// incremental applies (for example, wrapper create + mode set, or an apply
+// followed by a repair or config update). Each keeps its earliest runID/before
+// and latest after, and notes when somebody changed the file between two runs.
+func (u *Unit) fold(receipts []contract.Receipt, startup map[string]shellKind) ([]string, map[string]*fold, error) {
+	var order []string
+	folded := map[string]*fold{}
+	for _, r := range receipts {
+		if r.Unit != u.ID() || r.Outcome != contract.OutcomeVerified || r.RunID == "" {
+			return nil, nil, fmt.Errorf("%w: revert requires a verified agent-placement receipt", ErrConfig)
+		}
+		for _, ch := range r.Changes {
+			if path, attr, ok := strings.Cut(ch.Target, "#xattr:"); ok && attr != "" && !strings.ContainsRune(attr, '/') && u.known(path, startup) {
+				continue
+			}
+			if !u.known(ch.Target, startup) {
+				return nil, nil, fmt.Errorf("%w: receipt has an unknown file %q", ErrConfig, ch.Target)
+			}
+			if f, ok := folded[ch.Target]; ok {
+				f.whole = f.whole && ch.Before == f.after
+				f.after = ch.After
+				continue
+			}
+			folded[ch.Target] = &fold{runID: r.RunID, before: ch.Before, after: ch.After, whole: true}
+			order = append(order, ch.Target)
+		}
+	}
+	return order, folded, nil
+}
+
+// RevertEffect is what a revert does with a file.
+type RevertEffect string
+
+// Effects of a revert.
+const (
+	// RevertRemove: the file did not exist before the first apply.
+	RevertRemove RevertEffect = "remove"
+	// RevertRestore: the file gets back what it held before the first apply.
+	RevertRestore RevertEffect = "put back"
+	// RevertTakeOut: somebody edited the startup file since. Only the block of
+	// the kit goes out, and every other line stays.
+	RevertTakeOut RevertEffect = "take out"
+	// RevertRefuse: somebody changed a file that belongs to the kit as a whole.
+	// The revert then stops before it changes anything.
+	RevertRefuse RevertEffect = "changed"
+	// RevertRefuseBlock is the same for the block of the kit in a startup file.
+	RevertRefuseBlock RevertEffect = "changed block"
+)
+
+// RevertStep is what a revert does with one file that is not as before. Block says
+// that the file is a startup file, where the kit owns only its block.
+type RevertStep struct {
+	Path   string          `json:"path"`
+	Effect RevertEffect    `json:"effect"`
+	Now    contract.Digest `json:"now"`
+	Block  bool            `json:"block,omitempty"`
+}
+
+// PlanRevert says what RevertReceipts would do with each file. It only reads. saved
+// returns what a file held before a run.
+func (u *Unit) PlanRevert(ctx context.Context, receipts []contract.Receipt, saved func(contract.RunID, string) ([]byte, error)) ([]RevertStep, error) {
+	startup := u.startupKinds()
+	order, folded, err := u.fold(receipts, startup)
+	if err != nil {
+		return nil, err
+	}
+	var steps []RevertStep
+	for _, path := range order {
+		f := folded[path]
+		if f.before == f.after {
+			continue
+		}
+		data, err := readFile(ctx, path)
+		if err != nil {
+			return nil, err
+		}
+		kind, isStartup := startup[path]
+		step := RevertStep{Path: path, Effect: RevertRestore, Now: digest(data), Block: isStartup}
+		switch {
+		case isStartup && (step.Now != f.after || !f.whole):
+			backup, err := saved(f.runID, path)
+			if err != nil {
+				return nil, fmt.Errorf("the saved copy of %s: %w", path, err)
+			}
+			after, err := revertBlock(data, backup, hookBodies(kind, u.wrapper()), f.after, f.whole)
+			switch {
+			case errors.Is(err, ErrDrift) || errors.Is(err, ErrConfig):
+				step.Effect = RevertRefuseBlock
+			case err != nil:
+				return nil, err
+			case bytes.Equal(after, data):
+				continue // somebody took the block out already
+			case after == nil:
+				step.Effect = RevertRemove // the kit made it, and only its block is in it
+			default:
+				step.Effect = RevertTakeOut
+			}
+		case step.Now != f.after:
+			step.Effect = RevertRefuse
+		case f.before == "":
+			step.Effect = RevertRemove
+		}
+		steps = append(steps, step)
+	}
+	return steps, nil
 }
 
 // DescribeRevert declares the files a revert of r touches: the unit's

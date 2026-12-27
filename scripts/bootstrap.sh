@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-tag=v1.0.0-alpha.1
+tag=v1.0.0-rc.1
 release_url="https://github.com/sathyassn/agent-workstation-kit/releases/download/$tag"
 
 die() {
@@ -66,6 +66,7 @@ had_bin=no
 [ ! -d "$HOME/.local" ] || had_local=yes
 [ ! -d "$bin_dir" ] || had_bin=yes
 
+# shellcheck disable=SC2329 # the trap below calls it
 cleanup() {
     [ "$locked" = no ] || rmdir "$lock" 2>/dev/null || :
     [ -z "$work" ] || rm -rf "$work"
@@ -222,4 +223,21 @@ if [ "$#" -eq 0 ]; then
 fi
 printf 'Verified %s from %s at %s.\n' "$asset" "$tag" "$installed"
 # Launch the file verified in this run.
-"$work/wskit" "$@"
+status=0
+"$work/wskit" "$@" || status=$?
+# Last, because the program can print a lot. On standard error, so that what the
+# program prints can still be read by another program.
+in_path=$(command -v wskit 2>/dev/null) || in_path=''
+if [ "$in_path" != "$installed" ]; then
+    {
+        if [ -z "$in_path" ]; then
+            printf '\nThis terminal does not find wskit yet. '
+        else
+            printf '\nIn this terminal, wskit is another program: %s. ' "$in_path"
+        fi
+        # shellcheck disable=SC2016 # the person's shell expands $PATH
+        printf 'To use the installed one here, run:\n  export PATH="%s:$PATH"\n' "$bin_dir"
+        printf 'If a new terminal does not find it either, add this line to ~/.profile (bash) or ~/.zprofile (zsh).\n'
+    } >&2
+fi
+exit "$status"

@@ -143,6 +143,8 @@ type build struct {
 	nonDefaults   []contract.ConfigKey
 	zshrcPath     string
 	zshrcBlock    contract.ManagedBlock
+	ownHistory    bool // the block sets the history: wskit made the file
+	earlierBlock  bool // the file holds the block of earlier versions
 	zshrcAction   contract.ChangeAction
 	zshrcBefore   contract.Digest
 	zshrcAfter    contract.Digest
@@ -253,6 +255,35 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	u.planned[p.ID] = b
 	u.mu.Unlock()
 	return p, nil
+}
+
+// Notes says in one sentence what the plan does with the history of zsh, when it
+// changes ~/.zshrc.
+func (u *Unit) Notes(_ context.Context, p contract.Plan) ([]string, error) {
+	b, err := u.lookup(p.ID)
+	if err != nil {
+		return nil, fmt.Errorf("notes %s: %w", u.ID(), err)
+	}
+	if b.zshrcAction != contract.ActionCreate && b.zshrcAction != contract.ActionReplace {
+		return nil, nil
+	}
+	note := "History: the block of wskit in " + b.zshrcPath + " sets nothing about the history, " +
+		"so your history file and its entries stay as they are, and the history lines of an earlier block go out."
+	if b.ownHistory {
+		note = "History: " + b.zshrcPath + " is a file of wskit, so it keeps the history in a HISTFILE that you set, else in ~/.zsh_history when that file is there, " +
+			"and otherwise in ~/.zsh_history.desktop or one file for each operator of agentctl."
+	}
+	if b.earlierBlock {
+		note += " The earlier block kept it in ~/.zsh_history.desktop or one file for each operator; that file stays where it is, and nothing is moved."
+		// wskit does not open ~/.zsh_history to learn whether it is there: its content
+		// is none of our business, and a link or an unreadable file must not stop apply.
+		if b.ownHistory {
+			note += " From the next new shell on, new entries go into ~/.zsh_history when that file is there, or where your own HISTFILE says."
+		} else {
+			note += " wskit no longer sets HISTFILE in your own ~/.zshrc. If neither this file nor the system sets it, zsh saves no history: add HISTFILE=~/.zsh_history and SAVEHIST=10000."
+		}
+	}
+	return []string{note}, nil
 }
 
 // Apply ensures the managed block in ~/.zshrc (preserving all foreign content
@@ -446,15 +477,36 @@ func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) e
 
 // StatusWithReceipt reports Status, with no drift until the kit holds a
 // verified receipt for this unit: a home the kit has not changed yet has not
-// drifted from anything the kit left there.
+// drifted from anything the kit left there. One difference counts all the same: a
+// block with the marks of the kit and other contents. No finished run wrote it, so
+// what is in it can be a person's, and an apply would replace it. The engine asks
+// here once more when it holds the lock.
 func (u *Unit) StatusWithReceipt(ctx context.Context, last *contract.Receipt) (contract.Status, error) {
 	st, err := u.Status(ctx)
 	if err != nil {
 		return contract.Status{}, err
 	}
-	if last == nil {
-		st.Drift = []string{}
+	if last != nil {
+		return st, nil
 	}
+	st.Drift = []string{}
+	path := filepath.Join(u.host.HomeDir(), ZshrcFilename)
+	now, err := u.host.ReadFile(ctx, path)
+	if err != nil {
+		return contract.Status{}, fmt.Errorf("status %s: read %s: %w", u.ID(), path, err)
+	}
+	body, found, err := ExtractManagedBlock(string(now.Data))
+	if err != nil || !found {
+		return st, nil // without a block of its own, or with marks that Plan refuses
+	}
+	known, err := isKnownBody(body)
+	if err != nil {
+		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
+	}
+	if known {
+		return st, nil
+	}
+	st.Drift = append(st.Drift, path+" holds a block with the marks of wskit that no finished run of wskit wrote")
 	return st, nil
 }
 
@@ -529,6 +581,23 @@ func (u *Unit) build(ctx context.Context, in contract.Inputs) (*build, error) {
 	zst, err := u.host.ReadFile(ctx, b.zshrcPath)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", b.zshrcPath, err)
+	}
+	// A ~/.zshrc that wskit makes, or that holds only a block of wskit, gets the
+	// history lines; the ~/.zshrc of a person does not.
+	own := !zst.Exists
+	if zst.Exists && zst.Regular && !zst.Symlink {
+		if own, err = onlyOurBlock(string(zst.Data)); err != nil {
+			return nil, err
+		}
+		if b.earlierBlock, err = hasEarlierBlock(string(zst.Data)); err != nil {
+			return nil, err
+		}
+	}
+	if own {
+		if block, err = managedBlock(promptMode, historyOwn); err != nil {
+			return nil, err
+		}
+		b.zshrcBlock, b.ownHistory = block, true
 	}
 	switch {
 	case !zst.Exists:

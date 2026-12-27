@@ -1,0 +1,7 @@
+page = "docs/workloads.md"
+ubuntu = "As an administrator: installs Podman with the command `docker`, Chromium and Xvfb, and checks that the account of the agents has the user numbers that its containers need. An administrator gives them by hand. Containers get no administrator rights. An undo leaves the programs installed."
+mac = "As the account of the agents: writes one file with which Colima starts at the sign-in. The programs come with `packages-user`. An undo leaves the virtual machine of Colima."
+not_proven = [
+  "On Ubuntu: the installation with the real `apt`, and a container that the account of the agents starts.",
+  "On a Mac: a start of Colima at the sign-in and its stop at the sign-out. A virtual machine cannot show them.",
+]

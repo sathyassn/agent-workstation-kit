@@ -55,17 +55,28 @@ if [[ -o interactive && -z "${CLAUDECODE+x}" && -z "${AGENT_NONINTERACTIVE+x}" ]
   fi
   unset insecure_completion_dirs
 
-  setopt HIST_IGNORE_ALL_DUPS
-  setopt SHARE_HISTORY
-  # Separate brokered terminal histories by initiating operator. This is an
-  # operational aid, not a tamper-proof audit boundary; direct desktop terminals
-  # intentionally use the "desktop" bucket.
-  history_owner=${AGENT_OPERATOR:-desktop}
-  history_owner=${history_owner//[^a-zA-Z0-9_.-]/_}
-  HISTFILE="$HOME/.zsh_history.$history_owner"
-  HISTSIZE=50000
-  SAVEHIST=50000
-  unset history_owner
+  # wskit: history begin
+  # Only in a ~/.zshrc that wskit made. The limits are only raised. A HISTFILE
+  # that you set, for example in ~/.zshenv, stays; so does a ~/.zsh_history that
+  # is there, with all its entries.
+  if (( ${HISTSIZE:-0} < 50000 )); then HISTSIZE=50000; fi
+  if (( ${SAVEHIST:-0} < 50000 )); then SAVEHIST=50000; fi
+  if [[ -n ${HISTFILE:-} && $HISTFILE != "${ZDOTDIR:-$HOME}/.zsh_history" ]]; then
+    :
+  elif [[ -e "$HOME/.zsh_history" ]]; then
+    HISTFILE="$HOME/.zsh_history"
+  else
+    setopt HIST_IGNORE_ALL_DUPS
+    setopt SHARE_HISTORY
+    # Separate brokered terminal histories by initiating operator. This is an
+    # operational aid, not a tamper-proof audit boundary; direct desktop
+    # terminals intentionally use the "desktop" bucket.
+    history_owner=${AGENT_OPERATOR:-desktop}
+    history_owner=${history_owner//[^a-zA-Z0-9_.-]/_}
+    HISTFILE="$HOME/.zsh_history.$history_owner"
+    unset history_owner
+  fi
+  # wskit: history end
 
   alias ll='ls -lah'
   alias gst='git status --short --branch'

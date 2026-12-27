@@ -801,6 +801,34 @@ undo = "Remove mise_version and mise_sha256 from the profile."
 requires = []
 manual_equivalent = "sha256sum verification of the mise archive."
 
+[[field]]
+key = "tooling.repository_tests"
+type = "string_map"
+required = false
+stage = "agent"
+what = "The full test command of each repository, by the address of its origin remote."
+why = "The kit runs only a test command that somebody wrote down; it never guesses one."
+options = ["table of address = command, for example \"github.com/acme/widgets\" = \"make test\"", "the command is split at spaces and started without a shell, so quotes, variables, pipes and && are refused"]
+recommended = "Omit it for a repository with a CodeFlow test configuration; put a longer command in a script or make target of the repository"
+risk = "The command runs with every right of the account that starts it."
+undo = "Remove the entry from the profile."
+requires = []
+manual_equivalent = "Run the test command in the repository folder and note the commit, the time and the exit code."
+
+[[field]]
+key = "tooling.repository_test_time_limits"
+type = "string_map"
+required = false
+stage = "agent"
+what = "The longest time a repository's full test may take, by the address of its origin remote."
+why = "Ends a test that hangs; without an entry there is no limit."
+options = ["table of address = limit, a whole number with s, m or h, for example \"github.com/acme/widgets\" = \"90m\""]
+recommended = "Well above the longest run measured on this machine"
+risk = "A limit that is too short stops a good test."
+undo = "Remove the entry from the profile."
+requires = []
+manual_equivalent = "Stop the test by hand when it takes too long."
+
 # ---------------------------------------------------------------------------
 # [source_control]
 # ---------------------------------------------------------------------------
@@ -1202,6 +1230,22 @@ risk = "Raising above 100 prioritises background agent work over interactive ses
 undo = "Remove cpu_weight and re-apply resource-limits."
 requires = []
 manual_equivalent = "CPUWeight= in /etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf."
+
+[[field]]
+key = "resources.heavy_jobs"
+type = "int"
+required = false
+min = 1
+max = 64
+stage = "resources"
+what = "Optional number of heavy jobs, such as full tests, that run at the same time on a Mac."
+why = "macOS has no memory limit for a group of programs, so the kit limits how many heavy jobs start."
+options = ["integer from 1 through 64"]
+recommended = "Omit to derive the number from memory and cores; wskit resource-limits jobs shows it with its reason"
+risk = "Setting it too high lets several full tests fill the memory at once."
+undo = "Remove heavy_jobs from the profile; the next heavy job uses the derived number."
+requires = []
+manual_equivalent = "Start heavy jobs one after another."
 
 # ---------------------------------------------------------------------------
 # [backup]

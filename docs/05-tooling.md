@@ -16,16 +16,17 @@
 - Node.js, npm, pnpm, Bun, Python, and project-specific runtimes through the version manager.
 - Ubuntu's snap-packaged Chromium plus Xvfb on Linux; Google Chrome on macOS.
   Each project pins Playwright and installs its matching browser build.
-- Rootless Podman with Docker CLI/Compose compatibility on Linux; OrbStack's Docker-compatible runtime on macOS, with Docker Desktop as fallback.
+- Rootless Podman with Docker CLI/Compose compatibility on Linux; Colima's Docker-compatible runtime on macOS, with Docker Desktop as fallback.
 
-The installer resolves the declared channels into `mise.lock` and excludes
-releases newer than seven days when the backend supplies release dates. The
-first install is constrained by that release-age policy but is not fully pinned
-until the generated lock is reviewed and committed for each supported
-architecture. The installer copies reviewed `config/mise.toml`
-into a previously empty global configuration and stops on conflicts. After the
-pilot, record accepted versions and create/commit a `mise.lock` for the Linux
-and macOS architectures in use.
+`config/mise.toml` names an exact version for each of its tools, so two machines
+get the same programs. The optional `gws` has no fixed version yet. The
+seven-day release-age setting does not hold back a version that is named
+exactly; depending on the mise version, it can still apply to the npm packages
+that a tool needs. mise writes what it installed into `mise.lock`. The installer
+copies reviewed `config/mise.toml` into a previously empty global configuration
+and stops on conflicts, also when `config.toml` is a link. mise then sees no other
+settings, and the installed versions are compared with the list. After the pilot, create/commit a `mise.lock` for the
+Linux and macOS architectures in use.
 The lockfile improves reproducibility and integrity where each backend provides
 checksums; it does not make every npm dependency cryptographically equivalent.
 

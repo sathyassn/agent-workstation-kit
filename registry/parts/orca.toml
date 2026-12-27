@@ -1,0 +1,3 @@
+page = "docs/units/orca.md"
+ubuntu = "Not available."
+mac = "Installs the Orca desktop app in the version that you name, starts it at sign-in and checks its terminals."

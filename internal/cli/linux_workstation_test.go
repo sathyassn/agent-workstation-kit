@@ -43,23 +43,6 @@ func executeWithOpts(t *testing.T, opts Options, args ...string) result {
 func TestDoctorAndAgentSettingsCLIAreWired(t *testing.T) {
 	t.Parallel()
 
-	t.Run("wskit doctor is not a stub", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		r := executeWithOpts(t, Options{
-			CrashCheck: doctor.CrashCheckOptions{OS: "linux", Dir: dir},
-		}, contract.VerbDoctor.String())
-		if errors.Is(r.err, ErrNotImplemented) {
-			t.Fatalf("wskit doctor returned ErrNotImplemented: %v", r.err)
-		}
-		if r.err != nil {
-			t.Fatalf("wskit doctor on empty dir failed: err=%v stderr=%q", r.err, r.stderr)
-		}
-		if !strings.Contains(r.stdout, "PASS doctor.var_crash:") {
-			t.Fatalf("wskit doctor stdout = %q, want PASS doctor.var_crash", r.stdout)
-		}
-	})
-
 	t.Run("wskit doctor two-report alarm plain and json", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
@@ -70,7 +53,8 @@ func TestDoctorAndAgentSettingsCLIAreWired(t *testing.T) {
 			}
 		}
 
-		opts := Options{CrashCheck: doctor.CrashCheckOptions{OS: "linux", Dir: dir}}
+		opts := doctorLab(t, "linux")
+		opts.CrashCheck.Dir = dir
 		plain := executeWithOpts(t, opts, contract.VerbDoctor.String())
 		if ExitCodeFor(plain.err) != contract.ExitFailed {
 			t.Fatalf("wskit doctor alarm exit = %d, want 1 (err=%v)", ExitCodeFor(plain.err), plain.err)
@@ -78,8 +62,8 @@ func TestDoctorAndAgentSettingsCLIAreWired(t *testing.T) {
 		if plain.stderr != "" {
 			t.Fatalf("wskit doctor alarm wrote unexpected stderr: %q", plain.stderr)
 		}
-		if !strings.Contains(plain.stdout, "FAIL doctor.var_crash: ALARM:") {
-			t.Fatalf("wskit doctor alarm stdout = %q, want FAIL alarm", plain.stdout)
+		if !strings.Contains(plain.stdout, "PROBLEM  doctor.var_crash\n  ALARM:") {
+			t.Fatalf("wskit doctor alarm stdout = %q, want the alarm", plain.stdout)
 		}
 		for _, name := range reports {
 			if !strings.Contains(plain.stdout, strconv.Quote(name)) {
@@ -94,13 +78,13 @@ func TestDoctorAndAgentSettingsCLIAreWired(t *testing.T) {
 		if asJSON.stderr != "" {
 			t.Fatalf("wskit doctor --json stderr = %q, want empty", asJSON.stderr)
 		}
-		var parsed doctorJSONResult
+		var parsed doctorDocument
 		if err := json.Unmarshal([]byte(asJSON.stdout), &parsed); err != nil {
 			t.Fatalf("decode doctor JSON %q: %v", asJSON.stdout, err)
 		}
-		if parsed.SchemaVersion != 2 || parsed.OK == nil || *parsed.OK || len(parsed.Checks) != 1 ||
-			parsed.Checks[0].OK == nil || *parsed.Checks[0].OK || parsed.Checks[0].Status != doctor.CrashStatusAlarm {
-			t.Fatalf("doctor JSON = %s, want schema_version=2 ok=false failing check", asJSON.stdout)
+		if parsed.SchemaVersion != 3 || parsed.Outcome != doctor.HealthProblem || len(parsed.Checks) != 2 ||
+			parsed.Checks[1].Name != doctor.CheckCrashReportsName || parsed.Checks[1].State != doctor.CheckFails {
+			t.Fatalf("doctor JSON = %s, want schema_version=3 and a failed check", asJSON.stdout)
 		}
 
 		// Unit verb `wskit doctor verify` uses the same check.
@@ -113,14 +97,15 @@ func TestDoctorAndAgentSettingsCLIAreWired(t *testing.T) {
 	t.Run("wskit doctor names its scope and never reports a skipped check as healthy", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {
-			name, os, label, wantOK, wantStatus string
+			name, os, label string
+			state           doctor.CheckState
 		}{
-			{"check ran", "linux", "PASS", `"ok":true`, `"status":"ok"`},
-			{"check skipped", "darwin", "SKIP", `"ok":null`, `"status":"skipped"`},
+			{"check ran", "linux", "OK", doctor.CheckOK},
+			{"check skipped", "darwin", "NOT CHECKED", doctor.CheckSkipped},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				opts := Options{CrashCheck: doctor.CrashCheckOptions{OS: tc.os, Dir: t.TempDir()}}
+				opts := doctorLab(t, tc.os)
 				for _, args := range [][]string{
 					{contract.VerbDoctor.String()},
 					{contract.VerbDoctor.String(), contract.VerbVerify.String()},
@@ -129,7 +114,7 @@ func TestDoctorAndAgentSettingsCLIAreWired(t *testing.T) {
 					if plain.err != nil {
 						t.Fatalf("%v = %v, want exit 0", args, plain.err)
 					}
-					for _, want := range []string{tc.label + " doctor.var_crash:", "checks only crash reports", "scripts/validate-host.sh AGENT_ACCOUNT"} {
+					for _, want := range []string{tc.label + "  doctor.var_crash:", "This checks the parts of the kit.", "scripts/validate-host.sh AGENT_ACCOUNT"} {
 						if !strings.Contains(plain.stdout, want) {
 							t.Errorf("%v stdout = %q, want %q", args, plain.stdout, want)
 						}
@@ -138,13 +123,12 @@ func TestDoctorAndAgentSettingsCLIAreWired(t *testing.T) {
 					if asJSON.err != nil {
 						t.Fatalf("%v --json = %v, want exit 0", args, asJSON.err)
 					}
-					if strings.Count(asJSON.stdout, tc.wantOK) != 2 || strings.Count(asJSON.stdout, `"ok":`) != 2 {
-						t.Errorf("%v JSON = %s, want %s for the result and the check", args, asJSON.stdout, tc.wantOK)
+					var doc doctorDocument
+					if err := json.Unmarshal([]byte(asJSON.stdout), &doc); err != nil {
+						t.Fatalf("%v JSON = %s: %v", args, asJSON.stdout, err)
 					}
-					for _, want := range []string{`"schema_version":2`, tc.wantStatus, `"scope":"crash reports`, "scripts/validate-host.sh AGENT_ACCOUNT"} {
-						if !strings.Contains(asJSON.stdout, want) {
-							t.Errorf("%v JSON = %s, want %s", args, asJSON.stdout, want)
-						}
+					if len(doc.Checks) != 2 || doc.Checks[1].State != tc.state || doc.HostAudit != doctorHostAudit {
+						t.Errorf("%v JSON = %s, want the check as %s", args, asJSON.stdout, tc.state)
 					}
 				}
 			})
@@ -153,11 +137,11 @@ func TestDoctorAndAgentSettingsCLIAreWired(t *testing.T) {
 
 	t.Run("wskit doctor refuses --apply", func(t *testing.T) {
 		t.Parallel()
-		r := executeWithOpts(t, Options{
-			CrashCheck: doctor.CrashCheckOptions{OS: "linux", Dir: t.TempDir()},
-		}, contract.VerbDoctor.String(), "--apply")
-		if ExitCodeFor(r.err) != contract.ExitRefused {
-			t.Fatalf("wskit doctor --apply exit = %d, want 2 (err=%v)", ExitCodeFor(r.err), r.err)
+		for _, more := range []string{"--apply", "apply", "revert"} {
+			r := executeWithOpts(t, doctorLab(t, "linux"), contract.VerbDoctor.String(), more)
+			if ExitCodeFor(r.err) != contract.ExitRefused || errors.Is(r.err, ErrNotImplemented) {
+				t.Errorf("wskit doctor %s exit = %d, want 2 (err=%v)", more, ExitCodeFor(r.err), r.err)
+			}
 		}
 	})
 
@@ -745,6 +729,15 @@ func TestAgentSettingsCLIRevertTransactionAndRecovery(t *testing.T) {
 		}
 		if err := os.WriteFile(filepath.Join(backupDir, "manifest.json"), mBytes, 0o600); err != nil {
 			t.Fatalf("write manifest: %v", err)
+		}
+		// The list of changes that every run writes. Without it a recovery
+		// changes nothing. Its checksum is over the list without the checksum.
+		list := `{"version":2,"run_id":"` + string(crashedRunID) + `","unit":"` + contract.UnitAgentSettings.String() +
+			`","files":[],"settings":[{"provider":"` + string(contract.ProviderGSettings) + `","key":"` +
+			string(platform.GSettingsKeyNotificationsSettingsDaemonEnable) + `","values":["false","true"],"placed":true}],"entries":1`
+		list += `,"checksum":"` + string(linuxStateDigestForTest([]byte(list+"}"))) + `"}`
+		if err := os.WriteFile(filepath.Join(backupDir, "after.json"), []byte(list), 0o600); err != nil {
+			t.Fatalf("write the list of changes: %v", err)
 		}
 		rec := engine.Record{
 			Version:     2,

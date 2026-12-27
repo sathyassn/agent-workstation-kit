@@ -1,0 +1,7 @@
+page = "docs/agentctl.md"
+ubuntu = "With separate accounts: installs the command `agentctl` and a rule for sudo. The people in the two groups of `accounts` then work in the account of the agents or watch it, without administrator rights. Programs of that account go on without a sign-in."
+mac = "Not available."
+not_proven = [
+  "The rule with the sudo of a real Ubuntu, and a session from the start to the end.",
+  "Whether the programs of the agent account run after a restart without a sign-in.",
+]

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 )
 
@@ -65,6 +66,33 @@ func CheckTrustedBinary(path string) error {
 		}
 		if p == "/" {
 			return nil
+		}
+	}
+}
+
+// LooseFolder is a folder of this account that others can write in.
+type LooseFolder struct {
+	Path string
+	// Everybody is false when only the group of the folder can write in it.
+	Everybody bool
+}
+
+// LooseFolders lists the folders at and above dir that belong to this account and
+// that others can write in, the highest first. Ubuntu makes every folder of plain
+// mkdir writable for the group. The account can close them itself. Folders that
+// are missing are left out.
+func LooseFolders(dir string) []LooseFolder {
+	var loose []LooseFolder
+	for p := filepath.Clean(dir); ; p = filepath.Dir(p) {
+		if info, err := os.Lstat(p); err == nil && info.IsDir() && info.Mode().Perm()&0o022 != 0 {
+			st, ok := info.Sys().(*syscall.Stat_t)
+			shared := ok && st.Uid == 0 && info.Mode()&os.ModeSticky != 0 // such as /tmp, which CheckTrustedAncestors accepts
+			if ok && int(st.Uid) == os.Geteuid() && !shared {
+				loose = slices.Insert(loose, 0, LooseFolder{Path: p, Everybody: info.Mode().Perm()&0o002 != 0})
+			}
+		}
+		if p == "/" || p == "." {
+			return loose
 		}
 	}
 }

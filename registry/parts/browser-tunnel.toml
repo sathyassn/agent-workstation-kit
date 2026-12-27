@@ -1,0 +1,9 @@
+page = "docs/browser-tunnel.md"
+ubuntu = "Lets you finish the sign-in of a program on a remote workstation in your own browser. On the workstation, the program prints a command for you. On your own machine, `wskit tunnel auth` opens the sign-in and a tunnel that only this machine can use and that closes itself. `wskit tunnel open` does the same for a page of the workstation."
+mac = "Only the side of your own machine: the entries for SSH, `wskit tunnel auth` and `wskit tunnel open`."
+not_proven = [
+  "A real sign-in, in a real browser, between two real machines.",
+  "That systemd and launchd end the real `ssh` at the time limit, after a crash and at the sign-out. The tests use a stand-in for `ssh` and for both service managers.",
+  "On a Mac, that the tunnel of a sign-in closes by itself when a connection to it was made and has ended. It reads the connections with `netstat`, and the tests use a made-up list. If that does not work, the tunnel stays open until Ctrl-C or its time limit.",
+  "A tunnel while the machine sleeps.",
+]

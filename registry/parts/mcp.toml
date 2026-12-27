@@ -1,0 +1,4 @@
+page = "docs/mcp.md"
+ubuntu = "Writes the MCP servers that you choose into the settings of Claude Code, Codex, Grok and `agy`, as far as they are set up. In a login that only agents use, it also turns the claude.ai connectors of Claude Code off. A person signs in to a server in each program. An undo takes out only what it wrote."
+mac = "The same."
+not_proven = ["That the four agent programs read the entries. The tests check only the files.", "Every sign-in, above all that to GitHub.", "A write by a running Claude Code at the same moment."]

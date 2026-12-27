@@ -30,7 +30,10 @@ type HostnameProvider struct {
 	Scutil string
 }
 
-var _ contract.StateProvider = (*HostnameProvider)(nil)
+var (
+	_ contract.StateProvider = (*HostnameProvider)(nil)
+	_ platform.Unsetter      = (*HostnameProvider)(nil)
+)
 
 // NewHostnameProvider returns a HostnameProvider wired to the real system
 // scutil binary after verifying it is root-owned and not writable by others.
@@ -129,15 +132,22 @@ func (p *HostnameProvider) readKey(ctx context.Context, key contract.StateKey) (
 	return strings.TrimRight(res.Stdout, "\r\n"), true, nil
 }
 
-// Read returns the current macOS hostname value for key. When scutil reports
-// that a key is "not set" (common for HostName on fresh Macs), Read returns
-// an empty State without error.
+// Read returns the current macOS hostname value for key, or
+// platform.ErrStateNotSet when there is none. HostName has none on a new Mac.
 func (p *HostnameProvider) Read(ctx context.Context, key contract.StateKey) (contract.State, error) {
-	val, _, err := p.readKey(ctx, key)
+	val, set, err := p.readKey(ctx, key)
 	if err != nil {
 		return contract.State{}, err
 	}
+	if !set {
+		return contract.State{}, fmt.Errorf("read %s: %w", key, platform.ErrStateNotSet)
+	}
 	return contract.State{Value: val}, nil
+}
+
+// Unset clears one name. scutil does it when it gets an empty one.
+func (p *HostnameProvider) Unset(ctx context.Context, key contract.StateKey) error {
+	return p.writeValue(ctx, key, "", true)
 }
 
 // Write sets one macOS hostname key through scutil --set.

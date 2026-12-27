@@ -5,6 +5,7 @@ Usage:
 
 Flags:
       --all                run every stage in order
+      --done stringArray   say that a step of a person is done, by its name (repeatable)
   -h, --help               help for setup
       --plan-file string   use an exported setup plan
       --unit units         select units by ID, comma separated or repeated

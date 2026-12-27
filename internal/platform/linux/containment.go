@@ -21,6 +21,8 @@ const (
 	defaultRunUser           = "/run/user"
 	supervisorPath           = "PATH=/usr/sbin:/usr/bin:/sbin:/bin"
 	activeInactive           = "inactive"
+	loadNotFound             = "not-found"
+	shellBin                 = "/bin/sh"
 	envXDGRuntimeDir         = "XDG_RUNTIME_DIR"
 	envDBusSessionBusAddress = "DBUS_SESSION_BUS_ADDRESS"
 )
@@ -35,7 +37,7 @@ type Binaries struct {
 
 // DefaultBinaries are the Ubuntu paths of the supervisor tools.
 func DefaultBinaries() Binaries {
-	return Binaries{SystemdRun: "/usr/bin/systemd-run", Systemctl: "/usr/bin/systemctl", Shell: "/bin/sh"}
+	return Binaries{SystemdRun: "/usr/bin/systemd-run", Systemctl: "/usr/bin/systemctl", Shell: shellBin}
 }
 
 // validScopeName matches the names NameFor makes; nothing else is passed to
@@ -212,7 +214,7 @@ func (c *Containment) State(ctx context.Context, name string, sel platform.Scope
 	}
 	load, active := props["LoadState"], props["ActiveState"]
 	switch {
-	case load == "not-found" && active == activeInactive:
+	case load == loadNotFound && active == activeInactive:
 		return platform.StateGone, nil
 	case load != "loaded":
 		return 0, fmt.Errorf("%w: scope %q load state %q", platform.ErrSupervisorState, name, load)
@@ -270,6 +272,10 @@ func (c *Containment) launchEnv(user bool, tool []string) []string {
 	}
 	return env
 }
+
+// HasUserManager reports whether a tool of this account can start: without a user
+// service manager Run refuses with platform.ErrNoUserManager.
+func (c *Containment) HasUserManager(ctx context.Context) bool { return c.hasUserManager(ctx) }
 
 // hasUserManager checks for a live user manager bus in /run/user/<uid>: the
 // folder and the socket must be owned by that uid, the folder must not be

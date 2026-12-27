@@ -1,8 +1,6 @@
-// Package agentctl implements the narrow Linux sudo helper installation unit
-// (EPC-019, contract.UnitAgentctl, root scope on Linux).
-//
-// It verifies the root-owned agentctl binary and its parent directories,
-// writes /etc/agentctl/config.toml, and atomically installs a visudo-validated
-// /etc/sudoers.d/agentctl rule (mode 0440) naming only agentctl with exact
-// allowlisted subcommands, never wskit and never wildcards.
+// Package agentctl is the administrator part "agentctl" on Ubuntu. It installs the
+// program agentctl, with which people work in the account of the agents or watch it,
+// and the rule for sudo that lets them. The rule gives nobody administrator rights,
+// and the account of the agents gets no rule at all. Package managed makes the change
+// and the undo from it.
 package agentctl

@@ -486,12 +486,16 @@ criteria below are the ones in
 [Criteria for 1.0.0](maintenance/releasing.md#criteria-for-100) (EPC-030). Each
 row names the evidence that closes it, the EPC-030 task that produces it, and
 where the evidence is recorded. None of that evidence exists yet, so every box
-stays unchecked until the owner checks it against the release commit.
+stays unchecked until the owner checks it against the release commit. Two groups of
+rows close later and do not hold back the release:
+[After publishing](#after-publishing) and
+[Real Macs after the release](#real-macs-after-the-release).
 
 ### Criterion 1: roadmap epics merged
 
 - **Closes with:** every epic the [roadmap](plan/roadmap.md) lists for 1.0.0 is
-  merged, and each has its per-PR evidence.
+  merged, and each has its per-PR evidence. The fleet commands (EPC-018) and the
+  update watch (EPC-027) come after 1.0.0 and do not count here.
 - **Produced by:** each epic's own tasks; EPC-030 task 5 gathers the links.
 - **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5.
 - [ ] Every roadmap epic for 1.0.0 is merged with its evidence.
@@ -501,13 +505,18 @@ stays unchecked until the owner checks it against the release commit.
 - **Closes with:** a run record for each of L1 and M1 (see the run matrix),
   each scored PASS. Each record shows a setup from the interview to the stable
   point and one deliberate interrupt that the agent diagnoses and resumes. The
-  two records together cover both account topologies (L1 separate, M1 single)
-  and the `developer` run on a portable Mac (M1).
+  two records together cover both account topologies (L1 separate, M1 single).
+  M1 is a `developer` run on a virtual Mac. The release text names what no real
+  Mac has shown, and among it the run on a portable Mac. If L1 is a VM, it also
+  names what no physical Ubuntu machine has shown.
 - **Produced by:** EPC-030 task 1 (record format and scorer), task 3 (the
-  Ubuntu run) and task 4 (the macOS run).
+  Ubuntu run), task 4 (the macOS run) and task 5 (the release text).
 - **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5, which links each
   record and its scorer output.
 - [ ] The L1 and M1 records both scored PASS.
+- [ ] The release text names as not shown: the run on a portable Mac, every other
+      point that no real Mac has shown, and every row below that ends as "named as
+      not shown".
 
 ### Criterion 3: revert to baseline
 
@@ -530,13 +539,17 @@ stays unchecked until the owner checks it against the release commit.
 
 ### Criterion 5: release checklist complete
 
-- **Closes with:** the owner checks every required row in this section against
-  the release commit: the five criteria rows and the release integrity rows.
-  A proposed addition counts only if the owner has accepted it.
+- **Closes with:** before the tag, the owner checks every row that must be true
+  before the release against the release commit: the rows of criteria 1 to 4 and the
+  rows under [Before the release](#before-the-release). A proposed addition counts
+  only if the owner has accepted it. The rows under
+  [After publishing](#after-publishing) do not count here, because the owner can
+  close them only when the release is public.
 - **Produced by:** EPC-030 task 2 (this section) and the runs and release
   work in tasks 3 to 5.
 - **Recorded in:** this section, on the release commit.
-- [ ] Every required row, and every accepted proposed addition, is checked.
+- [ ] Every row that must be true before the release, and every accepted proposed
+      addition, is checked.
 
 ### Run matrix
 
@@ -545,42 +558,93 @@ Two runs cover the criteria above. A third is optional.
 | Run | OS | Hardware | Role and tier | Topology | Form factor |
 |---|---|---|---|---|---|
 | L1 | Ubuntu | A disposable VM or a spare machine | `agent-host`, full | separate | fixed |
-| M1 | macOS | A portable Mac set aside for the run (real hardware) | `developer`, standard (the defaults) | single | portable |
+| M1 | macOS | A virtual Mac, set up only for the run | `developer`, standard (the defaults) | single | fixed |
 | M2 (optional) | macOS | A disposable VM | `agent-host`, full | separate | fixed |
 
 - **Why two runs:** L1 covers the separate topology and the root-heavy stages.
-  M1 covers the single topology, the portable defaults (no remote-access gate,
-  and the disk-encryption hand-over) and the browser tunnel composed, which is
+  M1 covers the single topology and the browser tunnel composed, which is
   supported only in the single topology. Each topology runs end to end once, as
   section 2g of the [setup architecture](design/setup-architecture.md) asks.
-- **M1 is real hardware:** the form factor is detected from the model and the
-  battery, and criterion 2 names a portable Mac.
-- **M1 revert:** `revert --to baseline` on a person's own Mac removes what the
-  run added, which should not happen on a machine in daily use. The owner
-  chooses between a portable Mac that is set aside for the run and wiped
-  afterwards, and a fixture that replays M1's ledger. The setup architecture
-  allows the fixture.
-- **M2 is optional:** the licence terms for a macOS VM and the VM's root-stage
-  behaviour are both unverified. If M2 does not run, no criterion above depends
+- **M1 is a virtual Mac:** the form factor is detected from the model and the
+  battery, and a virtual Mac without a battery counts as fixed. M1 therefore does
+  not show the portable defaults, such as the disk-encryption hand-over that a
+  portable Mac requires. The release text names them as not shown.
+- **M1 revert:** `revert --to baseline` runs on the virtual Mac itself. No
+  person's own Mac is touched, and no fixture replaces the run.
+- **M2 is optional:** if M2 does not run, no criterion above depends
   on it; the 0.2.0-rc items it would cover are listed below as proposed for
   closure. If the owner runs M2, it is also where account create and repeat,
   secure-token consequences and MDM account verification would be shown, since
   they belong to the separate topology; the M2 record then has to show them.
-- **Open for the owner:** which hardware is set aside for M1, and whether M2
-  runs.
+- **Root stages in a macOS VM are unverified:** M1 is the first run that can show
+  how they behave there.
+- **Open for the owner:** whether M2 runs.
+
+#### Licence for a macOS virtual machine
+
+Read on 24 December 2026 on Apple's public pages. This is a reading of the text,
+not legal advice.
+
+- **What the licence allows, and on which condition:** section 2B applies "If you
+  obtained a license for the Apple Software from the Mac App Store or through an
+  automatic download". On this condition, section 2B(iii) allows "to install, use and
+  run up to two (2) additional copies or instances of the Apple Software, or any
+  prior macOS or OS X operating system software or subsequent release of the Apple
+  Software, within virtual operating system environments on each Apple-branded
+  computer you own or control that is already running the Apple Software, for
+  purposes of: (a) software development; (b) testing during software development; (c)
+  using macOS Server; or (d) personal, non-commercial use".
+- **What it excludes:** any computer that is not from Apple (section 2J), and use
+  as a "service bureau, time-sharing, terminal sharing, relay service or other
+  similar types of services" (section 2B).
+- **Where it stands:** [macOS Tahoe 26](https://www.apple.com/legal/sla/docs/macOSTahoe.pdf)
+  (EA1955, 07/11/2025) and
+  [macOS 27](https://www.apple.com/legal/sla/docs/macOSGoldenGate.pdf) (EA2005,
+  07/11/2026). Both texts name the same condition, number and purposes; the text for
+  27 adds that Apple can agree otherwise in writing.
+- **Our reading, not a sentence of the licence:** the licence of the macOS that runs
+  on the real Mac decides. We take this from the words "already running the Apple
+  Software".
+
+The licence does not answer:
+
+- what exactly counts as "testing during software development", and whether lasting
+  work of agents in a virtual Mac is allowed;
+- whether a company's Mac has this right. The text does not exclude it, but does not
+  say so for virtual copies;
+- whether a Mac with only its preinstalled macOS has this right. Section 2A, for
+  preinstalled macOS, names one copy and no virtual ones;
+- whether saved images, snapshots or stopped machines count towards the two copies.
+
+Apple's [overview](https://www.apple.com/legal/sla/) listed no files when it was read,
+so it did not confirm that these two are the current ones.
+
+### Real Macs after the release
+
+1.0.0 is released after the runs above. The Kit counts as finished only after it has
+passed on the first real Mac. The lines here do not hold back the release and do not
+count for criterion 5.
+
+- [ ] First real Mac: open. It comes after the release. The steps are in
+      [Order of the tests on the first real Mac mini](runbooks/first-real-mac-tests.md).
+- [ ] Portable Mac: open, date to be set when a portable Mac is named. A stationary
+      Mac does not close this line.
 
 ### Release integrity
 
+#### Before the release
+
+These rows count for criterion 5.
+
 - **Checksums for every target.**
-  - **Closes with:** a checksum file that covers every target the release build
-    produces.
+  - **Closes with:** the
+    [release rehearsal](maintenance/releasing.md#rehearse-a-go-release) on the release
+    commit ends with `READY:`, and its checksum file covers every target the release
+    build produces.
   - **Produced by:** TSK-004 (the release build); the release PR in
     EPC-030 task 5 attaches the result.
-  - **Owner's verification:** after the release is published, the owner downloads
-    the assets, then checks each downloaded binary against the checksum file with
-    system tools.
   - **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5.
-  - [ ] Every published binary matches its entry in the checksum file.
+  - [ ] The checksum file of the rehearsal has an entry for every target.
 - **Public-release gates on the final commit.**
   - **Closes with:** `make ci-check`, the strict `make public-check` and the
     secret scan all pass on the exact clean release commit.
@@ -588,6 +652,12 @@ Two runs cover the criteria above. A third is optional.
   - **Recorded in:** the release PR and the 1.0.0 evidence index, EPC-030 task 5.
   - [ ] `make ci-check`, strict `make public-check` and the secret scan pass
         on the release commit.
+
+#### After publishing
+
+Only the owner can close these rows, and only when the release is public. They do not
+count for criterion 5.
+
 - **The owner tags, and GitHub builds and publishes.**
   - **Closes with:** the owner creates the tag, and GitHub builds the programs
     from it and publishes the release with their checksums, as in
@@ -596,6 +666,13 @@ Two runs cover the criteria above. A third is optional.
   - **Recorded in:** the published release, and wherever the owner tracks
     releases ([After the release](maintenance/releasing.md#after-the-release)).
   - [ ] The owner has tagged, and the release is published.
+- **The published files match their checksums.**
+  - **Closes with:** the owner downloads the published files, then checks each
+    downloaded binary against the published checksum file with system tools, as in
+    [Check a Go download](maintenance/releasing.md#check-a-go-download).
+  - **Produced by:** the owner.
+  - **Recorded in:** wherever the owner tracks releases.
+  - [ ] Every published binary matches its entry in the checksum file.
 
 ### Proposed additions to the criteria
 
@@ -614,13 +691,13 @@ only if the owner accepts them there.
   - **Recorded in:** the 1.0.0 evidence index, EPC-030 task 5.
   - [ ] The tunnel runs standalone and composed on M1, and is `skipped` on L1.
 - **The release checklist has a 1.0.0 section and it is complete.**
-  - **Closes with:** this section exists, and every required row in it, plus any
-    proposed addition the owner has accepted, is checked on the release commit
-    (criterion 5 above).
+  - **Closes with:** this section exists, and every row in it that must be true
+    before the release, plus any proposed addition the owner has accepted, is
+    checked on the release commit (criterion 5 above).
   - **Produced by:** EPC-030 task 2 (this section).
   - **Recorded in:** this section, on the release commit.
-  - [ ] This section exists, and every required row and accepted addition is
-        checked.
+  - [ ] This section exists, and every row that must be true before the release and
+        every accepted addition is checked.
 
 ### Unchecked 0.2.0-rc items
 
@@ -635,6 +712,9 @@ tables below give each one a disposition for 1.0.0:
   and a reason is given. These dispositions are proposals for the owner's
   decision. Nothing is closed here, and every item stays unchecked in its own
   list until the owner decides.
+- **Named as not shown:** the item needs a physical machine, and no run before 1.0.0
+  uses one: a real Mac, or a physical Ubuntu machine when L1 is a VM. The release text names the item as not
+  shown. It stays unchecked until such a machine shows it.
 
 A row marked "in part", or marked "part N of M", splits one item into the
 pieces that differ. A condition in a disposition ("only if", "when") is decided
@@ -647,9 +727,10 @@ by the run record or by the owner's hardware choice.
 | Private feedback tracker reconciled against the pilot observations | Proposed for closure | It reconciles the Python kit's pilot against a private tracker that this repository does not hold. The Go kit's own findings are recorded by the runs and fixed in the owning epic. |
 | Independent review of the readiness, plan and acceptance paths | Proposed for closure | Those are Python-line paths, frozen at `0.2.0-rc.7`. Each Go kit pull request gets its own independent review. |
 | `make ci-check`, strict `make public-check` and the secret scan on the final clean commit | Carried | The "Public-release gates on the final commit" row above; no run is involved. Hosted checks still need an explicitly approved push or pull request. |
-| Fresh install and interruption or resume, on physical hosts | Carried | L1 (Ubuntu) and M1 (macOS). L1 may be a VM; M1 is real hardware. |
+| Fresh install and interruption or resume, on physical hosts: Ubuntu (part 1 of 2) | Carried when L1 is the spare machine; named as not shown when L1 is a VM | L1 shows the install, the interrupt and the resume. In a VM it does not show them on a physical host. |
+| Fresh install and interruption or resume, on physical hosts: macOS (part 2 of 2) | Named as not shown | M1 shows the install, the interrupt and the resume on a virtual Mac, not on a physical one. |
 | Repeat-run user-state preservation | Proposed for closure | Convergence on a repeat run belongs to EPC-024. Neither run repeats a completed setup. |
-| Encrypted cold-unlock evidence | Proposed for closure | Neither run reboots into an encrypted unlock: M1 hands disk encryption to the person, and L1 may be a VM. The owner can ask for it in a run instead. |
+| Encrypted cold-unlock evidence | Proposed for closure | Neither run reboots into an encrypted unlock: M1 is a virtual Mac, and L1 may be a VM. The release text names disk encryption as not shown. |
 | Named-user SSH access (part of the connectivity item) | Carried | L1: the agent account cannot SSH and named people can. |
 | Viewer TCP and Screen Sharing (part 1 of 2 of the rest of the connectivity item) | Proposed for closure | No run in the matrix connects a remote viewer. The remote desktop unit epic (EPC-017) carries its own criteria. |
 | Listener and address, SFTP file transfer, Orca connect and reconnect (part 2 of 2) | Proposed for closure | No run in the matrix connects a file-transfer client or reconnects Orca. Epic to be confirmed by the owner. |
@@ -664,12 +745,12 @@ by the run record or by the owner's hardware choice.
 | Item | Disposition | Run or reason |
 |---|---|---|
 | Independent review of the executor, privileged staging checks, SSH-install guard, account helper and live-verification semantics | Proposed for closure | That executor is the frozen Python line. The Go engine's pull requests get their own independent review. |
-| Physical Ubuntu APT, postinst, masking and firewall failure recovery (part 1 of 3 of one rc.7 item) | Carried | L1: the harness-chosen interrupt, diagnosed and resumed. It tests recovery at one fault point, not every failure the item lists. |
-| Preserving an existing administrator's SSH through that recovery (part 2 of 3) | Carried only if the L1 record shows it; otherwise proposed for closure | The agent-account SSH check in the rc.6 table is a different check and does not cover this. The EPC-030 task 3 criteria do not list it today, so it counts as carried only once the L1 record shows an existing administrator's SSH access after the recovery. |
+| Physical Ubuntu APT, postinst, masking and firewall failure recovery (part 1 of 3 of one rc.7 item) | Carried when L1 is the spare machine; named as not shown when L1 is a VM | L1: the harness-chosen interrupt, diagnosed and resumed. It tests recovery at one fault point, not every failure the item lists. In a VM it is no evidence for a physical machine. |
+| Preserving an existing administrator's SSH through that recovery (part 2 of 3) | Named as not shown when L1 is a VM. When L1 is the spare machine: carried only if the L1 record shows it; otherwise proposed for closure | The agent-account SSH check in the rc.6 table is a different check and does not cover this. The EPC-030 task 3 criteria do not list it today, so it counts as carried only once the record of L1 on the spare machine shows an existing administrator's SSH access after the recovery. |
 | Reboot qualification of the Ubuntu host (part 3 of 3) | Carried when L1 is the spare machine; proposed for closure when L1 is a VM | A VM reboot does not qualify physical hardware. The owner's choice of L1 hardware decides which. |
-| Physical Mac native Homebrew owner (part 1 of 3 of one rc.7 item) | Carried | M1. |
+| Physical Mac native Homebrew owner (part 1 of 3 of one rc.7 item) | Named as not shown | M1 shows the Homebrew owner on a virtual Mac, not on a physical one. |
 | Mac account create and repeat, secure-token consequences, MDM account verification (part 2 of 3) | Carried to M2 only if the owner runs M2; otherwise proposed for closure | These belong to the separate topology, which on macOS only M2 would cover, and the M2 note in the run matrix lists them. M1 is the single topology. |
-| Mac container runtime and privacy paths (part 3 of 3) | Proposed for closure | The item tests the Python kit's macOS container and privacy setup. Neither L1 nor M1 is defined to exercise them. The owner can ask for them in M1 instead. |
+| Mac container runtime and privacy paths (part 3 of 3) | Proposed for closure | The item tests the Python kit's macOS container and privacy setup. Neither L1 nor M1 is defined to exercise them. The release text names containers on a Mac as not shown. |
 | Real project browser and container runs; real SSH or SFTP plus Orca and Screen Sharing reconnect | Carried in part | The browser path: the M1 browser tunnel row. Container runs, file transfer and the reconnects are proposed for closure, for the reasons given in the rc.6 table. |
 
 #### Also unchecked, named by the EPC-030 draft
@@ -683,7 +764,7 @@ they are dispositioned here with the two live-host items next to them.
 | Ubuntu pilot hardware record, Secure Boot and MOK, kernel-update test (part 1 of 3 of one item) | Proposed for closure | They describe one pilot of the Python kit on specific hardware and firmware. Epic to be confirmed by the owner. If L1 is the spare machine, the owner can carry them to L1 instead. |
 | NoMachine identity behaviour (part 2 of 3) | Proposed for closure | One result from a Python kit pilot. The remote desktop unit epic (EPC-017) carries its own criteria. If L1 is the spare machine, the owner can carry it to L1 instead. |
 | Four-session load (part 3 of 3) | Proposed for closure | One result from a Python kit pilot. The resources unit epic (EPC-010) carries its own criteria. If L1 is the spare machine, the owner can carry it to L1 instead. |
-| macOS guidance exercised on selected Apple hardware | Carried | M1 (real hardware). |
+| macOS guidance exercised on selected Apple hardware | Named as not shown | M1 follows the guidance on a virtual Mac. The first real Mac comes after the release. |
 | Preview and rollback (part 1 of 4 of one item) | Carried | L1 and M1, through the plan and the revert report (criterion 3). |
 | Repeat-apply (part 2 of 4) | Proposed for closure | Neither run repeats a completed setup. The convergence epic (EPC-024) carries its own criteria. |
 | Backup and restore (part 3 of 4) | Proposed for closure | Neither run takes or restores a snapshot. The snapshots epic (EPC-020) carries its own criteria. |
@@ -728,7 +809,7 @@ or physical-host certification.
 The follow-up now includes actual owner-scope execution with preview, explicit
 host/scope approval, live postconditions, automatic private receipts and failure
 resume. Linux and Mac package sets are declarative; fresh Linux mise bootstrap
-uses fixed, signature-reviewed source hashes. Mac local accounts use hidden
+compares its download with fixed source hashes. Mac local accounts use hidden
 vendor prompts, managed accounts are verified, and the shared workload helper
 automates project-locked browser and digest-pinned rootless container probes on
 Ubuntu/Podman and Mac/OrbStack. SSH/SFTP
@@ -739,7 +820,7 @@ transport checks are executable.
 - [ ] Physical Ubuntu APT/postinst/masking/firewall failure recovery and reboot
       qualification, including preservation of an existing administrator's SSH.
 - [ ] Physical Mac `sysadminctl` create/repeat behavior, secure-token consequences,
-      MDM account verification, native Homebrew owner and OrbStack/privacy paths.
+      MDM account verification, native Homebrew owner and Colima/privacy paths.
 - [ ] Real selected project Playwright/browser and digest-pinned container runs;
       real client/host SSH/SFTP plus Orca and Screen Sharing reconnect.
 

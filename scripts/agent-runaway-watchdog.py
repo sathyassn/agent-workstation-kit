@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import fnmatch
 import json
@@ -27,6 +27,7 @@ from pathlib import Path
 import platform as platform_mod
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -34,6 +35,7 @@ from typing import Callable, Iterable, Sequence
 
 
 SCHEMA_VERSION = "agent-runaway-watchdog/1"
+STATUS_SCHEMA_VERSION = "agent-runaway-watchdog-status/1"
 MIB = 1024 * 1024
 GIB = 1024 * 1024 * 1024
 
@@ -118,10 +120,22 @@ ELIGIBLE_WORKER_PATTERNS: tuple[str, ...] = (
     "git",
 )
 
+# On macOS a framework Python (Apple's and Homebrew's) runs as
+# ".../Python.app/Contents/MacOS/Python", with a capital P.
+DARWIN_ELIGIBLE_WORKER_PATTERNS: tuple[str, ...] = (
+    "Python",
+)
+
 ELIGIBLE_SHELL_PATTERNS: tuple[str, ...] = (
     "bash",
     "sh",
 )
+
+# A program file inside the Orca app belongs to Orca, whatever its name is.
+_ORCA_APP_RE = re.compile(r"/Orca(?: [^/]*)?\.app/")
+# The same for a script inside the app that an interpreter runs: the first
+# argument that is not an option.
+_ORCA_APP_SCRIPT_RE = re.compile(r"^\S+(?:\s+-\S+)*\s+(?:/[^/\s]+)*/Orca\.app/")
 
 NODE_TEST_RUNNER_TOKENS: tuple[str, ...] = (
     "--test",
@@ -221,6 +235,8 @@ class HostMetrics:
 class Snapshot:
     host: HostMetrics
     processes: list[ProcessInfo]
+    # Programs of heavy jobs that a living `wskit resource-limits run` looks after.
+    heavy_job_pids: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -246,6 +262,11 @@ class WatchdogConfig:
     macos_free_ram_floor_gib: float = 4.0
     host_pressure_cooldown_sec: float = 30.0
     host_pressure_min_rss_gib: float = 1.0
+    # Folder in which each `wskit resource-limits run` keeps a file about its job.
+    # That runner stops the newest heavy job itself when memory is critically short,
+    # so a shortage of the whole Mac gets this much longer before the watch acts.
+    heavy_jobs_dir: Path | None = None
+    heavy_job_extra_sec: float = 60.0
 
     # Dimension 2: Swap
     linux_swapout_pages_per_sec: float = 500.0
@@ -268,8 +289,16 @@ class WatchdogConfig:
     disk_drop_gib_per_min: float = 5.0
     disk_drop_free_ceiling_gib: float = 40.0
     disk_free_floor_gib: float = 20.0
+    # What happens below the floor: "stop" the busiest writer, or only "warn".
+    # Either way nothing is deleted, and the write limits above still apply.
+    disk_floor_action: str = "stop"
+    disk_warning_repeat_sec: float = 3600.0
     disk_emergency_min_write_mib: float = 256.0
     disk_emergency_cooldown_sec: float = 30.0
+
+    # Small file that says when the watch last looked, for the installer's check.
+    status_file: Path | None = None
+    status_interval_sec: float = 30.0
 
 
 @dataclass(frozen=True)
@@ -285,6 +314,99 @@ class PlannedAction:
     start_time: int = 0
     expected_comm: str = ""
     start_lstart: str = ""
+    # The programs above the target, nearest first, so that whoever started it
+    # can find out later that the watch stopped it.
+    parents: tuple[int, ...] = ()
+
+
+def parents_of(pid: int, by_pid: dict[int, ProcessInfo]) -> tuple[int, ...]:
+    """Return the programs above pid, nearest first, without pid 1."""
+    found: list[int] = []
+    current = by_pid.get(pid)
+    while current is not None and current.ppid > 1 and current.ppid not in found:
+        found.append(current.ppid)
+        current = by_pid.get(current.ppid)
+    return tuple(found)
+
+
+_HEAVY_JOB_FILE_RE = re.compile(r"job-\d{20}(-\d+)?\.json")
+# A runner reports every 2 seconds. One that is silent this long looks after nothing.
+HEAVY_JOB_SILENT_SEC = 30.0
+_HEAVY_JOB_FILE_BYTES = 16 * 1024
+
+
+def _read_heavy_job_file(path: Path, now: float) -> dict[str, object] | None:
+    """Return what a fresh file of a runner says, or None. Never waits, follows no link."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return None
+        if abs(now - info.st_mtime) >= HEAVY_JOB_SILENT_SEC:
+            return None
+        try:
+            entry = json.loads(handle.read(_HEAVY_JOB_FILE_BYTES))
+        except (OSError, ValueError):
+            return None
+    return entry if isinstance(entry, dict) else None
+
+
+def _is_heavy_job_runner(proc: ProcessInfo | None, uid: int) -> bool:
+    """A living `wskit resource-limits run`. A process number can be used again."""
+    if proc is None or proc.uid != uid or proc.state[:1] in ("T", "Z", "X", "x"):
+        return False
+    own_args = proc.cmdline.split(" -- ", 1)[0].split()
+    return "resource-limits" in own_args and "run" in own_args
+
+
+def heavy_job_programs(
+    folder: Path | None, processes: Sequence[ProcessInfo], uid: int, now: float | None = None
+) -> frozenset[int]:
+    """Programs of heavy jobs whose runner lives and can stop them when memory is short.
+
+    The files are only read and never locked: a lock, even a short one, could keep a
+    runner from starting its job.
+    """
+    if folder is None:
+        return frozenset()
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return frozenset()
+    now = time.time() if now is None else now
+    by_pid = {p.pid: p for p in processes}
+    runners: set[int] = set()
+    for name in names:
+        if not _HEAVY_JOB_FILE_RE.fullmatch(name):
+            continue
+        entry = _read_heavy_job_file(folder / name, now)
+        if entry is None or entry.get("reads_pressure") is not True:
+            continue
+        if entry.get("state") not in ("running", "stopping"):
+            continue
+        pid = entry.get("runner_pid")
+        if isinstance(pid, int) and _is_heavy_job_runner(by_pid.get(pid), uid):
+            runners.add(pid)
+
+    # The job leads its own process group, so a child whose parent has ended is
+    # still found through the group.
+    members: set[int] = set()
+    groups: set[int] = set()
+    grew = bool(runners)
+    while grew:
+        grew = False
+        for proc in processes:
+            if proc.pid in members or proc.pid in runners or proc.pid <= 1:
+                continue
+            if proc.ppid in runners or proc.ppid in members or proc.pgid in groups:
+                members.add(proc.pid)
+                if proc.pgid == proc.pid:
+                    groups.add(proc.pgid)
+                grew = True
+    return frozenset(members)
 
 
 def normalize_platform(raw: str) -> str:
@@ -342,7 +464,24 @@ def is_protected_process(proc: ProcessInfo, config: WatchdogConfig) -> bool:
             # so e.g. a pytest argument mentioning "orca" is not misclassified.
             if token == _cmdline_names(proc.cmdline)[0]:
                 return True
+    if config.platform == "darwin":
+        return _is_darwin_protected_script(proc)
     return False
+
+
+def _is_darwin_protected_script(proc: ProcessInfo) -> bool:
+    """Protect Orca's own files, and Orca or an agent run by an interpreter.
+
+    `node /path/to/orca` has the program name "node". Its script name must
+    equal a protected name exactly, so `python3 orca_test.py` stays a worker.
+    """
+    if _ORCA_APP_RE.search(proc.comm) or _ORCA_APP_SCRIPT_RE.match(proc.cmdline):
+        return True
+    names = _cmdline_names(proc.cmdline)
+    if len(names) < 2:
+        return False
+    exact = {pat for pat in DARWIN_PROTECTED_PATTERNS if "*" not in pat}
+    return names[1] in exact or names[1] == "orca"
 
 
 def is_eligible_worker(
@@ -362,6 +501,10 @@ def is_eligible_worker(
         return False
 
     if _matches_any(comm_base, ELIGIBLE_WORKER_PATTERNS):
+        return True
+    if config.platform == "darwin" and _matches_any(
+        comm_base, DARWIN_ELIGIBLE_WORKER_PATTERNS
+    ):
         return True
 
     if _matches_any(comm_base, ELIGIBLE_SHELL_PATTERNS):
@@ -426,6 +569,31 @@ class WatchdogEngine:
         self._last_disk_emergency_action_ts: float | None = None
         self._swap_used_history: list[tuple[float, int]] = []
         self._disk_free_history: dict[str, list[tuple[float, int]]] = {}
+        self._heavy_job_pids: frozenset[int] = frozenset()
+        # Since when, without a break, the whole machine is short of memory.
+        self._short_since: float | None = None
+        self._short_now: bool = False
+
+    def _stoppable_for_shortage(
+        self, now: float, eligible: Sequence[ProcessInfo]
+    ) -> list[ProcessInfo]:
+        """Return the programs that a shortage of the whole machine may stop now.
+
+        A heavy job whose runner lives is left to that runner at first. If the
+        shortage outlasts the extra time, every program counts again.
+        """
+        self._short_now = True
+        if self._short_since is None:
+            self._short_since = now
+        if now - self._short_since >= self.config.heavy_job_extra_sec:
+            return list(eligible)
+        return [p for p in eligible if p.pid not in self._heavy_job_pids]
+
+    def _shortage_metrics(self, now: float, target: ProcessInfo) -> dict[str, float]:
+        """Say that the target is of a heavy job, and how long the shortage lasted."""
+        if target.pid not in self._heavy_job_pids or self._short_since is None:
+            return {}
+        return {"heavy_job_waited_sec": round(now - self._short_since, 1)}
 
     def _prune_dead_pids(self, live_pids: set[int]) -> None:
         for table in (
@@ -448,6 +616,9 @@ class WatchdogEngine:
         live_pids = set(by_pid)
         self._prune_dead_pids(live_pids)
 
+        self._heavy_job_pids = snapshot.heavy_job_pids
+        self._short_now = False
+
         eligible = [p for p in procs if is_eligible_worker(p, self.config, by_pid)]
         actions: list[PlannedAction] = []
         targeted_pids: set[int] = set()
@@ -456,7 +627,7 @@ class WatchdogEngine:
             if action.pid in targeted_pids:
                 return
             targeted_pids.add(action.pid)
-            actions.append(action)
+            actions.append(replace(action, parents=parents_of(action.pid, by_pid)))
 
         # 1. Memory / RSS
         for action in self._eval_memory(host, procs, eligible, by_pid):
@@ -465,6 +636,8 @@ class WatchdogEngine:
         # 2. Swap
         for action in self._eval_swap(host, procs, eligible, by_pid):
             add_action(action)
+        if not self._short_now:
+            self._short_since = None
 
         # 3. CPU & Fork storms
         for action in self._eval_cpu_and_fork(host, procs, eligible, by_pid):
@@ -578,13 +751,11 @@ class WatchdogEngine:
             or (host.timestamp - self._last_host_mem_action_ts) >= cfg.host_pressure_cooldown_sec
         )
         min_rss_bytes = int(cfg.host_pressure_min_rss_gib * GIB)
-        if (
-            host_pressure_reason
-            and self._host_mem_pressure_ticks >= cfg.rss_sustained_ticks
-            and cooldown_ok
-            and eligible
-        ):
-            top = max(eligible, key=lambda p: p.rss_bytes)
+        candidates: list[ProcessInfo] = []
+        if host_pressure_reason and self._host_mem_pressure_ticks >= cfg.rss_sustained_ticks:
+            candidates = self._stoppable_for_shortage(host.timestamp, eligible)
+        if candidates and cooldown_ok:
+            top = max(candidates, key=lambda p: p.rss_bytes)
             if top.rss_bytes >= min_rss_bytes:
                 scope = resolve_target_scope(top, all_procs, cfg, by_pid)
                 self._last_host_mem_action_ts = host.timestamp
@@ -601,6 +772,7 @@ class WatchdogEngine:
                             "rss_mib": round(top.rss_bytes / MIB, 1),
                             "mem_available_gib": round(host.mem_available_bytes / GIB, 2),
                             "sustained_ticks": self._host_mem_pressure_ticks,
+                            **self._shortage_metrics(host.timestamp, top),
                         },
                         start_time=top.start_time,
                         expected_comm=top.comm,
@@ -704,11 +876,23 @@ class WatchdogEngine:
                 f"{cfg.macos_swap_total_gib:.2f}GiB under pressure={pressure})"
             )
 
-        if not breach_reason or not eligible:
+        # macOS frees swap slowly, so the breach outlasts the program that caused
+        # it. Stop only a large program, and share the pause with the memory rule.
+        min_rss_bytes = int(cfg.host_pressure_min_rss_gib * GIB)
+        candidates = (
+            self._stoppable_for_shortage(host.timestamp, eligible) if breach_reason else []
+        )
+        large = [p for p in candidates if p.rss_bytes >= min_rss_bytes]
+        cooldown_ok = (
+            self._last_host_mem_action_ts is None
+            or (host.timestamp - self._last_host_mem_action_ts) >= cfg.host_pressure_cooldown_sec
+        )
+        if not breach_reason or not large or not cooldown_ok:
             return []
+        self._last_host_mem_action_ts = host.timestamp
 
         target = max(
-            eligible,
+            large,
             key=lambda p: (
                 p.rss_bytes - self._prev_proc_rss.get(p.pid, p.rss_bytes),
                 p.rss_bytes,
@@ -729,6 +913,7 @@ class WatchdogEngine:
                     "swap_rise_gib": round(swap_rise_bytes / GIB, 2),
                     "rss_mib": round(target.rss_bytes / MIB, 1),
                     "memory_pressure": pressure,
+                    **self._shortage_metrics(host.timestamp, target),
                 },
                 start_time=target.start_time,
                 expected_comm=target.comm,
@@ -914,7 +1099,10 @@ class WatchdogEngine:
             dhist[:] = [item for item in dhist if item[0] >= now - 60.0]
 
             free_gib = free_bytes / GIB
-            if free_bytes < int(cfg.disk_free_floor_gib * GIB):
+            if (
+                cfg.disk_floor_action == "stop"
+                and free_bytes < int(cfg.disk_free_floor_gib * GIB)
+            ):
                 disk_emergency_reason = (
                     f"disk_free_space_critical ({redact_path(mount_path)}: "
                     f"{free_gib:.2f}GiB < {cfg.disk_free_floor_gib:.2f}GiB)"
@@ -970,6 +1158,95 @@ class WatchdogEngine:
                 )
 
         return out
+
+
+class DiskFloorWarner:
+    """Warn once when free space falls below the floor, then once per period."""
+
+    def __init__(self, config: WatchdogConfig) -> None:
+        self.config = config
+        self._last_warning_ts: float | None = None
+
+    def check(self, host: HostMetrics) -> dict[str, object] | None:
+        """Return a warning record, or None. It never names or stops a program."""
+        cfg = self.config
+        if cfg.disk_floor_action != "warn" or not host.disk_free_bytes:
+            return None
+        path, free_bytes = min(host.disk_free_bytes.items(), key=lambda item: item[1])
+        if free_bytes >= int(cfg.disk_free_floor_gib * GIB):
+            self._last_warning_ts = None
+            return None
+        if (
+            self._last_warning_ts is not None
+            and host.timestamp - self._last_warning_ts < cfg.disk_warning_repeat_sec
+        ):
+            return None
+        self._last_warning_ts = host.timestamp
+        free_gib = free_bytes / GIB
+        return {
+            "schema": SCHEMA_VERSION,
+            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "mode": "warning",
+            "platform": cfg.platform,
+            "dimension": "disk",
+            "comm": "",
+            "signals": [],
+            "metrics": {
+                "free_gib": round(free_gib, 2),
+                "floor_gib": cfg.disk_free_floor_gib,
+            },
+            "reason": (
+                f"disk_free_space_low ({redact_path(path)}: "
+                f"{free_gib:.2f}GiB < {cfg.disk_free_floor_gib:.2f}GiB)"
+            ),
+        }
+
+
+class StatusWriter:
+    """Keep a small file that shows the watch is alive and sees programs."""
+
+    def __init__(self, config: WatchdogConfig) -> None:
+        self.config = config
+        self._started_at = datetime.now(timezone.utc)
+        self._last_write_ts: float | None = None
+
+    def update(self, snapshot: Snapshot) -> bool:
+        """Write the file if it is due. Return True when it was written."""
+        cfg = self.config
+        now = snapshot.host.timestamp
+        if cfg.status_file is None or (
+            self._last_write_ts is not None
+            and now - self._last_write_ts < cfg.status_interval_sec
+        ):
+            return False
+        by_pid = {p.pid: p for p in snapshot.processes}
+        watched = [p for p in snapshot.processes if is_eligible_worker(p, cfg, by_pid)]
+        record: dict[str, object] = {
+            "schema": STATUS_SCHEMA_VERSION,
+            "pid": cfg.own_pid,
+            "started_at": self._started_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "mode": "enforce" if cfg.enforce else "dry_run",
+            "programs_seen": len(snapshot.processes),
+            "programs_watched": len(watched),
+            "disk_floor_gib": cfg.disk_free_floor_gib,
+        }
+        if snapshot.host.disk_free_bytes:
+            record["disk_free_gib"] = round(
+                min(snapshot.host.disk_free_bytes.values()) / GIB, 2
+            )
+        temp = cfg.status_file.with_name(cfg.status_file.name + ".new")
+        try:
+            cfg.status_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+            os.replace(temp, cfg.status_file)
+        except OSError as exc:
+            print(f"cannot write the status file: {exc.strerror}", file=sys.stderr, flush=True)
+            return False
+        self._last_write_ts = now
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -1244,18 +1521,22 @@ def _default_pid_alive(pid: int, *, proc_root: Path = Path("/proc")) -> bool:
 
 
 def append_incident_log(log_file: Path, record: dict[str, object]) -> None:
-    log_file.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(log_file.parent, 0o700)
-    except OSError:
-        pass
+    """Append one record. A full disk must not end the watch, so it only reports."""
     line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
-    fd = os.open(str(log_file), flags, 0o600)
     try:
-        os.write(fd, line.encode("utf-8"))
-    finally:
-        os.close(fd)
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(log_file.parent, 0o700)
+        except OSError:
+            pass
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        fd = os.open(str(log_file), flags, 0o600)
+        try:
+            os.write(fd, line.encode("utf-8"))
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        print(f"cannot write the log: {exc.strerror}: {line}", file=sys.stderr, end="", flush=True)
 
 
 def execute_action(
@@ -1357,6 +1638,7 @@ def execute_action(
             "dimension": action.dimension,
             "pid": action.pid,
             "pgid": action.pgid,
+            "parents": list(action.parents),
             "comm": redact_comm(action.comm),
             "target_scope": action.target_scope,
             "signals": planned_sigs,
@@ -1410,6 +1692,7 @@ def execute_action(
         "dimension": action.dimension,
         "pid": action.pid,
         "pgid": action.pgid,
+        "parents": list(action.parents),
         "comm": redact_comm(action.comm),
         "target_scope": action.target_scope,
         "signals": signals_sent,
@@ -1912,7 +2195,8 @@ def collect_darwin_snapshot(config: WatchdogConfig) -> Snapshot:
         disk_free_bytes=disk_free,
         active_full_gate=active_gate,
     )
-    return Snapshot(host=host, processes=processes)
+    heavy = heavy_job_programs(config.heavy_jobs_dir, processes, config.target_uid)
+    return Snapshot(host=host, processes=processes, heavy_job_pids=heavy)
 
 
 # ---------------------------------------------------------------------------
@@ -2009,6 +2293,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="Critical free-space floor in GiB (default: 20.0 Linux / 25.0 macOS).",
     )
     parser.add_argument(
+        "--disk-floor-action",
+        choices=("stop", "warn"),
+        default="stop",
+        help=(
+            "Below the free-space floor: stop the busiest writer (default) or only "
+            "log a warning. Nothing is ever deleted."
+        ),
+    )
+    parser.add_argument(
+        "--free-memory-floor-gib",
+        type=float,
+        default=4.0,
+        help="macOS: free memory in GiB below which the largest worker is stopped (default: 4.0).",
+    )
+    parser.add_argument(
+        "--heavy-jobs-dir",
+        type=Path,
+        default=None,
+        help=(
+            "macOS: folder with the files of `wskit resource-limits run`. When the whole Mac "
+            "is short of memory, the jobs of living runners are left to them for 60 seconds."
+        ),
+    )
+    parser.add_argument(
+        "--status-file",
+        type=Path,
+        default=None,
+        help="Small JSON file, rewritten every 30 seconds, that shows the watch is alive.",
+    )
+    parser.add_argument(
         "--watch-path",
         action="append",
         dest="watch_paths",
@@ -2058,6 +2372,10 @@ def config_from_args(args: argparse.Namespace) -> WatchdogConfig:
         rss_cap_gib=rss_cap,
         node_rss_cap_gib=args.node_rss_cap_gib,
         disk_free_floor_gib=disk_floor,
+        disk_floor_action=args.disk_floor_action,
+        macos_free_ram_floor_gib=max(0.0, args.free_memory_floor_gib),
+        heavy_jobs_dir=args.heavy_jobs_dir,
+        status_file=args.status_file,
     )
 
 
@@ -2066,6 +2384,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     config = config_from_args(args)
     engine = WatchdogEngine(config)
+    disk_warner = DiskFloorWarner(config)
+    status = StatusWriter(config)
     collector = (
         collect_darwin_snapshot if config.platform == "darwin" else collect_linux_snapshot
     )
@@ -2083,6 +2403,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         snapshot = collector(config)
         actions = engine.evaluate(snapshot)
         records = [execute_action(action, config) for action in actions]
+        warning = disk_warner.check(snapshot.host)
+        if warning is not None and config.log_file is not None:
+            append_incident_log(config.log_file, warning)
+        status.update(snapshot)
 
         if args.json:
             summary = {

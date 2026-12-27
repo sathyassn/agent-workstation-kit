@@ -1,0 +1,7 @@
+page = "docs/units/indexing.md"
+ubuntu = "Not available."
+mac = "Leaves the folders with projects out of the search of macOS. The kit names the folders, checks the list and records the state from before; a person adds and removes them in System Settings. It needs the baseline."
+not_proven = [
+  "The real form of the list Search Privacy, also when it is empty, and that a terminal without Full Disk Access can read it as administrator.",
+  "That the search of a real Mac forgets the files of an added folder.",
+]

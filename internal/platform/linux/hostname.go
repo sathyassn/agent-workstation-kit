@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -33,7 +34,10 @@ type HostnameProvider struct {
 	Hostnamectl string
 }
 
-var _ contract.StateProvider = (*HostnameProvider)(nil)
+var (
+	_ contract.StateProvider = (*HostnameProvider)(nil)
+	_ platform.Unsetter      = (*HostnameProvider)(nil)
+)
 
 // NewHostnameProvider returns a HostnameProvider wired to the real system
 // hostnamectl binary after verifying it is root-owned and not writable by
@@ -102,7 +106,8 @@ func validateLinuxHostnameValue(key contract.StateKey, val string, allowEmpty bo
 	return nil
 }
 
-// Read returns the current Linux hostname value for key.
+// Read returns the current Linux hostname value for key, or
+// platform.ErrStateNotSet when there is none.
 func (p *HostnameProvider) Read(ctx context.Context, key contract.StateKey) (contract.State, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.State{}, fmt.Errorf("read %s: %w", key, err)
@@ -122,7 +127,16 @@ func (p *HostnameProvider) Read(ctx context.Context, key contract.StateKey) (con
 		return contract.State{}, fmt.Errorf("%w: hostnamectl %s exited %d: %s",
 			platform.ErrProviderCommandFailed, flag, res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
-	return contract.State{Value: strings.TrimRight(res.Stdout, "\r\n")}, nil
+	value := strings.TrimRight(res.Stdout, "\r\n")
+	if value == hostnamectlUnsetTarget {
+		return contract.State{}, fmt.Errorf("read %s: %w", key, platform.ErrStateNotSet)
+	}
+	return contract.State{Value: value}, nil
+}
+
+// Unset clears one name. hostnamectl does it when it gets an empty one.
+func (p *HostnameProvider) Unset(ctx context.Context, key contract.StateKey) error {
+	return p.writeValue(ctx, key, hostnamectlUnsetTarget, true)
 }
 
 // Write sets one Linux hostname key through hostnamectl set-hostname.
@@ -169,15 +183,15 @@ func (p *HostnameProvider) Snapshot(ctx context.Context) (contract.Snapshot, err
 		return contract.Snapshot{}, fmt.Errorf("snapshot %s: %w", p.Name(), err)
 	}
 	staticVal, err := p.Read(ctx, platform.HostnameKeyStatic)
-	if err != nil {
+	if err != nil && !errors.Is(err, platform.ErrStateNotSet) {
 		return contract.Snapshot{}, err
 	}
 	prettyVal, err := p.Read(ctx, platform.HostnameKeyPretty)
-	if err != nil {
+	if err != nil && !errors.Is(err, platform.ErrStateNotSet) {
 		return contract.Snapshot{}, err
 	}
 	transVal, err := p.Read(ctx, platform.HostnameKeyTransient)
-	if err != nil {
+	if err != nil && !errors.Is(err, platform.ErrStateNotSet) {
 		return contract.Snapshot{}, err
 	}
 	snap := linuxHostnameSnapshot{

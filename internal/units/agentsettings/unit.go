@@ -28,6 +28,8 @@ const (
 	CheckAccount = "agent_settings.account"
 	CheckFiles   = "agent_settings.files"
 	CheckAgyMode = "agent_settings.agy_effective_mode"
+	// CheckPrograms fails for a program whose settings wskit leaves alone.
+	CheckPrograms = "agent_settings.programs"
 )
 
 const (
@@ -39,6 +41,10 @@ const (
 	kindCodex  = "codex"
 	kindGrok   = "grok"
 	kindAgy    = "agy"
+	// kindLogin is the file that stores the answer, and kindFolders the one that
+	// lists the settings folders that wskit made. They are no programs.
+	kindLogin   = "login"
+	kindFolders = "folders"
 )
 
 // Homes lists the agent config homes managed by this unit. The agent manager's
@@ -55,6 +61,8 @@ type managedTarget struct {
 	home string
 	path string
 }
+
+func (t managedTarget) isProgram() bool { return t.kind != kindLogin && t.kind != kindFolders }
 
 func (h Homes) targets() []managedTarget {
 	var out []managedTarget
@@ -117,8 +125,9 @@ type BackupMetaReader interface {
 
 // OSHost is the default Host backed by the local OS and agent user homes.
 type OSHost struct {
-	goos  string
-	homes Homes
+	goos     string
+	homes    Homes
+	homesSet bool
 }
 
 // OSHostOption customises an OSHost.
@@ -127,8 +136,21 @@ type OSHostOption func(*OSHost)
 // WithOS overrides the reported operating system ("linux" or "darwin").
 func WithOS(goos string) OSHostOption { return func(h *OSHost) { h.goos = goos } }
 
-// WithHomes overrides the configured Claude, Codex, Grok, and agy homes.
-func WithHomes(homes Homes) OSHostOption { return func(h *OSHost) { h.homes = homes } }
+// WithHomes overrides the configured Claude, Codex, Grok, and agy homes. Empty
+// homes mean that no program has a settings folder.
+func WithHomes(homes Homes) OSHostOption {
+	return func(h *OSHost) { h.homes, h.homesSet = homes, true }
+}
+
+// DefaultHomes are the settings folders that the programs use by themselves.
+func DefaultHomes(home string) Homes {
+	return Homes{
+		Claude: []string{filepath.Join(home, ".claude")},
+		Codex:  []string{filepath.Join(home, ".codex")},
+		Grok:   []string{filepath.Join(home, ".grok")},
+		Agy:    []string{filepath.Join(home, ".gemini", "antigravity-cli")},
+	}
+}
 
 // NewOSHost constructs an OSHost with defaults under os.UserHomeDir().
 func NewOSHost(opts ...OSHostOption) (*OSHost, error) {
@@ -138,17 +160,12 @@ func NewOSHost(opts ...OSHostOption) (*OSHost, error) {
 			opt(h)
 		}
 	}
-	if len(h.homes.Claude) == 0 && len(h.homes.Codex) == 0 && len(h.homes.Grok) == 0 && len(h.homes.Agy) == 0 {
+	if !h.homesSet {
 		home, err := os.UserHomeDir()
 		if err != nil || home == "" {
 			return nil, fmt.Errorf("resolve user home dir: %w", err)
 		}
-		h.homes = Homes{
-			Claude: []string{filepath.Join(home, ".claude")},
-			Codex:  []string{filepath.Join(home, ".codex")},
-			Grok:   []string{filepath.Join(home, ".grok")},
-			Agy:    []string{filepath.Join(home, ".gemini", "antigravity-cli")},
-		}
+		h.homes = DefaultHomes(home)
 	}
 	return h, nil
 }
@@ -247,6 +264,7 @@ func (h *OSHost) VerifyPathTrust(ctx context.Context, path string) error {
 
 // EffectiveAgyMode resolves agy's effective mode for agyHome (AC-10):
 // when agy drops a saved agentMode from settings.json, agy defaults to "auto".
+// An empty agentMode is the mode that agy calls default.
 func (h *OSHost) EffectiveAgyMode(ctx context.Context, agyHome string) (string, error) {
 	st, err := h.ReadFile(ctx, filepath.Join(agyHome, "settings.json"))
 	if err != nil {
@@ -259,8 +277,11 @@ func (h *OSHost) EffectiveAgyMode(ctx context.Context, agyHome string) (string, 
 	if err != nil {
 		return "", fmt.Errorf("parse agy settings: %w", err)
 	}
-	if mode, ok := obj["agentMode"].(string); ok && strings.TrimSpace(mode) != "" {
-		return strings.TrimSpace(mode), nil
+	if mode, ok := obj[agyModeKey].(string); ok {
+		if mode = strings.TrimSpace(mode); mode == agyModeAsk {
+			return agyModeAskName, nil
+		}
+		return mode, nil
 	}
 	// AC-10: agy can rewrite settings.json without agentMode and runs in auto.
 	return agyModeAuto, nil
@@ -270,6 +291,8 @@ type plannedFile struct {
 	target managedTarget
 	before FileState
 	after  []byte
+	// leave says why wskit leaves this file alone. It is empty for the others.
+	leave string
 }
 
 type planBundle struct {
@@ -281,20 +304,132 @@ type planBundle struct {
 
 // Unit implements contract.Unit for contract.UnitAgentSettings (EPC-009).
 type Unit struct {
-	host  Host
-	mu    sync.Mutex
-	plans map[contract.PlanID]planBundle
-	order []contract.PlanID
+	host Host
+	// loginFile stores the answer. Without it the unit stores none.
+	loginFile string
+	// folderFile lists the settings folders that wskit made, and newFolders, the
+	// ones that it makes in this run.
+	folderFile          string
+	folders, newFolders []string
+	// earlier is what the runs did since the answer became LoginAgentsOnly.
+	earlier map[string][]Step
+	// recheck runs before the first change.
+	recheck func() error
+	mu      sync.Mutex
+	plans   map[contract.PlanID]planBundle
+	order   []contract.PlanID
 }
 
 var _ contract.Unit = (*Unit)(nil)
 
+// Option customises a Unit.
+type Option func(*Unit)
+
+// WithLoginFile stores the answer in this file. Its folder must exist when the
+// plan is applied.
+func WithLoginFile(path string) Option { return func(u *Unit) { u.loginFile = path } }
+
+// WithFolders lets the unit make the settings folders missing, for programs that
+// never started. It lists them in file, after the folders that earlier runs made.
+// The outer folder comes first. When the plan is applied, the folder of file must
+// exist, and a folder that is not missing any more stops the run.
+func WithFolders(file string, made, missing []string) Option {
+	return func(u *Unit) {
+		u.folderFile, u.newFolders, u.folders = file, missing, slices.Clone(made)
+		for _, dir := range missing {
+			if !slices.Contains(u.folders, dir) {
+				u.folders = append(u.folders, dir)
+			}
+		}
+	}
+}
+
+// WithEarlier names what the runs did to the files since the answer became
+// LoginAgentsOnly (see SinceAgentsOnly). With LoginPerson, that goes back.
+func WithEarlier(steps map[string][]Step) Option { return func(u *Unit) { u.earlier = steps } }
+
+// WithRecheck gives a check that runs when the plan is applied, before the first
+// change. The engine then holds its lock, so no other run can come in between.
+func WithRecheck(check func() error) Option { return func(u *Unit) { u.recheck = check } }
+
 // New constructs an agent-settings Unit backed by host.
-func New(host Host) *Unit {
-	return &Unit{
+func New(host Host, opts ...Option) *Unit {
+	u := &Unit{
 		host:  host,
 		plans: make(map[contract.PlanID]planBundle),
 	}
+	for _, opt := range opts {
+		opt(u)
+	}
+	return u
+}
+
+func (u *Unit) targets() []managedTarget {
+	targets := u.host.Homes().targets()
+	add := func(kind, path string) {
+		path = filepath.Clean(path)
+		targets = append(targets, managedTarget{kind: kind, home: filepath.Dir(path), path: path})
+	}
+	if u.loginFile != "" {
+		add(kindLogin, u.loginFile)
+	}
+	if len(u.folders) > 0 {
+		add(kindFolders, u.folderFile)
+	}
+	return targets
+}
+
+// inOrder returns the targets in the order in which a run writes them. A run can
+// end after every write. So the list of folders comes before the folders, and an
+// answer "a person" never stands beside a mode for agents: "agents only" is
+// stored before the modes for agents, and "a person" after they are gone.
+func (u *Unit) inOrder(login Login) []managedTarget {
+	place := func(t managedTarget) int {
+		switch {
+		case t.kind == kindFolders:
+			return 0
+		case t.kind == kindLogin && login == LoginAgentsOnly:
+			return 1
+		case t.kind == kindLogin:
+			return 3
+		default:
+			return 2
+		}
+	}
+	targets := u.targets()
+	slices.SortStableFunc(targets, func(a, b managedTarget) int { return place(a) - place(b) })
+	return targets
+}
+
+// before is what a settings file held before wskit wrote the modes for agents. It
+// is nil when wskit has no such mode in the file.
+func (u *Unit) before(t managedTarget) *earlierFile { return earlierOf(t.kind, u.earlier[t.path]) }
+
+// render returns what a target should hold.
+func (u *Unit) render(t managedTarget, before FileState, cfg Config) ([]byte, error) {
+	switch t.kind {
+	case kindLogin:
+		if stored, err := ReadLoginFile(before.Data); err == nil && stored == cfg.Login {
+			return before.Data, nil
+		}
+		return RenderLoginFile(cfg.Login), nil
+	case kindFolders:
+		if listed, err := ReadFolderFile(before.Data); err == nil && slices.Equal(listed, u.folders) {
+			return before.Data, nil
+		}
+		return RenderFolderFile(u.folders)
+	}
+	var after []byte
+	var err error
+	if cfg.Login == LoginPerson {
+		after, err = renderPerson(t.kind, before, u.before(t))
+	} else {
+		after, err = renderAgentsOnly(t.kind, before, cfg, u.before(t))
+	}
+	if err != nil {
+		return nil, err
+	}
+	return after, keepsOthers(t.kind, before.Data, after)
 }
 
 // ID returns contract.UnitAgentSettings.
@@ -305,7 +440,7 @@ func (u *Unit) Describe(ctx context.Context) (contract.Description, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Description{}, fmt.Errorf("describe %s: %w", u.ID(), err)
 	}
-	targets := u.host.Homes().targets()
+	targets := u.targets()
 	owned := make([]string, 0, len(targets))
 	for _, t := range targets {
 		owned = append(owned, t.path)
@@ -327,7 +462,7 @@ func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
 	}
-	targets := u.host.Homes().targets()
+	targets := u.targets()
 	if len(targets) == 0 {
 		return contract.Status{Unit: u.ID(), Applied: false, Drift: []string{}}, nil
 	}
@@ -346,8 +481,8 @@ func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
 
 // Plan validates config, non-root account boundary, and path trust across
 // every configured home, and renders all target files without mutating disk.
-// Any missing home directory is reported as an explicit Plan blocker so Plan
-// and engine.Engine.Apply (backupOne) agree until EPC-005.
+// A missing home directory is an explicit Plan blocker, unless WithFolders names
+// it: then the engine makes it, private and with the owner of the login.
 func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
@@ -363,7 +498,7 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		nonDefaults = []contract.ConfigKey{}
 	}
 
-	targets := u.host.Homes().targets()
+	targets := u.inOrder(cfg.Login)
 	var blockers []string
 	planned := make([]plannedFile, 0, len(targets))
 	changes := make([]contract.Change, 0, len(targets))
@@ -377,7 +512,10 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		if err != nil {
 			return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
 		}
-		if !dirSt.Exists {
+		if !dirSt.Exists && (!t.isProgram() || slices.Contains(u.folders, dir)) {
+			// The command creates the folder for the state of wskit before it applies,
+			// and the engine makes a settings folder with its first file.
+		} else if !dirSt.Exists {
 			blockers = append(blockers, dir+" directory does not exist (create with mode 0700 before apply)")
 		} else if dirSt.Symlink || !dirSt.IsDir {
 			return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a directory", u.ID(), ErrUntrustedPath, dir)
@@ -391,12 +529,26 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 			return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a regular file", u.ID(), ErrUntrustedPath, t.path)
 		}
 
-		after, err := renderTarget(t.kind, before.Data, cfg)
+		if why := leaveAlone(t.kind, t.path, before.Data); why != "" {
+			if cfg.Login == LoginPerson && u.loginFile != "" && u.before(t) != nil {
+				// The answer would stand beside a mode for agents that nobody takes back.
+				return contract.Plan{}, fmt.Errorf("plan %s: %w: %s, so wskit cannot take the mode for agents back and does not store the answer %q",
+					u.ID(), ErrSettingsUnreadable, why, cfg.Login)
+			}
+			planned = append(planned, plannedFile{target: t, before: before, after: before.Data, leave: why})
+			changes = append(changes, fileChange(t.path, before, before.Data))
+			continue
+		}
+		after, err := u.render(t, before, cfg)
 		if err != nil {
-			return contract.Plan{}, fmt.Errorf("plan %s: render %s: %w", u.ID(), t.path, err)
+			return contract.Plan{}, fmt.Errorf("plan %s: %w: %s: %w", u.ID(), ErrSettingsUnreadable, t.path, err)
 		}
 		planned = append(planned, plannedFile{target: t, before: before, after: after})
-		changes = append(changes, fileChange(t.path, before, after))
+		change := fileChange(t.path, before, after)
+		if cfg.Login == LoginAgentsOnly && change.Action != contract.ActionNone {
+			change.Risk = contract.RiskHigh // after this, nobody is asked before a command
+		}
+		changes = append(changes, change)
 	}
 	if blockers == nil {
 		blockers = []string{}
@@ -442,13 +594,8 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	if err != nil {
 		return fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
-	for _, pf := range b.files {
-		if err := u.host.VerifyPathTrust(ctx, pf.target.path); err != nil {
-			return fmt.Errorf("apply %s: %w", u.ID(), err)
-		}
-		if err := verifyPreApplyFile(ctx, u.host, pf.target.path, pf.before); err != nil {
-			return fmt.Errorf("apply %s: %w", u.ID(), err)
-		}
+	if err := u.stillAsPlanned(ctx, p); err != nil {
+		return err
 	}
 	for _, pf := range b.files {
 		if pf.before.Exists && bytes.Equal(pf.before.Data, pf.after) {
@@ -458,9 +605,61 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 		if pf.before.Exists {
 			perm = pf.before.Mode & fullModeMask
 		}
+		if slices.Contains(u.folders, pf.target.home) && !pf.before.Exists {
+			if err := writeInNewFolder(ctx, tx, pf); err != nil {
+				return fmt.Errorf("apply %s: write %s: %w", u.ID(), pf.target.path, err)
+			}
+			continue
+		}
 		if err := tx.WriteFile(ctx, pf.target.path, pf.after, perm, owner); err != nil {
 			return fmt.Errorf("apply %s: write %s: %w", u.ID(), pf.target.path, err)
 		}
+	}
+	return nil
+}
+
+// stillAsPlanned compares everything that the plan rests on again. It changes
+// nothing, so an error of it means that nothing was changed.
+func (u *Unit) stillAsPlanned(ctx context.Context, p contract.Plan) error {
+	b, err := u.lookup(p.ID)
+	if err != nil {
+		return fmt.Errorf("apply %s: %w", u.ID(), err)
+	}
+	refuse := func(err error) error {
+		return fmt.Errorf("apply %s: %w: %w", u.ID(), contract.ErrApplyPreflight, err)
+	}
+	if u.recheck != nil {
+		if err := u.recheck(); err != nil {
+			return refuse(err)
+		}
+	}
+	for _, dir := range u.newFolders {
+		if st, err := u.host.ReadFile(ctx, dir); err != nil {
+			return refuse(err)
+		} else if st.Exists {
+			return refuse(fmt.Errorf("%w: %s exists now, and wskit did not make it", ErrPlanDrifted, dir))
+		}
+	}
+	for _, pf := range b.files {
+		if err := u.host.VerifyPathTrust(ctx, pf.target.path); err != nil {
+			return refuse(err)
+		}
+		if err := verifyPreApplyFile(ctx, u.host, pf.target.path, pf.before); err != nil {
+			return refuse(err)
+		}
+	}
+	return nil
+}
+
+// writeInNewFolder writes a file that did not exist. The engine makes the folder
+// of it with the mode 0700 and the file with 0600, both for the login.
+func writeInNewFolder(ctx context.Context, tx contract.Tx, pf plannedFile) error {
+	files, ok := tx.(contract.FileTx)
+	if !ok {
+		return errors.New("the engine cannot make a settings folder")
+	}
+	if err := files.ReplaceFile(ctx, pf.target.path, "", pf.after); err != nil {
+		return fmt.Errorf("make the settings folder and the file: %w", err)
 	}
 	return nil
 }
@@ -482,6 +681,9 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 	}
 
 	for _, pf := range b.files {
+		if pf.leave != "" {
+			continue // the command reports it, see NotManaged
+		}
 		st, err := u.host.ReadFile(ctx, pf.target.path)
 		if err != nil {
 			return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
@@ -490,14 +692,15 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 			fileIssues = append(fileIssues, pf.target.path+" missing or not a regular file")
 			continue
 		}
-		if pf.target.kind == kindAgy {
+		if pf.target.kind == kindAgy && b.cfg.Login == LoginAgentsOnly {
 			// AC-10: agy may rewrite settings.json and drop agentMode; verify effective mode
 			// and confirm the narrow AC-9 Orca allow rule is still present.
 			effMode, err := u.host.EffectiveAgyMode(ctx, pf.target.home)
 			if err != nil {
 				agyIssues = append(agyIssues, err.Error())
 			} else if effMode != b.cfg.AgyMode {
-				agyIssues = append(agyIssues, fmt.Sprintf("%s effective agy mode=%q, want %q", pf.target.home, effMode, b.cfg.AgyMode))
+				agyIssues = append(agyIssues, fmt.Sprintf("%s: %s, want %q", pf.target.home,
+					showSetting("effective agy mode", effMode, agyModeAskName, agyModeAuto, agyModePlan, agyModeAcceptEdits), b.cfg.AgyMode))
 			}
 			if !strings.Contains(string(st.Data), AgyOrcaAllowRule) {
 				fileIssues = append(fileIssues, pf.target.path+" missing AC-9 Orca orchestration allow rule")
@@ -695,9 +898,9 @@ func renderTarget(kind string, existing []byte, cfg Config) ([]byte, error) {
 	case kindClaude:
 		return RenderClaudeSettings(existing, cfg)
 	case kindCodex:
-		return RenderCodexConfig(existing, cfg), nil
+		return checkedTOML(RenderCodexConfig(existing, cfg))
 	case kindGrok:
-		return RenderGrokConfig(existing, cfg), nil
+		return checkedTOML(RenderGrokConfig(existing, cfg))
 	case kindAgy:
 		return RenderAgySettings(existing, cfg)
 	default:
@@ -766,6 +969,7 @@ func verifyPreApplyFile(ctx context.Context, host Host, path string, planned Fil
 }
 
 type planDigestPayload struct {
+	Login         Login             `json:"login"`
 	ClaudeMode    string            `json:"claude_mode"`
 	CodexApproval string            `json:"codex_approval"`
 	GrokMode      string            `json:"grok_mode"`
@@ -776,6 +980,7 @@ type planDigestPayload struct {
 
 func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
 	payload := planDigestPayload{
+		Login:         b.cfg.Login,
 		ClaudeMode:    b.cfg.ClaudeMode,
 		CodexApproval: b.cfg.CodexApproval,
 		GrokMode:      b.cfg.GrokMode,

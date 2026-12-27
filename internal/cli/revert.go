@@ -24,54 +24,39 @@ const (
 	homeEnv          = "HOME"
 )
 
-// RevertSelection carries the parsed CLI arguments for a revert request.
-type RevertSelection struct {
-	Target      engine.PointID
-	JournalDir  string
-	DriftPolicy engine.DriftPolicy
-	Apply       bool
-	ApprovePlan string
-}
-
-// RevertTarget supplies the live Engine, Resolver and RevertOptions used by
-// `wskit revert --to`.
-type RevertTarget struct {
-	Engine   *engine.Engine
-	Resolver engine.Resolver
-	Options  engine.RevertOptions
-}
-
-// ResumeSelection carries the parsed CLI arguments for a resume request.
-type ResumeSelection struct {
-	RestoreOnly bool
-	JournalDir  string
-}
-
-// ResumeTarget supplies the live Engine, Resolver and ResumeOptions used by
-// `wskit resume`.
-type ResumeTarget struct {
-	Engine   *engine.Engine
-	Resolver engine.Resolver
-	Options  engine.ResumeOptions
-}
-
 func newRestorePointsCommand(opts Options, f *sharedFlags) *cobra.Command {
 	var journalDir string
 	cmd := &cobra.Command{
 		Use:   cmdRestorePoints,
 		Short: "List recorded restore points",
-		Args:  cobra.NoArgs,
+		Long: "restore-points lists the points that an administrator recorded for this machine. " +
+			"Where there are none, it lists those in the journal of this account. It changes no part. " +
+			"When an administrator runs it, it first writes the list for every account again if a command was cut off before that.\n\n" +
+			"`" + programName + " " + cmdRestorePoints + " " + cmdMarkStable + "` records a new one. A person runs that as administrator.",
+		Args: cobra.NoArgs,
 	}
+	cmd.AddCommand(newMarkStableCommand(opts, f))
 	cmd.Flags().StringVar(&journalDir, flagJournal, "", "read restore points from this journal directory")
 	cmd.RunE = runE(func(cmd *cobra.Command, _ []string) error {
 		if f.apply {
 			return NewRefusal("restore-points-is-read-only", errors.New("restore-points does not accept --apply"))
 		}
 		var exp engine.RestorePointsExport
+		var found bool
 		var err error
-		if opts.ResolveRestorePoints != nil {
+		if journalDir == "" && opts.PublicDir != "" {
+			if opts.StablePoint != nil && opts.effectiveUID() == 0 {
+				if err := publishPoints(cmd.Context(), opts.StablePoint); err != nil {
+					return err
+				}
+			}
+			exp, found, err = engine.ReadRestorePointsExport(opts.PublicDir)
+		}
+		switch {
+		case found || err != nil:
+		case opts.ResolveRestorePoints != nil:
 			exp, err = opts.ResolveRestorePoints(cmd.Context(), journalDir)
-		} else {
+		default:
 			dir := journalDir
 			if dir == "" {
 				dir, err = defaultJournalDir(opts)
@@ -97,136 +82,93 @@ func newRestorePointsCommand(opts Options, f *sharedFlags) *cobra.Command {
 	return cmd
 }
 
+// rootPartUndo says how an administrator undoes a change.
+const rootPartUndo = "Every part for administrators has its own undo, for example `wskit baseline revert`."
+
 func newRevertCommand(opts Options, f *sharedFlags) *cobra.Command {
-	var to, journalDir, drift string
+	var to, drift string
+	sel := recoverySelection{opts: opts, flags: f}
 	cmd := &cobra.Command{
 		Use:   contract.VerbRevert.String(),
-		Short: "Revert to a restore point or to the baseline",
-		Args:  cobra.NoArgs,
+		Short: "Undo this account's changes, back to the baseline (--to stable only lists steps)",
+		Long: "revert --to baseline puts every file and setting that wskit changed under this account back as it was before the first change.\n\n" +
+			"It works only while everything is exactly as wskit left it: content, permissions, owner, ACL and extended attributes. " +
+			"If anything differs, it changes nothing and names what differs (exit 6). " +
+			"One exception: from a .zshrc that you edited since, it takes only the unchanged block of the shell part out and keeps every other line.\n\n" + recoveryRules +
+			"If a file changes during the command, the command stops there. It says what is back and what is not, and can run again later.\n\n" +
+			wayBackHelp + "\n\n" +
+			"Not available in this version: keeping or overwriting your own edits (--drift keep, --drift overwrite), other restore points, " +
+			"and running as root with --to baseline. " + rootPartUndo,
+		Args: cobra.NoArgs,
 	}
-	cmd.Flags().StringVar(&to, flagTo, "", "the restore point or baseline to revert to")
-	cmd.Flags().StringVar(&journalDir, flagJournal, "", "use this journal directory")
-	cmd.Flags().StringVar(&drift, flagDrift, string(engine.DriftStop), "how to handle drifted targets: stop, keep or overwrite")
+	cmd.Flags().StringVar(&to, flagTo, "", "baseline, or stable, which only lists the way back")
+	cmd.Flags().StringVar(&sel.journal, flagJournal, "", "use this journal directory")
+	cmd.Flags().StringVar(&drift, flagDrift, string(engine.DriftStop), "what to do when a file differs: stop")
 	cmd.RunE = runE(func(cmd *cobra.Command, _ []string) error {
-		if strings.TrimSpace(to) == "" {
-			return NewError(ClassUsage, fmt.Errorf("%w: --%s requires a restore point ID, baseline or stable", ErrUsage, flagTo))
-		}
-		target := engine.PointID(to)
-		if err := target.Validate(); err != nil {
-			return NewRefusal("invalid-point", err)
-		}
 		policy := engine.DriftPolicy(drift)
-		if !policy.Valid() {
-			return NewError(ClassUsage, fmt.Errorf("%w: invalid --%s value %q (want stop, keep or overwrite)", ErrUsage, flagDrift, drift))
+		switch {
+		case strings.TrimSpace(to) == "":
+			return NewError(ClassUsage, fmt.Errorf("%w: --%s needs a value; this version knows %s and %s", ErrUsage, flagTo, engine.PointBaseline, engine.PointStable))
+		case engine.PointID(to).Validate() != nil:
+			return NewRefusal("invalid-point", engine.PointID(to).Validate())
+		case engine.PointID(to) == engine.PointStable:
+			return listWayBack(cmd, opts, f)
+		case !policy.Valid():
+			return NewError(ClassUsage, fmt.Errorf("%w: invalid --%s value %q (want stop)", ErrUsage, flagDrift, drift))
+		case engine.PointID(to) != engine.PointBaseline:
+			return notAvailable(cmd, "--"+flagTo+" "+to, "Use --"+flagTo+" "+string(engine.PointBaseline)+", or --"+flagTo+" "+string(engine.PointStable)+", which only lists the way back.")
+		case policy != engine.DriftStop:
+			return notAvailable(cmd, "--"+flagDrift+" "+drift, "A revert changes nothing when a file differs. "+
+				"To remove only the kit's own lines and files, use `wskit agent-placement revert`.")
+		case opts.effectiveUID() == 0:
+			return notAvailable(cmd, "as root", rootPartUndo)
 		}
-
-		if opts.ResolveRevert != nil {
-			resolved, err := opts.ResolveRevert(cmd.Context(), RevertSelection{
-				Target:      target,
-				JournalDir:  journalDir,
-				DriftPolicy: policy,
-				Apply:       f.apply,
-				ApprovePlan: f.approvePlan,
-			})
-			if err != nil {
-				return engineCLIError(err)
-			}
-			if resolved == nil || resolved.Engine == nil {
-				return &Error{Class: ClassNotImplemented, Err: fmt.Errorf("%s: %w", cmd.CommandPath(), ErrNotImplemented)}
-			}
-			revOpts := resolved.Options
-			if cmd.Flags().Changed(flagDrift) || revOpts.DriftPolicy == "" {
-				revOpts.DriftPolicy = policy
-			}
-			if cmd.Flags().Changed(flagApprovePlan) || (f.approvePlan != "" && revOpts.ApprovePlan == "") {
-				revOpts.ApprovePlan = f.approvePlan
-			}
-			out := configRenderer(cmd, f.json)
-			if !f.apply {
-				plan, err := resolved.Engine.PlanRevert(cmd.Context(), target, revOpts)
-				if err != nil {
-					return engineCLIError(err)
-				}
-				if err := out.WriteResult(plan, plan.Format()); err != nil {
-					return fmt.Errorf("write revert preview: %w", err)
-				}
-				return nil
-			}
-			res, err := resolved.Engine.RevertTo(cmd.Context(), target, resolved.Resolver, revOpts)
-			if err != nil {
-				return engineCLIError(err)
-			}
-			if err := out.WriteResult(res, res.Format()); err != nil {
-				return fmt.Errorf("write revert result: %w", err)
-			}
-			return nil
-		}
-
-		if !f.apply && journalDir != "" {
-			absDir, err := filepath.Abs(journalDir)
-			if err != nil {
-				return fmt.Errorf("resolve journal path: %w", err)
-			}
-			plan, err := engine.PlanRevertFromJournal(absDir, "", target, engine.RevertOptions{DriftPolicy: policy})
-			if err != nil {
-				return engineCLIError(err)
-			}
-			out := configRenderer(cmd, f.json)
-			if err := out.WriteResult(plan, plan.Format()); err != nil {
-				return fmt.Errorf("write revert preview: %w", err)
-			}
-			return nil
-		}
-
-		return &Error{Class: ClassNotImplemented, Err: fmt.Errorf("%s: %w", cmd.CommandPath(), ErrNotImplemented)}
+		return runRecovery(cmd, sel, undoCommand)
 	})
 	return cmd
 }
 
+// resumeHelp is the help of resume and of its flag --restore-only.
+func resumeHelp() (short, long, restoreOnly string) {
+	if !PutBackOffered {
+		return "Name the saved copies of an interrupted run (does not put them back)",
+			"This version does not put files back after an interrupted run. resume changes nothing and exits with status 2, with and without --restore-only.\n\n" +
+				"If a run of this account was interrupted, resume names each file and setting that is not as it was before the run, " +
+				"its saved copy, the folder of the saved copies, and the steps with which you put them back by hand. " +
+				"Until you have done these steps, a new apply or undo of this part, and of every other part that writes files, stops with exit status 4.\n\n" +
+				"If the run is still at work, or its journal is damaged, resume says so and exits with status 4.\n\n" +
+				"Not available in this version: putting an interrupted run back, continuing it, and running as root.",
+			"makes no difference in this version, which does not put files back"
+	}
+	return "Put an interrupted run back (with --restore-only)",
+		"resume --restore-only finds a run of this account that was interrupted, puts its files and settings back as they were before it, and closes the run.\n\n" +
+			"It changes only what the journal proves to be the run's own finished work. " +
+			"Everything else stays as it is and is named, with its saved copy and the command that puts it back (exit 6): " +
+			"a file that changed since, and the one file the run was working on when it was cut off. " +
+			"If the journal is damaged or does not fit together, it changes nothing and the run stays open (exit 4).\n\n" + recoveryRules +
+			"Not available in this version: continuing an interrupted run (resume without --restore-only), and running as root.",
+		"put the interrupted run back; this version cannot continue it"
+}
+
 func newResumeCommand(opts Options, f *sharedFlags) *cobra.Command {
 	var restoreOnly bool
-	var journalDir string
-	cmd := &cobra.Command{
-		Use:   contract.VerbResume.String(),
-		Short: "Resume an interrupted run",
-		Args:  cobra.NoArgs,
-	}
-	cmd.Flags().BoolVar(&restoreOnly, flagRestore, false, "finish restoring the interrupted step without reapplying it")
-	cmd.Flags().StringVar(&journalDir, flagJournal, "", "use this journal directory")
+	sel := recoverySelection{opts: opts, flags: f}
+	short, long, restoreHelp := resumeHelp()
+	cmd := &cobra.Command{Use: contract.VerbResume.String(), Short: short, Long: long, Args: cobra.NoArgs}
+	cmd.Flags().BoolVar(&restoreOnly, flagRestore, false, restoreHelp)
+	cmd.Flags().StringVar(&sel.journal, flagJournal, "", "use this journal directory")
 	cmd.RunE = runE(func(cmd *cobra.Command, _ []string) error {
-		if opts.ResolveResume == nil {
-			return &Error{Class: ClassNotImplemented, Err: fmt.Errorf("%s: %w", cmd.CommandPath(), ErrNotImplemented)}
+		if opts.effectiveUID() == 0 {
+			return notAvailable(cmd, "as root", "The interrupted run stays recorded, and nothing was changed. "+
+				"For a part for administrators, this names the command that goes on: "+rootCommand(contract.UnitBaseline, contract.VerbRevert))
 		}
-		target, err := opts.ResolveResume(cmd.Context(), ResumeSelection{
-			RestoreOnly: restoreOnly,
-			JournalDir:  journalDir,
-		})
-		if err != nil {
-			return engineCLIError(err)
+		if !PutBackOffered {
+			return withoutPutBack(cmd, sel)
 		}
-		if target == nil || target.Engine == nil {
-			return &Error{Class: ClassNotImplemented, Err: fmt.Errorf("%s: %w", cmd.CommandPath(), ErrNotImplemented)}
+		if !restoreOnly {
+			return notAvailable(cmd, "without --"+flagRestore, "To put an interrupted run back, use `wskit resume --restore-only`. Then run the original command again.")
 		}
-		resOpts := target.Options
-		resOpts.RestoreOnly = resOpts.RestoreOnly || restoreOnly
-		res, err := target.Engine.Resume(cmd.Context(), target.Resolver, resOpts)
-		if err != nil {
-			return engineCLIError(err)
-		}
-		out := configRenderer(cmd, f.json)
-		text := fmt.Sprintf("Resume: %s", res.Action)
-		if res.RunID != "" {
-			text += fmt.Sprintf(" (run %s", res.RunID)
-			if res.Target != "" {
-				text += fmt.Sprintf(", target %s", res.Target)
-			}
-			text += ")"
-		}
-		text += "\n"
-		if err := out.WriteResult(res, text); err != nil {
-			return fmt.Errorf("write resume result: %w", err)
-		}
-		return nil
+		return runRecovery(cmd, sel, putBackCommand)
 	})
 	return cmd
 }

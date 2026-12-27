@@ -67,12 +67,15 @@ const (
 	ZramGeneratorConfPath      = "/etc/systemd/zram-generator.conf"
 	TmpMountMaskPath           = "/etc/systemd/system/tmp.mount"
 	TmpCacheProfilePath        = "/etc/profile.d/60-agent-workstation-tmp-cache.sh"
-	ResourceFloorsDir          = "/etc/agent-workstation-kit"
-	ResourceFloorsConfPath     = "/etc/agent-workstation-kit/resource-floors.conf"
+	// ZramDropInPath wins over ZramGeneratorConfPath, which belongs to a person.
+	ZramDropInPath = "/etc/systemd/zram-generator.conf.d/50-agent-workstation-kit.conf"
+	// The names of these two sort after the files of the system, so they win.
+	OOMDUserServiceDropInPath = etcSystemdSystem + "/" + unitDirUserService + "/99-agent-workstation-kit.conf"
+	OOMDRootSliceDropInPath   = etcSystemdSystem + "/" + unitDirRootSlice + "/99-agent-workstation-kit.conf"
 
-	// MinSystemdVersion is the earliest systemd version supporting
-	// systemd-oomd on user slices.
-	MinSystemdVersion = 248
+	// MinSystemdVersion is the first one in which `systemctl reload` reaches the
+	// managers of the users.
+	MinSystemdVersion = 253
 )
 
 // TmpMountSource classifies where a tmpfs /tmp mount comes from.
@@ -215,15 +218,6 @@ func DefaultResourceBinaries() ResourceBinaries {
 		Systemctl: defaultSystemctlBin,
 		Loginctl:  defaultLoginctlBin,
 	}
-}
-
-// ResourceFileState summarises a managed path inspected without following links.
-type ResourceFileState struct {
-	Exists  bool
-	Regular bool
-	Symlink bool
-	Mode    fs.FileMode
-	Data    []byte
 }
 
 // AccountInfo holds the resolved Unix identity of the target agent account.
@@ -375,11 +369,6 @@ func NewResourceAdapter(root string, runner platform.CommandRunner, bin Resource
 	}, nil
 }
 
-// CanonicalRoot returns the canonical test root, or empty string for the real host.
-func (a *ResourceAdapter) CanonicalRoot() string {
-	return a.canonRoot
-}
-
 func (a *ResourceAdapter) resolve(logicalPath string) (string, error) {
 	if !filepath.IsAbs(logicalPath) || filepath.Clean(logicalPath) != logicalPath {
 		return "", fmt.Errorf("%w: %q must be a clean absolute path", ErrUnsafePath, logicalPath)
@@ -404,80 +393,6 @@ func (a *ResourceAdapter) runSystemctl(ctx context.Context, args ...string) (pla
 		return res, fmt.Errorf("systemctl %s: %w", strings.Join(args, " "), err)
 	}
 	return res, nil
-}
-
-// Owner returns the effective process UID and GID as a contract.Owner.
-func (a *ResourceAdapter) Owner(ctx context.Context) (contract.Owner, error) {
-	if err := ctx.Err(); err != nil {
-		return contract.Owner{}, fmt.Errorf("owner: %w", err)
-	}
-	return contract.Owner{UID: os.Geteuid(), GID: os.Getegid()}, nil
-}
-
-// ReadFile inspects logicalPath without following links and reads its bytes if
-// it is a regular single-link file.
-func (a *ResourceAdapter) ReadFile(ctx context.Context, logicalPath string) (ResourceFileState, error) {
-	if err := ctx.Err(); err != nil {
-		return ResourceFileState{}, fmt.Errorf("read %q: %w", logicalPath, err)
-	}
-	realPath, err := a.resolve(logicalPath)
-	if err != nil {
-		return ResourceFileState{}, err
-	}
-	dir, err := platform.OpenDirNoFollow(filepath.Dir(realPath))
-	if errors.Is(err, fs.ErrNotExist) {
-		return ResourceFileState{Exists: false}, nil
-	}
-	if errors.Is(err, platform.ErrPathLink) {
-		return ResourceFileState{}, fmt.Errorf("%w: %s: %w", ErrUnsafePath, logicalPath, err)
-	}
-	if err != nil {
-		return ResourceFileState{}, fmt.Errorf("open parent of %q: %w", logicalPath, err)
-	}
-	defer func() { _ = dir.Close() }()
-
-	base := filepath.Base(realPath)
-	var st unix.Stat_t
-	if err := unix.Fstatat(int(dir.Fd()), base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return ResourceFileState{Exists: false}, nil
-		}
-		return ResourceFileState{}, fmt.Errorf("stat %q: %w", logicalPath, err)
-	}
-	switch st.Mode & unix.S_IFMT {
-	case unix.S_IFLNK:
-		return ResourceFileState{Exists: true, Symlink: true}, nil
-	case unix.S_IFREG:
-	default:
-		return ResourceFileState{Exists: true, Regular: false}, nil
-	}
-	fd, err := unix.Openat(int(dir.Fd()), base, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		if errors.Is(err, unix.ELOOP) {
-			return ResourceFileState{Exists: true, Symlink: true}, nil
-		}
-		return ResourceFileState{}, fmt.Errorf("open %q: %w", logicalPath, err)
-	}
-	f := os.NewFile(uintptr(fd), realPath)
-	defer func() { _ = f.Close() }()
-
-	var fst unix.Stat_t
-	if err := unix.Fstat(fd, &fst); err != nil {
-		return ResourceFileState{}, fmt.Errorf("fstat %q: %w", logicalPath, err)
-	}
-	if fst.Mode&unix.S_IFMT != unix.S_IFREG || fst.Nlink > 1 {
-		return ResourceFileState{}, fmt.Errorf("%w: %q must be a single-link regular file", ErrUnsafePath, logicalPath)
-	}
-	data, err := readBounded(f, maxReadBytes)
-	if err != nil {
-		return ResourceFileState{}, fmt.Errorf("read %q: %w", logicalPath, err)
-	}
-	return ResourceFileState{
-		Exists:  true,
-		Regular: true,
-		Mode:    fs.FileMode(fst.Mode) & fs.ModePerm,
-		Data:    data,
-	}, nil
 }
 
 // readVirtualFile reads a regular or kernel pseudo-file (such as /proc/meminfo
@@ -539,7 +454,9 @@ func readBounded(r io.Reader, limit int64) ([]byte, error) {
 }
 
 // EnsureDir creates logicalDir and any missing parents inside the adapter root
-// without following symlinks.
+// without following symlinks. Each folder it creates gets exactly the permission
+// bits of perm; the other bits of perm are ignored. One that already exists
+// keeps its mode, which an operator may have chosen.
 func (a *ResourceAdapter) EnsureDir(ctx context.Context, logicalDir string, perm fs.FileMode) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("ensure dir %q: %w", logicalDir, err)
@@ -578,62 +495,16 @@ func (a *ResourceAdapter) EnsureDir(ctx context.Context, logicalDir string, perm
 		if err != nil {
 			return fmt.Errorf("open parent %q: %w", cur, err)
 		}
-		name := missing[i]
-		mkErr := unix.Mkdirat(int(parent.Fd()), name, uint32(perm&fs.ModePerm))
-		if mkErr != nil && !errors.Is(mkErr, unix.EEXIST) {
-			_ = parent.Close()
-			return fmt.Errorf("mkdir %q in %q: %w", name, cur, mkErr)
-		}
-		_ = parent.Sync()
+		err = platform.CreateDir(parent, missing[i], perm)
 		_ = parent.Close()
-		cur = filepath.Join(cur, name)
-		created, err := platform.OpenDirNoFollow(cur)
+		if errors.Is(err, platform.ErrPathLink) {
+			return fmt.Errorf("%w: %s: %w", ErrUnsafePath, logicalDir, err)
+		}
 		if err != nil {
-			return fmt.Errorf("verify created dir %q: %w", cur, err)
+			return fmt.Errorf("ensure dir %q: %w", logicalDir, err)
 		}
-		_ = created.Sync()
-		_ = created.Close()
+		cur = filepath.Join(cur, missing[i])
 	}
-	return nil
-}
-
-// RemoveEmptyDir removes logicalDir if it is an empty real directory. Missing
-// or non-empty directories are left alone without error.
-func (a *ResourceAdapter) RemoveEmptyDir(ctx context.Context, logicalDir string) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("remove empty dir %q: %w", logicalDir, err)
-	}
-	realDir, err := a.resolve(logicalDir)
-	if err != nil {
-		return err
-	}
-	parent, err := platform.OpenDirNoFollow(filepath.Dir(realDir))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("open parent of %q: %w", logicalDir, err)
-	}
-	defer func() { _ = parent.Close() }()
-
-	base := filepath.Base(realDir)
-	var st unix.Stat_t
-	if err := unix.Fstatat(int(parent.Fd()), base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil
-		}
-		return fmt.Errorf("stat %q: %w", logicalDir, err)
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return fmt.Errorf("%w: %q is not a directory", ErrUnsafePath, logicalDir)
-	}
-	if err := unix.Unlinkat(int(parent.Fd()), base, unix.AT_REMOVEDIR); err != nil {
-		if errors.Is(err, unix.ENOTEMPTY) || errors.Is(err, unix.EEXIST) || errors.Is(err, unix.ENOENT) {
-			return nil
-		}
-		return fmt.Errorf("rmdir %q: %w", logicalDir, err)
-	}
-	_ = parent.Sync()
 	return nil
 }
 
@@ -698,17 +569,6 @@ func (a *ResourceAdapter) Probe(ctx context.Context, agentAccount string) (Resou
 		Swap:           swap,
 		Tmp:            tmpInfo,
 	}, nil
-}
-
-// LookupAccount resolves the Unix identity of agentAccount under the adapter root.
-func (a *ResourceAdapter) LookupAccount(ctx context.Context, agentAccount string) (AccountInfo, error) {
-	if err := ctx.Err(); err != nil {
-		return AccountInfo{}, fmt.Errorf("lookup account %q: %w", agentAccount, err)
-	}
-	if err := ValidateUnixAccount(agentAccount); err != nil {
-		return AccountInfo{}, err
-	}
-	return a.lookupAccount(agentAccount)
 }
 
 func (a *ResourceAdapter) lookupAccount(name string) (AccountInfo, error) {
@@ -1006,15 +866,6 @@ func (a *ResourceAdapter) probeSwap() (SwapInfo, error) {
 	return info, nil
 }
 
-// ReadSwappiness reads the live vm.swappiness integer from
-// /proc/sys/vm/swappiness under the adapter root.
-func (a *ResourceAdapter) ReadSwappiness(ctx context.Context) (int, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, false, fmt.Errorf("read vm.swappiness: %w", err)
-	}
-	return a.readSwappiness()
-}
-
 func (a *ResourceAdapter) readSwappiness() (int, bool, error) {
 	raw, err := a.readVirtualFile(procSwappinessPath)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -1133,26 +984,6 @@ func (a *ResourceAdapter) fstabHasMount(mountPoint string) (bool, error) {
 		}
 	}
 	return false, nil
-}
-
-// ReadTmpMaskState returns TmpMaskStateMasked when /etc/systemd/system/tmp.mount
-// is symlinked to /dev/null, TmpMaskStateUnmasked when absent, or ErrUnsafePath
-// when a local unit file or unexpected symlink exists at that path.
-func (a *ResourceAdapter) ReadTmpMaskState(ctx context.Context) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", fmt.Errorf("read tmp.mount mask state: %w", err)
-	}
-	masked, localUnit, unsafeLink, err := inspectTmpMountMaskPath(a.canonRoot)
-	if err != nil {
-		return "", err
-	}
-	if localUnit || unsafeLink {
-		return "", fmt.Errorf("%w: %s is a local unit or unexpected symbolic link", ErrUnsafePath, TmpMountMaskPath)
-	}
-	if masked {
-		return TmpMaskStateMasked, nil
-	}
-	return TmpMaskStateUnmasked, nil
 }
 
 func inspectTmpMountMaskPath(canonRoot string) (masked, localUnit, unsafeLink bool, err error) {
@@ -1319,7 +1150,7 @@ func (a *ResourceAdapter) DiscoverOOMDVendorOverrides(ctx context.Context) ([]st
 			}
 			entries, readErr := dir.ReadDir(maxLineEntries)
 			_ = dir.Close()
-			if readErr != nil {
+			if readErr != nil && !errors.Is(readErr, io.EOF) { // io.EOF is an empty folder
 				return nil, fmt.Errorf("read vendor dir %q: %w", logicalDir, readErr)
 			}
 			for _, ent := range entries {
@@ -1342,40 +1173,11 @@ func (a *ResourceAdapter) DiscoverOOMDVendorOverrides(ctx context.Context) ([]st
 	return out, nil
 }
 
-// ReloadManagers reloads the system systemd manager and, when active, the
-// agent account's user manager.
-func (a *ResourceAdapter) ReloadManagers(ctx context.Context, agentAccount string, uid int) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("reload systemd managers: %w", err)
-	}
-	if err := ValidateUnixAccount(agentAccount); err != nil {
-		return err
-	}
-	res, err := a.runSystemctl(ctx, cmdDaemonReload)
-	if err != nil {
-		return err
-	}
-	if res.ExitCode != 0 {
-		return fmt.Errorf("%w: systemctl daemon-reload exited %d: %s",
-			platform.ErrProviderCommandFailed, res.ExitCode, strings.TrimSpace(res.Stderr))
-	}
-	userSvc := fmt.Sprintf("user@%d.service", uid)
-	activeRes, err := a.runSystemctl(ctx, cmdIsActive, flagQuiet, userSvc)
-	if err != nil {
-		return err
-	}
-	if activeRes.ExitCode != 0 {
-		return nil
-	}
-	userRes, err := a.runSystemctl(ctx, flagUser, "--machine="+agentAccount+"@", cmdDaemonReload)
-	if err != nil {
-		return err
-	}
-	if userRes.ExitCode != 0 {
-		return fmt.Errorf("%w: user manager daemon-reload for %s exited %d: %s",
-			platform.ErrProviderCommandFailed, agentAccount, userRes.ExitCode, strings.TrimSpace(userRes.Stderr))
-	}
-	return nil
+// UserManagerRunning says whether the account uid has a session, or its services
+// run without one.
+func (a *ResourceAdapter) UserManagerRunning(ctx context.Context, uid int) (bool, error) {
+	res, err := a.runSystemctl(ctx, cmdIsActive, flagQuiet, fmt.Sprintf("user@%d.service", uid))
+	return res.ExitCode == 0, err
 }
 
 // EffectiveSliceProperties reads the effective systemd properties of
@@ -1409,31 +1211,41 @@ func (a *ResourceAdapter) EffectiveSliceProperties(ctx context.Context, agentAcc
 	}
 	parentProps := parseKeyValues(parentRes.Stdout)
 
-	memHigh, err := strconv.ParseUint(workProps["MemoryHigh"], 10, 64)
-	if err != nil {
-		return SliceProperties{}, fmt.Errorf("%w: MemoryHigh=%q", ErrParseHostFact, workProps["MemoryHigh"])
-	}
-	memMax, err := strconv.ParseUint(workProps["MemoryMax"], 10, 64)
-	if err != nil {
-		return SliceProperties{}, fmt.Errorf("%w: MemoryMax=%q", ErrParseHostFact, workProps["MemoryMax"])
-	}
-	var swapMax uint64
-	switch rawSwap := workProps["MemorySwapMax"]; rawSwap {
-	case "", infinityLiteral:
-		swapMax = math.MaxUint64
-	default:
-		swapMax, err = strconv.ParseUint(rawSwap, 10, 64)
+	// systemd prints "infinity" where nothing is limited.
+	limit := func(name string) (uint64, error) {
+		if workProps[name] == infinityLiteral {
+			return math.MaxUint64, nil
+		}
+		n, err := strconv.ParseUint(workProps[name], 10, 64)
 		if err != nil {
-			return SliceProperties{}, fmt.Errorf("%w: MemorySwapMax=%q", ErrParseHostFact, rawSwap)
+			return 0, fmt.Errorf("%w: %s=%q", ErrParseHostFact, name, workProps[name])
+		}
+		return n, nil
+	}
+	memHigh, err := limit("MemoryHigh")
+	if err != nil {
+		return SliceProperties{}, err
+	}
+	memMax, err := limit("MemoryMax")
+	if err != nil {
+		return SliceProperties{}, err
+	}
+	swapMax := uint64(math.MaxUint64)
+	if workProps["MemorySwapMax"] != "" {
+		if swapMax, err = limit("MemorySwapMax"); err != nil {
+			return SliceProperties{}, err
 		}
 	}
-	tasksMax, err := strconv.ParseUint(workProps["TasksMax"], 10, 64)
+	tasksMax, err := limit("TasksMax")
 	if err != nil {
-		return SliceProperties{}, fmt.Errorf("%w: TasksMax=%q", ErrParseHostFact, workProps["TasksMax"])
+		return SliceProperties{}, err
 	}
-	quotaUSec, err := ParseSystemdTimespanUSec(workProps["CPUQuotaPerSecUSec"])
-	if err != nil {
-		return SliceProperties{}, fmt.Errorf("%w: CPUQuotaPerSecUSec=%q: %w", ErrParseHostFact, workProps["CPUQuotaPerSecUSec"], err)
+	quotaUSec := uint64(math.MaxUint64)
+	if workProps["CPUQuotaPerSecUSec"] != infinityLiteral {
+		quotaUSec, err = ParseSystemdTimespanUSec(workProps["CPUQuotaPerSecUSec"])
+		if err != nil {
+			return SliceProperties{}, fmt.Errorf("%w: CPUQuotaPerSecUSec=%q: %w", ErrParseHostFact, workProps["CPUQuotaPerSecUSec"], err)
+		}
 	}
 	cpuWeight, err := strconv.ParseUint(parentProps["CPUWeight"], 10, 64)
 	if err != nil {
@@ -1641,7 +1453,7 @@ func (a *ResourceAdapter) UserSliceOverrides(ctx context.Context, agentHome stri
 		}
 		entries, readErr := dir.ReadDir(maxLineEntries)
 		_ = dir.Close()
-		if readErr != nil {
+		if readErr != nil && !errors.Is(readErr, io.EOF) { // io.EOF is an empty folder
 			return nil, fmt.Errorf("read user override dir %q: %w", logicalDir, readErr)
 		}
 		for _, ent := range entries {

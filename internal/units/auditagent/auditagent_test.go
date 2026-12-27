@@ -1,416 +1,487 @@
 package auditagent_test
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
-	"github.com/sathyassn/agent-workstation-kit/internal/platform"
+	"github.com/sathyassn/agent-workstation-kit/internal/health"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/auditagent"
 )
 
-type fakeInspector struct{ id platform.ProcessIdentity }
+const noRecord = "(absent)"
 
-func (f fakeInspector) Self(context.Context) (platform.ProcessIdentity, error) { return f.id, nil }
-func (f fakeInspector) Alive(context.Context, platform.ProcessIdentity) (bool, error) {
-	return true, nil
-}
+var errCut = errors.New("simulated cut")
 
-type fakeVerifier struct {
-	results map[contract.UnitID]contract.CheckResult
-}
-
-func (v *fakeVerifier) VerifyUnit(_ context.Context, unit contract.UnitID) (contract.CheckResult, error) {
-	if res, ok := v.results[unit]; ok {
-		return res, nil
-	}
-	return contract.CheckResult{Name: contract.CheckName(unit), OK: false, Detail: "missing"}, nil
+// account is an account with made-up answers of its parts and the real engine.
+type account struct {
+	state string
+	table *platformtest.ProcessTable
+	// reports are the answers. A part without one is in place.
+	reports map[contract.UnitID]health.Report
+	// asked are the parts of the last question.
+	asked []contract.UnitID
+	// cutWhen ends the process as soon as the record holds this.
+	cutWhen func(record string) bool
 }
 
-type fakeHost struct {
-	*auditagent.OSHost
-	username   string
-	uid        int
-	gid        int
-	checkCalls int
-}
-
-func (f *fakeHost) CurrentUser(context.Context) (string, contract.Owner, error) {
-	return f.username, contract.Owner{UID: f.uid, GID: f.gid}, nil
-}
-
-func (f *fakeHost) RunAgentChecks(ctx context.Context, cfg auditagent.Config) ([]contract.CheckResult, error) {
-	f.checkCalls++
-	return f.OSHost.RunAgentChecks(ctx, cfg)
-}
-
-type backupMetaEntry struct {
-	mode  fs.FileMode
-	owner contract.Owner
-}
-
-// revertTx is a unit-local revert harness exercising Unit.Revert directly until
-// EPC-005 wires full engine-driven revert transactions.
-type revertTx struct {
-	declared   map[string]bool
-	backups    map[contract.BackupRef][]byte
-	backupMeta map[contract.BackupRef]backupMetaEntry
-	failPath   string
-	failedOnce map[string]bool
-	events     []contract.Event
-}
-
-var (
-	_ contract.Tx                 = (*revertTx)(nil)
-	_ auditagent.BackupReader     = (*revertTx)(nil)
-	_ auditagent.BackupMetaReader = (*revertTx)(nil)
-)
-
-func (r *revertTx) Backup(ref contract.BackupRef) ([]byte, bool) {
-	b, ok := r.backups[ref]
-	if !ok {
-		return nil, false
-	}
-	return bytes.Clone(b), true
-}
-
-func (r *revertTx) BackupMeta(ref contract.BackupRef) (fs.FileMode, contract.Owner, bool) {
-	m, ok := r.backupMeta[ref]
-	return m.mode, m.owner, ok
-}
-
-func (r *revertTx) shouldFail(path string) bool {
-	if r.failPath == "" || r.failPath != path {
-		return false
-	}
-	if r.failedOnce == nil {
-		r.failedOnce = map[string]bool{}
-	}
-	if r.failedOnce[path] {
-		return false
-	}
-	r.failedOnce[path] = true
-	return true
-}
-
-func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm fs.FileMode, _ contract.Owner) error {
-	if !r.declared[path] {
-		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
-	}
-	if r.shouldFail(path) {
-		return errors.New("injected mid-revert write interruption")
-	}
-	tmp := path + ".revert-tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	if err := os.Chmod(tmp, perm); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("chmod %s: %w", path, err)
-	}
-	return os.Rename(tmp, path)
-}
-
-func (r *revertTx) Remove(_ context.Context, path string) error {
-	if !r.declared[path] {
-		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
-	}
-	if r.shouldFail(path) {
-		return errors.New("injected mid-revert remove interruption")
-	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove %s: %w", path, err)
-	}
-	return nil
-}
-
-func (r *revertTx) Emit(e contract.Event) { r.events = append(r.events, e) }
-func (r *revertTx) RenderTemplate(context.Context, string, contract.TemplateID, contract.TemplateVars, fs.FileMode, contract.Owner) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) EnsureBlock(context.Context, string, contract.ManagedBlock) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) RemoveBlock(context.Context, string, contract.BlockID) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) Package(context.Context, contract.PackageState) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) Service(context.Context, contract.ServiceState) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) UserGroup(context.Context, contract.UserGroupState) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) Check(context.Context, contract.CheckSpec) (contract.CheckResult, error) {
-	return contract.CheckResult{}, errors.New("not implemented")
-}
-func (r *revertTx) SetState(context.Context, contract.StateProvider, contract.StateKey, contract.State) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) Run(context.Context, contract.Command) (contract.CommandResult, error) {
-	return contract.CommandResult{}, errors.New("not implemented")
-}
-
-// auditFixtureDir creates a private directory outside shared temporary paths,
-// whose writable ancestors would cause the real export guard to reject it.
-func auditFixtureDir(t *testing.T) string {
+func newAccount(t *testing.T) *account {
 	t.Helper()
-	home, err := os.UserHomeDir()
+	home, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
-		t.Fatalf("UserHomeDir: %v", err)
+		t.Fatal(err)
 	}
-	home, err = filepath.EvalSymlinks(home)
-	if err != nil {
-		t.Fatalf("resolve home directory: %v", err)
+	a := &account{state: filepath.Join(home, "state"), table: platformtest.NewProcessTable("boot-1"), reports: map[contract.UnitID]health.Report{}}
+	if err := os.Mkdir(a.state, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	dir, err := os.MkdirTemp(home, ".wskit-audit-agent-test-*")
-	if err != nil {
-		t.Fatalf("create audit test directory: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := os.RemoveAll(dir); err != nil {
-			t.Errorf("remove audit test directory: %v", err)
-		}
-	})
-	return dir
+	return a
 }
 
-func TestConfigValidationAccountGuardPathTrustDefaultFailClosedAndRedaction(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	const defaultExport = "/tmp/wskit-audit-agent/latest.json"
-
-	for _, tc := range []struct {
-		name string
-		def  string
-		in   map[contract.ConfigKey]string
-	}{
-		{"unknown_key", defaultExport, map[contract.ConfigKey]string{contract.ConfigKey("audit_agent.extra"): "1"}},
-		{"removed_export_path_key", defaultExport, map[contract.ConfigKey]string{contract.ConfigKey("audit_agent.export_path"): "/tmp/other.json"}},
-		{"root_account", defaultExport, map[contract.ConfigKey]string{auditagent.ConfigKeyAgentAccount: "root"}},
-		{"ask_account", defaultExport, map[contract.ConfigKey]string{auditagent.ConfigKeyAgentAccount: "ask"}},
-		{"relative_default_export", "rel/latest.json", nil},
-		{"traversal_default_export", "/tmp/../etc/latest.json", nil},
-		{"unknown_check", defaultExport, map[contract.ConfigKey]string{auditagent.ConfigKeyRequireChecks: "shell,unknown"}},
-	} {
-		if _, _, err := auditagent.ParseConfig(tc.def, tc.in); !errors.Is(err, auditagent.ErrInvalidConfig) {
-			t.Fatalf("ParseConfig(%s) = %v, want ErrInvalidConfig", tc.name, err)
-		}
-	}
-
-	// Redaction MUST mask bearer and vendor tokens.
-	redacted := auditagent.RedactDetail("auth header Bearer abc12345 and tskey-synthetic-99")
-	if strings.Contains(redacted, "abc12345") || strings.Contains(redacted, "tskey-synthetic-99") {
-		t.Fatalf("RedactDetail leaked token: %q", redacted)
-	}
-
-	realTmp := auditFixtureDir(t)
-	exportPath := filepath.Join(realTmp, "latest.json")
-	osHost, err := auditagent.NewOSHost(auditagent.WithOS("linux"), auditagent.WithDefaultExportPath(exportPath))
-	if err != nil {
-		t.Fatalf("NewOSHost: %v", err)
-	}
-
-	// Default OSHost with NO DependencyVerifier wired MUST fail closed for all S8b checks
-	// (never passing on bare file existence).
-	cfg, _, err := auditagent.ParseConfig(exportPath, nil)
-	if err != nil {
-		t.Fatalf("ParseConfig(default): %v", err)
-	}
-	unwiredChecks, err := osHost.RunAgentChecks(ctx, cfg)
-	if err != nil {
-		t.Fatalf("RunAgentChecks(unwired): %v", err)
-	}
-	if len(unwiredChecks) != 4 {
-		t.Fatalf("RunAgentChecks(unwired) len=%d, want 4", len(unwiredChecks))
-	}
-	for _, c := range unwiredChecks {
-		if c.OK || !strings.Contains(c.Detail, "unverified") {
-			t.Fatalf("unwired check %+v must fail closed with unverified detail", c)
-		}
-	}
-
-	// Running as root OR wrong account MUST fail closed with ErrWrongAccount.
-	rootHost := &fakeHost{OSHost: osHost, username: "root", uid: 0, gid: 0}
-	if _, err := auditagent.New(rootHost).Plan(ctx, contract.Inputs{}); !errors.Is(err, auditagent.ErrWrongAccount) {
-		t.Fatalf("Plan(root) = %v, want ErrWrongAccount", err)
-	}
-	wrongHost := &fakeHost{OSHost: osHost, username: "other-user", uid: os.Getuid(), gid: os.Getgid()}
-	if _, err := auditagent.New(wrongHost).Plan(ctx, contract.Inputs{
-		Config: map[contract.ConfigKey]string{auditagent.ConfigKeyAgentAccount: "agent-01"},
-	}); !errors.Is(err, auditagent.ErrWrongAccount) {
-		t.Fatalf("Plan(wrong account) = %v, want ErrWrongAccount", err)
-	}
-
-	// Group/world-writable export directory MUST fail closed with ErrUntrustedPath.
-	if err := osHost.VerifyPathTrust(ctx, exportPath); err != nil {
-		t.Fatalf("VerifyPathTrust(private fixture) = %v, want nil", err)
-	}
-	writableDir := filepath.Join(realTmp, "writable")
-	if err := os.Mkdir(writableDir, 0o700); err != nil {
-		t.Fatalf("mkdir writableDir: %v", err)
-	}
-	if err := os.Chmod(writableDir, 0o777); err != nil { //nolint:gosec // intentionally writable test dir
-		t.Fatalf("chmod writableDir: %v", err)
-	}
-	if err := osHost.VerifyPathTrust(ctx, filepath.Join(writableDir, "latest.json")); !errors.Is(err, auditagent.ErrUntrustedPath) {
-		t.Fatalf("VerifyPathTrust(0777 dir) = %v, want ErrUntrustedPath", err)
-	}
+func (a *account) is(id contract.UnitID, state health.State, findings ...string) {
+	a.reports[id] = health.Report{Unit: id, State: state, Findings: findings}
 }
 
-func TestMissingExportDirBlockerRollbackAndInterruptedRevertThroughRealEngine(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	realTmp := auditFixtureDir(t)
-	exportDir := filepath.Join(realTmp, "export")
-	journalDir := filepath.Join(realTmp, "journal")
-	lockPath := filepath.Join(realTmp, "host.lock")
-	if err := os.MkdirAll(journalDir, 0o700); err != nil {
-		t.Fatalf("mkdir %s: %v", journalDir, err)
+func (a *account) journal() string { return filepath.Join(a.state, "journal") }
+
+func (a *account) path() string { return filepath.Join(a.state, auditagent.RecordFilename) }
+
+func (a *account) record(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(a.path())
+	if errors.Is(err, fs.ErrNotExist) {
+		return noRecord
 	}
-	exportPath := filepath.Join(exportDir, "latest.json")
-	verifier := &fakeVerifier{
-		results: map[contract.UnitID]contract.CheckResult{
-			contract.UnitShell:         {Name: "shell", OK: true, Detail: "ok"},
-			contract.UnitTools:         {Name: "tools", OK: true, Detail: "ok"},
-			contract.UnitAgentSettings: {Name: "agent-settings", OK: true, Detail: "ok"},
-			contract.UnitMCP:           {Name: "mcp", OK: false, Detail: "mcp receipt missing"},
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// open is the part in a new process.
+func (a *account) open(t *testing.T) *auditagent.Unit {
+	t.Helper()
+	u := auditagent.New(auditagent.Options{
+		StateDir: a.state, System: "linux", Account: "agent",
+		Ask: func(_ context.Context, parts []contract.UnitID) []health.Report {
+			a.asked = parts
+			out := make([]health.Report, len(parts))
+			for i, id := range parts {
+				out[i] = health.Report{Unit: id, State: health.InPlace}
+				if r, ok := a.reports[id]; ok {
+					out[i] = r
+				}
+			}
+			return out
 		},
+	})
+	if _, err := os.Stat(a.journal()); err == nil {
+		last, left, err := engine.LastApplied(a.journal(), u.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.SetLast(last, left)
 	}
-	osHost, err := auditagent.NewOSHost(
-		auditagent.WithOS("linux"),
-		auditagent.WithDefaultExportPath(exportPath),
-		auditagent.WithDependencyVerifier(verifier),
-	)
-	if err != nil {
-		t.Fatalf("NewOSHost: %v", err)
-	}
+	return u
+}
 
-	fh := &fakeHost{
-		OSHost:   osHost,
-		username: "agent-01",
-		uid:      os.Getuid(),
-		gid:      os.Getgid(),
+func (a *account) plan(t *testing.T, u *auditagent.Unit, in contract.Inputs) contract.Plan {
+	t.Helper()
+	p, err := u.Plan(t.Context(), in)
+	if err != nil {
+		t.Fatal(err)
 	}
-	u := auditagent.New(fh)
-	eng, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    lockPath,
-		Scope:       contract.ScopeUser,
-		Containment: platformtest.NewContainment(platformtest.NewProcessTable("boot-epc022-aa")),
-		Inspector:   fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-epc022-aa"}},
+	return p
+}
+
+// process gives do an engine. The process is gone when do returns.
+func (a *account) process(t *testing.T, do func(e *engine.Engine) error) error {
+	t.Helper()
+	self := a.table.Spawn()
+	defer a.table.Kill(self)
+	e, err := engine.New(engine.Options{
+		JournalDir: a.journal(), HostLock: filepath.Join(a.state, "host.lock"), Scope: contract.ScopeUser,
+		Containment: platformtest.NewContainment(a.table), Inspector: a.table.Inspector(self),
+		Now: func() time.Time {
+			if a.cutWhen != nil && a.cutWhen(a.record(t)) {
+				panic(errCut)
+			}
+			return time.Now()
+		},
 	})
 	if err != nil {
-		t.Fatalf("engine.New: %v", err)
+		t.Fatal(err)
 	}
+	return do(e)
+}
 
-	// 0. Starting WITHOUT exportDir: real-engine Plan MUST report a clear blocker naming exportDir
-	// so Plan agrees with engine.Engine.Apply (backupOne requires existing parent dir until EPC-005).
-	blockedPlan, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
-		auditagent.ConfigKeyAgentAccount: "agent-01",
-	}})
-	if err != nil {
-		t.Fatalf("engine.Plan(missing exportDir): %v", err)
-	}
-	if len(blockedPlan.BlockedBy) != 1 || !strings.Contains(blockedPlan.BlockedBy[0], exportDir) {
-		t.Fatalf("Plan(missing exportDir).BlockedBy = %v, want 1 blocker naming %s", blockedPlan.BlockedBy, exportDir)
-	}
-	if err := u.Apply(ctx, &revertTx{declared: map[string]bool{exportPath: true}}, blockedPlan); !errors.Is(err, auditagent.ErrPlanBlocked) {
-		t.Fatalf("Apply(blocked plan) = %v, want ErrPlanBlocked", err)
-	}
+func (a *account) apply(t *testing.T, in contract.Inputs) error {
+	t.Helper()
+	u := a.open(t)
+	return a.process(t, func(e *engine.Engine) error {
+		p, err := e.Plan(t.Context(), u, in)
+		if err != nil {
+			return err
+		}
+		if err := e.RecordAccountBaseline(t.Context(), u); err != nil {
+			return err
+		}
+		return e.Apply(t.Context(), u, p)
+	})
+}
 
-	// Create exportDir (0700) and re-plan; Plan now succeeds with zero blockers.
-	if err := os.MkdirAll(exportDir, 0o700); err != nil {
-		t.Fatalf("mkdir %s: %v", exportDir, err)
-	}
+func (a *account) undo(t *testing.T) error {
+	t.Helper()
+	return a.process(t, func(e *engine.Engine) error {
+		p, err := e.PlanUndo(t.Context())
+		if err != nil {
+			return err
+		}
+		_, err = e.Undo(t.Context(), engine.ApprovalPhrase(p.Digest))
+		return err
+	})
+}
 
-	// Before Apply, non-authoritative summary MUST be absent.
-	if _, ok, err := auditagent.ReadAgentAuditSummary(ctx, fh, exportPath); err != nil || ok {
-		t.Fatalf("ReadAgentAuditSummary(before) = (%v, %v), want absent", ok, err)
-	}
+// cut runs do in a process that ends as soon as the record holds what when says.
+func (a *account) cut(t *testing.T, when func(record string) bool, do func() error) {
+	t.Helper()
+	a.cutWhen = when
+	defer func() {
+		a.cutWhen = nil
+		if r := recover(); r != errCut { //nolint:errorlint // the exact value this test panics with
+			t.Fatalf("the command ended with %v, want the cut", r)
+		}
+	}()
+	err := do()
+	t.Fatalf("the command came to its end: %v", err)
+}
 
-	plan, err := eng.Plan(ctx, u, contract.Inputs{Config: map[contract.ConfigKey]string{
-		auditagent.ConfigKeyAgentAccount: "agent-01",
-	}})
-	if err != nil {
-		t.Fatalf("engine.Plan: %v", err)
-	}
-	if len(plan.BlockedBy) != 0 {
-		t.Fatalf("Plan(with exportDir) blocked unexpectedly: %v", plan.BlockedBy)
-	}
-	if fh.checkCalls != 0 {
-		t.Fatalf("Plan must be side-effect-free; checkCalls=%d", fh.checkCalls)
-	}
+func options(parts string) contract.Inputs {
+	return contract.Inputs{Config: map[contract.ConfigKey]string{auditagent.ConfigKeyRequireChecks: parts}}
+}
 
-	// 1. Failing S8b dependency check MUST fail Apply, roll back exportPath, and leave summary absent!
-	if err := eng.Apply(ctx, u, plan); !errors.Is(err, auditagent.ErrAuditFailed) {
-		t.Fatalf("Apply(failing mcp check) = %v, want ErrAuditFailed", err)
+func TestParseParts(t *testing.T) {
+	t.Parallel()
+	got, err := auditagent.ParseParts(" tools,shell, tools")
+	if want := []contract.UnitID{contract.UnitShell, contract.UnitTools}; err != nil || !slices.Equal(got, want) {
+		t.Errorf("parts = %v, %v, want %v", got, err, want)
 	}
-	if _, err := os.Stat(exportPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("exportPath must be rolled back on failed audit: %v", err)
-	}
-	if _, ok, err := auditagent.ReadAgentAuditSummary(ctx, fh, exportPath); err != nil || ok {
-		t.Fatalf("ReadAgentAuditSummary(after failed audit) = (%v, %v), want absent", ok, err)
-	}
-
-	// 2. Passing all S8b dependency checks creates parent dirs (0700), commits redacted export (0600), and passes Verify!
-	verifier.results[contract.UnitMCP] = contract.CheckResult{Name: "mcp", OK: true, Detail: "ok Bearer secret123"}
-	if err := eng.Apply(ctx, u, plan); err != nil {
-		t.Fatalf("Apply(all passing): %v", err)
-	}
-	dirInfo, err := os.Stat(exportDir)
-	if err != nil || dirInfo.Mode().Perm() != 0o700 {
-		t.Fatalf("exportDir stat = (%v, %v), want mode 0700", dirInfo, err)
-	}
-	rawExport, err := os.ReadFile(exportPath) //nolint:gosec // temp export
-	if err != nil {
-		t.Fatalf("read export: %v", err)
-	}
-	if strings.Contains(string(rawExport), "secret123") {
-		t.Fatalf("summary export leaked token:\n%s", rawExport)
-	}
-	rec, ok, err := auditagent.ReadAgentAuditSummary(ctx, fh, exportPath)
-	if err != nil || !ok || !rec.Passed {
-		t.Fatalf("ReadAgentAuditSummary(after passing audit) = (%+v, %v, %v), want passing", rec, ok, err)
-	}
-
-	// 3. Interrupted Revert on exportPath + idempotent repeat Revert.
-	entries, _ := os.ReadDir(filepath.Join(journalDir, "receipts"))
-	var receipt contract.Receipt
-	for _, en := range entries {
-		raw, _ := os.ReadFile(filepath.Join(journalDir, "receipts", en.Name())) //nolint:gosec // temp receipt
-		var cand contract.Receipt
-		if err := json.Unmarshal(raw, &cand); err == nil && cand.Outcome == contract.OutcomeVerified {
-			receipt = cand
+	for _, text := range []string{"", ",", "shell,", "power", "shell tools"} {
+		if parts, err := auditagent.ParseParts(text); !errors.Is(err, auditagent.ErrInvalidConfig) || !strings.Contains(err.Error(), "agent-settings, mcp, shell, tools") {
+			t.Errorf("%q = %v, %v, want an error that names the parts", text, parts, err)
 		}
 	}
-	if receipt.RunID == "" {
-		t.Fatalf("did not find verified receipt")
+}
+
+// The preview names each part that is not in place and the way on. Such a plan
+// writes nothing.
+func TestPlanNamesWhatIsWrong(t *testing.T) {
+	t.Parallel()
+	wants := map[health.State]string{
+		health.NotApplied:         "tools is not applied. Apply it first with `wskit tools apply`",
+		health.Changed:            "tools was changed by somebody: one; two. See `wskit tools status`",
+		health.Failing:            "a check of tools fails: one; two. See `wskit tools verify`",
+		health.WaitsForPerson:     "tools waits for a step of a person: one; two. See `wskit tools status`",
+		health.WaitsForCheck:      "tools waits for a check: one; two. Check it with `wskit tools verify`",
+		health.NeedsAdministrator: "tools could not be checked: one; two. See `wskit tools status`",
+		health.NeedsOtherAccount:  "tools could not be checked: one; two. See `wskit tools status`",
+		health.NotAvailable:       "tools cannot be checked: one; two. Take it out of audit_agent.require_checks, and start again with `wskit audit-agent plan --config FILE`",
+		health.Unknown:            "tools could not be checked: one; two. See `wskit tools status`",
 	}
-	rtx := &revertTx{declared: map[string]bool{exportPath: true}, failPath: exportPath}
-	if err := auditagent.New(fh).Revert(ctx, rtx, receipt); err == nil {
-		t.Fatalf("expected injected revert interruption")
+	for _, state := range health.AllStates() { // a new state needs a command too
+		if state == health.InPlace {
+			continue
+		}
+		want, known := wants[state]
+		if !known {
+			t.Errorf("no text for the state %s", state)
+			continue
+		}
+		a := newAccount(t)
+		a.is(contract.UnitTools, state, "one", "two")
+		u := a.open(t)
+		p := a.plan(t, u, options("shell,tools"))
+		if !slices.Equal(p.BlockedBy, []string{want}) {
+			t.Errorf("%s: blocked by %q, want %q", state, p.BlockedBy, want)
+		}
+		res, err := u.Verify(t.Context(), p)
+		if err != nil || res.Outcome != contract.OutcomeFailed || !slices.Contains(res.Checks, contract.CheckResult{Name: "tools", Detail: want}) {
+			t.Errorf("%s: verify = %+v, %v", state, res, err)
+		}
 	}
-	rtx.failPath = ""
-	if err := auditagent.New(fh).Revert(ctx, rtx, receipt); err != nil {
-		t.Fatalf("resumed Revert: %v", err)
+	a := newAccount(t)
+	a.is(contract.UnitTools, health.Failing, "one")
+	if err := a.apply(t, contract.Inputs{}); err == nil || a.record(t) != noRecord {
+		t.Errorf("apply = %v, and the record is %s", err, a.record(t))
 	}
-	if _, err := os.Stat(exportPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected exportPath removed on Revert, got err=%v", err)
+}
+
+// The record of a blocked plan never says that a broken part is in place. And while
+// a part is broken, the record of the last apply is not called wrong.
+func TestABrokenPartIsNotInTheRecord(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	want := a.plan(t, a.open(t), options("shell")).Changes[0]
+	a.is(contract.UnitTools, health.Failing, "one")
+	if got := a.plan(t, a.open(t), options("shell,tools")).Changes[0]; got != want {
+		t.Errorf("the plan with a broken part = %+v, want the record without it, %+v", got, want)
 	}
-	if err := auditagent.New(fh).Revert(ctx, rtx, receipt); err != nil {
-		t.Fatalf("idempotent repeat Revert: %v", err)
+
+	a.is(contract.UnitTools, health.InPlace)
+	if err := a.apply(t, options("shell,tools")); err != nil {
+		t.Fatal(err)
+	}
+	a.is(contract.UnitTools, health.Failing, "one")
+	u := a.open(t)
+	p := a.plan(t, u, contract.Inputs{})
+	res, err := u.VerifyLast(t.Context(), p)
+	if err != nil || p.Changes[0].Action != contract.ActionNone {
+		t.Errorf("the plan after the apply = %+v, %v", p, err)
+	}
+	for _, c := range res.Checks {
+		if c.OK == (c.Name == "tools") {
+			t.Errorf("verify = %+v, want only tools to fail", res.Checks)
+		}
+	}
+}
+
+// A check that does not answer once for each part writes nothing.
+func TestAnswersThatDoNotFitWriteNothing(t *testing.T) {
+	t.Parallel()
+	good := func(ids ...contract.UnitID) (out []health.Report) {
+		for _, id := range ids {
+			out = append(out, health.Report{Unit: id, State: health.InPlace})
+		}
+		return out
+	}
+	for name, answers := range map[string][]health.Report{
+		"none": nil, "one less": good(contract.UnitShell), "one twice": good(contract.UnitShell, contract.UnitShell),
+		"one more": good(contract.UnitShell, contract.UnitTools, contract.UnitMCP), "another one": good(contract.UnitShell, contract.UnitMCP),
+	} {
+		u := auditagent.New(auditagent.Options{StateDir: t.TempDir(), Ask: func(context.Context, []contract.UnitID) []health.Report { return answers }})
+		if p, err := u.Plan(t.Context(), options("shell,tools")); !errors.Is(err, auditagent.ErrAnswers) {
+			t.Errorf("%s: plan = %+v, %v, want an error", name, p, err)
+		}
+	}
+}
+
+// A part that this version does not have is named and does not block, unless a
+// person asks for it.
+func TestAPartThatThisVersionDoesNotHave(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	a.is(contract.UnitMCP, health.NotAvailable, "not in this version")
+	u := a.open(t)
+	p := a.plan(t, u, contract.Inputs{})
+	notes, err := u.Notes(t.Context(), p)
+	if err != nil || len(p.BlockedBy) != 0 || !strings.Contains(strings.Join(notes, "\n"), "Not checked, because this version of wskit does not have it: mcp.") {
+		t.Errorf("blocked by %q, notes %q, %v", p.BlockedBy, notes, err)
+	}
+	p = a.plan(t, u, options("mcp,shell"))
+	if len(p.BlockedBy) != 1 || !strings.Contains(p.BlockedBy[0], "mcp cannot be checked: not in this version. Take it out of audit_agent.require_checks") {
+		t.Errorf("a named part: blocked by %q", p.BlockedBy)
+	}
+	if err := a.apply(t, contract.Inputs{}); err != nil {
+		t.Fatal(err)
+	}
+	// A later version has the part, and the record does not keep it out of the check.
+	a.is(contract.UnitMCP, health.NotApplied)
+	if p = a.plan(t, a.open(t), contract.Inputs{}); len(p.BlockedBy) != 1 || !strings.Contains(p.BlockedBy[0], "mcp is not applied") {
+		t.Errorf("in a later version: blocked by %q", p.BlockedBy)
+	}
+}
+
+func TestWhatAPartSaysIsCleaned(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	a.is(contract.UnitTools, health.Failing, "Bearer made-up-1 and tskey-made-up-2\nghp_madeup3\x1b[31m")
+	text := a.plan(t, a.open(t), contract.Inputs{}).BlockedBy[0]
+	for _, never := range []string{"made-up-1", "made-up-2", "madeup3", "\n", "\x1b"} {
+		if strings.Contains(text, never) {
+			t.Errorf("the text holds %q: %q", never, text)
+		}
+	}
+}
+
+// A person names the parts once. An edited record does not take one out.
+func TestTheOptionsOfTheLastApplyStay(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	if err := a.apply(t, options("shell,tools")); err != nil {
+		t.Fatal(err)
+	}
+	record := a.record(t)
+	a.plan(t, a.open(t), contract.Inputs{})
+	if want := []contract.UnitID{contract.UnitShell, contract.UnitTools}; !slices.Equal(a.asked, want) {
+		t.Errorf("without options it asked %v, want %v", a.asked, want)
+	}
+	if err := a.apply(t, contract.Inputs{}); err != nil || a.record(t) != record {
+		t.Errorf("a second apply = %v, record\n%s", err, a.record(t))
+	}
+	for name, edited := range map[string]string{
+		"one part less": strings.Replace(record, "\"shell\",\n    ", "", 1), "damaged": record[:len(record)/2], "empty": "",
+	} {
+		if edited == record {
+			t.Fatalf("%s: the test does not change the record", name)
+		}
+		if err := os.WriteFile(a.path(), []byte(edited), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		u := a.open(t)
+		p := a.plan(t, u, contract.Inputs{})
+		if !slices.Equal(a.asked, auditagent.AllParts()) {
+			t.Errorf("%s: it asked %v, want every part", name, a.asked)
+		}
+		if res, err := u.VerifyLast(t.Context(), p); err != nil || res.Outcome != contract.OutcomeFailed {
+			t.Errorf("%s: verify = %+v, %v", name, res, err)
+		}
+		if err := a.apply(t, contract.Inputs{}); !errors.Is(err, engine.ErrDriftFound) || a.record(t) != edited {
+			t.Errorf("%s: apply = %v", name, err)
+		}
+	}
+}
+
+func TestOnlyTheAccountOfTheAgents(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	for agent, blocked := range map[string]int{"": 0, "agent": 0, "other": 1} {
+		p := a.plan(t, a.open(t), contract.Inputs{Config: map[contract.ConfigKey]string{auditagent.ConfigKeyAgentAccount: agent}})
+		if len(p.BlockedBy) != blocked {
+			t.Errorf("with the account %q: blocked by %q", agent, p.BlockedBy)
+		}
+	}
+}
+
+func TestOnlyTheAccountReadsTheRecord(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	if err := a.apply(t, contract.Inputs{}); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(a.path()); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("the record: %v, %v, want the rights 0600", info, err)
+	}
+}
+
+// Something goes wrong between the preview and the write.
+func TestApplyAsksOnceMore(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	u := a.open(t)
+	err := a.process(t, func(e *engine.Engine) error {
+		p, err := e.Plan(t.Context(), u, contract.Inputs{})
+		if err != nil {
+			return err
+		}
+		a.is(contract.UnitShell, health.Changed, "somebody was here")
+		return e.Apply(t.Context(), u, p)
+	})
+	if err == nil || a.record(t) != noRecord {
+		t.Errorf("apply = %v, record\n%s", err, a.record(t))
+	}
+}
+
+func TestAStoppedCheckIsNoFinding(t *testing.T) {
+	t.Parallel()
+	ctx, stop := context.WithCancel(t.Context())
+	u := auditagent.New(auditagent.Options{StateDir: t.TempDir(), Ask: func(context.Context, []contract.UnitID) []health.Report {
+		stop()
+		return []health.Report{{Unit: contract.UnitShell, State: health.Unknown}}
+	}})
+	if p, err := u.Plan(ctx, contract.Inputs{}); !errors.Is(err, context.Canceled) {
+		t.Errorf("plan = %+v, %v, want the stop", p, err)
+	}
+}
+
+// The process ends right after its only change, in the apply and in the undo. The
+// put-back brings the state before the run, and everything goes on.
+func TestACutAfterTheChange(t *testing.T) {
+	t.Parallel()
+	there := func(record string) bool { return record != noRecord }
+	gone := func(record string) bool { return record == noRecord }
+	putBack := func(a *account) {
+		t.Helper()
+		if err := a.process(t, func(e *engine.Engine) error {
+			p, err := e.PlanPutBack(t.Context())
+			if err == nil {
+				_, err = e.PutBack(t.Context(), engine.ApprovalPhrase(p.Digest))
+			}
+			return err
+		}); err != nil {
+			t.Fatalf("put-back = %v", err)
+		}
+	}
+
+	a := newAccount(t)
+	a.cut(t, there, func() error { return a.apply(t, contract.Inputs{}) })
+	if a.record(t) == noRecord {
+		t.Fatal("the cut came before the change")
+	}
+	if err := a.apply(t, contract.Inputs{}); err == nil {
+		t.Error("an apply went over the open run")
+	}
+	putBack(a)
+	if got := a.record(t); got != noRecord {
+		t.Fatalf("after the put-back the record is\n%s", got)
+	}
+	if err := a.apply(t, contract.Inputs{}); err != nil {
+		t.Fatal(err)
+	}
+	record := a.record(t)
+
+	a.cut(t, gone, func() error { return a.undo(t) })
+	if got := a.record(t); got != noRecord {
+		t.Fatalf("the cut came before the change:\n%s", got)
+	}
+	putBack(a)
+	if got := a.record(t); got != record {
+		t.Fatalf("after the put-back of the undo the record is\n%s\nwant\n%s", got, record)
+	}
+	if err := a.undo(t); err != nil || a.record(t) != noRecord {
+		t.Fatalf("the undo after the put-back = %v, record\n%s", err, a.record(t))
+	}
+	if err := a.apply(t, contract.Inputs{}); err != nil {
+		t.Fatalf("a new apply = %v", err)
+	}
+	if err := a.undo(t); err != nil || a.record(t) != noRecord {
+		t.Fatalf("a new undo = %v, record\n%s", err, a.record(t))
+	}
+}
+
+// A second undo finds nothing. A file that somebody puts there after the first one
+// stays.
+func TestASecondUndoFindsNothing(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	if err := a.apply(t, contract.Inputs{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.undo(t); err != nil || a.record(t) != noRecord {
+		t.Fatalf("the first undo = %v, record\n%s", err, a.record(t))
+	}
+	const mine = "mine\n"
+	if err := os.WriteFile(a.path(), []byte(mine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.process(t, func(e *engine.Engine) error {
+		p, err := e.PlanUndo(t.Context())
+		if err == nil && p.Action != engine.RecoveryNothing {
+			t.Errorf("the second undo wants to %s: %+v", p.Action, p.Targets)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.undo(t); err != nil || a.record(t) != mine {
+		t.Errorf("the second undo = %v, record\n%s", err, a.record(t))
 	}
 }

@@ -5,9 +5,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
@@ -331,8 +334,8 @@ func TestResourceAdapterProbeAndPrerequisites(t *testing.T) {
 		t.Fatalf("role = %q, want headless", infoHeadless.Role)
 	}
 
-	// Systemd version below 248 is refused.
-	runner.version = "systemd 247 (247.3-7)\n"
+	// A systemd that cannot reload the managers of the users is refused.
+	runner.version = "systemd 252 (252.39-1)\n"
 	if _, err := adapter.Probe(t.Context(), "agent-01"); !errors.Is(err, linux.ErrSystemdTooOld) {
 		t.Fatalf("old systemd err = %v, want ErrSystemdTooOld", err)
 	}
@@ -359,18 +362,6 @@ func TestResourceAdapterRefusesSymlinkInsideRoot(t *testing.T) {
 		t.Fatalf("NewResourceAdapter: %v", err)
 	}
 
-	linkPath := filepath.Join(root, "etc", "systemd", "user", "agent-work.slice")
-	if err := os.Symlink("/tmp/escape", linkPath); err != nil {
-		t.Fatalf("symlink: %v", err)
-	}
-	st, err := adapter.ReadFile(t.Context(), linux.AgentWorkSlicePath)
-	if err != nil {
-		t.Fatalf("ReadFile symlink: %v", err)
-	}
-	if !st.Exists || !st.Symlink {
-		t.Fatalf("expected Symlink=true, got %+v", st)
-	}
-
 	// Symlink directory component fails EnsureDir closed.
 	dirLink := filepath.Join(root, "etc", "systemd", "user", "agent.slice.d")
 	if err := os.Symlink("/tmp", dirLink); err != nil {
@@ -378,6 +369,61 @@ func TestResourceAdapterRefusesSymlinkInsideRoot(t *testing.T) {
 	}
 	if err := adapter.EnsureDir(t.Context(), linux.AgentParentSliceDir, 0o755); !errors.Is(err, linux.ErrUnsafePath) {
 		t.Fatalf("EnsureDir symlink dir = %v, want ErrUnsafePath", err)
+	}
+}
+
+// TestEnsureDirModesDoNotDependOnUmask creates the drop-in folder that each
+// user's systemd manager reads without root. Every folder EnsureDir creates
+// must have exactly the mode asked for, and a folder that was already there
+// keeps its own. The umask is process-wide, so this test is not parallel: Go
+// starts the package's parallel tests only after the sequential ones return.
+func TestEnsureDirModesDoNotDependOnUmask(t *testing.T) {
+	for _, mask := range []int{0o002, 0o022, 0o027, 0o077} {
+		t.Run(strconv.FormatInt(int64(mask), 8), func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatalf("eval symlinks: %v", err)
+			}
+			if err := os.Mkdir(filepath.Join(root, "etc"), 0o700); err != nil {
+				t.Fatalf("mkdir etc: %v", err)
+			}
+			adapter, err := linux.NewResourceAdapter(root, newFakeSystemctlRunner(), linux.DefaultResourceBinaries())
+			if err != nil {
+				t.Fatalf("NewResourceAdapter: %v", err)
+			}
+
+			old := unix.Umask(mask)
+			ensureErr := adapter.EnsureDir(t.Context(), linux.AgentParentSliceDir, 0o755)
+			unix.Umask(old)
+			if ensureErr != nil {
+				t.Fatalf("EnsureDir under umask %#o: %v", mask, ensureErr)
+			}
+			assertDirMode(t, filepath.Join(root, "etc"), 0o700)
+			for _, rel := range []string{"etc/systemd", "etc/systemd/user", "etc/systemd/user/agent.slice.d"} {
+				assertDirMode(t, filepath.Join(root, rel), 0o755)
+			}
+
+			// A second call finds the folder and must not change its mode.
+			dir := filepath.Join(root, linux.AgentParentSliceDir)
+			if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // a folder needs its search bit
+				t.Fatalf("chmod %s: %v", dir, err)
+			}
+			if err := adapter.EnsureDir(t.Context(), linux.AgentParentSliceDir, 0o755); err != nil {
+				t.Fatalf("EnsureDir on an existing folder: %v", err)
+			}
+			assertDirMode(t, dir, 0o700)
+		})
+	}
+}
+
+func assertDirMode(t *testing.T, dir string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", dir, err)
+	}
+	if got := info.Mode().Perm(); got != want {
+		t.Errorf("folder %s has mode %#o, want %#o", dir, got, want)
 	}
 }
 

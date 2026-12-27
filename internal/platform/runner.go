@@ -29,6 +29,13 @@ type ExecSpec struct {
 	// KillAfter is how long the runner waits after SIGTERM, sent when ctx
 	// ends, before it kills the process. Zero means one second.
 	KillAfter time.Duration
+	// Group starts the process in its own process group and sends both
+	// signals to the whole group, so the processes it started end with it.
+	// They are not touched when the process ends by itself.
+	Group bool
+	// NoCapture leaves ExecResult.Stdout and Stderr empty, for output that
+	// may be too long to hold in memory. Stdout and Stderr still get it.
+	NoCapture bool
 	// Gate, when set, holds the process before it runs Argv: it starts as
 	// GateShell waiting on a pipe, Gate is called with its PID, and only
 	// when Gate returns nil does it exec Argv, keeping the same PID and
@@ -124,6 +131,10 @@ func (OSCommandRunner) Run(ctx context.Context, spec ExecSpec) (ExecResult, erro
 	cmd.Dir = spec.Dir
 	cmd.Env = append([]string{}, spec.Env...)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	if spec.Group {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error { return signalGroup(cmd.Process.Pid, syscall.SIGTERM) }
+	}
 	cmd.WaitDelay = spec.KillAfter
 	if cmd.WaitDelay <= 0 {
 		cmd.WaitDelay = defaultKillAfter
@@ -135,8 +146,12 @@ func (OSCommandRunner) Run(ctx context.Context, spec ExecSpec) (ExecResult, erro
 		shared := NewSyncWriter(stdoutW)
 		stdoutW, stderrW = shared, shared
 	}
-	cmd.Stdout = teeWriter(&outBuf, stdoutW)
-	cmd.Stderr = teeWriter(&errBuf, stderrW)
+	if spec.NoCapture {
+		cmd.Stdout, cmd.Stderr = stdoutW, stderrW
+	} else {
+		cmd.Stdout = teeWriter(&outBuf, stdoutW)
+		cmd.Stderr = teeWriter(&errBuf, stderrW)
+	}
 
 	if err := cmd.Start(); err != nil {
 		if gateR != nil {
@@ -156,6 +171,11 @@ func (OSCommandRunner) Run(ctx context.Context, spec ExecSpec) (ExecResult, erro
 		spec.OnStart(cmd.Process.Pid)
 	}
 	waitErr := cmd.Wait()
+	if spec.Group && ctx.Err() != nil {
+		// The process has ended. Members of its group that ignored SIGTERM
+		// have not; the group ID stays theirs until the last one ends.
+		_ = signalGroup(cmd.Process.Pid, syscall.SIGKILL)
+	}
 	res := ExecResult{Stdout: outBuf.String(), Stderr: errBuf.String(), Duration: time.Since(start)}
 	if gateErr != nil {
 		return res, fmt.Errorf("%w: %w", ErrGateClosed, gateErr)
@@ -169,6 +189,19 @@ func (OSCommandRunner) Run(ctx context.Context, spec ExecSpec) (ExecResult, erro
 		return res, nil
 	}
 	return res, fmt.Errorf("wait %s: %w", spec.Argv[0], waitErr)
+}
+
+// signalGroup signals the process group that pid leads. A group that has
+// ended already is reported the way os/exec expects from Cancel.
+func signalGroup(pid int, sig syscall.Signal) error {
+	err := syscall.Kill(-pid, sig)
+	if errors.Is(err, syscall.ESRCH) {
+		return os.ErrProcessDone
+	}
+	if err != nil {
+		return fmt.Errorf("signal process group %d: %w", pid, err)
+	}
+	return nil
 }
 
 func exitCode(ps *os.ProcessState) int {

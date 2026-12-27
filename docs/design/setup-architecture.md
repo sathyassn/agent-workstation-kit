@@ -1,6 +1,6 @@
 # ADR 0005: Setup architecture
 
-[Previous decision](../decisions/0004-reproducibility-and-backup.md) · [Documentation home](../README.md)
+[Previous decision](../decisions/0004-reproducibility-and-backup.md) · [Documentation home](../README.md) · [Next decision](../decisions/0006-commands-without-questions.md)
 
 - Status: proposed (design PR D0; no code yet)
 - Date: 2026-11-21
@@ -169,7 +169,7 @@ What the code does today, and the problem each fact causes:
 | S4 `services` | the `agentctl` helper and its sudoers rule (atomic), workloads | none | root | yes |
 | S5 `remote` | `firewall` and `ssh` are one engine transaction under one dead-man arming (no exit 4 between its steps): firewall rules, then the SSH change and the release of the SSH install guard, then the proof. Proof depends on the change: with remote access selected, a new SSH session over the mesh VPN from the second device; otherwise a local console confirmation, with no timer. On a fresh install the mesh-VPN client is installed in S2 and enrolled at G1, and `mesh-vpn` runs before the group, so the proof path exists. `remote-desktop` and `vpn` follow, each waiting for the group's disarm; `next` returns `disarm` before any later root unit. Any other firewall-touching apply is refused while no proof is possible | `firewall` checks the Application Firewall, and changes it only for the `mdns` setting (stealth mode and incoming rules for Bonjour-advertising services, EPC-015 AC-11) under the same approval, recovery and dead-man rules; pf is left alone; `ssh` limits SSH to named users under a launchd dead-man; `mesh-vpn` settings; `remote-desktop` is `skipped`, because Screen Sharing is enabled by hand-over at G1; the same connectivity proof | root | yes, under the timer |
 | G2 `session` | agent desktop or console session; the conductor's CLI signed in there | same, plus privacy prompts; FileVault verified | human; agent-account probe | n/a |
-| S6 `agent` | shell, git identity, runtimes (mise tools), agent CLIs, agent settings, MCP, tunnel hook | same, plus workloads (OrbStack needs the agent's GUI session) | agent account | yes |
+| S6 `agent` | shell, git identity, runtimes (mise tools), agent CLIs, agent settings, MCP, tunnel hook | same, plus workloads (Colima, started while the agent account is signed in at the screen) | agent account | yes |
 | G3 `sign-ins` | provider sign-ins | same | human; agent-account probe | revoke by hand-over |
 | S7 `resources` | resource limits (section 7a): reserve, one ceiling for agent work (user slice), early OOM handling, `/tmp` policy; snapshots where the filesystem supports them; deferrable | resource limits by priority and process limits (a recorded capability gap for memory ceilings); snapshots are `skipped`; deferrable | root | yes |
 | S8a `audit` | root checks, reboot acceptance | same | root | n/a |
@@ -309,12 +309,18 @@ This is a user decision (2026-11-21).
   wskit restore-points | revert --to <point|baseline> | resume [--restore-only]
   wskit disarm --run RUN-ID | propose-change FILE
   wskit stage | registry check|bump | docs gen
-  wskit tunnel auth|open|host|hook                             the browser-tunnel unit
+  wskit tunnel auth|open|status|close|hook|fetch               the browser-tunnel unit
   wskit config get|set|explain|validate                        layered config
   wskit fleet init | validate | check [--host] | privacy-lint
   wskit fleet host add|show|record|retire | lock show|bump | values get|set|explain
   wskit version | completion bash|zsh|fish
   ```
+
+  This is the target. In the current version, `revert --to` knows only
+  `baseline`, for an account that is not root, and `stable`, which only lists
+  steps for an administrator and changes nothing. `resume` puts
+  nothing back: it names the saved copies of an interrupted run and the steps by
+  hand. `adopt` and `unmanage` are not available.
 
   - **Common flags:** `--json`; preview by default, with `--apply` to make
     changes; `--config`; and the approval phrase for root scopes.
@@ -587,6 +593,11 @@ previous stable point, or to the baseline taken before the first change.
   and the catalog (T5).
 
 ### 2f. No lock-in (principle 12)
+
+`wskit adopt` and `wskit unmanage` are not available in this version. Both
+exit with status 2 and change nothing. TSK-025 stays open for them: no unit
+reports its state as configuration yet, so `adopt` has nothing to write, and
+`unmanage` without `adopt` has no way back. The text below is the target.
 
 - **Drift is reported, never silently reverted.** `status` and the doctor
   show manual or agent changes per unit. For each, the person chooses:
@@ -964,8 +975,9 @@ revert and restore-only have their own records and recovery (below, and the P1 c
   complete backup. A kill during the backup leaves no manifest, and the next
   start backs up again. `after.json` beside it then lists the states the run
   leaves at each declared path. For a write or removal by the engine itself the
-  state is recorded before the change. What a command of the run changed is
-  recorded after the command. After a crash in between, and for a link that a
+  state is recorded before the change, and the mark `placed` after it and after
+  the sync of the folder. What a command of the run changed is recorded and
+  marked after the command. After a crash in between, and for a link that a
   command made, a restore therefore leaves the file and names it.
 - **Intent, per operation.** Each operation writes its own record, naming
   it, before it changes anything: `apply`, `revert` or `restore-only`. An
@@ -982,20 +994,35 @@ revert and restore-only have their own records and recovery (below, and the P1 c
     completed, and never reapplies;
   - **`resume --restore-only`** restores an interrupted apply and stops.
 
+  **Not in 1.0.0:** these three points for the parts of an account. After an
+  interrupted run there, `wskit resume` names the saved copies and the steps by
+  hand, and changes nothing.
+
   The state machines and the torn-state table for each operation are in the
   P1 core spec, with tests that interrupt every undo step.
 - **Restore** writes `status=restoring` first. The manifest is replayed in
   reverse, then the validators run (`sshd -t`, `visudo -c`, `ufw status`).
   Restore is idempotent, and a `restoring` phase is always finished before
-  anything else runs. A file is put back only if it is as the run left it: as
-  after its last change that took effect, or as after one recorded since. After
-  a crash the run does not know which change took effect, so it accepts the last
-  two states in `after.json`. A file that a restore left is marked there at once,
-  and a restore after a crash leaves and names it again. A file in any other
-  state was changed by somebody else: it stays, the run ends with an error that
-  names it and its saved copy, and the run is closed without a reapply. A
+  anything else runs. A file is put back only if `after.json` marks it as
+  `placed` and it is exactly in the last state there. The restore takes the mark
+  away before it changes the file, so a file that is there again after a crash
+  is left and named. A restore also notes there each file that it will leave,
+  before it changes anything, and a file that changes later at once. If a note
+  cannot be saved, as on a full disk, the restore stops with exit 4 and the
+  run stays open. A restore after a crash leaves and names such a file again.
+  Any other file that is not as before the run stays: somebody else changed it,
+  or the run was cut off while it worked on it. The run then ends with an error
+  that names the file, its saved copy and the command that puts it back, and it
+  is closed without a reapply. Section 6 names the one exception, for a run
+  with a dead-man timer. A
   folder, a file with a second hard link or an unreadable file in that place
   still stops the whole restore with exit 4, and the run stays open.
+  A new account of an interrupted run can stay too: when its home holds a file
+  that the kit did not make, or when the system does not let the kit look into
+  the home or delete the account. It stays only while no program of it runs and
+  nobody can sign in with it. The run then ends with an error that names the
+  account, and it is closed. No record says that the kit made that account. Any
+  other error of the restore keeps the run open.
 - **Signals, cancellation and the terminal.** The engine is the one owner
   of cancellation.
   - The engine ignores SIGHUP. Each tool runs in a process group the engine
@@ -1115,6 +1142,37 @@ revert and restore-only have their own records and recovery (below, and the P1 c
   marked `stale`. A stale unit is
   re-verified before any apply or resume continues, and reapplied when its
   verify fails.
+  - `wskit UNIT verify` takes the mark away, under the host lock, after a
+    check that looked at everything: the unit itself, the journal, and a new
+    plan with the inputs of the last apply. The plan shows whether what the
+    unit needs from others is still there and whether it would write the same.
+    A difference, an interruption or a check that could not see everything
+    leaves the mark.
+  - While a dependency has a mark, no preview gives an approval value and no
+    apply starts. The text names every unit to verify, dependencies first. The
+    refused apply exits 3, because nothing is cut off and a person goes on.
+  - A unit whose own mark is the only one can be applied when its plan changes
+    something. After the receipt, and still under the host lock, the apply
+    makes the same check as `wskit UNIT verify`. Only a good and complete one
+    takes the mark away. Otherwise the apply counts, what it wrote stays, the
+    mark stays, and the command exits 3 and names the `verify` command.
+  - An apply under the safety timer always leaves the mark, because the timer
+    can still take that change back. The person confirms the change and then
+    runs `verify`. An interrupted apply that is closed later leaves it too.
+  - A resume follows the same rule. In doubt the mark stays: after a check
+    that could not see everything, found a difference, failed or was cut off,
+    and when the resuming command brings no such check. Then no unit above it
+    is checked, and the interrupted apply does not start again while a
+    dependency has a mark. The mark of the interrupted unit itself waits for
+    the check at the end of its apply.
+  - A resume of an administrator unit does not check its dependencies, because
+    setting one again would need an approval of its own. While one has a mark,
+    the resume stops with its name. The person puts the interrupted apply back,
+    runs `verify` for that dependency and applies the unit again.
+  - Adopting a unit keeps its mark. It records the files as they are and says
+    nothing about what the unit needs from others.
+  - The mark never keeps a revert out. Each account unit has a journal of its
+    own, so these marks exist only between the units of an administrator.
 - **`revert --to POINT`:**
   - **Preview first:** the steps in reverse stage order and, within a stage,
     reverse dependency order, plus what cannot be reverted (section 9).
@@ -1257,54 +1315,122 @@ revert and restore-only have their own records and recovery (below, and the P1 c
     | SSH or firewall, remote access off | no | a confirmation typed at the local console |
     | VPN routes | yes, when remote access is selected | the route checks, a confirmation typed locally, and the mesh connectivity preserved if it existed; never an incoming-SSH proof |
 
-    Disarm is accepted only after that proof is recorded in the dead-man
-    file, from a login session other than the one that armed it: SSH, the
-    console, or Screen Sharing.
+    Disarm is accepted only with that proof, from a login session other
+    than the one that armed it: SSH, the console, or Screen Sharing.
   - **Conditional edges.** `firewall` and `ssh` depend on `mesh-vpn` only
     when remote access is selected. `vpn` waits for the protected group's
     disarm only when that group ran in the same setup, and never requires
     `ssh` itself. A test covers a portable `developer` with the VPN
     selected and incoming access left out.
-  - **Torn disarm.** Disarm writes `disarming` to the dead-man file and
-    fsyncs it before it removes the units, then `none`. A restore that finds
-    `disarming` or `disarmed` exits; the next start removes leftover units.
+  - **Proof and disarm are one write (amended 2026-12-24).** One write in the
+    backup folder of the run records the proof and ends the guard. The
+    dead-man file and the units follow it, and the next check or start
+    finishes what is left. Reason: a kill then leaves the change either
+    confirmed or restored, and there is no moment in which a proven change
+    can still be restored. The proof lies beside the backup that a restore
+    needs, so it also holds when the dead-man file is lost.
+  - **In doubt the change is restored, unless its proof exists (amended
+    2026-12-24).** A dead-man file that is missing or damaged restores the run
+    that the installed units name. The units also name the executor, so the
+    restore can still stop it. A check that cannot read the dead-man file, the
+    clock or the boot ID, or finds the dead-man file of another run, changes
+    nothing at first. After 20 such checks in a row the run is restored. A
+    dead-man file that cannot be written does not stop a restore. Reason: a
+    fault that stays must not keep the person out. A dead-man file that calls
+    the change confirmed is no proof without the one in the backup folder. A
+    proof that is there and cannot be read restores nothing, and every check
+    reports it, because the person may have confirmed. When they remove that
+    file, the run is restored.
+  - **Limits of the restore (added 2026-12-24).**
+    - When the dead-man file is lost and the units cannot be read either, the
+      check does not know which program to end; if that program hangs, it
+      keeps the lock until it ends or the machine restarts. The person then
+      restarts the machine at its console: `sudo shutdown -r now`.
+    - A read of the proof that never returns from the disk blocks the checks.
+    - A dead-man folder that cannot be opened at all stops every check. The
+      person then moves it away, `sudo mv FOLDER FOLDER.broken`, and the next
+      check makes a new one and restores the run, unless its proof exists.
   - **A restore closes the run.** Under the journal lock, the timer or boot
     recovery writes a failed receipt for the run it restored. That apply is
     never reapplied automatically; the person decides what happens next.
   - T3 moves the ancestor check from bash (`remote_login_ancestor_present`)
     into Go for both OSes.
   - **Deadline and boot recovery are separate.**
-    - **Linux:** a timer unit with `OnActiveSec` set at each arm runs the
-      restore service at the deadline. Boot recovery is a separate oneshot
-      service, enabled at arm, that runs once at boot and restores only if
-      the dead-man file shows the step armed and not disarmed. `OnBootSec` is not
-      used, because combined with `OnActiveSec` on a running host it fires
-      at once.
-    - **macOS:** a root LaunchDaemon with `RunAtLoad=true` and
-      `StartInterval=30` runs `deadman check --run RUN-ID` from the restore
-      copy. Each run reads the dead-man file: it restores
+    - **Linux:** a timer unit, started at arm, runs the check service every
+      30 seconds, as on macOS (amended 2026-12-24). Reason: a check that
+      repeats tries again after a failure and stays on time when the machine
+      sleeps. A check that finds nothing to do ends in
+      well under a second. The same timer is the boot recovery (amended
+      2026-12-24): it is enabled at arm, so it starts again with the machine,
+      and its first check, after 5 seconds, sees another boot ID and restores.
+      Reason: one path does both, and a restore that fails at boot is tried
+      again. `OnBootSec` is not used, because combined with `OnActiveSec` on a
+      running host it fires at once.
+    - **macOS:** a root LaunchDaemon with `RunAtLoad=true` stays and starts
+      `safety-timer-check --run RUN-ID` from the restore copy every 30
+      seconds (amended 2026-12-25). `KeepAlive` and `StartInterval` start the
+      daemon again when it ends. Its script is one line. Reason: launchd of
+      macOS 26 took a script only up to its first line break, which the
+      definition held as `&#xA;`. The job then ran every 30 seconds, ended
+      with 0 and checked nothing. A line break that stands in the definition
+      as it is arrives whole. The one writer of every definition for launchd
+      therefore writes the line breaks and tabs of an argument as they are,
+      and refuses every other control character. It refuses a line break in a
+      path or a label, and in everything that this daemon gets.
+      A check does not wait for the one before it. Each check reads the
+      dead-man file: it restores
       at once when the armed step belongs to an earlier boot (its recorded
       boot ID differs from the current one), whatever its deadline, as boot
       recovery does on Linux; it restores when the deadline has passed and
       the step is not disarmed; otherwise it exits.
+    - **The job is proven first (amended 2026-12-25).** Each check of the job
+      that reads the dead-man file and finds nothing to do notes the time and
+      the deadline that it read, in a file of its own. A check that fails
+      notes its error. The change begins only after the first checks noted
+      the deadline of this run: two on macOS, one on Linux. A job that only
+      ends with 0 proves nothing. Later, `disarm` and `doctor` name a job
+      that failed, has not checked for two minutes, or did not act after the
+      deadline. Reason: the job can fail in a way that nobody sees, and then
+      nothing goes back.
   - **Atomic transitions.** Arm, re-arm, disarm and restore are transitions
     of one state machine, kept in its own state file (separate from the
-    journal) and guarded by its own dead-man lock. Arm, re-arm and disarm
-    take only that lock, never the host or journal lock, so an executor
-    holding the host lock can wait for the arm acknowledgement without
-    deadlock. Each transition writes the state (with the boot ID and the
+    journal) and guarded by its own dead-man lock. Arm and re-arm take only
+    that lock, never the host or journal lock, so an executor holding the
+    host lock can wait for the arm acknowledgement without deadlock. Disarm
+    also takes the journal lock, for the write of the proof (amended
+    2026-12-24). Nobody waits for the dead-man lock while they hold the
+    journal lock. Each transition writes the state (with the boot ID and the
     deadline) and fsyncs it before it changes the scheduler.
-  - **The restore claim.** A restore takes the dead-man lock, writes a claim
-    with a defined lifetime, stops the executor, releases the dead-man lock,
-    then takes the host lock, then the journal lock. Only one restore runs
-    at a time (this matters on macOS, where `StartInterval` can start
-    overlapping runs); a dead claimant's claim is taken over atomically, and
-    executors respect a live claim. The restore re-reads the state
-    immediately before it changes anything. The exact transitions are in the
-    P1 core spec.
+  - **The restore claim (amended 2026-12-24).** Under the dead-man lock, a
+    restore takes a second lock, the restore lock, and writes that the restore
+    has begun. It releases the dead-man lock, stops the executor, and then
+    takes the host lock and the journal lock. It holds the restore lock until
+    its result is written, so only one restore runs at a time (this matters
+    where runs of the check overlap). The system frees that lock when the
+    claimant dies. Reason: a dead claimant needs no lifetime and no look at a
+    process, and two checks inside one program exclude each other too. The
+    look at a process and the restore each have a time limit that also holds
+    when the call does not end; the next check then goes on. The exact
+    transitions are in the P1 core spec.
   - **Deadlines.** The first arm, before apply, sets a 30-minute deadline
     to cover the apply. The re-arm after apply sets 10 minutes from that
     moment. Both are settable within fixed bounds.
+  - **A dead executor is restored at once (amended 2026-12-24).** When the
+    executor ends before the change is finished, the next check restores
+    without waiting for the deadline. Reason: nobody can confirm a half-made
+    change. An executor is dead when no live process has its boot ID,
+    process ID and start time. A read that fails says nothing about it, and
+    the next check decides.
+  - **An unfinished write goes back (amended 2026-12-24).** A run can be cut
+    off between a write and the note that it is done. The restore of a dead-man
+    timer also puts back a file or a setting that is exactly what the run noted
+    before one of its writes: for a file its content, type, owner and mode, for
+    a setting its value, for a removal that nothing is there. Reason: it is
+    active, nobody confirmed it, and it can keep the person out. A person can
+    have written the same. So the restore first saves what is there. When the
+    file number does not prove that the run wrote it, the result names the
+    copy. Anything else stays with the person and is named, and every other run
+    keeps the rule of section 3.
   - **The restore never blocks on a live executor.** If the executor of the
     same run is still alive at the deadline, the restore stops it within a
     bounded time (terminate, wait, kill, matched by its recorded boot ID,
@@ -1314,7 +1440,19 @@ revert and restore-only have their own records and recovery (below, and the P1 c
     run no package-manager transaction, so the package-manager exception
     never delays a dead-man restore.
   - **The restore copy runs only after the system checksum tool has verified
-    it** (see below).
+    it** (see below). When the copy is missing or damaged, the job runs the
+    staged `wskit` of the machine (amended 2026-12-24). Reason: a change that
+    nobody confirms must go back, also when its copy is lost. That program is
+    root-only too.
+  - **A restore also restarts what reads the files (added 2026-12-24).** After
+    the files are back, the check runs the part's own check and reload, for
+    example `sshd -t` and the reload of `sshd`. If one fails, the next check
+    tries again. After 20 attempts the result names the service, so a person
+    can act.
+  - **The ways in belong to the approval (added 2026-12-24).** The plan names
+    the ways in that the change can block, and the arm records them. Before its
+    first write, the change asks the timer for exactly these. If they differ,
+    nothing is changed.
   - **Restores keep a proven path.** Every restore keeps the mesh-VPN SSH
     path that an earlier connectivity proof established: firewall rules for
     the mesh interface and the SSH listener on it are never removed by a
@@ -1489,6 +1627,10 @@ hours, while a guard that watched load and available memory stayed green.
 
 ### 7b. Indexing on macOS development volumes
 
+The first version uses the list Search Privacy of macOS and no separate volume, see
+[decision 0008](../decisions/0008-mac-search-through-the-privacy-list.md). The rest of
+this section describes a later way that is not connected to `plan` and `apply`.
+
 A macOS unit, `indexing`, on by default for `developer` and `agent-host`
 at every tier. Heavy file churn on development volumes makes `fseventsd`
 and Spotlight use CPU and memory for days.
@@ -1598,7 +1740,7 @@ builds `registry/capabilities.toml` from it.
 | Reserve sizing | same formula; baseline from cgroups | same formula; baseline from process footprints | macOS baseline without root is approximate | `footprint` in the root audit step; `ps` RSS for the user-level estimate, labelled approximate |
 | CPU | `CPUWeight` and reserved cores through `CPUQuota` | QoS and `nice` | no CPU quota on macOS | runner concurrency limit |
 | `/tmp` | policy applied (tmpfs on recent Ubuntu) | on disk | none | macOS: report only |
-| File indexing | GNOME localsearch (tracker3) checked and reported; development roots that lack `.git` markers get ignore-list entries (EPC-033 AC-7) | Spotlight and FSEvents | FSEvents history cannot be turned off per folder | dedicated APFS development volume; otherwise a System Settings hand-over and `.noindex` for kit-owned caches (section 7b) |
+| File indexing | GNOME localsearch (tracker3) checked and reported; development roots that lack `.git` markers get ignore-list entries (EPC-033 AC-7) | Spotlight and FSEvents | FSEvents history cannot be turned off per folder | first version: a person adds the folders to the list Search Privacy (decision 0008); a dedicated APFS development volume is a later way (section 7b) |
 | Agent sandboxes | Claude Code uses bubblewrap and leaves placeholders; agy Auto needs the AppArmor user-namespace profile | Claude Code uses Seatbelt with no placeholders; agy Auto works as installed | Linux placeholders and AppArmor restriction | the doctor reports only 0-byte read-only files at the exact placeholder names; removal on demand at a person's trigger, never automatic or scheduled, and only when no sandboxed process uses the folder (EPC-009 AC-8); AppArmor profile in the agy entry (EPC-011) |
 | Secrets | `secret-tool` and gnome-keyring | Keychain | agy over SSH uses a file store on both | sign in from the context the agents use; the doctor checks auth there |
 | Codex trust, agent modes, MCP | same per config home; agent-manager homes under `~/.config/orca` | same per config home; agent-manager homes under `~/Library/Application Support/orca` | none | none |
@@ -1609,7 +1751,7 @@ builds `registry/capabilities.toml` from it.
 | mDNS | `mdns` setting: UFW 5353/udp and avahi `allow-interfaces` on non-mesh LAN interfaces only, `publish-workstation=no` | mDNSResponder stays on; the setting changes Application Firewall stealth mode and Bonjour incoming rules | mDNSResponder cannot be turned off without breaking the system, and macOS cannot limit mDNS to chosen interfaces | `off`: stealth mode and blocked incoming connections for Bonjour-advertising services; `on-interfaces` behaves as `on` and `plan` states the gap (EPC-015 AC-11) |
 | Agent terminal shell | `agent-work-shell`, set in the agent manager by hand-over | the agent-work wrapper, set the same way | the agent manager has no settings CLI on either OS | hand-over, a doctor check, and a recorded request for a CLI (EPC-010 AC-11, EPC-022 AC-9) |
 | Desktop-service ceilings | user-unit drop-ins with MemoryHigh, MemoryMax, CPUQuota and `Restart=on-failure` | none | launchd agents cannot be memory-capped | the doctor's runaway report (EPC-010, EPC-022) |
-| Agent jobs and containers in the ceiling | runner `--slice=agent-work.slice`; `Slice=` drop-ins for rootless Docker and Podman | runner applies the agent QoS | Docker Desktop and OrbStack run their own VMs | their VM memory setting recorded as the cap by a guided step (TSK-044) |
+| Agent jobs and containers in the ceiling | runner `--slice=agent-work.slice`; `Slice=` drop-ins for rootless Docker and Podman | runner applies the agent QoS | Docker Desktop and Colima run their own VMs | their VM memory setting recorded as the cap by a guided step (TSK-044) |
 | Agent placement | shell hook for login and interactive non-login shells into `agent-work.slice` through `agent-work-shell`; user-unit drop-ins and desktop-file overrides; `StartTransientUnit` scope move for running processes outside a login session | the same shell hook with `taskpolicy -c utility` and `nice 5`; a LaunchAgent per GUI app; `taskpolicy` and `renice` for running processes; inside means nice 5 or more, since `ps` does not show the QoS clamp | no group memory ceiling on macOS; a shell started with `--norc`, `--noprofile` or `zsh -f`, a shell other than zsh or bash, and a moved `ZDOTDIR` are not reached; memory already charged stays with the old group after a Linux move | QoS and nice only on macOS, stated in `plan` (TSK-046) |
 | Remote desktop | `physical` mode shares the console session; blanking without the fade effect and lock on disconnect | Screen Sharing and NoMachine share the physical session; curtain mode where available | Wayland blanking does not block local input | stated in `plan` (TSK-048) |
 | Keyring health | one gnome-keyring-daemon per user; login collection unlocked | login keychain unlocked and the default | a virtual remote desktop never unlocks the keyring | `physical` mode by default; the doctor reports it (TSK-047) |
@@ -1833,7 +1975,10 @@ What revert cannot undo, listed in every revert preview:
   - **Doctor:** every config home whose servers differ from the
     declaration, unauthenticated declared servers, duplicates and unpinned
     stdio servers.
-- **Doctor (T8)** is read-only. It checks:
+- **Doctor (T8)** is read-only. The first version asks every part, writes no report
+  files and has no administrator step
+  ([decision 0007](../decisions/0007-health-check-reads-only.md)). The whole design
+  checks:
   - every phase's live verifier;
   - the public export and the stable point;
   - drift against the ledger and the machine record, including changes with
@@ -1889,11 +2034,11 @@ What revert cannot undo, listed in every revert preview:
                                                    | checks redirect host and port P
                                                    | ssh -L 127.0.0.1:P:127.0.0.1:P WS
     127.0.0.1:P <---- SSH, loopback only -----     | waits for "forward ready", opens browser
-    callback served                                | "callback delivered", or time limit
+    callback served                                | a connection has ended, or time limit
   ```
 
-- **Commands.** `wskit tunnel auth|open|host|hook|fetch|close|status`.
-  `host set|update|remove` manages host entries; `close PORT` ends a
+- **Commands.** `wskit tunnel auth|open|hook|fetch|close|status`.
+  The option `workstations` of the unit names the hosts; `close PORT` ends a
   tunnel; `status` lists live ones. The unit's `plan`, `apply`, `verify`
   and `revert` cover the host entries and the hook setting.
 - **Workstation side (Linux).** `BROWSER` points at `wskit-browser-hook`, a
@@ -1939,10 +2084,10 @@ What revert cannot undo, listed in every revert preview:
     family and port. The browser opens only after both. Tests cover an
     occupied port and both address families. Text arriving over the session is never trusted, so a
     workstation that prints such a line changes nothing.
-  - **"Callback delivered"** is separate: the log shows a connection on the
-    forwarded port and its close, followed by three quiet seconds. The unit
-    reports "callback delivered", never "signed in", because only the CLI
-    knows whether the sign-in worked.
+  - **The end of a sign-in** is separate: the client's own list of connections
+    shows one on the forwarded port and its end, followed by three quiet
+    seconds. The command says that a connection was made and has ended, never
+    "signed in", because only the CLI knows whether the sign-in worked.
   - **Plain output** never shows a URL's query values.
 - **Host entries** live in a kit-owned file,
   `~/.ssh/config.d/agent-workstations`, included by one marked `Include`
@@ -2154,6 +2299,11 @@ client hid this, because it routes everything.
   - agents message each other through the agent manager's messaging, never
     by typing into another agent's input.
 
+**Note, 23 December 2026.** At this stage, every review is one read that tries
+to break the work, one repair and one check of the repair. For plan and design
+PRs, this replaces the reviews by several models and the four-part stress test
+above. The interruption test for implementation work stays.
+
 ### 13. Settled questions, a proposed amendment and an operator question
 
 Settled:
@@ -2171,7 +2321,8 @@ Settled:
      Bonjour-advertising services (EPC-015 AC-11), under the same approval,
      recovery and dead-man rules (amended 2026-11-23);
    - pf is left alone.
-3. **macOS workloads** stay in S6. OrbStack is a per-user GUI app.
+3. **macOS workloads** stay in S6, because Colima runs in the agent account. The
+   owner decided on 24 December 2026 to use Colima for containers, not OrbStack.
 4. **Already-managed hosts** get an `as-found` baseline, captured by the root
    `baseline` scope before any other scope (section 5).
 5. **Admission to apply:** in `wskit`, a unit's `Apply` is reached only
@@ -2266,7 +2417,10 @@ SPC-001's identical):
 | `workspace` | workspace | agent | agent | agent | agent | tools, git-identity; tools, git-identity | EPC-021 | alpha |
 | `resource-limits` | ops | resources | root | resources | root | baseline; baseline | EPC-010 | alpha |
 | `agent-placement` | ops | agent | agent | agent | agent | shell; shell | EPC-010 | alpha |
+| `runaway-watch` | ops | none | none | agent | agent | none; none | EPC-010 | alpha |
+| `orca` | agent | none | none | agent | agent | none; agent-placement | EPC-013 | alpha |
 | `indexing` | system | none | none | resources | root | none; baseline | EPC-033 | alpha |
+| `power` | ops | none | none | resources | root | none; baseline | EPC-010 | alpha |
 | `snapshots` | data | resources | root | none | none | baseline; none | EPC-020 | alpha |
 | `doctor` | ops | audit | root | audit | root | none; none | EPC-022 | alpha |
 | `audit-agent` | ops | audit-agent | agent | audit-agent | agent | shell, tools, agent-settings, mcp; shell, tools, agent-settings, mcp | EPC-022 | alpha |
@@ -2321,6 +2475,13 @@ stage, the stage has two scopes, as S2 on macOS and S8 do.
   are covered.
 - The browser tunnel runs on T2's client mode, standalone and composed.
 - The doctor is green, and a docs-only walkthrough passes.
+
+**Note, 24 December 2026.** The
+[criteria for 1.0.0](../maintenance/releasing.md#criteria-for-100) replace the points
+above on the portable Mac and on the fixture. 1.0.0 is released after the run L1 on
+Ubuntu and the run M1 on a virtual Mac. `revert --to baseline` runs on M1 itself; no
+fixture takes its place. The release text names the run on a portable Mac as not
+shown. The Kit counts as finished only after it has passed on the first real Mac.
 
 ## Pull request order
 

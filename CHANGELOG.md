@@ -11,6 +11,621 @@ see [docs/maintenance/releasing.md](docs/maintenance/releasing.md).
 
 ## [Unreleased]
 
+## [1.0.0-rc.1] - 2026-12-26
+
+**This is a release candidate and not 1.0.0.** It is published so that the whole way can
+be tried on new machines before 1.0.0. Anything in it can still change.
+
+**What this version is.** `wskit` sets up a machine on which AI coding agents work: Ubuntu
+24.04 and 26.04, and a Mac with Apple silicon and macOS 26 or 27. It shows a change before
+it makes it, checks the result, and can undo it. An undo leaves some things in place, such
+as installed programs.
+
+**No real Mac has run this version, and no real Ubuntu machine has run all of it.** The
+lists below name each open point. Use this version on a machine that you can set up again,
+and have a backup.
+
+**Where it has been tried**
+
+| Where | Result |
+|---|---|
+| Ubuntu 26.04 in a virtual machine | An earlier build, on 24 December 2026, with only five parts: `baseline`, `shell`, `runtimes`, `agent-placement` and `agent-settings`. After about 207 forced stops and 8 power cuts, no file of a person was lost. The run gave 23 findings, and each one is repaired or written down. The release page says whether this version ran there, which parts ran and what was found |
+| Ubuntu 24.04 in a virtual machine | The release page says whether this version ran there, which parts ran and what was found |
+| macOS in a virtual machine | The release page says whether this version ran in a virtual Mac, which parts ran and what was found |
+| Ubuntu on a physical machine | Not yet |
+| A real Mac | Not yet |
+
+**Which parts can be applied**
+
+All 29 parts can be used in this version. Some are only for Ubuntu or only for a Mac.
+
+A part marked "administrator" changes the whole machine, and an administrator runs it with
+the program in `/opt/agent-workstation-kit/bin`. The other parts belong to one account.
+`docs/parts.md` has the details of each part.
+
+| Part | Who runs it | On Ubuntu | On a Mac |
+|---|---|---|---|
+| `baseline` | Administrator | Records the state of the machine before the first change | The same |
+| `packages` | Administrator | Installs missing programs with `apt` | Nothing. See `packages-user` |
+| `packages-user` | Owner of Homebrew | Nothing. See `packages` | Installs missing programs with Homebrew |
+| `machine-identity` | Administrator | Sets the names of the machine | The same |
+| `accounts` | Administrator | Checks the account of the agents, those of the people, two groups and the rights of the home folders. An administrator makes them by hand | The same |
+| `agentctl` | Administrator | Lets named people work in the account of the agents, or watch it | Not available |
+| `workloads` | Administrator on Ubuntu, account of the agents on a Mac | Installs Podman, Chromium and Xvfb | Starts Colima at the sign-in |
+| `mesh-vpn` | Administrator | Turns on the service of Tailscale. A person installs it and signs in | The same without the app. With the app it changes nothing |
+| `firewall` | Administrator | Turns on UFW and lets SSH in from the private network | Turns on the application firewall, which cannot tell networks apart |
+| `ssh` | Administrator | Lets only named people in, only with a key, and not the account of the agents | The same with Remote Login |
+| `remote-desktop` | Administrator | Opens a NoMachine server that you installed, on the private network | Nothing. Use Screen Sharing |
+| `vpn` | Administrator | Sends the traffic to the hosts that you name through the VPN of your office | You add the connection. The kit checks the route to each host |
+| `shell` | Each account | Adds one block to `~/.zshrc` and writes a list of plugins | The same |
+| `git-identity` | Each account | Sets the name and the address that Git writes into commits | The same |
+| `runtimes` | Each account | Lets mise install one exact version of Node.js. Installs mise if it is missing | The same, but mise must be there |
+| `tools` | Each account | Lets mise install exact versions of the tools, among them `gh`, `glab`, Codex and Claude Code | The same |
+| `agent-settings` | Each account | Asks once who uses the login, and sets up Claude Code, Codex, Grok and `agy` for the answer | The same |
+| `mcp` | Each account | Gives Claude Code, Codex, Grok and `agy` the same MCP servers, which you choose. A person signs in to each server | The same |
+| `browser-tunnel` | Each account | Lets a person finish the sign-in of a program on a remote workstation in the browser of their own machine | Only the side of the person's own machine |
+| `workspace` | Each account | Makes the folders for projects. It clones no repository | The same |
+| `agent-placement` | Each account | Starts agent shells in a group of their own | Starts agent shells at a lower priority |
+| `runaway-watch` | Account of the agents | Not available | Stops a build or test program that uses too much memory or processor time |
+| `orca` | Each account | Not available | Installs the Orca app in the version that you name |
+| `audit-agent` | Account of the agents | Checks whether `shell`, `tools`, `agent-settings` and `mcp` are still in place, and writes a good result into one file. It does not look at sign-ins | The same |
+| `resource-limits` | Administrator | Puts one limit for memory and processor around all agent work | Not available. macOS has no such limit |
+| `indexing` | Administrator | Not available | Names the project folders that a person takes out of the search, and checks the list |
+| `power` | Administrator | Not available | On a Mac that stands in one place: no sleep on wall power, and a start after a power failure |
+| `snapshots` | Administrator | Takes a read-only snapshot of a disk with btrfs or ZFS | Not available |
+| `doctor` | Everybody | Asks every part how it is. Changes nothing | The same |
+
+Two commands help with tests. `wskit resource-limits run` starts a heavy job on a Mac only
+when there is memory for it. `wskit repository-test` runs the full test of a repository and
+keeps the result.
+
+**How to install**
+
+1. Take a checkout of the tag of this release from a source that you trust.
+2. Run `./scripts/bootstrap.sh`. It shows what it would do and must name the same tag.
+3. Run `./scripts/bootstrap.sh --apply`. It downloads the program for your system,
+   compares it with `SHA256SUMS` of the release and installs it for your account.
+4. For the parts of the administrator, put the program into
+   `/opt/agent-workstation-kit/bin` by hand. The commands are in
+   `docs/runbooks/bootstrap-wskit.md`, under "Install it for administrator steps".
+5. Run `wskit setup`. It lists every part and changes nothing.
+6. Run `wskit setup --apply` in a terminal. It applies the parts of your account. `wskit`
+   never calls `sudo` itself, so it only prints the command for the parts of the machine.
+7. Run that command: `sudo /opt/agent-workstation-kit/bin/wskit setup --apply`. Setup shows
+   the preview of each part of the machine and asks for its approval value.
+8. Go on with the command that setup prints at its end. If it stops for a step that you must
+   do, do the step and start the same command again. It goes on where it stopped. The page
+   is `docs/setup.md`.
+
+Without a file for `--config`, `wskit` plans the machine of one person. For a machine on
+which agents work in an account of their own, write `purpose = "agent-host"` into that file,
+and give it to every `wskit setup` command.
+
+**Before an update from 1.0.0-alpha.1**
+
+1. Close the programs that write your shell startup files, and all agent programs.
+2. Copy the state folder to a safe place. It is
+   `$XDG_STATE_HOME/agent-workstation-kit` if that variable was set, otherwise
+   `~/.local/state/agent-workstation-kit`.
+
+Then update, in this order:
+
+3. Install this version as above. `scripts/bootstrap.sh` replaces the program that it
+   installed before, and keeps one that somebody else put there.
+4. Run `wskit resume --restore-only`. It changes nothing. If it says that no run was
+   interrupted, go on. If it names one, first do the steps that it shows.
+5. If the preview of a part says that others can write in a folder, run the `chmod`
+   command that it names.
+6. On Ubuntu with GNOME, if 1.0.0-alpha.1 changed the two notification settings: run
+   `wskit agent-settings revert` and then the command that it shows. The older version did
+   not record the state from before. Until you undo it, an answer in point 8 changes
+   nothing.
+7. Run `wskit agent-placement apply` and then the same with `--apply`. Until then you keep
+   the old block in your startup files. With that block, a damaged
+   `~/.local/bin/agent-work-shell` can end each login. If agents have the account for
+   themselves, add `--topology separate` to both commands.
+8. Run `wskit agent-settings apply` and say who uses the login. Until then the agent
+   programs keep their settings.
+
+These things are different after the update:
+
+- **Exported plans:** an older export is refused. Export the plan again.
+- **Undo in scripts:** `wskit agent-placement revert` and `wskit revert --to baseline` need
+  `--approve-plan` with the value from the preview.
+- **Back to 1.0.0-alpha.1:** undo your changes with this version first. The older one
+  cannot read the new journal.
+- **If you also use the older setup scripts:** they now install exact versions, and they do
+  not replace your `~/.config/mise/config.toml`. Merge the new list by hand. On a Mac they
+  use Colima and no longer OrbStack. An installed OrbStack stays.
+
+**How to undo**
+
+1. Save your work outside the machine, and close the agent programs.
+2. Preview the undo of a part, for example `wskit shell revert`. It changes nothing, and it
+   names what goes, what stays and the command that does it.
+3. Undo a part before the one that it needs, for example `ssh` before `firewall`. Undo
+   `baseline` last. If you undo one for the machine and keep a part that depends on it, that
+   part waits, and its preview names the check that comes first
+   ([after an undo](docs/setup.md#after-you-undo-a-part)).
+4. For all parts of one account, use `wskit revert --to baseline`. It does nothing as root,
+   and for `orca` it names a command of its own.
+5. After the undo of `agent-settings`, look at the mode of each agent program before you
+   use it. The settings from before are back, and some programs then run commands without a
+   question.
+6. Remove the program only when everything is undone, because the undo needs it.
+
+If somebody changed a file after `wskit` wrote it, the undo does not replace it. It names
+the file, or takes only the lines of the kit out.
+
+These things stay after an undo:
+
+- programs from `apt` and Homebrew, mise and the tools that it installed;
+- containers, the virtual machine of Colima, and snapshots;
+- every account with its home folder and its rights, every group and every membership, and on
+  Ubuntu the rule for polkit of `wskit accounts`;
+- project folders that are not empty;
+- Tailscale with its sign-in, the file with your sign-in for the office VPN, and the
+  connection in the System Settings of a Mac;
+- folders in Search Privacy, until a person removes them;
+- empty folders of the kit, and its journal.
+
+**After a crash or a power cut**
+
+Each file is the old or the new version, and none is half written.
+
+- **For the parts of one account,** `wskit` does not put files back by itself.
+  `wskit resume --restore-only` changes nothing. It names the saved copies with their
+  folder and shows the steps, with a command for each file that is not as it was before
+  the run. You run the commands by hand. Until you have done the steps, the parts that
+  write files stop with exit status 4. The steps are also in
+  `docs/runbooks/converge-existing-host.md`, step 3.
+- **For the parts of the machine,** the preview of the same part says that a run was
+  interrupted and shows an approval value. With this value the command puts back what the
+  run changed. See `docs/units/power.md`, under "After an interruption".
+- **An encrypted Mac** must be unlocked by a person, who then signs in. Until then no agent
+  works.
+
+**When a change can shut you out.** `ssh`, `firewall`, `remote-desktop` and, on Ubuntu,
+`vpn` start a safety timer. Confirm the change within 10 minutes over a new connection, for
+`vpn` at the machine itself. Otherwise the machine goes back by itself, at most half a
+minute later. The page is `docs/safety-timer.md`. Do not count on it alone: keep a way to
+the screen of the machine.
+
+**What no real Mac has shown yet**
+
+A virtual Mac does not count here. The release page says whether this version ran in one.
+
+- The whole way: from a new Mac to all parts with the two commands of `wskit setup`, and
+  back with the undo.
+- The installation of the program, for an account and for the administrator.
+- `baseline`: the record of the Mac, and its undo.
+- `packages-user`: that Homebrew installs the whole list.
+- `runtimes` and `tools`: that mise installs every version through these parts.
+- `shell`, `git-identity` and `workspace` in the account of a person.
+- `agent-settings`: that each agent program asks, or does not ask, as set. Also whether
+  `agy` keeps its mode at the first start.
+- `mcp`: that the four agent programs read the entries, and every sign-in to a server.
+- `audit-agent`: the check with the real mise and the real agent programs.
+- `browser-tunnel`: a real sign-in in a real browser, that the tunnel closes by itself after
+  it, that launchd ends the real `ssh`, and a tunnel while the Mac sleeps.
+- `agent-placement` and `orca`: the lower priority in the terminals of Orca, and the start
+  of Orca at the sign-in.
+- `runaway-watch` and heavy jobs when memory is really short.
+- `machine-identity`: the names after a restart.
+- `accounts`: the check of accounts, groups and home folders.
+- Disk encryption beside the account of the agents, and who can unlock the disk.
+- `power`: that the Mac stays awake, the start after a power cut, and what a person must do
+  until the agents run again.
+- `indexing`: the form of the list Search Privacy, also when it is empty. That an
+  administrator can read it without Full Disk Access. That the search forgets the files.
+- `workloads`: a container with Colima, its start at the sign-in and its stop at the
+  sign-out.
+- `mesh-vpn`: the service on a Mac, a real sign-in, and that `verify` then says that the
+  network is up.
+- `firewall`: the application firewall with a connection from outside, and the words of its
+  program before macOS 27.
+- `ssh`: a login over the private network after the change, open connections when Remote
+  Login goes off, and that the account of the agents stays out.
+- The safety timer: that a change goes back without a confirmation, also after a restart,
+  and that a login at the screen counts as a new connection.
+- `vpn`: a connection to a real gateway, and a route through a connection of the System
+  Settings.
+- The speed and the picture of Screen Sharing.
+- An apply or an undo that a real power cut ends.
+- `doctor` with all parts in place.
+- A portable Mac: battery, lid, changing networks, and disk encryption. `wskit setup` says
+  this before the first change.
+
+**What no real Ubuntu machine has shown yet**
+
+A virtual machine does not count here. The release page says whether this version ran in
+one.
+
+- The whole way with the two commands of `wskit setup`, and back with the undo.
+- `packages` and `workloads`: that `apt` installs the whole list, that remote login and the
+  service of strongSwan stay off meanwhile, and a container that the account of the agents
+  starts.
+- `runtimes` and `tools`: the installation with the real mise on a new account.
+- `audit-agent`: the check with the real mise and the real agent programs.
+- `browser-tunnel`: a real sign-in between two machines, and that systemd ends the real
+  `ssh` at the time limit, after a crash and at the sign-out.
+- `accounts`: the check of accounts, groups and home folders.
+- `machine-identity`: the names after a restart, also where cloud-init writes `/etc/hosts`.
+- `agentctl`: the rule with the real sudo, a session from the start to the end, and whether
+  the programs of the agents run after a restart without a sign-in.
+- `resource-limits`: agent work that asks for more memory than there is, and the state
+  after a restart.
+- `snapshots`: a snapshot on a real disk with btrfs or ZFS.
+- `firewall`, `ssh` and the safety timer: a login over the private network after the change,
+  that the account of the agents stays out, and the way back when nobody confirms.
+- `remote-desktop`: everything with a real NoMachine server, also its speed and picture.
+- `mesh-vpn` and `vpn`: a real sign-in, and that a host is reached through the VPN.
+- An installation that is cut off and goes on, while an administrator keeps the way in over
+  SSH.
+- Ubuntu 24.04: no real machine with it has run this version.
+- A new installation of Ubuntu, disk encryption, and the unlock after a restart.
+
+**Known limits**
+
+- **Preview first, with one exception:** a command changes the machine only when you add
+  `--apply`. The exception is `wskit agent-placement verify --move`: it moves running agent
+  processes into the group for agent work at once. On a Mac it lowers their priority.
+- **UFW and Tailscale:** do not count on UFW to limit what devices of the private network
+  reach. Tailscale adds a rule of its own that can come first. Set these limits in the
+  access rules of the private network.
+- **The firewall of macOS** decides for each program and knows no networks. SSH stays
+  reachable from every network that reaches the Mac.
+- **Edits during a run:** do not edit the files that `wskit` writes while it runs. It cannot
+  tell such an edit from its own work, so an undo can replace it. `wskit` saves a copy and
+  names it. An edit in the moment between the last comparison and the replacement can be
+  lost.
+- **The shell of your agent manager:** you set it to `~/.local/bin/agent-work-shell` by hand.
+  Without that, or without an account that only agents use, agents run outside the group and
+  its limit.
+- **Versions:** programs from `apt` and Homebrew have the version of the day. Only the tools
+  from mise have exact versions.
+- **The answer about the login** is taken as it is. `wskit` does not check who signs in. If
+  the file with the answer, `login.toml`, is damaged, the commands of `agent-settings` stop
+  and change nothing.
+- **What `wskit doctor` does not see:** it shows `in-place` for `orca` also when its app is
+  gone, and for `agent-settings` also when the question who uses the login is open.
+  `wskit orca verify` and `wskit agent-settings status` name these.
+- **Office VPN on Ubuntu:** after a start of the machine, a host has no route until the kit
+  has set it. That is normally within a minute, and 10 minutes or longer when the first run
+  fails, for example without DNS. A new address of a host has no route for up to 10 minutes.
+  Without a route, the traffic can go out without the VPN.
+- **Snapshots** are no backup. They are on the same disk, and ext4 has none.
+- **Fleets:** `wskit` does not read the machine profiles of a private fleet yet. Use the
+  setup scripts there. The commands for a fleet and the notices about updates come after
+  1.0.0.
+- **Commands without a function:** `interview`, `status`, `migrate`, `adopt` and `unmanage`
+  change nothing and exit with status 2. `wskit next` names the first step and does not move
+  on to the next one. Use `wskit setup`.
+- **Two packages with known flaws in the source code:** `go.mod` still names
+  `golang.org/x/net` v0.63.0 (CVE-2026-97044 and CVE-2026-97047, rated high) and
+  `github.com/yuin/goldmark` v1.7.8 (CVE-2026-5160, rated medium). They are repaired in
+  v0.64.0 and v1.7.17. No program of the kit contains one of them, on Ubuntu or on a Mac:
+  only a test uses them. Go's own library had the two flaws of `golang.org/x/net` too, and
+  Go 1.26.12, which builds the kit, has the repair. The updates come before 1.0.0.
+- **Checksums:** they find a damaged download. They do not protect against somebody who can
+  change the release itself.
+
+### Added
+
+- `wskit baseline` records the state of a Mac or an Ubuntu machine before the first change as administrator, and can undo that. The preview saves its plan and shows an approval value. Apply and undo need exactly this value and refuse it when there is a newer preview, when it was used, or when the machine changed. An administrator part that `wskit` cannot undo yet is refused with the reason, and nothing changes. The commands are in `docs/units/baseline.md` (TSK-019).
+- `wskit browser-tunnel` sets up the sign-in from another computer. On an Ubuntu
+  workstation a program that wants to open a browser prints a command for you. On your
+  own machine the unit writes the entries for SSH. Preview, apply, verify, status and
+  undo work as for every other part (TSK-026).
+- `wskit tunnel auth` opens that sign-in in your own browser. If the sign-in needs a
+  tunnel, it listens only on your own machine. It closes when a connection to it
+  was made and has ended, with Ctrl-C, when the command is gone, and at the time limit.
+  `wskit tunnel status` and `wskit tunnel close` show and close tunnels (TSK-026).
+- `wskit tunnel open` opens a page of a program on the workstation in your own browser,
+  through the same kind of tunnel. It stays open while you use the page, and closes with
+  Ctrl-C and at the time limit (TSK-027).
+- `wskit resource-limits apply` puts one limit around all agent work of one account on Ubuntu, so that the desktop, SSH and the system stay usable. The preview shows the limits for this machine and why they have this size; `verify` compares them with those in effect; `revert` goes back to the state before the first apply. Options stand under `[resources]` in the file for `--config`. The page is `docs/units/resource-limits.md` (TSK-030).
+- `wskit indexing apply` and `wskit indexing plan` help to leave the folders with projects out of the search of macOS. The kit names the folders, checks the list Search Privacy and records which folders were left out before. A person adds them in System Settings, because macOS has no supported command for it. The folders are named once, as `project_folders` under `[indexing]` in the file for `--config`. The steps are in `docs/units/indexing.md` (TSK-033).
+- `wskit runaway-watch` installs, checks and removes a watch on a Mac, in the
+  account agents use and without administrator rights. The watch stops a
+  runaway build, test or tool program and writes down what it stopped, when and
+  why; `wskit runaway-watch status` shows the list. Below a floor of free disk
+  space it warns and deletes nothing. Its floor for free memory is one eighth
+  of the Mac's memory, at most 4 GiB. The guide is `docs/runaway-watch.md`
+  (TSK-1021).
+- When the whole Mac is short of memory, the watch leaves a job started with
+  `wskit resource-limits run` alone for 60 seconds, because that command stops
+  the newest heavy job itself. If the shortage lasts longer, or that command no
+  longer runs, the watch can stop the job. Its other limits always count
+  (TSK-1021).
+- The watch program has the options `--disk-floor-action`,
+  `--free-memory-floor-gib`, `--heavy-jobs-dir` and `--status-file`
+  (`scripts/agent-runaway-watchdog.py`, TSK-1021).
+- `wskit tools` lets mise install the exact versions of `config/mise.toml` for one account, on Ubuntu and on a Mac: `gh`, `glab`, Herdr, Python, Bun, pnpm, Codex, Claude Code and both versions of Node.js. During the install mise sees only this list. Afterwards the part compares the versions and starts Claude Code once. The list goes into `~/.config/mise/conf.d/wskit-tools.toml`. The undo removes that file and leaves the tools. Ctrl-C, a closed terminal or a shutdown ends mise, and the file goes. The page is `docs/tools.md` (TSK-1023).
+- `wskit tools` adds the lines for Git LFS to `~/.gitconfig` when Git LFS is installed and Git does not know it yet, for this account only. The undo takes out only these lines (TSK-1023).
+- `wskit packages-user` installs the missing Mac programs of `config/packages.toml` with Homebrew, as the account that owns Homebrew, after a preview. It neither changes nor updates a program that is there already, also not one in `/Applications` that came without Homebrew. The names of what it installed stand in `~/.wskit-homebrew`. The undo removes that file and leaves the programs. The part needs the baseline. The page is `docs/packages-user.md` (TSK-1024).
+- `wskit packages` installs the missing Ubuntu programs of `config/packages.toml` as administrator, after a preview and an approval. It changes no program that is there already and removes none, also not in its undo, which names what stays. `openssh-server` and `fail2ban` come only to a machine with `remote_access = true`, and remote login stays blocked until the part `ssh` turns it on. strongSwan (`charon-systemd` and `strongswan-swanctl`, with `libcharon-extauth-plugins` and `libcharon-extra-plugins` for the sign-in) comes only to a machine whose plan has the part `vpn`, and its service stays blocked until that part turns it on. More packages go into `add` under `[packages]`, and the preview names one that Ubuntu does not offer. The part finishes packages that an interrupted `apt` left half installed, and `status` and `verify` name them and every program that is gone. On a Mac the part does nothing. The page is `docs/packages.md` (TSK-1024).
+- `wskit machine-identity` sets the names of a machine and can undo that. On Ubuntu these are the host name, the pretty name and one block in `/etc/hosts`, on a Mac the host name, the computer name and the name in the local network. The options are `hostname`, `pretty_name` and `bonjour_name` in the table `[machine]`. The commands are in `docs/machine-identity.md` (TSK-1027).
+- `wskit mcp` gives Claude Code, Codex, Grok and `agy` of one account the same MCP servers, on Ubuntu and on a Mac. `wskit mcp add NAME` and `wskit mcp remove NAME` change one server, and `[mcp] servers` in the file for `--config` names all of them. Without `--apply` they only show the change. Only the entry of a server changes in a settings file. A server that somebody added under the same name stops the change, and an undo leaves what somebody changed since. `wskit` writes no token: a person signs in to a server in each program, and the apply prints the steps. No agent program has read the entries yet, and no sign-in was tested. The page is `docs/mcp.md` (TSK-1028).
+- In a login that only agents use, `wskit mcp apply` turns off the connectors of the claude.ai account in Claude Code. In the login of a person they stay as they are, and the preview says so. When agents alone used the login before, the next apply turns them on again, and the preview says that too. `allow_chat_connectors` under `[mcp]` decides it for every login (TSK-1028).
+- `wskit mesh-vpn` turns on the service of Tailscale as administrator, after a preview and an approval, and `mesh-vpn verify` says whether this machine is connected to the private network. A person installs Tailscale and signs in; the preview names the command and the lines that it prints. `wskit` never signs in and shows no address, name or ID of the network. The undo brings the service back to how it was. While a connection is up, it changes nothing and asks a person to end it first. The page is `docs/mesh-vpn.md` (TSK-1030).
+- `wskit doctor` shows `mesh-vpn` as `waits-for-person` until somebody has signed this machine in, and as `unknown` when nobody can tell how the private network is. It names no address and no name of the network (TSK-1030).
+- `wskit agentctl` installs the command `agentctl` on Ubuntu and can undo it. The people in the two groups of `wskit accounts` then open sessions of the agent account or watch them. Nobody gets administrator rights by it. The commands are in `docs/agentctl.md` (TSK-1031).
+- `wskit workloads` prepares containers and a browser for the agents. On Ubuntu an administrator installs Podman, Chromium and Xvfb with it, and no container gets administrator rights. It checks that the account of the agents has the user numbers for its containers and gives it none; an administrator sets them by hand. On a Mac the account of the agents starts Colima with it at each sign-in. An undo leaves the programs and the containers. The commands are in `docs/workloads.md` (TSK-1032).
+- `wskit restore-points mark-stable` marks a machine on which everything answers as
+  `stable`. A person runs it as administrator. It asks the parts for administrators and,
+  as the account of the agents, `wskit audit-agent verify`, both live. Without a good
+  answer it marks nothing and says why; see `docs/stable-point.md` (TSK-1033).
+- `wskit revert --to stable` lists the way back to the mark and changes nothing. It names,
+  in the right order, the undo commands of the parts for administrators that were first
+  applied after the mark, and a person runs them. It says which parts cannot go back to
+  the point, and which options they had at the mark. It also says that after an undo a
+  part that stays can wait for a check. The parts of the accounts are not covered
+  (TSK-1033).
+- Not proven yet for the mark, because it needs a virtual machine: that the check really
+  runs as the account of the agents, without the groups of the administrator; that the first group of the account, the only one
+  that the check gets, is enough for it; and an account that sets `XDG_STATE_HOME` in its
+  own shell, which looks as if it had no apply. In the last two cases no mark is made
+  (TSK-1033).
+- `wskit audit-agent verify --json`, and that of every other part that compares itself
+  with its last apply, names that apply in `last_run` (TSK-1033).
+- `wskit audit-agent` checks an account in which agents work. It asks the parts
+  `shell`, `tools`, `agent-settings` and `mcp` whether they are still in place, and
+  names what is wrong and which command leads on. When all are in place, `apply`
+  writes that into one file, which the undo removes. `wskit setup` and
+  `wskit doctor` know the part too. It does not look at sign-ins; see
+  `docs/audit-agent.md` (TSK-1033).
+- `wskit doctor` asks every part of the kit how it is, and names what somebody changed, which step of a person is open, and which command goes on. It warns 90 days before the vendor ends the support of the system. It changes nothing and writes no file. The states and their meaning are in `docs/doctor.md` (TSK-1034).
+- `wskit agent-settings` asks once who uses the login, a person or only agents, and sets up Claude Code, Codex, Grok and `agy` for that answer, on Linux and macOS. Agent programs run commands without a question first only in a login that agents alone use. In the login of a person, `wskit` stores the mode in which each program asks, shows it in the preview, and leaves a mode that it did not write. It makes the settings folder of an installed program that never started. No answer, or a run without a terminal, means a person. `--login-used-by` and `[agent_settings] login_used_by` in the file for `--config` give the answer without a question. In doubt the login counts as a person's: a stored answer that no run recorded does not count, and when the answer "agents only" is gone, the next `apply --apply` takes the modes for agents back. When a failed run is put back and a changed settings file with the mode for agents stays, the answer "agents only" stays too and is named with the command that settles it. The engine puts files back in the reverse order of writing, and an undo takes the answer away last. `wskit` leaves a program alone and says so when its settings folder is a link, a setting has a form that it does not know, or its JSON file has a key twice; `apply` then ends with exit code 3. A later change of the answer puts the earlier modes back, and `wskit agent-settings revert` undoes everything. The guide is `docs/agent-settings.md`, and the decision is `docs/decisions/0006-commands-without-questions.md` (TSK-1035).
+- `wskit snapshots apply` takes a read-only snapshot of a file system on Ubuntu with btrfs or ZFS. The preview shows its name and the commands; `verify` says whether it is still there; `revert` removes the record of the kit and names the command that deletes the snapshot. On another file system, such as ext4, it changes nothing and says so. Options are `target` and `label` under `[snapshots]` in the file for `--config`. The page is `docs/snapshots.md` (TSK-1036).
+- `wskit ssh` lets only the administrator and the named people in over SSH, and
+  only with a key. The names come from `[accounts]`, and the account of the agents
+  cannot come in. It turns the SSH server on and goes back by itself unless you
+  confirm the change over a new connection. The kit writes one file of its own and
+  changes none of yours. A key counts only if it is sure to work: the line is a key,
+  no option is in the way, and the SSH server may use the file. The preview stops when
+  an administrator would lose the way in, when no account has such a key, when another
+  file would count instead or keeps a named person out, and when it cannot judge a line
+  below a `Match`. `wskit ssh verify` asks the server about each person and the agents,
+  for connections from the private network, another network and the machine itself
+  (TSK-1038).
+- `wskit remote-desktop` opens a NoMachine server on Ubuntu for the private network only, and can undo that. You install the server and hold its licence: the kit buys, downloads and activates nothing. Without a server the part says that the remote desktop is not set up. It needs the part `firewall`. The option is `privacy` in the table `[remote_desktop]`. The change runs under the safety timer and goes back unless you confirm it over a new connection. Nobody has tried it with a real server yet. The page is `docs/remote-desktop.md` (TSK-1039).
+- `wskit firewall` turns on the firewall of the system and can undo that. On Ubuntu it uses UFW and closes the machine to every network except the private one. On a Mac it turns on the application firewall, which decides for each program and knows no networks: SSH stays reachable from every network that reaches the Mac. The connection in use stays open, and your own rules stay. The preview stops when a rule of yours keeps out what the kit would let in, also a wider one, and when UFW leaves IPv6 out on a machine that has an address for it. `wskit firewall verify` checks the way in over SSH itself, also when it depends on a rule of yours. The options are `mdns` and `mdns_interfaces` in the table `[firewall]` and `port` in the table `[ssh]`. The change runs under the safety timer and goes back unless you confirm it over a new connection. The page is `docs/firewall.md` (TSK-1040).
+- `wskit accounts` checks the account of the agents and those of the people, the two groups that decide who may use the agent account with exactly the named members, counted as the system counts them, and that only its owner can open each home folder, on a Mac also through its access list. On Ubuntu it checks the rule for polkit for the agent account; the page shows its whole text. It makes and changes none of them, also not in an undo or after an interruption: an administrator sets them up by hand, and the preview lists in words what is missing. Its apply writes only its own record. `verify` and `status` look at all of it again. It sets no password and gives nobody administrator rights. The names stand in the table `[accounts]`, and the page is `docs/accounts.md` (TSK-1042).
+- The preview of `wskit packages-user revert` and `wskit tools revert` names the
+  programs that stay. The previews of `wskit tools` and, on a Mac, `wskit workloads`
+  show what a person should know about the change (TSK-1064).
+- `make generate` writes every generated file again, among them the new table of
+  the parts, `docs/parts.md` (TSK-1064).
+- A file for `--config` can hold the options of a part in a table of its own, for
+  example `hostname` in `[machine]`. A key that no part knows is still refused
+  (TSK-1064).
+- `wskit revert --to baseline` undoes the changes that `wskit` made under one account, if every file and setting is still exactly as `wskit` left it. Otherwise it changes nothing, names what differs and exits with status 6. It also undoes files that `1.0.0-alpha.1` changed, but not settings (TSK-1064).
+- `wskit resource-limits run -- COMMAND` runs a heavy job, such as a full test,
+  on a Mac when memory allows it. The job waits at the warn level or when all
+  places are taken, up to the time set with `--wait` (default 30 minutes; exit
+  75 when it never started). At the critical level the newest heavy job is
+  stopped with its children (exit 79) and logged. Output and exit code of the
+  job pass through unchanged. On Linux the job starts at once under the existing
+  memory group (TSK-1068).
+- `wskit resource-limits jobs` shows the memory level, the number of heavy jobs
+  that may run with its reason, and the jobs that run and wait (TSK-1068).
+- The optional profile key `resources.heavy_jobs` (1 to 64) sets that number;
+  without it the number comes from memory and cores (TSK-1068).
+- `wskit repository-test run FOLDER` runs a repository's own full test and keeps
+  a record with the commit, the time, the length, the exit code and the output.
+  The machine profile names the command, or else the repository's CodeFlow test
+  configuration does. Exit status 0 means that the test passed on a clean,
+  unchanged commit; a preview ends with 2. A test that the kit stopped because
+  of its memory is kept as "stopped for lack of memory" and not as failed
+  (TSK-1069).
+- `wskit repository-test results` shows the last kept results (TSK-1069).
+- The machine profile has two new optional tables, `tooling.repository_tests`
+  and `tooling.repository_test_time_limits`. `fleetctl.py validate` checks them
+  (TSK-1069).
+- `wskit orca` installs the Orca desktop app on a Mac in the version that
+  `[orca]` in the setup configuration names, starts it at sign-in at normal
+  priority, checks whether its terminals run through `agent-work-shell`, and
+  undoes both. What only a person can do is printed as numbered steps. No preset
+  selects the unit; see `docs/units/orca.md` (TSK-1070).
+- `wskit power` turns off sleep on wall power and turns on starting again after a power failure, on a Mac that stands in one place and has `always_on_services` on. It records the earlier values first and can put them back. It needs the baseline. The unit catalog has the new unit `power`, and the `agent-host` preset selects it. The commands are in `docs/units/power.md` (TSK-1071).
+- `wskit power comeback` checks whether a Mac comes back after a power cut and changes nothing. A person confirms one cold start with the date `cold_start_confirmed` under `[power]` in the configuration. The steps for people are in `docs/runbooks/after-power-cut.md` (TSK-1072).
+- `wskit setup` shows every part of the kit in its order, and `wskit setup --apply` applies those of your account. With `sudo /opt/agent-workstation-kit/bin/wskit setup --apply` it does those of the machine and asks for the approval value of each one. The same command goes on after a stop. A part of the machine that has nothing to do there, such as `accounts` with one account for everything, says so also to the account in `wskit setup` and with `--json`, and no part of the account waits for it. A part that you asked for and your file leaves out, with `--unit`, `--stage` or no choice, is named with its reason, and setup ends with status 2, also for `--unit agent-placement` or `--unit agent-settings` alone, before anything changes. A part that you name and the system does not have, such as `--unit indexing,orca` on Ubuntu, is named as not available with its reason, and setup does not say that everything is in place. `--done NAME` says that a step of a person is done. On a portable Mac it says first that the setup is not tested there yet. The page is `docs/setup.md` (TSK-1076).
+- `wskit shell` and `wskit runtimes` work for one account: `plan`, `apply`, `verify`, `status`, `explain` and `revert`. `shell apply` adds one marked block to `~/.zshrc` and writes the plugin list `~/.zsh_plugins.txt`. `runtimes apply` writes the two files of mise in `~/.config/mise` and lets mise install the pinned Node.js; it reads the published checksums from nodejs.org first. A whole file that you wrote yourself is never replaced: `apply` names it and exits with status 2. `revert` brings back exactly what was there before. If you edited `~/.zshrc` since, it takes only the unchanged block out and keeps every other line. If the block or another file changed, it changes nothing and names it. `wskit revert --to baseline` and `wskit resume` know both parts too. If `shell` and `agent-placement` both wrote into `~/.zshrc`, the message names the order for the undo. While a run of one part is interrupted, the other parts that write files change nothing and exit with status 4 (TSK-1076).
+- `wskit git-identity` works for one account, on Ubuntu and on a Mac: `plan`, `apply`, `verify`, `status`, `explain` and `revert`. It sets the name and the email address that Git writes into commits. Both come from `name` and `email` under `[git]` in the file of `--config`. It writes them into `~/.gitconfig-wskit` and adds one marked block to `~/.gitconfig` that makes Git read that file. If you already set another name or address there, it names the line and changes nothing. It asks Git which name it really uses, and from which file, in the home folder and in the project folders of `wskit workspace`; if that is not the file of the kit, it says so and does not report success. With a Git older than 2.26 it compares the name and the address in each of these folders. It does not report success either when somebody changed the list of the folders since the last `wskit workspace apply`, or when there is no Git and an include follows the block. It names a file and a line, and never repeats what stands there. A block or a file that its journal does not know is somebody else's, and it changes nothing. `revert` brings back what was there before; from a `~/.gitconfig` that you edited since, it takes only the block out (TSK-1076).
+- `wskit workspace` works for one account, on Ubuntu and on a Mac, with the same six commands. It makes `~/workspace` with `projects` and `scratch` in it, or the folders that `root` and `subdirs` under `[workspace]` name in the file of `--config`. A `workspace.toml` that its journal does not know is never replaced. `revert` removes only folders that it made and that are empty; it names every folder that stays, and no later undo touches those. It clones no repository yet (TSK-1076).
+- A change that can shut you out of a machine goes back by itself, unless you
+  confirm it within 10 minutes. `wskit disarm`, run in a new connection with the
+  code from the first one, keeps the change (TSK-1038).
+- After such a change goes back, the service reads its files from before again
+  (TSK-1038).
+- `wskit vpn` sends only the traffic to the addresses of the hosts that you name
+  through the VPN of your office. On Ubuntu it connects with strongSwan, and you write the gateway and
+  your sign-in into a file that the kit does not read. On a Mac you add the
+  connection yourself, and the kit checks the route to each host (TSK-1030).
+
+### Changed
+
+- Exit status: `wskit baseline apply` and `wskit baseline revert` exit with status 3 without administrator rights, also for the preview, and print the command that an administrator runs (TSK-019).
+- `wskit indexing revert` removes the record of the kit and names the folders that a person removes from the list. A folder that you want to keep out of the search for another reason stays there (TSK-033).
+- `wskit indexing verify` and `wskit indexing status` need an administrator, because only an administrator can read the list (TSK-033).
+- The unit catalog has the new unit `runaway-watch`, for macOS only. The `full`
+  tier selects it; the `minimal` and `standard` tiers do not. Export a new
+  plan: exports made before this change are refused (TSK-1021).
+- The start file `config/launchd/agent-runaway-watchdog.plist.tmpl` has other
+  placeholders, and macOS waits 30 seconds before it starts an ended watch
+  again. A copy filled in by hand keeps working (TSK-1021).
+- `scripts/install-user-tooling.sh` installs exact versions from `config/mise.toml` on Ubuntu and on a Mac, no longer the newest ones: Node.js 24.18.0 as the default with 26.4.0 beside it, Python 3.13.18, Bun 1.4.4, pnpm 12.19.0, `gh` 2.103.3, `glab` 1.130.0, Codex 0.179.0 and Claude Code 2.1.355. Herdr stays at 0.8.2. An account whose `~/.config/mise/config.toml` came from an earlier version of the kit must merge the new file by hand, because the script never overwrites it. Programs from Homebrew and from Ubuntu's packages still have no fixed version, and neither has the optional `gws` (TSK-1023).
+- For Claude Code alone, `config/mise.toml` lets mise run the install step of the package, which puts the program in place. No other package may run one. The file now needs mise 2026.10.17 or later, because an earlier one let more packages run their steps (TSK-1023).
+- `scripts/install-user-tooling.sh` lets mise see only `config/mise.toml`. A project file, a variable or a file in the home folder no longer chooses another version or lets another package run its step. It no longer passes on access tokens or the settings in `~/.npmrc`. Afterwards it compares the installed versions with the list and starts Claude Code. A difference stops it, and so does a Claude Code without its program. The later check of the `user-tooling` phase does the same (TSK-1023).
+- `wskit runtimes` installs Node.js 24.18.0, no longer 22.16.0 (TSK-1023).
+- On Ubuntu, `wskit runtimes` installs a missing mise itself, with the checked installer of the kit, which is now part of `wskit`. The preview shows it, and an undo leaves mise installed. On a Mac, `wskit runtimes` and `wskit tools` find the mise of Homebrew also when Homebrew is not in the `PATH` of the account (TSK-1023).
+- `wskit runtimes` makes the folder `~/.config/mise` if it is missing. Before, it stopped and asked for the folder. An undo leaves the folder (TSK-1023).
+- A new Ubuntu account without mise gets mise 2026.12.7, no longer 2026.10.4. The signature of the maker's checksum list was checked. A mise that is already there stays, and `scripts/install-mise.py --baseline` stops if it is another version (TSK-1023).
+- `wskit runtimes` shows mise only its own `config.toml` during the install. Otherwise mise would refuse the tools that the part `tools` names beside it, because they are not in `mise.lock` (TSK-1023).
+- Ubuntu programs have no exact version in `wskit packages`, because Ubuntu keeps no older ones in its sources and a held version gets no security updates (TSK-1024).
+- `wskit packages` does not install NoMachine, because of its licence. A person installs it. No released version has installed it (TSK-1024).
+- `wskit` says which check failed when it takes a change back (TSK-1064).
+- The list `registry/mcp.toml` has no server `chat-workspace` any more. Its address was made up, and nobody could use it (TSK-1028).
+- The server `context7` in `registry/mcp.toml` is version 4.9.15 instead of 1.0.21 (TSK-1028).
+- `agentctl` itself drops the three variables that lead to the desktop and the Kerberos sign-in of the person. The rule for sudo is therefore the same with every version of sudo (TSK-1031).
+- On a Mac the setup uses Colima with the `docker` command for containers, no longer OrbStack, because OrbStack needs a paid licence for work. `config/packages.toml` lists both programs, and the `workloads` phase starts Colima and checks it. `scripts/check-project-workloads.sh` has `--start-colima` in place of `--start-orbstack`. An OrbStack that is already installed stays, but the setup no longer uses it (TSK-1032).
+- `wskit restore-points` without `--journal` shows every account the points that an
+  administrator recorded for the machine. When an administrator runs it, it first writes
+  that list again if a command was cut off before that (TSK-1033).
+- `wskit doctor` names the parts that only an administrator, or only another account, can check, and then exits with status 3. It exits with status 6 when a part is not as the kit left it (TSK-1034).
+- The JSON of `wskit doctor` has `schema_version` 3. It has `outcome`, `hints`, `checks` with a `state`, and `parts`. The fields `ok`, `scope` and `status` are gone (TSK-1034).
+- This version does not put files back after an interrupted run. `wskit resume --restore-only` changes nothing and exits with status 2. It names the saved copies with their folder and shows the steps, with a command for each file that is not as it was before the run. You run the commands by hand. The steps are also in `docs/runbooks/converge-existing-host.md`, step 3. They work after an interrupted run of `1.0.0-alpha.1` too (TSK-1064).
+- `wskit revert --to baseline` needs `--approve-plan` with `--apply`. The value comes from the preview and fits only what the preview showed (TSK-1064).
+- `wskit` compares each file again directly before it replaces or removes it. A file that changed during the run stays as it is, and the run stops (TSK-1064).
+- When an apply fails, `wskit` puts back only what its journal proves to be its own finished work, and names everything else with the command that puts it back. The command brings back the content, permissions, owner and group, and it stops if a folder is in the place of the file. The two settings of `wskit agent-settings` go back one by one, so a setting that you changed meanwhile stays (TSK-1064).
+- When `wskit` puts files back after a failed apply and must leave one that you changed, it saves a note about that before it changes anything. If the note cannot be saved, for example on a full disk, it changes nothing, exits with status 4 and leaves the run open (TSK-1064).
+- Before their first change, an apply and an undo make sure that the present state of their folders survives a power cut. If that fails, they change nothing and exit with an error. Before, a second try could report success for a file whose earlier change was not yet safe (TSK-1064).
+- The list of changes in the journal has a number of entries and a checksum. A list that does not fit them is damaged, and an undo then changes nothing (TSK-1064).
+- The temporary files of `wskit` now have the run in their name. A restore removes only those of its own run. Before, it removed every file whose name began the same way (TSK-1064).
+- When a command did its work and cannot write its journal, for example on a full disk, it exits with status 4 and says that the run is open. Before, some commands exited with status 1 (TSK-1064).
+- Not available in this version, with exit status 2 and no change: `resume`, `revert --to baseline` as root or with `--drift keep` or `--drift overwrite`, `revert --to` with another point than `baseline` and `stable`, `adopt` and `unmanage`. `revert --to stable` only lists steps for an administrator and changes nothing. Every part for administrators has its own undo, for example `wskit baseline revert` (TSK-1064).
+- Exit status: `wskit power apply` and `wskit power revert` exit with status 3 without administrator rights, also for the preview, and print the command that an administrator runs. `wskit power plan` shows the change without administrator rights. `wskit power apply` exits with status 2 and names the reason when the plan leaves power out, for example on a portable Mac (TSK-1071).
+- The macOS jobs on GitHub start only by hand, because GitHub often has no free Mac. A night run lists each Mac check as not run in its summary, and a manual run passes only when every Mac check ran and passed (TSK-1077).
+- The parts for one account still refuse when others can write in `~/.local` or another folder above their journal, as after plain `mkdir` on Ubuntu. The preview now says so, the message names the command, for example `chmod g-w ~/.local`, and the exit status is 2 instead of 1. When `~/.local/state` is still missing, the first preview names it as well, and the command makes it. A refusal says "wskit changed nothing", because a tool that `wskit` asks, such as `mise`, can make its own folders (TSK-1064).
+- Without `sudo`, `wskit baseline status` no longer says that the baseline was recorded or that there is none, because the account cannot read the record. It says that it cannot tell, names the command with `sudo` and exits with status 3 instead of 0 (TSK-019).
+- `wskit agent-placement revert --apply` now needs `--approve-plan` with the value from its preview, like the undo of `shell` and `runtimes`. Without it nothing is changed and the exit status is 3. A script that runs this undo needs the value too (TSK-046).
+
+### Removed
+
+- The table `defaults.resources` in `registry/presets.toml`. Nothing used its values, and they differed from the limits that `wskit resource-limits` computes for the machine (TSK-030).
+- The options `--workspace` and `--control-dir` of `wskit indexing verify`, and the configuration fields `indexing.macos_development_volumes` and `indexing.keep_spotlight` in `wskit explain`. They belonged to a separate volume for projects, which no version of `wskit` could set up (TSK-033).
+- The options `tailnet`, `tags`, `hostname`, `accept_dns` and `ssh` under `[mesh_vpn]` are gone, and so is the file `mesh-vpn.toml` that would have held them. They would have written names of the private network to the disk or changed the device in it. No released version used them. A person sets these things with the program `tailscale` (TSK-1030).
+
+### Fixed
+
+- The release workflow asks GitHub for the tag at the address that GitHub
+  answers. Before, its last check always failed and left a complete release as a
+  draft. It now says whether GitHub gave no answer or the tag names another
+  commit, and the release rehearsal uses GitHub's recorded answers (TSK-004).
+- `wskit agent-placement apply` replaced a block between `# BEGIN wskit agent-placement` and `# END wskit agent-placement` in a startup file, and the file `~/.local/bin/agent-work-shell`, also when `wskit` had not written them. Now it stops before any change and names the file, and the lines of the block, without showing what is in them. What is exactly as `wskit` writes it is still taken over, and an update still replaces what an earlier version wrote (TSK-046).
+- On a Mac the watch program now also sees the Python that comes with macOS
+  and Homebrew. Its program name has a capital P, and it was never watched
+  (TSK-1021).
+- On a Mac the watch program leaves everything inside the Orca app alone, and
+  also an agent that `node` or a shell runs (TSK-1021).
+- On a Mac short of memory, the swap rule could stop one small program every 3
+  seconds. It now stops only programs of 1 GiB or more, one every 30 seconds at
+  most (TSK-1021).
+- A full disk no longer ends the watch program when it cannot write its log
+  (TSK-1021).
+- `scripts/install-mise.py` could not install mise on Ubuntu. It started the checked download under a temporary name, and mise stops when its file is not called `mise`. The download now has that name, in a private temporary folder (TSK-1023).
+- `scripts/install-mise.py` makes missing folders `~/.local`, `~/.local/bin` and `~/.local/state` with mode `0755` before mise runs. Before, in an account whose group may write into new files, as is usual on Ubuntu, mise made `~/.local/state` writable for the group, and then every part of `wskit` for that account refused. The script changes no folder that exists. If other accounts may write into one of the three, the preview and the installation stop before any change and name the `chmod` command (TSK-1023).
+- `scripts/install-mise.py` no longer says that nothing is to do when the right mise is there but the account has no right to run it. It names the `chmod` command (TSK-1023).
+- `scripts/install-user-tooling.sh` no longer replaces a `~/.config/mise/config.toml` that is a link. It stops and names it, also when the link leads nowhere (TSK-1023).
+- Each question to `docker` in `scripts/check-project-workloads.sh` ends after 10 seconds. Before, one that hung stopped the whole check. The script says how long Colima took to start, and how long it took after that until `docker` answered (TSK-1032).
+- The page about `runtimes` names the commands that install mise (TSK-1023).
+- `wskit tools plan`, `status`, `verify` and the preview of `apply` let mise install a missing tool when Claude Code was already there. Now no question of `wskit` lets mise install anything, and mise writes nothing into its folders in the account while it answers. This holds for `wskit runtimes` and for the check in `scripts/lib/mise_tools.py` too (TSK-1023).
+- When Claude Code does not answer in time, `wskit tools` says so. Before, it called Claude Code broken and advised to uninstall it (TSK-1023).
+- `scripts/validate-host.sh`, `scripts/bootstrap-linux.sh`, `docs/02-linux-setup.md` and `docs/07-security-and-resources.md` no longer say that UFW limits the ports on `tailscale0`. Tailscale can put rules of its own before those of UFW, and nobody has checked the order on a real machine yet (TSK-1040).
+- The preview of `wskit accounts` stops when the home folder of an account belongs to somebody else, for example to `root`, and names both owners (TSK-1042).
+- An interrupted run of `wskit accounts apply` and an undo, also those of an earlier version that made accounts, write to no account, home folder, group or membership. The command names each account that stays, and `accounts status` names it afterwards. When the list `kept-accounts` or `last-undo` cannot be written, the run or the undo ends anyway, and a line of its own says so (TSK-1042).
+- On Ubuntu, `wskit accounts` refuses a new name for the account of the agents while the account that the rule for polkit names is still there (TSK-1042).
+- Release staging in Go (`internal/staging`) gives every folder it creates mode `0755`, whatever the umask. Before, umask `027` opened a new folder only to its owner and group, and umask `077` only to its owner. A folder that already exists keeps its mode. The Makefile target `stage-wskit-release` is unchanged and still follows the umask.
+  (TSK-1045)
+- The Linux resource-limits unit gives every folder it creates mode `0755`, whatever the umask. Before, a new `/etc/systemd/user/agent.slice.d` hid the agent limits from the agent account's systemd manager under umask `077`, and under umask `027` unless the account was in the folder's group. A folder that already exists keeps its mode.
+  (TSK-030)
+- `scripts/install-shell-baseline.sh` could replace a file that you saved during the setup at the name of a new file: `~/.zshrc.v0.2.0-rc.7`, `~/.zshrc` or `~/.zsh_plugins.txt`. Now it never replaces anything at these names: it stops, says so and leaves your file. When it replaces the unchanged earlier `~/.zshrc`, it compares the file once more directly before. An edit saved in the moment between that comparison and the replacement can still be lost (TSK-1062).
+- The advice for going back to the earlier `~/.zshrc` in `docs/runbooks/resumable-setup.md` was to move the copy back. That dropped every setting added since. It now says how to keep the present file first and bring the new settings over (TSK-1062).
+- An edit that you make in a file of `wskit` while one of its commands runs, for example while `wskit runtimes apply` installs Node.js, is no longer lost. `wskit` cannot tell such an edit from a change by the command, so a failed apply or an undo still replaces or removes the file. Before, your edit was gone without a word. Now `wskit` first saves what the file held when the command ended, and the message, the preview of the undo and `wskit runtimes status` name the copy. If it cannot save the copy, it leaves the file as it is and names it. This corrects the notes of `1.0.0-alpha.1`: they say that a file that somebody else changed meanwhile stays as it is, and that is not true for an edit made while a command runs. What the command itself overwrote is not saved (TSK-1064).
+- The result of an undo names the folder in which it saved what each file held directly before (TSK-1064).
+- When `wskit` cleaned up after a failed run, it could delete a file of yours whose name begins like its own temporary files, such as `..zshrc.wskit-tmp-notes`. Now it deletes only regular files whose name has the ID of that run and 16 hex digits at the end. In its own journal folders it deletes only names that it can have made (TSK-1064).
+- An error of `wskit` that lists files, saved copies and commands came out as one long line, so a command ran into the text after it. Each one now has its own line (TSK-1064).
+- A later `apply` of an account part, also through `wskit setup --apply`, could replace a file of yours that `wskit` had never written. It happened when the file already held the wanted text at the first apply and you changed it afterwards, for example the list of `wskit tools` or its lines for Git LFS. Now every run stops before such a file and names it, and the preview says so (TSK-1064).
+- `status` and `verify` of every administrator part, such as `power`, say when an apply was interrupted, and name the command that goes on. They end with status 6 and 1. Before, only `baseline` did, and `power status` could say that the part is applied (TSK-1064).
+- The preview of an administrator part that needs the baseline shows no approval value while the baseline is missing. It ends with status 2 and names `sudo /opt/agent-workstation-kit/bin/wskit baseline apply`. Before, only the apply refused, without the command. A part with nothing to change keeps its preview (TSK-1064).
+- The preview of a part for one account says when a tool of an interrupted run still works, such as mise after a killed `wskit runtimes apply`, and what to do. Before, it showed changes, and only the apply refused (TSK-1064).
+- The preview of `wskit power` shows the change that you approve, also when
+  somebody changes a setting while the preview is made (TSK-1064).
+- `wskit` checks a step that a person does before an undo again, right before the
+  undo changes something. If the step is open again, it changes nothing and exits
+  with status 3 (TSK-1064).
+- `agent-work-shell` gives options such as `-l` to the login shell, on a Mac and now on
+  Ubuntu too. An agent manager that adds `-l` got a terminal that closed at once (TSK-1070).
+  On Ubuntu that login shell now comes from the account database, never from `SHELL`:
+  with `SHELL` unset or naming the wrapper, `/bin/sh` started, or the wrapper started
+  itself again. Without a usable login shell it starts `/bin/bash`, or `/bin/sh`, and says so. A login shell of `nologin` or `false` is a login that is switched off: then the wrapper says so and starts nothing.
+- The block of `agent-placement` started an interactive shell that was given a command, such as `zsh -ilc env` from an editor or `zsh -ic "exec claude"` from `agentctl start`, again without the command: the command did not run, and the shell ended with status 0 or waited, so `agentctl start` said "Started" with an empty shell. Now the block starts only a plain interactive shell again, with no command, script, arguments or option other than interactive and login. Every other shell, such as `zsh -ic CMD`, `zsh -ie` or `bash -i script.sh arg`, zsh and bash alike, is left alone, and so is bash 3 of macOS, which does not show these to its startup files: it runs once, with its options, exit status and arguments, outside the ceiling unless it was started inside. `agentctl start` starts the tool and its check through `agent-work-shell` itself, with `WSKIT_AGENT_INSIDE_ONLY=1`, so the work shell ends with an error instead of starting the tool outside, in the session too. Where the work shell is missing or cannot place the tool, `agentctl start` says so and starts nothing. It says "Started" only when the pane made for the tool still runs a second later, also with `remain-on-exit` or another pane from a hook of tmux, and otherwise that the tool ended at once, with a status other than 0. An option that begins with `+`, such as `+H`, also leaves a shell alone, and `agentctl start TARGET SESSION shell` without agent-placement and outside the slice of the limits says that the shell runs without the limits. Lines that a hook of tmux prints after the pane id do not count. Apply the part again to get the new block; an update and an undo know every earlier one too (TSK-046).
+- The undo of `agent-placement` after two applies that both changed a startup file put back the whole file from before the first apply when the file was as the last apply left it. Lines that a person wrote between the applies were lost, and a file that the kit had made was deleted with them. Now the whole file goes back only when nobody changed it between the applies or since. Otherwise only the block of the kit goes out, a block of an earlier installation from before the first apply does not come back, and the file is deleted only when the kit made it and nothing but the block is in it. The preview names `the block of the kit in PATH` or `the file PATH, which holds only the block of the kit` (TSK-046).
+- `wskit shell apply` put its block, with its own history file and an option that removes duplicate entries, at the end of an existing `~/.zshrc`, so new shells no longer showed the old history and a person's own `HISTFILE` was overridden. Now the block in a `~/.zshrc` of a person sets nothing about the history, and an update takes the history lines of an earlier block out. A `~/.zshrc` that wskit makes, or that holds only its block, keeps the history in a `HISTFILE` set before it, else in `~/.zsh_history` when that file is there, and its own file only otherwise; it only raises `HISTSIZE` and `SAVEHIST`. The preview says which, and names the file of an earlier block, which stays where it is. wskit no longer sets `HISTFILE` in your own `~/.zshrc`. If neither this file nor the system sets it, zsh saves no history: add `HISTFILE=~/.zsh_history` and `SAVEHIST=10000` (TSK-046).
+- The same held for the parts of the machine that put a block of wskit into a file, such as `machine-identity` in `/etc/hosts` on Ubuntu: after two applies with a line of a person between them, the undo put back the whole file from before the first apply, and the line was gone. Now the record notes that the file was changed between the applies, and the undo takes out only the block; its preview says so (TSK-046).
+- With `--json --apply`, `wskit setup` answered `"applied": true` also when it had only stopped at a question. Now `applied` is true only when at least one part was applied in this run (TSK-1076).
+- `wskit setup --unit NAME,NAME` and `wskit setup --stage NAME` printed a next command without that choice, so the command that you copied went through every part. Now each printed command keeps the choice (TSK-1076).
+- `wskit setup --apply` said at the end that every part is in place, also when a part does not fit the machine, such as `snapshots` on a file system without snapshots. Now the last lines name each part that is not there (TSK-1076).
+- Before it closed an interrupted apply, `wskit setup --apply` asked for the approval value "to apply" the part, although the preview puts the part back. The question now speaks of what the preview shows (TSK-1076).
+- `wskit next` named commands with `--plan-file` that no part but `agent-placement` takes. Now it names only commands that work: `wskit setup --unit NAME`, and the health check for `doctor`. The preview shows what the part would change, not only the plan. For a plan that was made with a configuration file, it asks for `--config` with that file, because a plan does not hold the options of the parts (TSK-1076).
+- `wskit shell apply` replaced everything between the lines `# BEGIN wskit-shell` and `# END wskit-shell` in `~/.zshrc`, also when `wskit` had not written that block. A line of yours in it was gone from the file, and the preview did not say so. `wskit shell revert` brought it back only while `~/.zshrc` was not edited since. Now `apply` stops before any change and names the lines, without showing what is in them. A block that is exactly as `wskit` writes it is still taken over (TSK-1076).
+- When an apply fails, `wskit` puts its files back and leaves one that you changed meanwhile. The next `apply` of `shell`, `runtimes`, `git-identity` or `workspace` said that `wskit` had not written that file. Now it says that an earlier undo left it and why, and how to go on. It still changes nothing (TSK-1076).
+- `wskit packages apply` and `wskit workloads apply` no longer finish a half installed
+  `openssh-server` or `charon-systemd` that the plan leaves out. That started the
+  service. The preview now stops and names the package (TSK-1024).
+- On a machine without package lists, the preview of `wskit packages apply` now says that
+  it could not check the names. When `apt-get` fails, the message names the command that
+  loads the lists and the next step (TSK-1024).
+- The parts `ssh`, `firewall`, `remote-desktop` and `packages` now read in the same way
+  whether a machine takes incoming access. For a value that the plan does not write, the
+  preview stops. Before, `remote-desktop` opened its port then (TSK-1039).
+- `wskit remote-desktop` now stops at a rule of UFW that opens every port on another
+  network, and `verify` reports one. Before, the preview only had a note (TSK-1039).
+- `agent-placement` with the login hook on: a damaged `~/.local/bin/agent-work-shell` ended every terminal login. The block in the startup files now tries the file first, and it waits until the new shell has started. If something fails or takes more than 10 seconds, you get a normal shell outside the agent-work ceiling, and it says so, also when the file is empty. For this, one small `sh` waits behind each placed shell until the terminal closes. `WSKIT_AGENT_PLACED` is now `1` only in a shell inside the ceiling, and `0` in one that `agent-work-shell` had to start outside. Apply the part again to get the new block; until then the earlier block stays as it is, and an undo takes both out (TSK-046).
+- A deleted `~/.local/bin/agent-work-shell` comes back with `wskit agent-placement apply --apply`. Before, both apply and undo stopped, and no command of the kit led on. For a damaged file the message now says to delete it first (TSK-046).
+- `agent-placement` remembers the topology and the settings of its last apply. `status`, `verify`, the printed `wskit agent-placement verify --move` and a later `apply` no longer need `--topology separate` again. Before, they reported a correct setup as changed, and an apply without the option removed the login hook. When the kept options are missing or damaged and the journal does not show them, `apply --apply` and `verify --move` change nothing and ask for them. The commands that only read still report what they can: `status` and `verify` compare the files with the last apply and name what is not known, in `status --json` in the new field `not_known`; they do not check whether the hook is still in the startup files, and say so; `verify` then exits with status 3; `plan` and the preview of `apply` are blocked; and `wskit doctor` shows `waits-for-person` (TSK-046).
+- `wskit doctor` compares the files of `agent-placement` with the options of its last apply. After somebody deleted the login hook from the startup files, it now shows `failing` and names them. Before, it showed `in-place` (TSK-046).
+- `wskit agent-placement status` says "not in place" for an account where the part was never applied or is undone, and no longer "drifted". `wskit agent-placement revert` without anything to undo says "Nothing to undo" and exits with status 0, like `wskit shell revert`. While a run is interrupted, it names that run and exits with status 4 (TSK-046).
+- On a Mac, `wskit agent-placement verify` also finds an agent whose path has a blank in it. Before, it did not see one that ran at the normal priority (TSK-046).
+- The undo of `agent-placement` says for each file what happens: "remove" for a file that did not exist before, "put back" for one that did, and "take out" when only the block goes. Before, it said "restore" for all of them. If somebody edited inside the block, the preview stops like the undo and names the file and the way on. The undo also checks its list again right before it starts, so a change that another command made after the preview stops it (TSK-046).
+- After an interrupted `wskit baseline apply`, the record or the public receipt can stay behind without the other file and stop the next one. `plan`, `apply`, `verify`, `status` and `revert` of `baseline` now name the file and the `sudo rm` command that deletes it each time. Before, only the recovery named the command, once and without `sudo`, and `plan` promised to write the missing receipt. When one of the files was deleted after a finished apply, the commands say to put it back instead (TSK-019).
+- As administrator, `wskit baseline status` and `wskit baseline verify` say when a change of an administrator part was interrupted, and name the command that goes on. Before, `status` said "This machine has no baseline" or named a date (TSK-019).
+- `wskit power apply` needs the baseline record as well as its public receipt. A receipt alone, as an interrupted `baseline apply` can leave it, no longer counts as a baseline (TSK-019).
+- `wskit runtimes apply` puts its two files back when the terminal is closed or the machine shuts down during the install, as it did for Ctrl-C. A stopped command ends with status 130, also when the stop comes before anything was changed. When `wskit` sees no progress of mise for 10 seconds, one line says so, and after a failed install the message names the network when it can be the cause. It also looks where mise 2026.12.7 keeps a running download (TSK-1023).
+- On Ubuntu, `wskit runtimes apply` in a shell from `sudo -u`, for an account that is not signed in, stops before it starts and says to sign in as that account. Before, it left an interrupted run (TSK-1023).
+- The preview of `shell`, `runtimes` and the other parts for one account says "blocked" and names the way on when a file that `wskit` wrote was changed or deleted since. Before, only `--apply` said so (TSK-1064).
+- The preview of `agent-placement`, `shell` and `runtimes` names an interrupted run first and exits with status 4. Before, it showed changes that `--apply` then refused (TSK-1064).
+- `wskit agent-placement apply --apply` and `wskit agent-placement revert` name `wskit resume --restore-only` after an interruption, like the other parts, also when the interruption came at the very end of the undo (TSK-1064).
+- `wskit agent-placement status` names an interrupted run and exits with status 4, like the status of the other parts. Before, it said "applied", "drifted" or "not in place" (TSK-1064).
+- When the disk is full during an apply of a part for one account, the message begins with that and says whether the files are as before (TSK-1064).
+- When `~/.local/state` cannot be written, the message names the part that stopped. Before, `wskit shell apply` named `agent-placement` (TSK-1064).
+- A command that waits because another `wskit` is changing the account says so (TSK-1064).
+- The undo of an administrator part with an approval value that was already used exits with status 3, as its page says, and gives the reason once. Before, it was status 2 and the reason twice (TSK-1064).
+- `wskit baseline plan` and `wskit baseline verify` as administrator create no folders and change no modes any more, also when only some of the folders of the kit are there, as after a restart of Ubuntu (TSK-019).
+- `scripts/bootstrap.sh --apply` says at its end when the open terminal does not find `wskit` yet, and shows the `export PATH` command for it. Its exit status is still the one of the `wskit` command that it runs (TSK-006).
+
+### Security
+
+- The server `playwright` in `registry/mcp.toml` is version 0.0.87 instead of 0.0.28. Versions below 0.0.40 have a flaw of high severity, with which a web page can reach the server (GHSA-6fg3-hvw7-2fwq). No released `wskit` wrote the old version (TSK-1028).
+- On Ubuntu, `wskit workloads` refuses a range in `/etc/subuid` or `/etc/subgid` that gives the agent account numbers of the machine: the number of an account or a group, or any number below 100000. With such a range a container could work as root on the machine, and the preview still said that no container gets administrator rights. Now the preview names the file and the line, and `verify` fails. `wskit` gives no range itself: without one, the preview says what an administrator sets (TSK-1032).
+- `wskit accounts` and `wskit workloads` look at the main group of an account too. Before, an agent account whose main group was `sudo`, `admin` or `docker` passed the preview, although that group gives it administrator rights. Now the preview stops and names the group. An administrator who is one only through the main group is accepted (TSK-1042).
+- The safety timer knows the NoMachine server by its account and program, and no longer
+  by a name that everybody can give a program. So another account can neither keep nor
+  block a change with such a program (TSK-1038).
+- The safety timer no longer takes a connection from the machine to itself for one over
+  the remote desktop (TSK-1038).
+- On Ubuntu, a program can no longer make its connection look like one of the SSH server
+  through its name. That kept a person from confirming a change (TSK-1038).
+- On Ubuntu, a program that calls itself `loginwindow` no longer keeps a login at a text
+  console from confirming a change (TSK-1038).
+
+### Upgrade notes
+
+- An account that `wskit agent-settings` set up before does not change by itself. `wskit agent-settings status` says that the question is open, and the settings of the agent programs stay as they are until somebody answers (TSK-1035).
+- Release folders that were staged earlier with the Go package `internal/staging` under umask `027` or `077` keep their mode, also when the same release is staged again. No `wskit` command uses this package yet. To list closed folders without unfinished private ones, run `sudo find /opt/agent-workstation-kit -type d \( -name '.wskit-dir-*' -o -name '.*.tmp-*' \) -prune -o -type d ! -perm -0055 -print`. The list can include folders that the kit did not make. Run `sudo chmod 0755 FOLDER` only for a folder that you have confirmed as the kit's own and that nobody closed on purpose.
+  (TSK-1045)
+- Files of such a release can also have a mode that the umask cut. Staging the same version again then stops with `mode mismatch on FILE (0750 != 0755)`, even after the folders are repaired. The second number is the mode in the release manifest. Set that mode with `sudo chmod MODE /opt/agent-workstation-kit/releases/VERSION/FILE` and stage again, until no file is named. Staging checks the content of each file too. It never repairs or replaces a release folder that exists.
+  (TSK-1045)
+- Folders that the Linux resource-limits unit created earlier under umask `027` or `077` keep their mode, and a new apply does not change them. To list closed folders without unfinished private ones, run `sudo find /etc/systemd /etc/sysctl.d /etc/profile.d /etc/agent-workstation-kit -type d -name '.wskit-dir-*' -prune -o -type d ! -perm -0055 -print`; an error about a missing folder is harmless. The list can include folders that the kit did not make. A kit file inside a folder does not prove that the kit made the folder. Run `sudo chmod 0755 FOLDER` only for a folder that you have confirmed as the kit's own and that nobody closed on purpose. Then run `sudo systemctl daemon-reload` and `sudo systemctl --user --machine=AGENT_ACCOUNT@ daemon-reload`, so that systemd reads the limits.
+  (TSK-030)
+- Close programs that write your shell startup files before you use `--apply`. A file that a program saves between the last comparison and its replacement can be lost (TSK-1064).
+- Files named `.NAME.wskit-tmp-` and 16 hexadecimal digits beside your files are unfinished copies of an interrupted run of `1.0.0-alpha.1`. `wskit resume --restore-only` does not name them; you can delete them (TSK-1064).
+- `1.0.0-alpha.1` does not record which settings `wskit agent-settings` changed. For a finished run of it, use `wskit agent-settings revert` instead of `wskit revert --to baseline` (TSK-1064).
+- `1.0.0-alpha.1` cannot read a journal that this version has written. Undo your changes with this version before you go back to it (TSK-1064).
+- The unit catalog and `registry/capabilities.toml` changed. Export a workflow
+  plan again (TSK-1070).
+
 ## [1.0.0-alpha.1] - 2026-12-23
 
 **This is what runs.** `wskit` 1.0.0-alpha.1 is a first trial version. It

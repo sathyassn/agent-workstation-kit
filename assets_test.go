@@ -39,6 +39,9 @@ func TestEmbeddedAssets(t *testing.T) {
 		{name: "dotfiles_plugins", fsys: wskit.DotfilesFS(), path: "dotfiles/zsh_plugins.txt"},
 		{name: "templates_readme", fsys: wskit.TemplatesFS(), path: "templates/README.md"},
 		{name: "templates_gitignore", fsys: wskit.TemplatesFS(), path: "templates/private-fleet/.gitignore"},
+		{name: "watch_program", fsys: wskit.RunawayWatchFS(), path: "scripts/agent-runaway-watchdog.py"},
+		{name: "watch_start_file", fsys: wskit.RunawayWatchFS(), path: "config/launchd/agent-runaway-watchdog.plist.tmpl"},
+		{name: "agentctl", fsys: wskit.AgentctlFS(), path: "agentctl/agentctl-session"},
 	}
 
 	for _, tc := range cases {

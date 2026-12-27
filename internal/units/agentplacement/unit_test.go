@@ -387,6 +387,47 @@ func TestOutsideAndMoveLinux(t *testing.T) {
 	}
 }
 
+// The sh that the shell hook leaves behind, and the wrapper on Linux, wait for a placed
+// shell. They are not listed. The same sh with work outside the ceiling is.
+func TestOutsideLeavesOutWhatOnlyWaits(t *testing.T) {
+	uid := os.Getuid()
+	session := "/user.slice/session-3.scope"
+	inside := "/user.slice/user@1.service/agent.slice/agent-work.slice/run-u1.scope"
+	linuxProcs := []Process{
+		{PID: 20, PPID: 1, UID: uid, Command: "sh", Cgroup: session},
+		{PID: 21, PPID: 20, UID: uid, Command: "agent-work-shel", Cgroup: session},
+		{PID: 22, PPID: 21, UID: uid, Command: "bash", Cgroup: inside},
+	}
+	macProcs := []Process{
+		{PID: 20, PPID: 1, UID: uid, Command: "/bin/sh", Priority: 31},
+		{PID: 22, PPID: 20, UID: uid, Command: "/bin/zsh", Nice: 5, Priority: 20},
+	}
+	for name, tc := range map[string]struct {
+		os    string
+		procs []Process
+		want  []int
+	}{
+		"Linux":                        {linuxOS, linuxProcs, nil},
+		"macOS":                        {darwinOS, macProcs, nil},
+		"Linux, work beside the shell": {linuxOS, append(slices.Clone(linuxProcs), Process{PID: 30, PPID: 20, UID: uid, Command: "node", Cgroup: session}), []int{20, 30}},
+		"macOS, work beside the shell": {darwinOS, append(slices.Clone(macProcs), Process{PID: 30, PPID: 20, UID: uid, Command: "node", Priority: 31}), []int{20, 30}},
+		"a sh without a child":         {linuxOS, linuxProcs[:1], []int{20}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := newUnit(t, Options{Home: t.TempDir(), OS: tc.os, UID: &uid, Processes: fakeProcs(tc.procs...), Topology: contract.TopologySeparate})
+			r, err := u.Outside(t.Context())
+			must(t, err)
+			var got []int
+			for _, g := range r.Groups {
+				got = append(got, g.PIDs...)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("outside = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestOutsideAndMoveMac(t *testing.T) {
 	uid := 501
 	var m moves
@@ -474,9 +515,14 @@ func TestReapplyRepairsNonExecutableWrapper(t *testing.T) {
 
 	t.Run("existing file different content non-executable mode", func(t *testing.T) {
 		home, e := setupEngine(t)
+		// An earlier run of the kit wrote other contents. A wrapper that no journal
+		// knows is not replaced; see TestStatusNamesWhatNoJournalKnows.
+		old := darwin.DefaultWrapperPaths()
+		old.Nice = "/usr/local/bin/nice"
+		earlier := newUnit(t, Options{Home: home, OS: darwinOS, Topology: contract.TopologySingle, DarwinWrapper: &old})
+		run(t, e, earlier, plan(t, e, earlier, contract.TopologySingle))
 		u := newUnit(t, Options{Home: home, OS: darwinOS, Topology: contract.TopologySingle})
-		must(t, os.MkdirAll(filepath.Dir(u.wrapper()), 0o700))
-		must(t, os.WriteFile(u.wrapper(), []byte("#!/bin/sh\n# old wrapper\n"), 0o644)) // #nosec G306 -- testing non-executable 0644 existing wrapper
+		must(t, os.Chmod(u.wrapper(), 0o644)) // #nosec G302 -- testing non-executable 0644 existing wrapper
 
 		p := plan(t, e, u, contract.TopologySingle)
 		if p.Changes[0].Target != u.wrapper() || p.Changes[0].Action != contract.ActionReplace {
@@ -546,7 +592,7 @@ func assertFile(t *testing.T, path, want string) {
 
 func assertMissing(t *testing.T, path string) {
 	t.Helper()
-	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) { // #nosec G703 -- test file
 		t.Fatalf("expected %s to be absent, got %v", filepath.Base(path), err)
 	}
 }

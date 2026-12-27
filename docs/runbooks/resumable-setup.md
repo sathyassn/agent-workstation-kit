@@ -91,7 +91,7 @@ Never run a privileged Python process through a user-owned Homebrew runtime.
 |---|---|---|
 | `packages` | Missing baseline/profile APT packages, Git LFS and update/service prerequisites | Missing Homebrew formulae/casks, Git LFS |
 | `machine` | Identity, accounts, remote hardening, agentctl and workload packages | Identity; selected local-account creation or managed-account verification |
-| `agent` | Managed shell, verified mise bootstrap when absent, runtimes and selected agent CLIs | Bash-compatible managed shell, runtimes/agent CLIs, OrbStack readiness |
+| `agent` | Managed shell, mise with a fixed checksum when absent, runtimes and selected agent CLIs | Bash-compatible managed shell, runtimes/agent CLIs, Colima readiness |
 | `resources` | Explicit measured resource-policy apply | Human/managed-policy gate |
 | `audit` | Host/account/security checks | Host/account/security checks, with remaining GUI/recovery evidence explicit |
 
@@ -109,13 +109,36 @@ The `agent` scope treats an existing `~/.zshrc` in one of these ways:
 | `~/.zshrc` is | Setup does |
 |---|---|
 | The current template | Nothing |
-| The unchanged template of v0.2.0-rc.7, and `~/.zshrc.v0.2.0-rc.7` does not exist yet or is a regular file with the same bytes, not a symbolic link | The preview, run as the agent account, prints `REPLACE shell: ...`. The plan ID covers this replacement, so preview again whenever the file has changed since the preview, and before a resume after the replacement. Apply makes the copy if needed and installs the current template; it stops if the file is no longer the approved one. To undo, move the copy back |
+| The unchanged template of v0.2.0-rc.7, and `~/.zshrc.v0.2.0-rc.7` does not exist yet or is a regular file with the same bytes, not a symbolic link | The preview, run as the agent account, prints `REPLACE shell: ...`. The plan ID covers this replacement, so preview again whenever the file has changed since the preview, and before a resume after the replacement. Apply makes the copy if needed and installs the current template; it stops if the file is no longer the approved one. The way back is below this table |
 | The unchanged template of v0.2.0-rc.7, but `~/.zshrc.v0.2.0-rc.7` is anything else, also a symbolic link | The shell phase stops and changes nothing. Move `~/.zshrc.v0.2.0-rc.7` to another name, then preview and approve again |
 | Any other file, or a symbolic link to the earlier template or to a missing file | The shell phase stops before it installs anything; merge the file by hand, then rerun |
 
 Setup copies the earlier file to `.zshrc.v0.2.0-rc.7` if that file does not
 exist yet; an identical regular file is kept. Anything else there, also a
-symbolic link, stops setup before it changes anything.
+symbolic link, stops setup before it changes anything. If something appears at
+the name of a new file while setup runs, setup stops and does not replace it.
+
+To go back to the earlier file, keep the present one first. It can hold settings
+that you or a program added since:
+
+```sh
+if test -L ~/.zshrc || test -L ~/.zshrc.before-undo; then
+  echo "Stopped: ~/.zshrc or ~/.zshrc.before-undo is a link. Nothing was changed."
+else
+  test ! -e ~/.zshrc.before-undo && cp -p ~/.zshrc ~/.zshrc.before-undo &&
+    cp -p ~/.zshrc.v0.2.0-rc.7 ~/.zshrc
+  diff ~/.zshrc.v0.2.0-rc.7 ~/.zshrc.before-undo
+fi
+```
+
+It stops at a link, because `cp` would write into the file that the link names,
+for example in a folder with your dotfiles. If `~/.zshrc` is a link, compare
+`~/.zshrc.v0.2.0-rc.7` with that file and change it by hand.
+
+If `~/.zshrc.before-undo` exists already, nothing is copied. Use another name
+that does not exist yet, everywhere in the command. `diff` shows the lines that
+differ: copy your own settings from `~/.zshrc.before-undo` into `~/.zshrc`.
+Delete `~/.zshrc.before-undo` only when nothing in it is missing.
 
 `status` never reads `~/.zshrc`, so for the `agent` scope it shows the receipts
 but no plan ID; the preview prints the ID. To run
@@ -156,8 +179,14 @@ upgrades are disabled for these runs. Repository/source trust and upgrades remai
 explicit reviewed changes.
 
 A new Linux account without mise uses `config/mise-bootstrap.toml`: a fixed
-official binary version and architecture-specific SHA-256 values, checked against
-the vendor's signed checksum file. An existing installation is preserved.
+official binary version with one SHA-256 for each processor type. The installer
+compares the download with the value in that file; it checks no signature. An
+existing installation is preserved.
+mise then takes the tools from the reviewed `config/mise.toml` alone. A project file,
+a variable of the person or a file in the home folder cannot choose another version
+or let another package run an install step. For the same reason access tokens such as
+`GITHUB_TOKEN`, and an own npm registry in `~/.npmrc`, are not used. Afterwards the
+installed versions are compared with the list, and a difference is an error.
 Optional `tooling.mise_version` plus `tooling.mise_sha256` select a reviewed Linux
 override. Macs use the baseline Homebrew installation and do not install a second
 mise tree. Provider authentication and Grok's authenticated vendor installer
@@ -294,8 +323,9 @@ previews installing that project's locked Playwright browser and a real headless
 browser smoke test on Ubuntu or Mac. After approval add `--apply`. Optional
 `--container-image NAME@sha256:REVIEWED_DIGEST` runs a disposable, network-disabled,
 read-only container smoke test. Ubuntu requires proven rootless Podman; Mac uses
-the explicit OrbStack context. Global Docker context is preserved. `--start-orbstack` opens the installed app only in the
-intended active graphical session; humans complete its license/privacy prompts.
+the explicit Colima context. Global Docker context is preserved. `--start-colima`
+starts Colima, and only while the agent account is signed in at the screen. Its
+first start downloads a Linux image and can take several minutes.
 
 Keep the manual acceptance journal for OS recovery, provider real runs, graphical
 access, sleep, reboot and handoff. Its `verified` entries reference absolute
@@ -318,10 +348,16 @@ a leftover lock file is not a reason to delete user state. If a privileged phase
 is killed mid-change, resume begins with its preflight/live checks; unexpected
 security or recovery state stops for console review rather than guessing a repair.
 
-The Mac agent scope opens the selected OrbStack app only in the intended active
-graphical owner session, then waits up to 60 seconds for its engine. Native
-license/privacy prompts remain with the human. A timeout stops with guidance;
-resume after completing the prompt. Optional project checks expose
-`--engine-timeout` (0–300 seconds); without an explicit app-start request they
-fail promptly if the engine is unavailable. Ubuntu project checks explicitly
+The Mac agent scope starts Colima only while the agent account is signed in at
+the screen. Two times count here, and the output names each of them:
+
+- **The start** has no limit of its own. The first one downloads a Linux image and
+  can take several minutes.
+- **The wait after the start,** until `docker` answers, is at most 60 seconds. Each
+  question to `docker` ends after 10 seconds, so one that hangs does not stop the
+  rest. If `docker` does not answer in time, the script stops and says what to do.
+
+Optional project checks set the second time with `--engine-timeout` (0–300 seconds).
+Without `--start-colima` they ask once and stop after at most 10 seconds. Ubuntu
+project checks explicitly
 select local rootless Podman, preserving remote/default engine configuration.

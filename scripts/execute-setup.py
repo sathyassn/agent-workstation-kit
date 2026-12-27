@@ -96,7 +96,7 @@ def phase_input(plan, phase, host, owner):
     if selected in {"base", "remote-hardening"}:
         names |= {"scripts/lib/package_setup.py", "scripts/install-package-set.py", "config/packages.toml"}
     if selected == "user-tooling":
-        names |= {"scripts/install-mise.py", "config/mise-bootstrap.toml", "config/mise.toml"}
+        names |= {"scripts/install-mise.py", "scripts/lib/mise_tools.py", "config/mise-bootstrap.toml", "config/mise.toml"}
     if selected == "shell":
         names |= {name for name in plan["source_files"] if name.startswith("dotfiles/")}
     if selected == "agentctl":

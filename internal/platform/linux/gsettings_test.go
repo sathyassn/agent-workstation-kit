@@ -65,6 +65,21 @@ func TestLinuxGSettingsProviderStateProviderLifecycle(t *testing.T) {
 			if err != nil || after.Value != "false" {
 				t.Fatalf("Read after Write = %+v, %v; want false", after, err)
 			}
+			// The command that a person is shown sets the same key.
+			argv := strings.Fields(p.SetCommand(key, before))
+			if len(argv) == 0 || argv[0] != "gsettings" {
+				t.Fatalf("SetCommand = %q", argv)
+			}
+			argv[0] = linux.DefaultGSettingsBin
+			if res, err := runner.Run(ctx, platform.ExecSpec{Argv: argv, Env: []string{"PATH=/usr/bin", "LANG=C"}}); err != nil || res.ExitCode != 0 {
+				t.Fatalf("%q = %+v, %v", argv, res, err)
+			}
+			if now, err := p.Read(ctx, key); err != nil || now != before {
+				t.Fatalf("Read after the shown command = %+v, %v; want %+v", now, err, before)
+			}
+			if err := p.Write(ctx, key, contract.State{Value: "false"}); err != nil {
+				t.Fatalf("Write false again: %v", err)
+			}
 			if err := p.Restore(ctx, snap); err != nil {
 				t.Fatalf("Restore: %v", err)
 			}
@@ -118,6 +133,35 @@ func TestLinuxGSettingsProviderAvailableDetection(t *testing.T) {
 				t.Error("Available() returned false with empty reason")
 			}
 		})
+	}
+}
+
+// fixedAnswer is a program that gives the same answer to every command.
+type fixedAnswer platform.ExecResult
+
+func (a fixedAnswer) Run(context.Context, platform.ExecSpec) (platform.ExecResult, error) {
+	return platform.ExecResult(a), nil
+}
+
+// Ubuntu without a desktop has gsettings and no schemas. Every other failure of a
+// gsettings that is there stays an error.
+func TestLinuxGSettingsProviderWithoutAnySchema(t *testing.T) {
+	t.Parallel()
+	for stderr, missing := range map[string]bool{
+		"No schemas installed\n": true,
+		"":                       false,
+		"made-up failure\n":      false,
+		"made-up failure\nNo schemas installed, maybe\n": false,
+	} {
+		p := &linux.GSettingsProvider{
+			Runner:       fixedAnswer{ExitCode: 1, Stderr: stderr},
+			CheckBinary:  func(string) error { return nil },
+			CheckSession: func(context.Context) (bool, string, error) { return true, "", nil },
+		}
+		there, reason, err := p.Available(t.Context())
+		if there || (err == nil) != missing || (reason != "") != missing {
+			t.Errorf("with the answer %q: %t, %q, %v", stderr, there, reason, err)
+		}
 	}
 }
 

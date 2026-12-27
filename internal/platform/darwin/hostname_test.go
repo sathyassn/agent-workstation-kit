@@ -49,9 +49,8 @@ func TestDarwinHostnameProviderUnsetHostNameRoundTrip(t *testing.T) {
 	})
 	p := &darwin.HostnameProvider{Runner: runner}
 
-	before, err := p.Read(ctx, platform.HostnameKeyStatic)
-	if err != nil || before.Value != "" {
-		t.Fatalf("Read unset HostName = %+v, %v; want empty with nil err", before, err)
+	if before, err := p.Read(ctx, platform.HostnameKeyStatic); !errors.Is(err, platform.ErrStateNotSet) {
+		t.Fatalf("Read unset HostName = %+v, %v; want ErrStateNotSet", before, err)
 	}
 	snap, err := p.Snapshot(ctx)
 	if err != nil {
@@ -73,9 +72,14 @@ func TestDarwinHostnameProviderUnsetHostNameRoundTrip(t *testing.T) {
 	if err := p.Restore(ctx, snap); err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
-	after, err := p.Read(ctx, platform.HostnameKeyStatic)
-	if err != nil || after.Value != "" {
+	if after, err := p.Read(ctx, platform.HostnameKeyStatic); !errors.Is(err, platform.ErrStateNotSet) {
 		t.Fatalf("Read HostName after Restore = %+v, %v; want unset again", after, err)
+	}
+	if err := p.Unset(ctx, platform.HostnameKeyPretty); err != nil {
+		t.Fatalf("Unset ComputerName: %v", err)
+	}
+	if after, err := p.Read(ctx, platform.HostnameKeyPretty); !errors.Is(err, platform.ErrStateNotSet) {
+		t.Fatalf("Read ComputerName after Unset = %+v, %v; want ErrStateNotSet", after, err)
 	}
 }
 

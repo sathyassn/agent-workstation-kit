@@ -19,18 +19,28 @@ skip = true
 reason = "Screen Sharing is enabled by the operator at the access gate."
 
 [[gap]]
+unit = "orca"
+os = "linux"
+skip = true
+reason = "This unit sets up Orca on a Mac only."
+
+[[gap]]
 unit = "indexing"
 os = "linux"
 skip = true
-reason = "This unit manages macOS volumes only. The kit does not check or change indexing on Linux in this version."
+reason = "The search of macOS is not on Linux. The kit does not check or change indexing on Linux in this version."
 
-# Delete this gap when `wskit indexing plan` and `wskit indexing apply` are
-# wired; registry/presets.toml then selects indexing on macOS again.
 [[gap]]
-unit = "indexing"
-os = "darwin"
+unit = "runaway-watch"
+os = "linux"
 skip = true
-reason = "Not available in this version: wskit indexing plan and wskit indexing apply are not wired yet. wskit indexing explain, verify, status and revert work."
+reason = "This version installs the watch on macOS only. On Linux the agent-work ceiling limits memory, and no command installs the watch yet."
+
+[[gap]]
+unit = "power"
+os = "linux"
+skip = true
+reason = "This unit manages the power settings of a Mac only. The kit does not check or change sleep on Linux in this version."
 
 [[gap]]
 unit = "snapshots"

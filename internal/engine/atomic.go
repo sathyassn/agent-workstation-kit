@@ -27,6 +27,9 @@ const modeBits = fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
 
 // fileSpec is what atomicWrite puts in place.
 type fileSpec struct {
+	// run is the run that writes a target. It is part of the name of the
+	// temporary file, so that only this run's own files are removed later.
+	run   contract.RunID
 	data  []byte
 	perm  fs.FileMode
 	owner *contract.Owner // nil keeps the creating process's owner
@@ -37,9 +40,14 @@ type fileSpec struct {
 	// beforeRename, when set, runs directly before the rename. The target is
 	// unchanged if it returns an error.
 	beforeRename func() error
+	// create, when set and true at the rename, publishes only while the name
+	// is free. beforeRename can still decide it.
+	create *bool
 	// renamed, when set, runs directly after the rename took effect and before
 	// the folder sync, which can still fail.
 	renamed func()
+	// synced, when set, runs last, after the folder sync.
+	synced func() error
 }
 
 // atomicWrite replaces path with spec: it writes a temporary file in the same
@@ -120,7 +128,7 @@ func (e *Engine) replaceFileAt(p parent, data []byte, defaultPerm fs.FileMode) e
 }
 
 func (e *Engine) atomicWriteAt(p parent, spec fileSpec) error {
-	tmpName, tmp, err := createTemp(p)
+	tmpName, tmp, err := createTemp(p, spec.run)
 	if err != nil {
 		return err
 	}
@@ -174,8 +182,15 @@ func (e *Engine) atomicWriteAt(p parent, spec fileSpec) error {
 			return err
 		}
 	}
-	if err := unix.Renameat(p.fd(), tmpName, p.fd(), p.name); err != nil {
+	rename := unix.Renameat
+	if spec.create != nil && *spec.create {
+		rename = platform.RenameNoReplace
+	}
+	if err := rename(p.fd(), tmpName, p.fd(), p.name); err != nil {
 		_ = unix.Unlinkat(p.fd(), tmpName, 0)
+		if errors.Is(err, unix.EEXIST) {
+			return fmt.Errorf("%w: %q", errEditedMeanwhile, p.path())
+		}
 		return fmt.Errorf("rename %q: %w", p.path(), err)
 	}
 	if spec.renamed != nil {
@@ -183,11 +198,19 @@ func (e *Engine) atomicWriteAt(p parent, spec fileSpec) error {
 	}
 	e.trace(traceEntry, p.dir.Name(), p.name)
 	e.fault(PointAtomicRenamed)
-	return e.syncDir(p)
+	if err := e.syncDir(p); err != nil || spec.synced == nil {
+		return err
+	}
+	return spec.synced()
 }
 
 // syncDir fsyncs p's folder and notes it for the durability model in tests.
 func (e *Engine) syncDir(p parent) error {
+	if e.opts.failSync != nil {
+		if err := e.opts.failSync(p.dir.Name()); err != nil {
+			return err
+		}
+	}
 	if err := p.sync(); err != nil {
 		return err
 	}
@@ -197,12 +220,16 @@ func (e *Engine) syncDir(p parent) error {
 
 // createTemp creates an exclusive temporary file next to p's name. O_EXCL,
 // O_NOFOLLOW and a random name mean it never follows or reuses a file.
-func createTemp(p parent) (string, *os.File, error) {
+func createTemp(p parent, run contract.RunID) (string, *os.File, error) {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", nil, fmt.Errorf("random temp name: %w", err)
 	}
-	name := "." + p.name + tempMarker + hex.EncodeToString(b[:])
+	name := "." + p.name + tempMarker
+	if run != "" {
+		name += string(run) + "-"
+	}
+	name += hex.EncodeToString(b[:])
 	fd, err := unix.Openat(p.fd(), name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return "", nil, fmt.Errorf("create temp for %q: %w", p.path(), err)
@@ -210,46 +237,90 @@ func createTemp(p parent) (string, *os.File, error) {
 	return name, os.NewFile(uintptr(fd), p.dir.Name()+"/"+name), nil
 }
 
-// removeTemps removes temporary files a kill left next to path. A missing
-// folder has none.
-func (e *Engine) removeTemps(path string) error {
-	p, err := e.openParent(path)
-	if errors.Is(err, unix.ENOENT) {
-		return nil
+// isTempSuffix reports whether s is the random end that createTemp gives a name:
+// exactly 16 lowercase hex digits.
+func isTempSuffix(s string) bool {
+	raw, err := hex.DecodeString(s)
+	return err == nil && len(raw) == 8 && s == strings.ToLower(s)
+}
+
+// isTempName reports whether createTemp can have made name, for any target and
+// with or without a run.
+func isTempName(name string) bool {
+	i := strings.LastIndex(name, tempMarker)
+	if i < 2 || name[0] != '.' {
+		return false // createTemp puts a dot and the name of a target before it
 	}
-	if err != nil {
-		return err
+	end := name[i+len(tempMarker):]
+	if run, random, ok := cutLast(end, "-"); ok {
+		return platform.ValidateRunID(contract.RunID(run)) == nil && isTempSuffix(random)
 	}
-	defer p.close()
+	return isTempSuffix(end)
+}
+
+// cutLast is strings.Cut around the last sep.
+func cutLast(s, sep string) (before, after string, found bool) {
+	if i := strings.LastIndex(s, sep); i >= 0 {
+		return s[:i], s[i+len(sep):], true
+	}
+	return s, "", false
+}
+
+// staleTemps lists the temporary files that a kill of run left next to p's
+// name. Only names that hold the run ID count: nobody else makes them.
+func staleTemps(p parent, run contract.RunID) ([]string, error) {
 	names, err := listDir(p.dir)
 	if err != nil {
+		return nil, err
+	}
+	names = slices.DeleteFunc(names, func(n string) bool {
+		random, ok := strings.CutPrefix(n, "."+p.name+tempMarker+string(run)+"-")
+		return run == "" || !ok || !isTempSuffix(random)
+	})
+	slices.Sort(names)
+	return names, nil
+}
+
+// removeTemps removes the temporary files that a kill of run left next to p's
+// name.
+func (e *Engine) removeTemps(p parent, run contract.RunID) error {
+	names, err := staleTemps(p, run)
+	if err != nil {
 		return err
 	}
-	prefix := "." + p.name + tempMarker
+	return removeTempFiles(p.dir, names)
+}
+
+// removeTempFiles removes the named entries of dir that are regular files. The
+// kit makes nothing else under such a name, so a link, a folder or a socket
+// belongs to somebody else and stays.
+func removeTempFiles(dir *os.File, names []string) error {
 	for _, n := range names {
-		if strings.HasPrefix(n, prefix) {
-			if err := unix.Unlinkat(p.fd(), n, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-				return fmt.Errorf("remove stale temp %q: %w", n, err)
+		var st unix.Stat_t
+		err := unix.Fstatat(int(dir.Fd()), n, &st, unix.AT_SYMLINK_NOFOLLOW)
+		if err == nil {
+			if st.Mode&unix.S_IFMT != unix.S_IFREG {
+				continue
 			}
+			err = unix.Unlinkat(int(dir.Fd()), n, 0)
+		}
+		if err != nil && !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("remove stale temp %q: %w", filepath.Join(dir.Name(), n), err)
 		}
 	}
 	return nil
 }
 
-// validateStaleTemps checks every leftover temporary entry for p.name in p's
-// folder. It returns true if at least one stale temp exists, and refuses any
+// validateStaleTemps checks every temporary entry that the run left for p.name
+// in p's folder. It returns true if at least one stale temp exists, and refuses any
 // stale temp that is a directory (which unlinkat would fail to remove).
-func validateStaleTemps(p parent) (bool, error) {
-	names, err := listDir(p.dir)
+func validateStaleTemps(p parent, run contract.RunID) (bool, error) {
+	names, err := staleTemps(p, run)
 	if err != nil {
 		return false, err
 	}
-	prefix := "." + p.name + tempMarker
 	found := false
 	for _, n := range names {
-		if !strings.HasPrefix(n, prefix) {
-			continue
-		}
 		var st unix.Stat_t
 		if err := unix.Fstatat(p.fd(), n, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			if errors.Is(err, unix.ENOENT) {

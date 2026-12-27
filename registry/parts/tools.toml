@@ -1,0 +1,4 @@
+page = "docs/tools.md"
+ubuntu = "Writes one file of mise and lets mise install the exact versions of `config/mise.toml`, among them `gh`, `glab`, Codex and Claude Code. Adds the lines for Git LFS to `~/.gitconfig` if they are missing. An undo leaves the tools in the folder of mise. mise must already be installed, for example by the part `runtimes`."
+mac = "The same."
+not_proven = ["That the real mise installs the whole list through this part. The automated tests use a stand-in for mise."]

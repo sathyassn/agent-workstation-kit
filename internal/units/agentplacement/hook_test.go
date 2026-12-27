@@ -1,14 +1,19 @@
 package agentplacement
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/darwin"
@@ -28,10 +33,19 @@ type journey struct {
 	log   string
 	state string // the fake nice level (macOS) or cgroup path (Linux)
 	env   []string
+	stdin string // what the person types
+	noBus error  // why there is no fake user bus; nothing can be placed then
 	u     *Unit
 }
 
-func newJourney(t *testing.T, osName string, topology contract.Topology, hook *bool) *journey {
+func (j *journey) needsPlacement() {
+	j.t.Helper()
+	if j.noBus != nil {
+		j.t.Skipf("cannot create the fake user bus here: %v", j.noBus)
+	}
+}
+
+func newJourney(t *testing.T, osName string, topology contract.Topology) *journey {
 	t.Helper()
 	if _, err := os.Stat("/bin/bash"); err != nil {
 		t.Skip("needs bash")
@@ -39,11 +53,11 @@ func newJourney(t *testing.T, osName string, topology contract.Topology, hook *b
 	home, h := setupEngine(t)
 	tools := t.TempDir()
 	j := &journey{t: t, home: home, log: filepath.Join(tools, "placed.log"), state: filepath.Join(tools, "state")}
-	opts := Options{Home: home, OS: osName, Topology: topology, ShellHook: hook}
+	opts := Options{Home: home, OS: osName, Topology: topology}
 	j.env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "TERM=dumb"}
 	if osName == darwinOS {
 		// taskpolicy -c utility NICE -n 5 SHELL ARGS: log, then run the shell.
-		writeExec(t, filepath.Join(tools, "taskpolicy"), "#!/bin/sh\nprintf 'placed %s\\n' \"$*\" >>"+j.log+"\nshift 2\nexec \"$@\"\n")
+		writeExec(t, filepath.Join(tools, "taskpolicy"), "#!/bin/sh\nprintf 'placed %s\\n' \"$*\" >>"+j.log+"\nFAKE_CEILING=1; export FAKE_CEILING\nshift 2\nexec \"$@\"\n")
 		writeExec(t, filepath.Join(tools, "nice"), "#!/bin/sh\nshift 2\nexec \"$@\"\n")
 		writeExec(t, filepath.Join(tools, "ps"), "#!/bin/sh\ncat "+j.state+"\n")
 		write(t, j.state, "  0  31\n")
@@ -54,15 +68,19 @@ func newJourney(t *testing.T, osName string, topology contract.Topology, hook *b
 		runtimeDir := filepath.Join(tools, "run")
 		must(t, os.Mkdir(runtimeDir, 0o700))
 		l, err := net.Listen("unix", filepath.Join(runtimeDir, "bus"))
-		if err != nil {
-			t.Skipf("cannot create the fake user bus here: %v", err)
+		if err == nil {
+			t.Cleanup(func() { _ = l.Close() })
 		}
-		t.Cleanup(func() { _ = l.Close() })
+		j.noBus = err
 		writeExec(t, filepath.Join(tools, "systemd-run"),
-			"#!/bin/sh\nprintf 'placed %s\\n' \"$*\" >>"+j.log+"\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n")
+			"#!/bin/sh\nprintf 'placed %s\\n' \"$*\" >>"+j.log+"\nFAKE_CEILING=1; export FAKE_CEILING\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n")
 		write(t, j.state, "0::/user.slice/user-1001.slice/session-3.scope\n")
 		opts.LinuxWrapper = &linux.WrapperPaths{SystemdRun: filepath.Join(tools, "systemd-run"), CgroupFile: j.state}
+		// The wrapper takes the login shell from the account database, so the test does not
+		// depend on the account that runs it.
+		writeExec(t, filepath.Join(tools, "getent"), "#!/bin/sh\nprintf 'agent:x:%s:1::%s:/bin/bash\\n' \"$2\" \"$HOME\"\n")
 		j.env = append(j.env, "XDG_RUNTIME_DIR="+runtimeDir)
+		j.env[1] = "PATH=" + tools + ":/usr/bin:/bin"
 	}
 	j.u = newUnit(t, opts)
 	run(t, h, j.u, plan(t, h, j.u, topology))
@@ -73,11 +91,13 @@ func newJourney(t *testing.T, osName string, topology contract.Topology, hook *b
 // returns the placement log and the shell's error output.
 func (j *journey) shell(argv0, path string, args []string, extraEnv ...string) (string, string) {
 	j.t.Helper()
-	_ = os.Remove(j.log)
-	cmd := exec.CommandContext(j.t.Context(), path, args...) // #nosec G204 -- test shells
+	_ = os.Remove(j.log)                                         // #nosec G703 -- test file
+	ctx, stop := context.WithTimeout(j.t.Context(), time.Minute) // a broken hook can start itself for ever
+	defer stop()
+	cmd := exec.CommandContext(ctx, path, args...) // #nosec G204 -- test shells
 	cmd.Args[0] = argv0
 	cmd.Env = append(append([]string{}, j.env...), extraEnv...)
-	cmd.Stdin = strings.NewReader("")
+	cmd.Stdin = strings.NewReader(j.stdin)
 	// Detach from any controlling terminal so interactive shells (such as
 	// zsh -i) read EOF from stdin instead of opening /dev/tty and hanging.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -100,6 +120,8 @@ func (j *journey) shell(argv0, path string, args []string, extraEnv ...string) (
 func (j *journey) wantPlaced(name, log, shell, args string) {
 	j.t.Helper()
 	lines := strings.Split(strings.TrimSpace(log), "\n")
+	// The block first tries the wrapper with a command that only exits.
+	lines = slices.DeleteFunc(lines, func(l string) bool { return strings.Contains(l, triedWord) })
 	if len(lines) != 1 || lines[0] == "" {
 		j.t.Fatalf("%s: placed %d times, want once: %q", name, len(lines), log)
 	}
@@ -139,21 +161,30 @@ func zshPath(t *testing.T) string {
 }
 
 func testDedicatedAccountJourney(t *testing.T, osName string) {
-	j := newJourney(t, osName, contract.TopologySeparate, nil)
+	j := newJourney(t, osName, contract.TopologySeparate)
+	j.needsPlacement()
 
+	// The block leaves bash 3 alone, so the shells start as a later bash; the one
+	// that the block starts may be any bash, because it has the guard.
+	bash := modernBash(t)
 	// An SSH login or a terminal app that starts login shells.
-	log, _ := j.shell("-bash", "/bin/bash", []string{"-i"}, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22")
+	log, _ := j.shell("-bash", bash, []string{"-i"}, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22")
 	j.wantPlaced("bash login over SSH", log, bashPath(t), "-il")
 	// A terminal app that starts interactive non-login shells.
-	log, _ = j.shell("bash", "/bin/bash", []string{"-i"})
+	log, _ = j.shell("bash", bash, []string{"-i"})
 	j.wantPlaced("bash interactive non-login", log, bashPath(t), "-i")
-	log, _ = j.shell("/bin/bash", "/bin/bash", []string{"-i"})
-	j.wantPlaced("bash started by path", log, "/bin/bash", "-i")
+	log, _ = j.shell(bash, bash, []string{"-i"})
+	j.wantPlaced("bash started by path", log, bash, "-i")
 	// A command over SSH is not interactive and is never re-executed.
-	log, _ = j.shell("bash", "/bin/bash", []string{"-c", "true"}, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22")
+	log, _ = j.shell("bash", bash, []string{"-c", "true"}, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22")
 	j.wantOutside("bash command over SSH", log)
+	// bash 3 cannot show a plain shell to its startup files, so it stays as it is.
+	log, _ = j.shell("bash", "/bin/bash", []string{"-i"})
+	if out, err := exec.CommandContext(t.Context(), "/bin/bash", "-c", "echo ${BASH_VERSINFO[0]}").Output(); err == nil && strings.TrimSpace(string(out)) == "3" {
+		j.wantOutside("bash 3", log)
+	}
 	// The stated gap: a shell that skips its startup files is not reached.
-	log, _ = j.shell("bash", "/bin/bash", []string{"--norc", "-i"})
+	log, _ = j.shell("bash", bash, []string{"--norc", "-i"})
 	j.wantOutside("bash --norc", log)
 	// .profile also runs under sh (including macOS /bin/sh, which is bash in
 	// POSIX mode), which skips the bash block cleanly.
@@ -173,7 +204,7 @@ func testDedicatedAccountJourney(t *testing.T, osName string) {
 			}
 		}
 	}
-	log, _ = j.shell("bash", "/bin/bash", []string{"--posix", "-il"})
+	log, _ = j.shell("bash", bash, []string{"--posix", "-il"})
 	j.wantOutside("bash --posix", log)
 
 	zsh := zshPath(t)
@@ -190,7 +221,7 @@ func testDedicatedAccountJourney(t *testing.T, osName string) {
 	} else {
 		write(t, j.state, "0::/user.slice/user-1001.slice/user@1001.service/agent.slice/agent-work.slice/run-u3.scope\n")
 	}
-	log, _ = j.shell("bash", "/bin/bash", []string{"-i"})
+	log, _ = j.shell("bash", bash, []string{"-i"})
 	j.wantOutside("bash already inside", log)
 	log, _ = j.shell("zsh", zsh, []string{"-i"})
 	j.wantOutside("zsh already inside", log)
@@ -200,7 +231,8 @@ func TestJourneyDedicatedAccountMac(t *testing.T)   { testDedicatedAccountJourne
 func TestJourneyDedicatedAccountLinux(t *testing.T) { testDedicatedAccountJourney(t, linuxOS) }
 
 func testSingleAccountJourney(t *testing.T, osName string) {
-	j := newJourney(t, osName, contract.TopologySingle, nil)
+	j := newJourney(t, osName, contract.TopologySingle)
+	j.needsPlacement()
 	for _, name := range []string{".bashrc", ".zshrc", ".zprofile", ".profile"} {
 		assertMissing(t, filepath.Join(j.home, name))
 	}
@@ -217,10 +249,254 @@ func testSingleAccountJourney(t *testing.T, osName string) {
 	j.wantPlaced("agent manager terminal", log, "/bin/bash", "-l")
 }
 
+// A shell that was given a command, as editors and agent programs start one to read the
+// environment, is left alone: it runs the command exactly once, in the shell the caller
+// started, with its options, its output, its exit status, its $0 and its arguments. It
+// stays outside the ceiling, and nothing is placed.
+func testACommandRunsOnce(t *testing.T, osName string) {
+	j := newJourney(t, osName, contract.TopologySeparate)
+	mark := filepath.Join(j.home, "mark")
+	// FAKE_CEILING is 1 in a shell that the fake taskpolicy or systemd-run started.
+	const counted = `echo run >>"$HOME/mark"; `
+	type form struct{ argv0, path, flags string }
+	forms := []form{{"bash", "/bin/bash", "-ic"}, {"bash", "/bin/bash", "-lic"}, {"zsh", zshPath(t), "-ic"}, {"zsh", zshPath(t), "-lic"}}
+	for _, tc := range forms {
+		for _, c := range []struct {
+			name   string
+			before []string // options before the form
+			args   []string // the command and what follows it
+			code   int
+			want   string // the whole output
+			runs   string
+			zshenv string // a ~/.zshenv for this case
+		}{
+			{name: "arguments", args: []string{counted + `echo OUT; printf '%s|' "$0" "$1" "$2"; printf 'inside=%s\n' "${FAKE_CEILING:-0}"; exit 5`, "name", "a b", "c"},
+				code: 5, want: "OUT\nname|a b|c|inside=0\n", runs: "run\n"},
+			{name: "no arguments", args: []string{counted + `printf '%s|%s\n' "$0" "$#"; exit 5`}, code: 5, want: tc.argv0 + "|0\n", runs: "run\n"},
+			{name: "-e", before: []string{"-e"}, args: []string{counted + "false; echo after"}, code: 1, runs: "run\n"},
+			{name: "a newline", args: []string{counted + "echo one\necho two"}, want: "one\ntwo\n", runs: "run\n"},
+			{name: "an empty command", args: []string{""}},
+			{name: ".zshenv without later files", args: []string{counted + "echo OUT"}, want: "OUT\n", runs: "run\n", zshenv: "unsetopt RCS\n"},
+		} {
+			if c.zshenv != "" && tc.argv0 != "zsh" {
+				continue
+			}
+			name := tc.argv0 + " " + tc.flags + ", " + c.name
+			_ = os.Remove(mark)
+			_ = os.Remove(j.log)
+			zshenv := filepath.Join(j.home, ".zshenv")
+			_ = os.Remove(zshenv)
+			if c.zshenv != "" {
+				write(t, zshenv, c.zshenv)
+			}
+			ctx, stop := context.WithTimeout(t.Context(), time.Minute)
+			cmd := exec.CommandContext(ctx, tc.path, append(append(slices.Clone(c.before), tc.flags), c.args...)...) // #nosec G204 -- test shells
+			cmd.Args[0] = tc.argv0
+			cmd.Env = j.env
+			cmd.Stdin = strings.NewReader("")
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // no terminal, as in shell
+			var stdout, stderr strings.Builder
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			stop()
+			code := 0
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				code = exit.ExitCode()
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			got, _ := os.ReadFile(mark) //nolint:gosec // test file
+			if code != c.code || stdout.String() != c.want || string(got) != c.runs {
+				t.Errorf("%s: status %d, output %q, runs %q, errors %q", name, code, stdout.String(), got, stderr.String())
+			}
+			log, _ := os.ReadFile(j.log) //nolint:gosec // test file
+			j.wantOutside(name, string(log))
+		}
+	}
+	_ = os.Remove(filepath.Join(j.home, ".zshenv"))
+}
+
+func TestACommandRunsOnceMac(t *testing.T)   { testACommandRunsOnce(t, darwinOS) }
+func TestACommandRunsOnceLinux(t *testing.T) { testACommandRunsOnce(t, linuxOS) }
+
+// Only a plain interactive shell starts again inside. One with another option, such
+// as zsh -ie, keeps it, and one that runs a script, such as bash -i script.sh arg,
+// runs the script once with its arguments. Both stay outside, and nothing is placed.
+func testAShellWithMoreStaysAsItIs(t *testing.T, osName string) {
+	j := newJourney(t, osName, contract.TopologySeparate)
+	mark := filepath.Join(j.home, "mark")
+	script := filepath.Join(j.home, "script.sh")
+	write(t, script, `echo run >>"$HOME/mark"; printf 'arg=%s inside=%s\n' "$1" "${FAKE_CEILING:-0}"`+"\n")
+	// bash 3 is left alone anyway; a later bash shows what the block looks at.
+	for _, shell := range []struct{ argv0, path string }{{"bash", modernBash(t)}, {"zsh", zshPath(t)}} {
+		for _, c := range []struct {
+			name  string
+			args  []string
+			stdin string
+			want  string // in the output
+		}{
+			{name: "-ie", args: []string{"-ie"}, stdin: `echo run >>"$HOME/mark"; case $- in *e*) echo errexit ;; *) echo lost ;; esac` + "\n", want: "errexit\n"},
+			{name: "-i script.sh arg", args: []string{"-i", script, "x y"}, want: "arg=x y inside=0\n"},
+			// An option with +, such as +H for bash or +9 for zsh, takes a default away.
+			{name: "-i +option", stdin: `echo run >>"$HOME/mark"; echo kept` + "\n", want: "kept\n"},
+		} {
+			if c.args == nil {
+				c.args = map[string][]string{"bash": {"-i", "+H"}, "zsh": {"-i", "+9"}}[shell.argv0]
+			}
+			name := shell.argv0 + " " + c.name
+			_ = os.Remove(mark)
+			_ = os.Remove(j.log)
+			ctx, stop := context.WithTimeout(t.Context(), time.Minute)
+			cmd := exec.CommandContext(ctx, shell.path, c.args...) // #nosec G204 -- test shells
+			cmd.Args[0] = shell.argv0
+			cmd.Env = j.env
+			cmd.Stdin = strings.NewReader(c.stdin)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // no terminal, as in shell
+			var stdout, stderr strings.Builder
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			_ = cmd.Run() // the status of an interactive shell is not part of the case
+			stop()
+			got, _ := os.ReadFile(mark) //nolint:gosec // test file
+			if !strings.Contains(stdout.String(), c.want) || string(got) != "run\n" {
+				t.Errorf("%s: output %q, runs %q, errors %q", name, stdout.String(), got, stderr.String())
+			}
+			log, _ := os.ReadFile(j.log) //nolint:gosec // test file
+			j.wantOutside(name, string(log))
+		}
+	}
+}
+
+func TestAShellWithMoreStaysAsItIsMac(t *testing.T)   { testAShellWithMoreStaysAsItIs(t, darwinOS) }
+func TestAShellWithMoreStaysAsItIsLinux(t *testing.T) { testAShellWithMoreStaysAsItIs(t, linuxOS) }
+
 func TestJourneySingleAccountMac(t *testing.T)   { testSingleAccountJourney(t, darwinOS) }
 func TestJourneySingleAccountLinux(t *testing.T) { testSingleAccountJourney(t, linuxOS) }
 
+// withDash gives the block and the wrapper the sh of Ubuntu, where this machine has it
+// under its own name.
+func (j *journey) withDash() {
+	j.t.Helper()
+	if _, err := os.Stat("/bin/dash"); err != nil {
+		return
+	}
+	for _, name := range []string{".zprofile", ".zshrc", ".bashrc", ".profile", ".local/bin/" + WrapperName} {
+		path := filepath.Join(j.home, name)
+		data, err := os.ReadFile(path) //nolint:gosec // test file
+		must(j.t, err)
+		info, err := os.Stat(path) // #nosec G703 -- test file
+		must(j.t, err)
+		must(j.t, os.WriteFile(path, bytes.ReplaceAll(data, []byte("/bin/sh"), []byte("/bin/dash")), info.Mode().Perm())) // #nosec G703 -- test file
+	}
+}
+
+// Whatever happened to the wrapper, a terminal and a login must end in a shell
+// that takes commands: the placed one, or this one outside the ceiling. The shell says
+// once that it is outside, and only a placed one has the guard at 1.
+func testDamagedWrapper(t *testing.T, osName string) {
+	j := newJourney(t, osName, contract.TopologySeparate)
+	if osName == linuxOS {
+		j.withDash()
+	}
+	// A login shell of bash often reads both files.
+	appendFile(t, filepath.Join(j.home, ".profile"), ". ~/.bashrc\n")
+	good, err := os.ReadFile(j.u.WrapperPath())
+	must(t, err)
+	bash := modernBash(t) // the block leaves bash 3 alone
+	shells := []struct{ argv0, path string }{{"-bash", bash}, {"bash", bash}, {"-zsh", zshPath(t)}, {"zsh", zshPath(t)}}
+
+	check := func(t *testing.T, wrapper string) {
+		t.Helper()
+		writeExec(t, j.u.WrapperPath(), wrapper)
+		for _, s := range shells {
+			t.Run(s.argv0, func(t *testing.T) {
+				t.Parallel()
+				alive := filepath.Join(t.TempDir(), "alive")
+				own := *j
+				own.t, own.stdin = t, "echo \"alive $SHLVL placed=${FAKE_CEILING:-0} guard=$"+guardVar+"\" >>"+shellQuote(alive)+"\n"
+				_, stderr := own.shell(s.argv0, s.path, []string{"-i"}, "SHLVL=4")
+				got, err := os.ReadFile(alive) //nolint:gosec // test file
+				said := strings.Count(stderr, "outside the agent-work ceiling")
+				switch {
+				case err != nil:
+					t.Errorf("no shell that takes commands (%v): %q", err, stderr)
+				case string(got) == "alive 5 placed=1 guard=1\n" && said == 0:
+				case string(got) == "alive 5 placed=0 guard=0\n" && said == 1:
+				default:
+					t.Errorf("the shell left %q and said %d times that it is outside: %q", got, said, stderr)
+				}
+			})
+		}
+	}
+	// answers lets the two probes of the block succeed, and what follows is the start.
+	const answers = "#!/bin/sh\n[ \"$1\" = --inside ] && exit 1\nWSKIT_AGENT_PLACED=1; export WSKIT_AGENT_PLACED\ncase $* in *'" + triedWord + "'*) exec \"$@\" ;; esac\n"
+	// hangs lasts longer than shell waits. It ends by itself, because without a time
+	// limit in the block nobody else ends it.
+	const hangs = "n=0; while [ $n -lt 90 ]; do sleep 1; n=$((n + 1)); done\n"
+	for name, wrapper := range map[string]string{
+		"as written":               string(good),
+		"wrong bytes":              "\x01\x02\xffwrong bytes\n",
+		"wrong bytes at the start": "\x7fELF\x00\x00" + string(good),
+		"no such interpreter":      "#!/nonexistent/sh\n" + string(good),
+		"ends with an error":       "#!/bin/sh\nexit 3\n",
+		"ends without a shell":     "#!/bin/sh\n[ \"$1\" != --inside ]\n",
+		"reads its input":          "#!/bin/sh\ncat >/dev/null\nexit 1\n",
+		"loses the loop guard":     strings.ReplaceAll(string(good), "export WSKIT_AGENT_PLACED", ":"),
+		"empty":                    "",
+		"only exit 0":              "#!/bin/sh\nexit 0\n",
+		"only exit 72":             "#!/bin/sh\nexit 72\n",
+		"never answers":            "#!/bin/sh\n" + hangs,
+		"never runs the command":   "#!/bin/sh\n[ \"$1\" = --inside ] && exit 1\n" + hangs,
+		"the start fails":          answers + "exit 1\n",
+		"the start ends with 0":    answers + "exit 0\n",
+		"the start never comes":    answers + hangs,
+	} {
+		t.Run(name, func(t *testing.T) { check(t, wrapper) })
+	}
+	lines := strings.SplitAfter(string(good), "\n")
+	for n := range lines {
+		t.Run("cut off after line "+strconv.Itoa(n), func(t *testing.T) { check(t, strings.Join(lines[:n], "")) })
+	}
+}
+
+// The status of the shell is the one that the terminal sees, and nothing of the start
+// stays in the environment of the person.
+func TestAPlacedShellEndsAsItself(t *testing.T) {
+	j := newJourney(t, darwinOS, contract.TopologySeparate)
+	left := filepath.Join(j.home, "left")
+	bash := modernBash(t) // the block leaves bash 3 alone
+	for i, s := range []struct{ argv0, path string }{{"-bash", bash}, {"zsh", zshPath(t)}, {"-bash", bash}, {"zsh", zshPath(t)}} {
+		if i == 2 {
+			j.withDash()
+		}
+		cmd := exec.CommandContext(t.Context(), s.path, "-i") // #nosec G204 -- test shells
+		cmd.Args[0], cmd.Env = s.argv0, j.env
+		cmd.Stdin = strings.NewReader("env >" + shellQuote(left) + "; trap >>" + shellQuote(left) + "\nexit 7\n")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		out, _ := cmd.CombinedOutput()
+		if code := cmd.ProcessState.ExitCode(); code != 7 {
+			t.Errorf("%s ended with %d, want 7: %s", s.argv0, code, out)
+		}
+		data, err := os.ReadFile(left) //nolint:gosec // test file
+		must(t, err)
+		if text := string(data); strings.Contains(text, startVar) || strings.Contains(text, levelVar) || !strings.Contains(text, guardVar+"=1") || strings.Contains(text, "begun") {
+			t.Errorf("%s left this behind:\n%s", s.argv0, text)
+		}
+
+		// A placed shell that comes after the time limit ends: the terminal belongs to
+		// the shell that started instead.
+		must(t, os.Remove(left))
+		late := *j
+		late.stdin = "echo late >" + shellQuote(left) + "\n"
+		late.shell(s.argv0, s.path, []string{"-i"}, startVar+"=99999999 99999998", levelVar+"=1", guardVar+"=1")
+		assertMissing(t, left)
+	}
+}
+
+func TestADamagedWrapperLeavesAShellMac(t *testing.T)   { testDamagedWrapper(t, darwinOS) }
+func TestADamagedWrapperLeavesAShellLinux(t *testing.T) { testDamagedWrapper(t, linuxOS) }
+
 func writeExec(t *testing.T, path, data string) {
 	t.Helper()
-	must(t, os.WriteFile(path, []byte(data), 0o700)) // #nosec G306 -- test script
+	must(t, os.WriteFile(path, []byte(data), 0o700)) // #nosec G306 G703 -- test script in the test's own folder
 }

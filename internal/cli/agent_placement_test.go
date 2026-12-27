@@ -77,6 +77,16 @@ func TestPlanRendersAgentPlacementSettings(t *testing.T) {
 	}
 }
 
+// shownValue is the approval value in the preview r.
+func shownValue(t *testing.T, r result) string {
+	t.Helper()
+	m := approvalValue.FindStringSubmatch(r.stdout)
+	if r.err != nil || m == nil {
+		t.Fatalf("the preview shows no approval value: %v\n%s", r.err, r.stdout)
+	}
+	return m[1]
+}
+
 func TestAgentPlacementCLILifecycleAndExplicitMove(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("agent-placement engine runs on Linux and macOS")
@@ -290,20 +300,20 @@ func TestAgentPlacementCLILifecycleAndExplicitMove(t *testing.T) {
 	// 9. No-op reapply followed by revert preview and revert --apply on the
 	// SAME home/stateDir (no fresh-home reset): receipt selection must skip
 	// both the mode-repair receipt and the no-op receipt, remove the wrapper
-	// and hooks, restore original .zshrc, and refuse a second revert.
+	// and hooks, restore original .zshrc, and leave a second revert nothing to do.
 	r = runCLI("agent-placement", "apply", "--topology", "separate", "--apply")
 	if r.err != nil {
 		t.Fatalf("no-op reapply: %v (stderr=%q)", r.err, r.stderr)
 	}
 	r = runCLI("agent-placement", "revert", "--topology", "separate")
-	if r.err != nil || !strings.Contains(r.stdout, apRevertPreview) || !strings.Contains(r.stdout, wrapper) {
+	if r.err != nil || !strings.Contains(r.stdout, "Nothing was changed yet") || !strings.Contains(r.stdout, "remove    "+wrapper) {
 		t.Fatalf("revert preview: err=%v out=%q", r.err, r.stdout)
 	}
 	if _, err := os.Stat(wrapper); err != nil {
 		t.Fatalf("revert preview removed wrapper: %v", err)
 	}
 
-	r = runCLI("agent-placement", "revert", "--topology", "separate", "--apply")
+	r = runCLI("agent-placement", "revert", "--topology", "separate", "--apply", "--approve-plan", shownValue(t, r))
 	if r.err != nil || !strings.Contains(r.stdout, "Reverted agent-placement") {
 		t.Fatalf("revert --apply: err=%v out=%q stderr=%q", r.err, r.stdout, r.stderr)
 	}
@@ -334,17 +344,17 @@ func TestAgentPlacementCLILifecycleAndExplicitMove(t *testing.T) {
 		t.Fatalf("post-revert status = %+v, want applied=false and nil last_receipt", postRevertStatus)
 	}
 
-	// Repeated revert must be refused (must not consume the revert receipt).
+	// A second revert has nothing to do (must not consume the revert receipt).
 	r = runCLI("agent-placement", "revert", "--topology", "separate", "--apply", "--json")
-	if ExitCodeFor(r.err) != contract.ExitRefused {
-		t.Fatalf("second revert exit = %d, want %d (out=%q err=%v)", ExitCodeFor(r.err), contract.ExitRefused, r.stdout, r.err)
+	if r.err != nil {
+		t.Fatalf("second revert: %v (out=%q)", r.err, r.stdout)
 	}
-	var repeatRefusal contract.CLIError
-	if err := json.Unmarshal([]byte(r.stdout), &repeatRefusal); err != nil {
-		t.Fatalf("decode second revert refusal: %v (%s)", err, r.stdout)
+	var nothing agentPlacementRevertDocument
+	if err := json.Unmarshal([]byte(r.stdout), &nothing); err != nil {
+		t.Fatalf("decode second revert: %v (%s)", err, r.stdout)
 	}
-	if repeatRefusal.Rule == nil || *repeatRefusal.Rule != apNoReceiptRule {
-		t.Fatalf("second revert refusal = %+v, want rule %q", repeatRefusal, apNoReceiptRule)
+	if nothing.Applied || nothing.ReceiptRunID != "" || len(nothing.Targets) != 0 {
+		t.Fatalf("second revert = %+v, want nothing to do", nothing)
 	}
 	if _, err := os.Stat(wrapper); !os.IsNotExist(err) {
 		t.Fatalf("second revert recreated wrapper: %v", err)
@@ -363,7 +373,7 @@ func TestAgentPlacementCLILifecycleAndExplicitMove(t *testing.T) {
 	if !applyDoc.Applied || applyDoc.Handover.Status != contract.HandoverOpen || !strings.Contains(applyDoc.Handover.Step, agentplacement.WrapperName) {
 		t.Fatalf("unexpected apply JSON: %+v", applyDoc)
 	}
-	r = runCLI("agent-placement", "revert", "--apply")
+	r = runCLI("agent-placement", "revert", "--apply", "--approve-plan", shownValue(t, runCLI("agent-placement", "revert")))
 	if r.err != nil || !strings.Contains(r.stdout, "Reverted agent-placement") {
 		t.Fatalf("revert after reinstall: err=%v out=%q stderr=%q", r.err, r.stdout, r.stderr)
 	}
@@ -698,7 +708,7 @@ func TestAgentPlacementIncrementalApplyAndRevertLifecycle(t *testing.T) {
 	}
 
 	// 3. Revert #1 must undo wrapper, hooks, AND launcher together.
-	if r := runCLI("agent-placement", "revert", "--apply"); r.err != nil {
+	if r := runCLI("agent-placement", "revert", "--apply", "--approve-plan", shownValue(t, runCLI("agent-placement", "revert"))); r.err != nil {
 		t.Fatalf("revert #1: %v (stderr=%q)", r.err, r.stderr)
 	}
 	for _, p := range []string{wrapper, launcherPath, filepath.Join(home, ".zprofile"), filepath.Join(home, ".profile"), filepath.Join(home, ".bashrc")} {
@@ -711,9 +721,9 @@ func TestAgentPlacementIncrementalApplyAndRevertLifecycle(t *testing.T) {
 		t.Fatalf(".zshrc after revert #1 = %q (err=%v), want %q", string(gotZshrc), err, origZshrc)
 	}
 
-	// 4. Revert #2 must be refused and leave the filesystem untouched.
-	if r := runCLI("agent-placement", "revert", "--apply"); ExitCodeFor(r.err) != contract.ExitRefused {
-		t.Fatalf("revert #2 exit = %d, want %d (out=%q err=%v)", ExitCodeFor(r.err), contract.ExitRefused, r.stdout, r.err)
+	// 4. Revert #2 has nothing to do and leaves the filesystem untouched.
+	if r := runCLI("agent-placement", "revert", "--apply"); r.err != nil || !strings.Contains(r.stdout, "Nothing to undo") {
+		t.Fatalf("revert #2: %v (out=%q)", r.err, r.stdout)
 	}
 	if _, err := os.Stat(wrapper); !os.IsNotExist(err) {
 		t.Fatalf("revert #2 recreated wrapper: %v", err)
@@ -776,8 +786,8 @@ func TestAgentPlacementReadOnlyCommandsLeaveFilesystemUnchanged(t *testing.T) {
 		{[]string{"agent-placement", "verify"}, contract.ExitDriftFound},
 		{[]string{"agent-placement", "explain"}, contract.ExitDone},
 		{[]string{"agent-placement", "apply"}, contract.ExitDone},
-		{[]string{"agent-placement", "revert"}, contract.ExitRefused},
-		{[]string{"agent-placement", "revert", "--apply"}, contract.ExitRefused},
+		{[]string{"agent-placement", "revert"}, contract.ExitDone},
+		{[]string{"agent-placement", "revert", "--apply"}, contract.ExitDone},
 	} {
 		r := runWithHooks(baseHooks, tc.args...)
 		if ExitCodeFor(r.err) != tc.wantCode {

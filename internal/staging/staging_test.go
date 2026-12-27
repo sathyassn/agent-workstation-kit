@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/staging"
 )
 
@@ -360,7 +361,7 @@ func TestStageRejectsRawDotDotAfterSymlinkInBaseDir(t *testing.T) {
 // parallel tests only after the sequential ones return, and every other test
 // here is parallel.
 func TestStageFileModesDoNotDependOnUmask(t *testing.T) {
-	for _, mask := range []int{0o022, 0o027, 0o077} {
+	for _, mask := range []int{0o002, 0o022, 0o027, 0o077} {
 		t.Run(strconv.FormatInt(int64(mask), 8), func(t *testing.T) {
 			ctx := context.Background()
 			tmp, err := filepath.EvalSymlinks(t.TempDir())
@@ -401,5 +402,117 @@ func TestStageFileModesDoNotDependOnUmask(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestStageFolderModesDoNotDependOnUmask stages into a base folder whose
+// parent is also missing. Every folder staging creates must have mode 0755,
+// or accounts other than root cannot reach the staged files. It changes the
+// process umask, so it is not parallel, for the reason given above.
+func TestStageFolderModesDoNotDependOnUmask(t *testing.T) {
+	for _, mask := range []int{0o002, 0o022, 0o027, 0o077} {
+		t.Run(strconv.FormatInt(int64(mask), 8), func(t *testing.T) {
+			tmp, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatalf("eval symlinks: %v", err)
+			}
+			binPath, binSum := writeSource(t, tmp, "wskit", []byte("#!/bin/sh\necho staged\n"))
+			dataPath, dataSum := writeSource(t, tmp, "data.toml", []byte("schema_version = 1\n"))
+			bundle := staging.Bundle{
+				Version: "1.0.0",
+				Files: []staging.FileSpec{
+					{RelPath: staging.BinaryRelPath, SourcePath: binPath, SHA256: binSum, Mode: 0o755},
+					{RelPath: "share/nested/data.toml", SourcePath: dataPath, SHA256: dataSum, Mode: 0o644},
+				},
+			}
+
+			old := unix.Umask(mask)
+			_, stageErr := staging.Stage(context.Background(), filepath.Join(tmp, "opt", "kit"), bundle, fakeOwnerPolicy{})
+			unix.Umask(old)
+			if stageErr != nil {
+				t.Fatalf("Stage under umask %#o: %v", mask, stageErr)
+			}
+			for _, rel := range []string{
+				"opt",
+				"opt/kit",
+				"opt/kit/releases",
+				"opt/kit/releases/1.0.0",
+				"opt/kit/releases/1.0.0/bin",
+				"opt/kit/releases/1.0.0/share",
+				"opt/kit/releases/1.0.0/share/nested",
+			} {
+				info, err := os.Lstat(filepath.Join(tmp, rel))
+				if err != nil {
+					t.Fatalf("lstat %s: %v", rel, err)
+				}
+				if got := info.Mode().Perm(); got != 0o755 {
+					t.Errorf("folder %s has mode %#o under umask %#o, want 0755", rel, got, mask)
+				}
+			}
+		})
+	}
+}
+
+// TestStageRefusesFileWhereFolderBelongs stages a bundle that names one path
+// both as a file and as a folder. Staging must say that a file is in the
+// folder's place, and must not publish the release.
+func TestStageRefusesFileWhereFolderBelongs(t *testing.T) {
+	t.Parallel()
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("eval symlinks: %v", err)
+	}
+	dataPath, dataSum := writeSource(t, tmp, "data.toml", []byte("schema_version = 1\n"))
+	baseDir := filepath.Join(tmp, "opt-kit")
+	_, err = staging.Stage(context.Background(), baseDir, staging.Bundle{
+		Version: "1.0.0",
+		Files: []staging.FileSpec{
+			{RelPath: "share", SourcePath: dataPath, SHA256: dataSum, Mode: 0o644},
+			{RelPath: "share/data.toml", SourcePath: dataPath, SHA256: dataSum, Mode: 0o644},
+		},
+	}, fakeOwnerPolicy{})
+	if !errors.Is(err, platform.ErrPathLink) {
+		t.Errorf("Stage = %v, want ErrPathLink", err)
+	}
+	entries, err := os.ReadDir(filepath.Join(baseDir, staging.ReleasesDirName))
+	if err != nil {
+		t.Fatalf("read releases: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("releases holds %v, want nothing", entries)
+	}
+}
+
+// TestStageKeepsModeOfExistingFolders proves staging sets the mode only of
+// folders it creates: a base folder that was already there stays as it was.
+func TestStageKeepsModeOfExistingFolders(t *testing.T) {
+	t.Parallel()
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("eval symlinks: %v", err)
+	}
+	binPath, binSum := writeSource(t, tmp, "wskit", []byte("#!/bin/sh\necho staged\n"))
+	baseDir := filepath.Join(tmp, "opt-kit")
+	releasesDir := filepath.Join(baseDir, staging.ReleasesDirName)
+	for _, dir := range []string{baseDir, releasesDir} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	releaseDir, err := staging.Stage(context.Background(), baseDir, staging.Bundle{
+		Version: "1.0.0",
+		Files:   []staging.FileSpec{{RelPath: staging.BinaryRelPath, SourcePath: binPath, SHA256: binSum, Mode: 0o755}},
+	}, fakeOwnerPolicy{})
+	if err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	for dir, want := range map[string]os.FileMode{baseDir: 0o700, releasesDir: 0o700, releaseDir: 0o755} {
+		info, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatalf("lstat %s: %v", dir, err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("folder %s has mode %#o, want %#o", dir, got, want)
+		}
 	}
 }

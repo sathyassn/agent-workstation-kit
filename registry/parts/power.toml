@@ -1,0 +1,4 @@
+page = "docs/units/power.md"
+ubuntu = "Not available."
+mac = "On a Mac that stands in one place: turns off sleep on wall power, and turns on starting again after a power failure. It needs the baseline."
+not_proven = ["A real power cut and the start after it. A virtual machine cannot show them."]

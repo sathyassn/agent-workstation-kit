@@ -1,7 +1,6 @@
 package auditagent
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,778 +9,358 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/user"
 	"path/filepath"
-	"runtime"
+	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
-	"syscall"
+	"unicode"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
-)
-
-// Check names reported by Verify.
-const (
-	CheckAccount = "audit_agent.account"
-	CheckExport  = "audit_agent.export"
-	CheckSummary = "audit_agent.summary"
+	"github.com/sathyassn/agent-workstation-kit/internal/health"
+	"github.com/sathyassn/agent-workstation-kit/internal/redact"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/ownfile"
 )
 
 const (
-	filePerm       fs.FileMode = 0o600
-	fullModeMask   fs.FileMode = fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
-	maxCachedPlans int         = 32
+	// RecordFilename is the record, in the state folder of the kit.
+	RecordFilename = "audit-agent.json"
+
+	// CheckLastApply compares the record with the last apply in the journal.
+	CheckLastApply contract.CheckName = "last-apply"
+	// CheckNotChecked names the parts that this version does not have.
+	CheckNotChecked contract.CheckName = "not-checked"
+
+	recordVersion = 1
+	recordPerm    = fs.FileMode(0o600)
+	detailOK      = "ok"
 )
 
-// DependencyVerifier verifies an upstream S8b agent-scope unit (shell, tools,
-// agent-settings, mcp) via its live unit verifier or receipt store.
-type DependencyVerifier interface {
-	VerifyUnit(ctx context.Context, unit contract.UnitID) (contract.CheckResult, error)
+// Options say which account the part checks.
+type Options struct {
+	// StateDir is the state folder of the kit in the account.
+	StateDir string
+	// System is "linux" or "macos", and Account the name of the account.
+	System, Account string
+	// Ask asks parts of the account how they are. It changes nothing.
+	Ask func(ctx context.Context, parts []contract.UnitID) []health.Report
 }
 
-// FileState summarises a filesystem entry inspected without following symlinks.
-type FileState struct {
-	Exists   bool
-	Regular  bool
-	IsDir    bool
-	Symlink  bool
-	Mode     fs.FileMode
-	HasOwner bool
-	Owner    contract.Owner
-	Data     []byte
-}
-
-// Host abstracts OS filesystem, current account, path trust, and S8b agent
-// check execution.
-type Host interface {
-	OS() string
-	CurrentUser(ctx context.Context) (string, contract.Owner, error)
-	DefaultExportPath() (string, error)
-	ReadFile(ctx context.Context, path string) (FileState, error)
-	VerifyPathTrust(ctx context.Context, path string) error
-	RunAgentChecks(ctx context.Context, cfg Config) ([]contract.CheckResult, error)
-}
-
-// BackupReader is the unit-local optional backup-lookup interface matching the
-// engine/contract backup reader shape without introducing an internal/engine
-// import cycle.
-type BackupReader interface {
-	Backup(ref contract.BackupRef) ([]byte, bool)
-}
-
-// BackupMetaReader is the unit-local optional metadata-lookup interface
-// returning standard fs.FileMode and contract.Owner values without introducing
-// an internal/engine import cycle.
-type BackupMetaReader interface {
-	BackupMeta(ref contract.BackupRef) (fs.FileMode, contract.Owner, bool)
-}
-
-// OSHost is the default Host backed by the local OS and agent home directory.
-type OSHost struct {
-	goos              string
-	defaultExportPath string
-	verifier          DependencyVerifier
-}
-
-// OSHostOption customises an OSHost.
-type OSHostOption func(*OSHost)
-
-// WithOS overrides the reported operating system ("linux" or "darwin").
-func WithOS(goos string) OSHostOption { return func(h *OSHost) { h.goos = goos } }
-
-// WithDefaultExportPath overrides ~/.local/share/wskit/audit-agent/latest.json.
-func WithDefaultExportPath(p string) OSHostOption {
-	return func(h *OSHost) { h.defaultExportPath = p }
-}
-
-// WithDependencyVerifier wires the upstream S8b dependency unit verifier.
-// When unset, RunAgentChecks fails closed for every required check.
-func WithDependencyVerifier(v DependencyVerifier) OSHostOption {
-	return func(h *OSHost) { h.verifier = v }
-}
-
-// NewOSHost constructs an OSHost with user-scope defaults.
-func NewOSHost(opts ...OSHostOption) (*OSHost, error) {
-	h := &OSHost{goos: runtime.GOOS}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(h)
-		}
-	}
-	if h.defaultExportPath == "" {
-		home, err := os.UserHomeDir()
-		if err != nil || home == "" {
-			return nil, fmt.Errorf("resolve user home dir: %w", err)
-		}
-		h.defaultExportPath = filepath.Join(home, ".local", "share", "wskit", "audit-agent", "latest.json")
-	}
-	return h, nil
-}
-
-// OS returns the target operating system.
-func (h *OSHost) OS() string { return h.goos }
-
-// DefaultExportPath returns the configured or default public export path.
-func (h *OSHost) DefaultExportPath() (string, error) {
-	if h.defaultExportPath == "" {
-		return "", fmt.Errorf("%w: empty default export path", ErrInvalidConfig)
-	}
-	return h.defaultExportPath, nil
-}
-
-// CurrentUser returns the executing user's username and numeric UID/GID.
-func (h *OSHost) CurrentUser(ctx context.Context) (string, contract.Owner, error) {
-	if err := ctx.Err(); err != nil {
-		return "", contract.Owner{}, fmt.Errorf("current user: %w", err)
-	}
-	u, err := user.Current()
-	if err != nil {
-		return "", contract.Owner{}, fmt.Errorf("current user: %w", err)
-	}
-	uid, err := strconv.Atoi(u.Uid)
-	if err != nil {
-		return "", contract.Owner{}, fmt.Errorf("parse uid %q: %w", u.Uid, err)
-	}
-	gid, err := strconv.Atoi(u.Gid)
-	if err != nil {
-		return "", contract.Owner{}, fmt.Errorf("parse gid %q: %w", u.Gid, err)
-	}
-	return u.Username, contract.Owner{UID: uid, GID: gid}, nil
-}
-
-// ReadFile inspects path with Lstat and reads its bytes if it is a regular file.
-func (h *OSHost) ReadFile(ctx context.Context, path string) (FileState, error) {
-	if err := ctx.Err(); err != nil {
-		return FileState{}, fmt.Errorf("read %s: %w", path, err)
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return FileState{Exists: false}, nil
-		}
-		return FileState{}, fmt.Errorf("lstat %s: %w", path, err)
-	}
-	st := FileState{
-		Exists:  true,
-		Regular: info.Mode().IsRegular(),
-		IsDir:   info.IsDir(),
-		Symlink: info.Mode()&os.ModeSymlink != 0,
-		Mode:    info.Mode() & fullModeMask,
-	}
-	if sys, ok := info.Sys().(*syscall.Stat_t); ok {
-		st.HasOwner = true
-		st.Owner = contract.Owner{UID: int(sys.Uid), GID: int(sys.Gid)}
-	}
-	if !st.Regular || st.Symlink {
-		return st, nil
-	}
-	data, err := os.ReadFile(path) //nolint:gosec // owned agent export path
-	if err != nil {
-		return FileState{}, fmt.Errorf("read %s: %w", path, err)
-	}
-	st.Data = data
-	return st, nil
-}
-
-// VerifyPathTrust checks that every existing ancestor directory of path is
-// non-symlink, not group/world-writable, and owned by root or the current user.
-func (h *OSHost) VerifyPathTrust(ctx context.Context, path string) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("verify path trust %s: %w", path, err)
-	}
-	clean := filepath.Clean(path)
-	if !filepath.IsAbs(clean) {
-		return fmt.Errorf("%w: %s is not absolute", ErrUntrustedPath, path)
-	}
-	curUID := os.Getuid()
-	dir := filepath.Dir(clean)
-	parts := strings.Split(strings.TrimPrefix(dir, "/"), string(filepath.Separator))
-	cur := "/"
-	for _, part := range parts {
-		if err := checkTrustedDir(cur, curUID); err != nil {
-			return err
-		}
-		if part == "" {
-			continue
-		}
-		cur = filepath.Join(cur, part)
-	}
-	return checkTrustedDir(cur, curUID)
-}
-
-func checkTrustedDir(dir string, curUID int) error {
-	info, err := os.Lstat(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("%w: lstat %s: %w", ErrUntrustedPath, dir, err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: directory %s must not be a symlink", ErrUntrustedPath, dir)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("%w: %s is not a directory", ErrUntrustedPath, dir)
-	}
-	if info.Mode().Perm()&0o022 != 0 {
-		return fmt.Errorf("%w: directory %s is group or world writable", ErrUntrustedPath, dir)
-	}
-	sys, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || (int(sys.Uid) != 0 && int(sys.Uid) != curUID) {
-		return fmt.Errorf("%w: directory %s owner uid=%d not permitted", ErrUntrustedPath, dir, sys.Uid)
-	}
-	return nil
-}
-
-// RunAgentChecks verifies required upstream S8b units via the wired
-// DependencyVerifier. When no verifier is wired, it fails closed and reports
-// every required check as unverified (never passing on bare file existence).
-func (h *OSHost) RunAgentChecks(ctx context.Context, cfg Config) ([]contract.CheckResult, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("run agent checks: %w", err)
-	}
-	results := make([]contract.CheckResult, 0, len(cfg.RequireChecks))
-	for _, checkName := range cfg.RequireChecks {
-		unitID, ok := unitIDForCheck(checkName)
-		if !ok {
-			results = append(results, contract.CheckResult{Name: contract.CheckName(checkName), OK: false, Detail: "unknown check"})
-			continue
-		}
-		if h.verifier == nil {
-			results = append(results, contract.CheckResult{
-				Name:   contract.CheckName(checkName),
-				OK:     false,
-				Detail: "dependency unit verifier not wired (unverified)",
-			})
-			continue
-		}
-		res, err := h.verifier.VerifyUnit(ctx, unitID)
-		if err != nil {
-			return nil, fmt.Errorf("verify dependency %s: %w", unitID, err)
-		}
-		res.Name = contract.CheckName(checkName)
-		results = append(results, res)
-	}
-	return results, nil
-}
-
-func unitIDForCheck(checkName string) (contract.UnitID, bool) {
-	switch checkName {
-	case checkShell:
-		return contract.UnitShell, true
-	case checkTools:
-		return contract.UnitTools, true
-	case checkAgentSettings:
-		return contract.UnitAgentSettings, true
-	case checkMCP:
-		return contract.UnitMCP, true
-	default:
-		return "", false
-	}
-}
-
-// ReadAgentAuditSummary reads the redacted, non-authoritative agent-account
-// summary JSON at exportPath. Agent-owned files are never authority for root
-// steps or stable tagging (root EPC-023 verifies receipts live).
-func ReadAgentAuditSummary(ctx context.Context, host Host, exportPath string) (SummaryRecord, bool, error) {
-	if err := host.VerifyPathTrust(ctx, exportPath); err != nil {
-		return SummaryRecord{}, false, fmt.Errorf("read summary: %w", err)
-	}
-	st, err := host.ReadFile(ctx, exportPath)
-	if err != nil {
-		return SummaryRecord{}, false, fmt.Errorf("read summary: %w", err)
-	}
-	if !st.Exists || st.Symlink || !st.Regular {
-		return SummaryRecord{}, false, nil
-	}
-	var rec SummaryRecord
-	if err := json.Unmarshal(st.Data, &rec); err != nil {
-		return SummaryRecord{}, false, nil
-	}
-	if rec.SchemaVersion != summarySchemaVersion || rec.Unit != contract.UnitAuditAgent {
-		return SummaryRecord{}, false, nil
-	}
-	return rec, true, nil
-}
-
-type planBundle struct {
-	cfg          Config
-	account      string
-	owner        contract.Owner
-	exportPath   string
-	exportBefore FileState
-	blockers     []string
-	changes      []contract.Change
-}
-
-// Unit implements contract.Unit for contract.UnitAuditAgent (EPC-022).
+// Unit is the part. The common half, ownfile, plans and writes the record.
 type Unit struct {
-	host  Host
-	mu    sync.Mutex
-	plans map[contract.PlanID]planBundle
-	order []contract.PlanID
+	*ownfile.Unit
+	o    Options
+	path string
+
+	mu sync.Mutex
+	// left is what the last apply left in the record. It is empty when the journal
+	// knows of no apply.
+	left contract.Digest
+	// stayed says that an undo left the record, because somebody had changed it.
+	stayed bool
 }
 
 var _ contract.Unit = (*Unit)(nil)
 
-// New constructs an audit-agent Unit backed by host.
-func New(host Host) *Unit {
-	return &Unit{
-		host:  host,
-		plans: make(map[contract.PlanID]planBundle),
-	}
+// New returns the part. It reads nothing yet.
+func New(o Options) *Unit {
+	u := &Unit{o: o, path: filepath.Join(o.StateDir, RecordFilename)}
+	u.Unit = ownfile.New(ownfile.Options{
+		Unit:      contract.UnitAuditAgent,
+		DependsOn: []contract.UnitID{contract.UnitShell, contract.UnitTools, contract.UnitAgentSettings, contract.UnitMCP},
+		Path:      u.path, MakeFolder: true, Want: u.want,
+	})
+	return u
 }
 
-// ID returns contract.UnitAuditAgent.
-func (u *Unit) ID() contract.UnitID { return contract.UnitAuditAgent }
-
-// Describe returns ScopeUser metadata matching registry/units.toml.
-func (u *Unit) Describe(ctx context.Context) (contract.Description, error) {
-	if err := ctx.Err(); err != nil {
-		return contract.Description{}, fmt.Errorf("describe %s: %w", u.ID(), err)
-	}
-	exportPath, err := u.host.DefaultExportPath()
-	if err != nil {
-		return contract.Description{}, fmt.Errorf("describe %s: %w", u.ID(), err)
-	}
-	return contract.Description{
-		Unit:  u.ID(),
-		Scope: contract.ScopeUser,
-		DependsOn: []contract.UnitID{
-			contract.UnitShell,
-			contract.UnitTools,
-			contract.UnitAgentSettings,
-			contract.UnitMCP,
-		},
-		Capabilities:   []contract.Capability{},
-		OwnedPaths:     []string{exportPath},
-		OwnedStateKeys: []contract.StateKey{},
-		Irreversible:   []string{},
-		DeclaredEnv:    []string{},
-	}, nil
+// SetLast gives the last apply in the journal, or nil when there is none, and the
+// files that an undo left.
+func (u *Unit) SetLast(last *contract.Receipt, left []string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.left, u.stayed = u.leftBy(last), slices.Contains(left, u.path)
 }
 
-// Status reports whether a passing non-authoritative agent audit summary exists.
-func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
-	if err := ctx.Err(); err != nil {
-		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
-	}
-	exportPath, err := u.host.DefaultExportPath()
-	if err != nil {
-		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
-	}
-	rec, ok, err := ReadAgentAuditSummary(ctx, u.host, exportPath)
-	if err != nil {
-		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
-	}
-	return contract.Status{Unit: u.ID(), Applied: ok && rec.Passed, Drift: []string{}}, nil
-}
-
-// Plan validates account boundary, path trust, and config without running
-// side-effecting agent checks. When the export parent directory does not yet
-// exist, Plan reports an explicit blocker so Plan and real-engine Apply agree
-// (engine.backupOne currently requires existing parent directories; tracked
-// under EPC-005).
-func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, error) {
-	if err := ctx.Err(); err != nil {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
-	}
-	defaultExport, err := u.host.DefaultExportPath()
-	if err != nil {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
-	}
-	cfg, nonDefaults, err := ParseConfig(defaultExport, in.Config)
-	if err != nil {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
-	}
-	if nonDefaults == nil {
-		nonDefaults = []contract.ConfigKey{}
-	}
-
-	account, owner, err := verifyExecutingAccount(ctx, u.host, cfg)
-	if err != nil {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
-	}
-	if err := u.host.VerifyPathTrust(ctx, cfg.ExportPath); err != nil {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
-	}
-
-	blockers := []string{}
-	exportDir := filepath.Dir(cfg.ExportPath)
-	dirSt, err := u.host.ReadFile(ctx, exportDir)
-	if err != nil {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
-	}
-	if !dirSt.Exists {
-		blockers = append(blockers, exportDir+" directory does not exist (create with mode 0700 before apply)")
-	} else if dirSt.Symlink || !dirSt.IsDir {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a directory", u.ID(), ErrUntrustedPath, exportDir)
-	}
-
-	exportBefore, err := u.host.ReadFile(ctx, cfg.ExportPath)
-	if err != nil {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
-	}
-	if exportBefore.Exists && (exportBefore.Symlink || !exportBefore.Regular) {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a regular file", u.ID(), ErrUntrustedPath, cfg.ExportPath)
-	}
-
-	action := contract.ActionCreate
-	var beforeDigest contract.Digest
-	if exportBefore.Exists {
-		action = contract.ActionReplace
-		beforeDigest = digestBytes(exportBefore.Data)
-	}
-	changes := []contract.Change{
-		{
-			Target: cfg.ExportPath,
-			Action: action,
-			Before: beforeDigest,
-			Risk:   contract.RiskLow,
-		},
-	}
-
-	b := planBundle{
-		cfg:          cfg,
-		account:      account,
-		owner:        owner,
-		exportPath:   cfg.ExportPath,
-		exportBefore: exportBefore,
-		blockers:     slices.Clone(blockers),
-		changes:      slices.Clone(changes),
-	}
-	planID, planDigest := computePlanID(b)
-	u.cachePlan(planID, b)
-
-	return contract.Plan{
-		ID:          planID,
-		Unit:        u.ID(),
-		Digest:      planDigest,
-		Changes:     changes,
-		NonDefaults: nonDefaults,
-		BlockedBy:   blockers,
-		CannotUndo:  []string{},
-	}, nil
-}
-
-// Apply re-verifies account and path trust, runs all required S8b agent checks,
-// writes the redacted public-export JSON atomically via tx.WriteFile, and fails
-// closed with ErrAuditFailed if any required check failed (rolling back via engine).
-func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("apply %s: %w", u.ID(), err)
-	}
-	b, err := u.lookup(p.ID)
-	if err != nil {
-		return fmt.Errorf("apply %s: %w", u.ID(), err)
-	}
-	if p.Unit != u.ID() || !slices.Equal(p.Changes, b.changes) {
-		return fmt.Errorf("apply %s: %w: plan does not match approved change set", u.ID(), ErrPlanDrifted)
-	}
-	if len(b.blockers) > 0 {
-		return fmt.Errorf("apply %s: %w: %s", u.ID(), ErrPlanBlocked, strings.Join(b.blockers, "; "))
-	}
-	account, owner, err := verifyExecutingAccount(ctx, u.host, b.cfg)
-	if err != nil {
-		return fmt.Errorf("apply %s: %w", u.ID(), err)
-	}
-	if err := u.host.VerifyPathTrust(ctx, b.exportPath); err != nil {
-		return fmt.Errorf("apply %s: %w", u.ID(), err)
-	}
-	if err := verifyPreApplyFile(ctx, u.host, b.exportPath, b.exportBefore); err != nil {
-		return fmt.Errorf("apply %s: %w", u.ID(), err)
-	}
-
-	rawChecks, err := u.host.RunAgentChecks(ctx, b.cfg)
-	if err != nil {
-		return fmt.Errorf("apply %s: run agent checks: %w", u.ID(), err)
-	}
-	sanitised := make([]contract.CheckResult, 0, len(rawChecks))
-	passedByName := make(map[string]bool, len(rawChecks))
-	allPassed := true
-	for _, c := range rawChecks {
-		sc := contract.CheckResult{
-			Name:   c.Name,
-			OK:     c.OK,
-			Detail: RedactDetail(c.Detail),
-		}
-		sanitised = append(sanitised, sc)
-		if c.OK {
-			passedByName[string(c.Name)] = true
-		} else {
-			allPassed = false
+// leftBy returns what an apply left in the record.
+func (u *Unit) leftBy(r *contract.Receipt) contract.Digest {
+	if r != nil {
+		for _, ch := range r.Changes {
+			if ch.Target == u.path {
+				return ch.After
+			}
 		}
 	}
-	for _, req := range b.cfg.RequireChecks {
-		if !passedByName[req] {
-			allPassed = false
-		}
-	}
-
-	rec := SummaryRecord{
-		SchemaVersion: summarySchemaVersion,
-		Unit:          u.ID(),
-		OS:            u.host.OS(),
-		Account:       account,
-		Passed:        allPassed,
-		Checks:        sanitised,
-	}
-	data, err := json.MarshalIndent(rec, "", "  ")
-	if err != nil {
-		return fmt.Errorf("apply %s: marshal summary: %w", u.ID(), err)
-	}
-	data = append(data, '\n')
-
-	if err := tx.WriteFile(ctx, b.exportPath, data, filePerm, owner); err != nil {
-		return fmt.Errorf("apply %s: write %s: %w", u.ID(), b.exportPath, err)
-	}
-	if !allPassed {
-		return fmt.Errorf("apply %s: %w", u.ID(), ErrAuditFailed)
-	}
-	return nil
+	return ""
 }
 
-// Verify confirms account boundary, redacted export file integrity and mode,
-// and that the non-authoritative summary record reports Passed == true.
-func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, error) {
-	if err := ctx.Err(); err != nil {
-		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
-	}
-	b, err := u.lookup(p.ID)
-	if err != nil {
-		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
-	}
-
-	var acctIssues, exportIssues, summaryIssues []string
-	if _, _, err := verifyExecutingAccount(ctx, u.host, b.cfg); err != nil {
-		acctIssues = append(acctIssues, err.Error())
-	}
-
-	st, err := u.host.ReadFile(ctx, b.exportPath)
-	if err != nil {
-		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
-	}
-	if !st.Exists || st.Symlink || !st.Regular {
-		exportIssues = append(exportIssues, b.exportPath+" missing or not a regular file")
-	} else if (st.Mode & fullModeMask) != filePerm {
-		exportIssues = append(exportIssues, fmt.Sprintf("%s mode=%#o, want %#o", b.exportPath, st.Mode&fullModeMask, filePerm))
-	}
-
-	rec, ok, err := ReadAgentAuditSummary(ctx, u.host, b.exportPath)
-	if err != nil {
-		summaryIssues = append(summaryIssues, err.Error())
-	} else if !ok || !rec.Passed {
-		summaryIssues = append(summaryIssues, "agent audit summary missing or not passing")
-	}
-
-	checks := []contract.CheckResult{
-		{Name: CheckAccount, OK: len(acctIssues) == 0, Detail: detailOrOK(acctIssues)},
-		{Name: CheckExport, OK: len(exportIssues) == 0, Detail: detailOrOK(exportIssues)},
-		{Name: CheckSummary, OK: len(summaryIssues) == 0, Detail: detailOrOK(summaryIssues)},
-	}
-	outcome := contract.OutcomeVerified
-	if len(acctIssues) > 0 || len(exportIssues) > 0 || len(summaryIssues) > 0 {
-		outcome = contract.OutcomeFailed
-	}
-	return contract.Result{Unit: u.ID(), Outcome: outcome, Checks: checks}, nil
+func (u *Unit) lastRecord() (left contract.Digest, stayed bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.left, u.stayed
 }
 
-// Revert pre-validates backups and drift BEFORE mutating anything and restores
-// or removes the public export summary with recorded mode and owner (retry-safe).
-func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("revert %s: %w", u.ID(), err)
-	}
-	_, defaultOwner, err := u.host.CurrentUser(ctx)
+// record is the content of RecordFilename. It has no time, so that a second apply
+// changes nothing. The journal knows the time.
+type record struct {
+	SchemaVersion int             `json:"schema_version"`
+	Unit          contract.UnitID `json:"unit"`
+	System        string          `json:"system"`
+	Account       string          `json:"account"`
+	// InPlace are the parts that were as the kit left them.
+	InPlace []contract.UnitID `json:"in_place"`
+	// NotAvailable are the parts that this version does not have.
+	NotAvailable []contract.UnitID `json:"not_available"`
+}
+
+// want asks the parts and says what the record holds when all of them are in place.
+func (u *Unit) want(ctx context.Context, in contract.Inputs, now []byte) (ownfile.Want, error) {
+	left, stayed := u.lastRecord()
+	parts, named, err := partsToAsk(in, now, left)
 	if err != nil {
-		return fmt.Errorf("revert %s: read owner: %w", u.ID(), err)
+		return ownfile.Want{}, err
 	}
-	type backupMeta struct {
-		mode  fs.FileMode
-		owner contract.Owner
+	_, other, err := u.look()
+	if err != nil {
+		return ownfile.Want{}, err
 	}
-	reader, _ := tx.(BackupReader)
-	metaReader, _ := tx.(BackupMetaReader)
-	preloaded := make(map[contract.BackupRef][]byte, len(r.Changes))
-	preloadedMeta := make(map[contract.BackupRef]backupMeta, len(r.Changes))
-	alreadyDone := make([]bool, len(r.Changes))
-
-	for i, ch := range r.Changes {
-		switch ch.Action {
-		case contract.ActionCreate:
-			cur, err := u.host.ReadFile(ctx, ch.Target)
-			if err != nil {
-				return fmt.Errorf("revert %s: read %s: %w", u.ID(), ch.Target, err)
-			}
-			if !cur.Exists {
-				alreadyDone[i] = true
-				continue
-			}
-			if cur.Symlink || !cur.Regular || (ch.After != "" && digestBytes(cur.Data) != ch.After) {
-				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
-			}
-		case contract.ActionReplace:
-			if reader == nil {
-				return fmt.Errorf("revert %s: %w: no backup reader for %s", u.ID(), ErrBackupMissing, ch.Target)
-			}
-			orig, ok := reader.Backup(ch.Backup)
-			if !ok {
-				return fmt.Errorf("revert %s: %w: backup %s for %s", u.ID(), ErrBackupMissing, ch.Backup, ch.Target)
-			}
-			if ch.Before != "" && digestBytes(orig) != ch.Before {
-				return fmt.Errorf("revert %s: %w: backup %s for %s does not match receipt before digest", u.ID(), ErrChecksumMismatch, ch.Backup, ch.Target)
-			}
-			preloaded[ch.Backup] = orig
-			if metaReader != nil {
-				if mode, owner, ok := metaReader.BackupMeta(ch.Backup); ok {
-					preloadedMeta[ch.Backup] = backupMeta{mode: mode, owner: owner}
-				}
-			}
-
-			cur, err := u.host.ReadFile(ctx, ch.Target)
-			if err != nil {
-				return fmt.Errorf("revert %s: read %s: %w", u.ID(), ch.Target, err)
-			}
-			if !cur.Exists || cur.Symlink || !cur.Regular {
-				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
-			}
-			if bytes.Equal(cur.Data, orig) {
-				metaMatches := true
-				if meta, hasMeta := preloadedMeta[ch.Backup]; hasMeta {
-					if (cur.Mode & fullModeMask) != (meta.mode & fullModeMask) {
-						metaMatches = false
-					}
-					if cur.HasOwner && cur.Owner != meta.owner {
-						metaMatches = false
-					}
-				}
-				if metaMatches {
-					alreadyDone[i] = true
-				}
-				continue
-			}
-			if ch.After != "" && digestBytes(cur.Data) != ch.After {
-				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
-			}
-		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
-		}
+	var w ownfile.Want
+	switch {
+	case other != "": // ownfile adds what to do about it
+		w.Blocked = append(w.Blocked, u.path+other)
+	case now == nil || left != "":
+	case stayed:
+		w.Blocked = append(w.Blocked, "an earlier undo left "+u.path+", because it was changed after wskit wrote it. So wskit does not replace it. Move it away, keep what you need from it, and start again")
+	default:
+		w.Blocked = append(w.Blocked, u.path+" exists and wskit did not write it, so wskit does not replace it. Move it away first, and keep what you need from it")
 	}
-
-	for i := len(r.Changes) - 1; i >= 0; i-- {
-		if alreadyDone[i] {
+	if agent := in.Config[ConfigKeyAgentAccount]; agent != "" && agent != u.o.Account {
+		w.Blocked = append(w.Blocked, fmt.Sprintf("this is the account %s, and the options name %s as the account of the agents. Run the command there", u.o.Account, agent))
+	}
+	rec := record{
+		SchemaVersion: recordVersion, Unit: u.ID(), System: u.o.System, Account: u.o.Account,
+		InPlace: []contract.UnitID{}, NotAvailable: []contract.UnitID{},
+	}
+	reports := u.o.Ask(ctx, parts)
+	if err := ctx.Err(); err != nil { // then the answers say nothing about the parts
+		return ownfile.Want{}, fmt.Errorf("ask the parts of the account: %w", err)
+	}
+	if err := eachOnce(parts, reports); err != nil {
+		return ownfile.Want{}, err
+	}
+	for _, r := range reports {
+		if r.State == health.NotAvailable && !named {
+			rec.NotAvailable = append(rec.NotAvailable, r.Unit)
 			continue
 		}
-		ch := r.Changes[i]
-		switch ch.Action {
-		case contract.ActionCreate:
-			if err := tx.Remove(ctx, ch.Target); err != nil {
-				return fmt.Errorf("revert %s: remove %s: %w", u.ID(), ch.Target, err)
-			}
-		case contract.ActionReplace:
-			perm := filePerm
-			targetOwner := defaultOwner
-			if meta, hasMeta := preloadedMeta[ch.Backup]; hasMeta {
-				perm = meta.mode & fullModeMask
-				targetOwner = meta.owner
-			} else if cur, err := u.host.ReadFile(ctx, ch.Target); err == nil && cur.Exists && cur.Regular {
-				perm = cur.Mode & fullModeMask
-			}
-			if err := tx.WriteFile(ctx, ch.Target, preloaded[ch.Backup], perm, targetOwner); err != nil {
-				return fmt.Errorf("revert %s: restore %s: %w", u.ID(), ch.Target, err)
-			}
-		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
+		check := contract.CheckResult{Name: contract.CheckName(r.Unit), OK: r.State == health.InPlace, Detail: detailOK}
+		if check.OK {
+			rec.InPlace = append(rec.InPlace, r.Unit)
+		} else {
+			check.Detail = problem(r)
+			w.Blocked = append(w.Blocked, check.Detail)
 		}
+		w.Checks = append(w.Checks, check)
+	}
+	if len(w.Blocked) == 0 {
+		w.Notes = append(w.Notes, "In place: "+names(rec.InPlace)+".")
+	}
+	if len(rec.NotAvailable) > 0 {
+		text := "not checked, because this version of wskit does not have it: " + names(rec.NotAvailable)
+		w.Notes = append(w.Notes, "N"+text[1:]+".")
+		w.Checks = append(w.Checks, contract.CheckResult{Name: CheckNotChecked, OK: true, Detail: text})
+	}
+	if len(w.Blocked) > 0 && left != "" && digest(now) == left {
+		// Nothing is written, and the record of the last apply is not what is wrong.
+		w.Data = now
+		return w, nil
+	}
+	if w.Data, err = json.MarshalIndent(rec, "", "  "); err != nil {
+		return ownfile.Want{}, fmt.Errorf("write the record: %w", err)
+	}
+	w.Data = append(w.Data, '\n')
+	return w, nil
+}
+
+// eachOnce refuses answers that leave a part out, or that name one twice or one that
+// nobody asked for. Otherwise a short answer would look like a good one.
+func eachOnce(parts []contract.UnitID, reports []health.Report) error {
+	answered := make([]contract.UnitID, len(reports))
+	for i, r := range reports {
+		answered[i] = r.Unit
+	}
+	slices.Sort(answered)
+	if !slices.Equal(answered, slices.Sorted(slices.Values(parts))) {
+		return fmt.Errorf("%w: asked %s, and the answers are for %q", ErrAnswers, names(parts), names(answered))
 	}
 	return nil
 }
 
-func verifyExecutingAccount(ctx context.Context, host Host, cfg Config) (string, contract.Owner, error) {
-	username, owner, err := host.CurrentUser(ctx)
-	if err != nil {
-		return "", contract.Owner{}, fmt.Errorf("current user: %w", err)
+// partsToAsk are the parts of the options, or without them those of the last apply.
+// named says that a person named them in this command. The record counts only while
+// it is as the apply left it: an edit could take a part out of the check.
+func partsToAsk(in contract.Inputs, now []byte, left contract.Digest) (parts []contract.UnitID, named bool, err error) {
+	if text, ok := in.Config[ConfigKeyRequireChecks]; ok {
+		parts, err = ParseParts(text)
+		return parts, true, err
 	}
-	if owner.UID == 0 || strings.EqualFold(username, "root") {
-		return "", contract.Owner{}, fmt.Errorf("%w: audit-agent must run as the agent account, not root", ErrWrongAccount)
+	var last record
+	if left != "" && digest(now) == left && json.Unmarshal(now, &last) == nil {
+		parts = slices.Concat(last.InPlace, last.NotAvailable)
+		slices.Sort(parts)
 	}
-	if cfg.AgentAccount != "" && username != cfg.AgentAccount {
-		return "", contract.Owner{}, fmt.Errorf("%w: running as %q, want %q", ErrWrongAccount, username, cfg.AgentAccount)
+	if len(parts) == 0 {
+		parts = AllParts()
 	}
-	return username, owner, nil
+	return parts, false, nil
 }
 
-func (u *Unit) cachePlan(id contract.PlanID, b planBundle) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if _, exists := u.plans[id]; !exists {
-		if len(u.order) >= maxCachedPlans {
-			delete(u.plans, u.order[0])
-			u.order = u.order[1:]
+// problem says for a person what is wrong with a part, and always which command
+// leads on.
+func problem(r health.Report) string {
+	name := r.Unit.String()
+	status := ". See `wskit " + name + " status`"
+	found := make([]string, len(r.Findings))
+	for i, f := range r.Findings {
+		found[i] = clean(f)
+	}
+	what := strings.Join(found, "; ")
+	switch r.State {
+	case health.NotApplied:
+		return name + " is not applied. Apply it first with `wskit " + name + " apply`"
+	case health.Changed:
+		return name + " was changed by somebody: " + what + status
+	case health.Failing:
+		return "a check of " + name + " fails: " + what + ". See `wskit " + name + " verify`"
+	case health.WaitsForPerson:
+		return name + " waits for a step of a person: " + what + status
+	case health.WaitsForCheck:
+		return name + " waits for a check: " + what + ". Check it with `wskit " + name + " verify`"
+	case health.NotAvailable:
+		return name + " cannot be checked: " + what + ". Take it out of " + string(ConfigKeyRequireChecks) +
+			", and start again with `wskit audit-agent plan --config FILE`"
+	default:
+		return name + " could not be checked: " + what + status
+	}
+}
+
+var tokens = regexp.MustCompile(`(?i)(bearer\s+[a-z0-9._~+/=-]+|gh[pousr]_\w+|tskey-[\w-]+|sk-[\w-]+)`)
+
+// clean masks secrets and puts a text on one line. A finding can quote a line of a
+// file or the output of a tool.
+func clean(text string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
 		}
-		u.order = append(u.order, id)
-	}
-	u.plans[id] = b
+		return r
+	}, tokens.ReplaceAllString(redact.Line(text), "[REDACTED]"))
 }
 
-func (u *Unit) lookup(id contract.PlanID) (planBundle, error) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	b, ok := u.plans[id]
-	if !ok {
-		return planBundle{}, fmt.Errorf("%w: %s", ErrPlanUnknown, id)
-	}
-	return b, nil
-}
-
-func verifyPreApplyFile(ctx context.Context, host Host, path string, planned FileState) error {
-	cur, err := host.ReadFile(ctx, path)
-	if err != nil {
-		return fmt.Errorf("read %s: %w", path, err)
-	}
-	if cur.Exists != planned.Exists || cur.Regular != planned.Regular || cur.Symlink != planned.Symlink ||
-		(cur.Mode&fullModeMask) != (planned.Mode&fullModeMask) ||
-		cur.HasOwner != planned.HasOwner || cur.Owner != planned.Owner ||
-		!bytes.Equal(cur.Data, planned.Data) {
-		return fmt.Errorf("%w: %s changed since plan", ErrPlanDrifted, path)
-	}
-	return nil
-}
-
-type planDigestPayload struct {
-	Account       string            `json:"account"`
-	ExportPath    string            `json:"export_path"`
-	ExportExists  bool              `json:"export_exists"`
-	ExportBefore  []byte            `json:"export_before"`
-	RequireChecks []string          `json:"require_checks"`
-	Blockers      []string          `json:"blockers"`
-	Changes       []contract.Change `json:"changes"`
-}
-
-func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
-	payload := planDigestPayload{
-		Account:       b.account,
-		ExportPath:    b.exportPath,
-		ExportExists:  b.exportBefore.Exists,
-		ExportBefore:  b.exportBefore.Data,
-		RequireChecks: b.cfg.RequireChecks,
-		Blockers:      b.blockers,
-		Changes:       b.changes,
-	}
-	raw, _ := json.Marshal(payload)
-	sum := sha256.Sum256(raw)
-	hexSum := hex.EncodeToString(sum[:])
-	return contract.PlanID("audit-agent-" + hexSum[:16]), contract.Digest(hexSum)
-}
-
-func digestBytes(b []byte) contract.Digest {
-	sum := sha256.Sum256(b)
+func digest(data []byte) contract.Digest {
+	sum := sha256.Sum256(data)
 	return contract.Digest(hex.EncodeToString(sum[:]))
 }
 
-func detailOrOK(issues []string) string {
-	if len(issues) == 0 {
-		return "ok"
+// ownerOnly writes files that no other account can read.
+type ownerOnly struct{ contract.Tx }
+
+func (tx ownerOnly) WriteFile(ctx context.Context, path string, data []byte, _ fs.FileMode, owner contract.Owner) error {
+	return tx.Tx.WriteFile(ctx, path, data, recordPerm, owner) //nolint:wrapcheck // ownfile names the file
+}
+
+// Apply asks the parts once more and writes the record.
+func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error {
+	return u.Unit.Apply(ctx, ownerOnly{tx}, p) //nolint:wrapcheck // it names the part already
+}
+
+// look returns the digest of the record. other says after the path what stands there
+// in place of a file, such as a link. Both are empty when there is nothing.
+func (u *Unit) look() (now contract.Digest, other string, err error) {
+	const instead = ", and wskit keeps a file there"
+	info, err := os.Lstat(u.path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "", "", nil
+	case err != nil:
+		return "", "", fmt.Errorf("look at the record: %w", err)
+	case info.Mode()&fs.ModeSymlink != 0:
+		return "", " is a link" + instead, nil
+	case info.IsDir():
+		return "", " is a folder" + instead, nil
+	case !info.Mode().IsRegular():
+		return "", " is no ordinary file" + instead, nil
 	}
-	return strings.Join(issues, "; ")
+	data, err := os.ReadFile(u.path)
+	if err != nil {
+		return "", "", fmt.Errorf("read the record: %w", err)
+	}
+	return digest(data), "", nil
+}
+
+// difference says how the record differs from what an apply left. It is empty when
+// it does not differ.
+func (u *Unit) difference(left contract.Digest) (string, error) {
+	now, other, err := u.look()
+	switch {
+	case err != nil:
+		return "", err
+	case other != "":
+		return u.path + other, nil
+	case left == "":
+		return "the journal of wskit knows of no apply", nil
+	case now == "":
+		return u.path + " was removed after wskit wrote it", nil
+	case now != left:
+		return u.path + " was changed after wskit wrote it", nil
+	}
+	return "", nil
+}
+
+// VerifyLast is Verify, and it compares the record with the last apply too.
+func (u *Unit) VerifyLast(ctx context.Context, p contract.Plan) (contract.Result, error) {
+	res, err := u.Verify(ctx, p)
+	if err != nil {
+		return res, err //nolint:wrapcheck // it names the part already
+	}
+	left, stayed := u.lastRecord()
+	wrong, err := u.difference(left)
+	if err != nil {
+		return res, fmt.Errorf("verify %s: %w", u.ID(), err)
+	}
+	if left == "" && stayed {
+		wrong = "an earlier undo left " + u.path + ", because it was changed after wskit wrote it"
+	}
+	last := contract.CheckResult{Name: CheckLastApply, OK: wrong == "", Detail: detailOK}
+	if !last.OK {
+		last.Detail, res.Outcome = wrong, contract.OutcomeFailed
+	}
+	for i, c := range res.Checks {
+		if c.OK && c.Name != CheckNotChecked { // status shows every other detail as a note
+			res.Checks[i].Detail = detailOK
+		}
+	}
+	res.Checks = append(res.Checks, last)
+	return res, nil
+}
+
+// StatusWithReceipt says whether somebody changed or removed the record after the
+// last apply. It does not ask the parts: what is wrong with one is no change of the
+// record, and VerifyLast names it.
+func (u *Unit) StatusWithReceipt(ctx context.Context, last *contract.Receipt) (contract.Status, error) {
+	st := contract.Status{Unit: u.ID(), Drift: []string{}}
+	if err := ctx.Err(); err != nil {
+		return st, fmt.Errorf("status %s: %w", u.ID(), err)
+	}
+	left := u.leftBy(last)
+	if left == "" {
+		return st, nil
+	}
+	wrong, err := u.difference(left)
+	if err != nil {
+		return st, fmt.Errorf("status %s: %w", u.ID(), err)
+	}
+	if st.Applied = wrong == ""; !st.Applied {
+		st.Drift = append(st.Drift, wrong)
+	}
+	return st, nil
 }

@@ -1,0 +1,8 @@
+page = "docs/remote-desktop.md"
+ubuntu = "Opens a NoMachine server that you installed, on the private network only. The kit does not install one, and without one the part is not set up. It needs the part `firewall` and runs under the safety timer."
+mac = "Does nothing. Use Screen Sharing in the System Settings."
+not_proven = [
+  "Everything with a real NoMachine server. The tests use a stand-in for it: files, a package and a service, without a connection. A real connection is tried on the first machine that has a licensed server.",
+  "The name of the service. The guide of the maker does not have it, so the part stops where systemd does not know `nxserver.service`.",
+  "Whether a UFW rule limits anything on the interface of Tailscale. By the source of Tailscale it may not.",
+]

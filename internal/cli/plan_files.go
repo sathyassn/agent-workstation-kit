@@ -12,7 +12,11 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 )
 
-const lastPlanFile = "last-plan.json"
+const (
+	lastPlanFile = "last-plan.json"
+	// kitFolderName is the folder of the kit below the state folder of an account.
+	kitFolderName = "agent-workstation-kit"
+)
 
 func planStateDir(opts Options) string {
 	base := opts.Getenv("XDG_STATE_HOME")
@@ -26,7 +30,7 @@ func planStateDir(opts Options) string {
 	if !filepath.IsAbs(base) {
 		return ""
 	}
-	return filepath.Join(base, "agent-workstation-kit")
+	return filepath.Join(base, kitFolderName)
 }
 
 func lastExport(opts Options) (string, error) {
@@ -95,22 +99,11 @@ func exportPlan(opts Options, path string, p planner.Plan) error {
 	}
 	state := planStateDir(opts)
 	if state != "" {
-		var ancestor string
-		state, ancestor, err = resolveNewDir(state)
-		if err != nil {
+		if state, err = resolveStateDir(state); err != nil {
 			return err
 		}
-		if err := checkOutsideKit(state); err != nil {
+		if err := createStateDir(state); err != nil {
 			return err
-		}
-		if err := platform.CheckTrustedAncestors(ancestor); err != nil {
-			return fmt.Errorf("check plan state ancestors: %w", err)
-		}
-		if err := os.MkdirAll(state, 0o700); err != nil {
-			return fmt.Errorf("create plan state folder: %w", err)
-		}
-		if err := platform.CheckPrivateDir(state); err != nil {
-			return fmt.Errorf("check plan state folder: %w", err)
 		}
 	}
 	if err := writePlanFile(path, p, false); err != nil {
@@ -124,6 +117,34 @@ func exportPlan(opts Options, path string, p planner.Plan) error {
 	return nil
 }
 
+// resolveStateDir returns the real path of a state folder that may not exist
+// yet, and checks that nobody else can replace what is below it. It creates
+// nothing.
+func resolveStateDir(dir string) (string, error) {
+	dir, ancestor, err := resolveNewDir(dir)
+	if err != nil {
+		return "", err
+	}
+	if err := checkOutsideKit(dir); err != nil {
+		return "", err
+	}
+	if err := platform.CheckTrustedAncestors(ancestor); err != nil {
+		return "", fmt.Errorf("check state folder ancestors: %w", err)
+	}
+	return dir, nil
+}
+
+// createStateDir creates the resolved state folder if it is missing.
+func createStateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create state folder: %w", err)
+	}
+	if err := platform.CheckPrivateDir(dir); err != nil {
+		return fmt.Errorf("check state folder: %w", err)
+	}
+	return nil
+}
+
 // Resolve the existing prefix before creating folders, so a symlink cannot
 // redirect creation into the kit checkout.
 func resolveNewDir(dir string) (path, ancestor string, err error) {
@@ -132,12 +153,12 @@ func resolveNewDir(dir string) (path, ancestor string, err error) {
 		if err == nil {
 			rel, err := filepath.Rel(current, dir)
 			if err != nil {
-				return "", "", fmt.Errorf("resolve plan state suffix: %w", err)
+				return "", "", fmt.Errorf("resolve state folder suffix: %w", err)
 			}
 			return filepath.Join(ancestor, rel), ancestor, nil
 		}
 		if !errors.Is(err, fs.ErrNotExist) || current == filepath.Dir(current) {
-			return "", "", fmt.Errorf("resolve plan state folder: %w", err)
+			return "", "", fmt.Errorf("resolve state folder: %w", err)
 		}
 	}
 }
@@ -146,7 +167,7 @@ func checkOutsideKit(dir string) error {
 	for ; ; dir = filepath.Dir(dir) {
 		if _, err := os.Stat(filepath.Join(dir, "registry", "units.toml")); err == nil {
 			if _, mainErr := os.Stat(filepath.Join(dir, "cmd", "wskit", "main.go")); mainErr == nil {
-				return NewRefusal("private-plan-location", errors.New("plan files must be outside the kit checkout"))
+				return NewRefusal("private-plan-location", errors.New("plans and results must be outside the kit checkout"))
 			}
 		}
 		if filepath.Dir(dir) == dir {

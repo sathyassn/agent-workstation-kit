@@ -1768,6 +1768,65 @@ func TestRegressionH14_UndoApprovalBindsVerifiedReceiptAndStepCompletion(t *test
 	})
 }
 
+// An apply of indexing that was cut off after its changes is put back with an
+// approval that names the run. The approval of the apply itself does not fit.
+func TestInterruptedIndexingApplyIsClosedWithItsOwnApproval(t *testing.T) {
+	t.Parallel()
+	h, journal := newRootIndexingFakeHost(t), t.TempDir()
+	in := contract.Inputs{
+		Platform: contract.PlatformFacts{OS: "macos", Arch: "arm64", OSVersion: "26"},
+		Config: map[contract.ConfigKey]string{
+			indexing.KeyVolumePath:      "/Volumes/DevA",
+			indexing.KeyVolumeConfirmed: "true",
+		},
+	}
+	errCut := errors.New("power cut")
+	u := h.newUnit("")
+	eng := h.newRootEngine(t, journal, u, func(p Point) {
+		if p == PointApplied {
+			panic(errCut)
+		}
+	})
+	approved, err := eng.StageRootPlan(t.Context(), u, in, "commit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer func() {
+			if r := recover(); r != errCut { //nolint:errorlint // the exact value this test panics with
+				t.Fatalf("the apply ended with %v, want the power cut", r)
+			}
+		}()
+		_ = eng.ApplyRoot(t.Context(), u, approved, ApprovalPhrase(approved.Digest))
+	}()
+
+	u = h.newUnit("")
+	eng = h.newRootEngine(t, journal, u, nil)
+	table := platformtest.NewProcessTable("boot-idx-2")
+	eng.opts.Inspector = table.Inspector(table.Spawn())
+	p, open, err := eng.InterruptedRootApply(t.Context())
+	if err != nil || !open || p.Unit != contract.UnitIndexing || len(p.Changes) < 2 {
+		t.Fatalf("interrupted apply = %+v, %t, %v; want its changes and the journal", p, open, err)
+	}
+	if err := eng.ApplyRoot(t.Context(), u, approved, ApprovalPhrase(approved.Digest)); !errors.Is(err, ErrRecoveryPending) {
+		t.Fatalf("the approval of the apply = %v, want %v", err, ErrRecoveryPending)
+	}
+	if err := eng.ApplyRoot(t.Context(), u, p, ApprovalPhrase(approved.Digest)); !errors.Is(err, ErrRootApprovalRequired) {
+		t.Fatalf("the earlier value for the put-back = %v, want %v", err, ErrRootApprovalRequired)
+	}
+	if err := eng.ApplyRoot(t.Context(), u, p, ApprovalPhrase(p.Digest)); err != nil {
+		t.Fatalf("put back: %v", err)
+	}
+	if _, open, err := eng.InterruptedRootApply(t.Context()); err != nil || open {
+		t.Fatalf("after the put-back: open = %t, %v", open, err)
+	}
+	// The same plan again proves that the machine is as before the apply.
+	again, err := eng.StageRootPlan(t.Context(), u, in, "commit")
+	if err != nil || again.Digest != approved.Digest {
+		t.Fatalf("plan after the put-back = %s, %v; want %s", again.Digest, err, approved.Digest)
+	}
+}
+
 // H16: Revert commands must run inside the engine's supervised containment and
 // be drained by Resume when interrupted mid-command (SPC-001:247-256).
 func TestRegressionH16_RevertCommandsSupervisedAndDrainedOnResume(t *testing.T) {

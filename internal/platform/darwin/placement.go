@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 )
@@ -36,6 +37,7 @@ const (
 	agentQoS         = "utility"
 	launcherPrefix   = "wskit.agent-placement."
 	defaultPS        = "/bin/ps"
+	psAllWithFields  = "-axo"
 	defaultTaskpol   = "/usr/sbin/taskpolicy"
 	defaultNice      = "/usr/bin/nice"
 	defaultRenice    = "/usr/bin/renice"
@@ -61,29 +63,33 @@ type NiceProcess struct {
 }
 
 // PSArgv lists every process with the fields ParsePS reads.
-func PSArgv() []string { return []string{defaultPS, "-axo", "pid=,ppid=,uid=,nice=,pri=,comm="} }
+func PSArgv() []string {
+	return []string{defaultPS, psAllWithFields, "pid=,ppid=,uid=,nice=,pri=,comm="}
+}
 
-// ParsePS parses PSArgv output. The command is reduced to its base name
-// without the leading dash of a login shell.
+// ParsePS parses PSArgv output. The command is the rest of the line, because the path
+// of a program can hold blanks. It is reduced to its base name without the leading dash
+// of a login shell.
 func ParsePS(out string) ([]NiceProcess, error) {
 	var procs []NiceProcess
 	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
+		rest := strings.TrimSpace(line)
+		if rest == "" {
 			continue
-		}
-		if len(fields) < 6 {
-			return nil, fmt.Errorf("%w: unexpected ps line %q", ErrPlacement, line)
 		}
 		var nums [5]int
 		for i := range nums {
-			n, err := strconv.Atoi(fields[i])
+			end := strings.IndexFunc(rest, unicode.IsSpace)
+			if end < 0 {
+				return nil, fmt.Errorf("%w: unexpected ps line %q", ErrPlacement, line)
+			}
+			n, err := strconv.Atoi(rest[:end])
 			if err != nil {
 				return nil, fmt.Errorf("%w: unexpected ps line %q", ErrPlacement, line)
 			}
-			nums[i] = n
+			nums[i], rest = n, strings.TrimSpace(rest[end:])
 		}
-		cmd := filepath.Base(strings.TrimPrefix(fields[5], "-"))
+		cmd := filepath.Base(strings.TrimPrefix(rest, "-"))
 		procs = append(procs, NiceProcess{
 			PID: nums[0], PPID: nums[1], UID: nums[2], Nice: nums[3], Priority: nums[4], Command: cmd,
 		})
@@ -167,9 +173,14 @@ func DefaultWrapperPaths() WrapperPaths {
 	return WrapperPaths{Taskpolicy: defaultTaskpol, Nice: defaultNice, PS: defaultPS}
 }
 
+// InsideOnlyVar set to 1 makes agent-work-shell end with status 1 where it would
+// start its command at the default priority. agentctl sets it; a login does not.
+const InsideOnlyVar = "WSKIT_AGENT_INSIDE_ONLY"
+
 // RenderShellWrapper renders agent-work-shell for macOS: a POSIX sh script
 // that runs its arguments (by default the account's login shell) at the
-// utility QoS and at least nice 5. It computes the nice increment relative
+// utility QoS and at least nice 5. Arguments that start with an option, such
+// as -l, go to the login shell. It computes the nice increment relative
 // to the caller's current nice value so processes inherited at negative nice
 // still reach nice 5 and processes already at nice > 5 keep their nice level.
 // With --inside it reports whether the caller already runs at nice 5 or more
@@ -199,7 +210,16 @@ func RenderShellWrapper(p WrapperPaths) []byte {
 	b.WriteString("  [ \"$cur_nice\" -ge " + strconv.Itoa(AgentNice) + " ] && [ \"$cur_pri\" -le " + strconv.Itoa(AgentMaxPriority) + " ]\n")
 	b.WriteString("} 2>/dev/null\n")
 	b.WriteString("if [ \"${1:-}\" = --inside ]; then inside; exit; fi\n")
-	b.WriteString("if [ \"$#\" -eq 0 ]; then set -- \"${SHELL:-/bin/zsh}\" -l; fi\n")
+	// InsideOnlyVar makes the wrapper end with an error where it would start the
+	// shell at the default priority. It holds for this start only.
+	b.WriteString("inside_only=${" + InsideOnlyVar + ":-}; unset " + InsideOnlyVar + "\n")
+	// A caller that sets this wrapper as its terminal shell passes options
+	// only, such as -l; they belong to the login shell. SHELL can then name
+	// the wrapper itself, which must never start itself again.
+	b.WriteString("shell=${SHELL:-/bin/zsh}\n")
+	b.WriteString("case $shell in */agent-work-shell) shell=/bin/zsh ;; esac\n")
+	b.WriteString("if [ \"$#\" -eq 0 ]; then set -- -l; fi\n")
+	b.WriteString("case $1 in -*) set -- \"$shell\" \"$@\" ;; esac\n")
 	b.WriteString("WSKIT_AGENT_PLACED=1; export WSKIT_AGENT_PLACED\n")
 	b.WriteString("if inside; then exec \"$@\"; fi\n")
 	b.WriteString("if [ -x " + shellQuote(p.Taskpolicy) + " ]; then\n")
@@ -211,7 +231,12 @@ func RenderShellWrapper(p WrapperPaths) []byte {
 	b.WriteString("  exec " + shellQuote(p.Taskpolicy) + " -c " + agentQoS + " " + shellQuote(p.Nice) +
 		" -n \"$delta\" \"$@\"\n")
 	b.WriteString("fi\n")
+	b.WriteString("if [ \"$inside_only\" = 1 ]; then\n")
+	b.WriteString("  echo 'agent-work-shell: taskpolicy is missing, so nothing starts at the default priority.' >&2\n")
+	b.WriteString("  exit 1\n")
+	b.WriteString("fi\n")
 	b.WriteString("echo 'agent-work-shell: taskpolicy is missing, so this shell runs at the default priority.' >&2\n")
+	b.WriteString("WSKIT_AGENT_PLACED=0\n") // exported above; 1 would say that the shell is inside
 	b.WriteString("exec \"$@\"\n")
 	return []byte(b.String())
 }
@@ -259,24 +284,40 @@ func RenderLaunchAgent(label, executable string) ([]byte, error) {
 		return nil, err
 	}
 	var b bytes.Buffer
-	esc := func(s string) string {
-		var e bytes.Buffer
-		_ = xml.EscapeText(&e, []byte(s))
-		return e.String()
+	if err := writeLaunchAgentHead(&b, "", label, []string{defaultTaskpol, "-c", agentQoS, defaultNice, "-n", strconv.Itoa(AgentNice), executable}); err != nil {
+		return nil, err
 	}
-	b.WriteString(xml.Header)
-	b.WriteString(`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">` + "\n")
-	b.WriteString("<plist version=\"1.0\">\n<dict>\n")
-	b.WriteString("<key>Label</key><string>" + esc(label) + "</string>\n")
-	b.WriteString("<key>ProgramArguments</key>\n<array>\n")
-	for _, a := range []string{defaultTaskpol, "-c", agentQoS, defaultNice, "-n", strconv.Itoa(AgentNice), executable} {
-		b.WriteString("<string>" + esc(a) + "</string>\n")
-	}
-	b.WriteString("</array>\n<key>EnvironmentVariables</key>\n<dict>\n")
+	b.WriteString("<key>EnvironmentVariables</key>\n<dict>\n")
 	b.WriteString("<key>WSKIT_AGENT_PLACED</key><string>1</string>\n</dict>\n")
 	b.WriteString("<key>LimitLoadToSessionType</key><string>Aqua</string>\n")
 	b.WriteString("<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><false/>\n</dict>\n</plist>\n")
 	return b.Bytes(), nil
+}
+
+// writeLaunchAgentHead writes a LaunchAgent up to the end of its
+// ProgramArguments. A comment, when given, stands above the plist element.
+func writeLaunchAgentHead(b *bytes.Buffer, comment, label string, argv []string) error {
+	name, err := PlistLine(label)
+	if err != nil {
+		return fmt.Errorf("the name of the LaunchAgent: %w", err)
+	}
+	b.WriteString(xml.Header)
+	b.WriteString(`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">` + "\n")
+	if comment != "" {
+		b.WriteString("<!-- " + comment + " -->\n")
+	}
+	b.WriteString("<plist version=\"1.0\">\n<dict>\n")
+	b.WriteString("<key>Label</key><string>" + name + "</string>\n")
+	b.WriteString("<key>ProgramArguments</key>\n<array>\n")
+	for _, a := range argv {
+		text, err := PlistLine(a) // each one is a program, a path or an option
+		if err != nil {
+			return fmt.Errorf("the LaunchAgent %s: %w", label, err)
+		}
+		b.WriteString("<string>" + text + "</string>\n")
+	}
+	b.WriteString("</array>\n")
+	return nil
 }
 
 func shellQuote(s string) string {

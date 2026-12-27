@@ -1,5 +1,6 @@
 from __future__ import annotations
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -509,7 +510,7 @@ class MacShellCompatibilityTests(unittest.TestCase):
             self.assertEqual(0, preview.returncode, preview.stderr)
             self.assertIn("unchanged template of v0.2.0-rc.7", preview.stdout)
             self.assertIn("RUN: cp -p -- " + str(installed) + " " + str(backup) + ".tmp.REVIEW", preview.stdout)
-            self.assertIn("RUN: mv -f -- " + str(backup) + ".tmp.REVIEW " + str(backup), preview.stdout)
+            self.assertIn("RUN: ln -n -- " + str(backup) + ".tmp.REVIEW " + str(backup), preview.stdout)
             self.assertNotIn("apply will stop", preview.stderr)
             self.assertEqual(EARLIER_TEMPLATE, installed.read_bytes())
             self.assertFalse(backup.exists())
@@ -520,6 +521,39 @@ class MacShellCompatibilityTests(unittest.TestCase):
                 self.assertEqual(CURRENT_TEMPLATE, installed.read_bytes())
                 self.assertEqual(EARLIER_TEMPLATE, backup.read_bytes())
             self.assertNotIn("RUN: cp", result.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
+    def test_shell_baseline_never_replaces_what_appears_during_setup(self):
+        """A person saves something at the name between the check and the last step."""
+        decided = ["--replace-earlier-zshrc"]
+        write, folder = "printf 'mine\\n' > \"$HOME/%s\"", "rm -rf \"$HOME/%s\"; mkdir \"$HOME/%s\""
+        cases = {
+            "the copy": (".zshrc.v0.2.0-rc.7", "cp", write, EARLIER_TEMPLATE, decided),
+            "a folder for the copy": (".zshrc.v0.2.0-rc.7", "cp", folder, EARLIER_TEMPLATE, decided),
+            "the shell file": (".zshrc", "install", write, None, []),
+            "the earlier shell file": (".zshrc", "install", write, EARLIER_TEMPLATE, decided),
+            "the plugin list": (".zsh_plugins.txt", "install", write, CURRENT_TEMPLATE, []),
+        }
+        for name, (target, tool, action, content, arguments) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                command, env = self.shell_baseline(directory)
+                home = Path(directory)
+                if content is not None:
+                    (home / ".zshrc").write_bytes(content)
+                stand_in = home / "bin" / tool
+                stand_in.write_text(f'#!/bin/sh\n{shutil.which(tool)} "$@" || exit\n{action.replace("%s", target)}\n')
+                stand_in.chmod(0o755)
+                result = subprocess.run([*command, *arguments, "--apply"], env=env, text=True, capture_output=True)
+                if action == folder:
+                    self.assertEqual([], list((home / target).iterdir()), result.stderr)
+                else:
+                    self.assertEqual(b"mine\n", (home / target).read_bytes(), result.stderr)
+                self.assertNotEqual(0, result.returncode, result.stdout)
+                self.assertIn(target, result.stderr)
+                self.assertIn("review again" if target == ".zshrc" and content else "Nothing was replaced", result.stderr)
+                if target != ".zshrc":
+                    self.assertEqual(content, (home / ".zshrc").read_bytes())
+                self.assertEqual([], [path.name for path in home.iterdir() if ".tmp." in path.name])
 
     @unittest.skipIf(os.geteuid() == 0, "the shell baseline installer requires a non-root account")
     def test_shell_baseline_leaves_the_current_template_alone(self):
@@ -844,6 +878,83 @@ class MiseInstallerTests(unittest.TestCase):
                 mise_installer.install("2026.10.4", "0" * 64, apply=True)
             self.assertEqual(b"user-owned original", target.read_bytes())
 
+    def test_right_binary_without_the_right_to_run_names_the_command(self):
+        program = b"approved"
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(mise_installer.Path, "home", return_value=Path(directory)), mock.patch("sys.stdout", new=io.StringIO()) as output:
+            target = Path(directory) / ".local/bin/mise"
+            target.parent.mkdir(parents=True)
+            target.write_bytes(program)
+            target.chmod(0o644)
+            for apply in (False, True):
+                with self.subTest(apply=apply), self.assertRaises(ValueError) as refusal:
+                    mise_installer.install("2026.12.7", hashlib.sha256(program).hexdigest(), apply=apply)
+                self.assertTrue(str(refusal.exception).endswith("run: chmod u+x ~/.local/bin/mise"), refusal.exception)
+            self.assertNotIn("NO-OP", output.getvalue())
+            self.assertEqual(0o644, target.stat().st_mode & 0o777)
+            target.chmod(0o755)
+            self.assertEqual(0, mise_installer.install("2026.12.7", hashlib.sha256(program).hexdigest(), apply=True))
+            self.assertIn("NO-OP", output.getvalue())
+
+    def test_checked_download_starts_under_the_name_mise(self):
+        # mise takes itself for a shim, and stops, when its file has another name.
+        program = b'#!/bin/sh\ncase "${0##*/}" in mise) echo "2026.12.7 linux-x64" ;; *) echo "${0##*/} is not a valid shim" >&2; exit 1 ;; esac\n'
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(mise_installer.Path, "home", return_value=Path(directory)), mock.patch.object(mise_installer.shutil, "which", return_value=None), mock.patch.object(mise_installer.urllib.request, "urlopen") as download, mock.patch("sys.stdout", new=io.StringIO()):
+            binaries = Path(directory) / ".local/bin"
+            binaries.mkdir(mode=0o755, parents=True)
+            binaries.chmod(0o755)
+            download.return_value.__enter__.return_value.read.side_effect = [program, b""]
+            self.assertEqual(0, mise_installer.install("2026.12.7", hashlib.sha256(program).hexdigest(), apply=True))
+            self.assertEqual(program, (binaries / "mise").read_bytes())
+            self.assertEqual(["mise"], [item.name for item in binaries.iterdir()])
+
+    def test_group_writable_folder_is_refused_with_the_command_that_fixes_it(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(mise_installer.Path, "home", return_value=Path(directory)), mock.patch.object(mise_installer.shutil, "which", return_value=None), mock.patch.object(mise_installer.urllib.request, "urlopen") as download, mock.patch("sys.stdout", new=io.StringIO()):
+            binaries = Path(directory) / ".local/bin"
+            binaries.mkdir(parents=True)
+            binaries.parent.chmod(0o755)
+            for mode, command in ((0o775, "chmod g-w ~/.local/bin"), (0o777, "chmod go-w ~/.local/bin")):
+                for apply in (False, True):
+                    with self.subTest(mode=oct(mode), apply=apply):
+                        binaries.chmod(mode)
+                        with self.assertRaises(ValueError) as refusal:
+                            mise_installer.install("2026.12.7", "0" * 64, apply=apply)
+                        self.assertTrue(str(refusal.exception).endswith("run: " + command), refusal.exception)
+                        self.assertEqual(mode, binaries.stat().st_mode & 0o777)
+            download.assert_not_called()
+            self.assertEqual([], list(binaries.iterdir()))
+            self.assertEqual(["bin"], [item.name for item in binaries.parent.iterdir()])
+
+    def test_group_writable_state_folder_is_refused_before_any_change(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(mise_installer.Path, "home", return_value=Path(directory)), mock.patch.object(mise_installer.shutil, "which", return_value=None), mock.patch.object(mise_installer.urllib.request, "urlopen") as download, mock.patch("sys.stdout", new=io.StringIO()):
+            state = Path(directory) / ".local/state"
+            state.mkdir(parents=True)
+            state.parent.chmod(0o775)
+            state.chmod(0o777)
+            with self.assertRaises(ValueError) as refusal:
+                mise_installer.install("2026.12.7", "0" * 64, apply=True)
+            self.assertTrue(str(refusal.exception).endswith("run: chmod g-w ~/.local && chmod go-w ~/.local/state"), refusal.exception)
+            download.assert_not_called()
+            self.assertEqual(["state"], [item.name for item in state.parent.iterdir()])
+            self.assertEqual((0o775, 0o777), (state.parent.stat().st_mode & 0o777, state.stat().st_mode & 0o777))
+
+    def test_new_account_whose_group_may_write_gets_private_folders_before_mise_runs(self):
+        # The stand-in makes ~/.local/state as mise does, with the umask of the account.
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(mise_installer.Path, "home", return_value=Path(directory)), mock.patch.object(mise_installer.shutil, "which", return_value=None), mock.patch.object(mise_installer.urllib.request, "urlopen") as download, mock.patch("sys.stdout", new=io.StringIO()) as output:
+            local = Path(directory) / ".local"
+            program = ('#!/bin/sh\numask 0002\nmkdir -p "' + str(local) + '/state/mise"\necho "2026.12.7 linux-x64"\n').encode()
+            download.return_value.__enter__.return_value.read.side_effect = [program, b""]
+            before = os.umask(0o002)
+            try:
+                self.assertEqual(0, mise_installer.install("2026.12.7", hashlib.sha256(program).hexdigest()))
+                self.assertFalse(local.exists())
+                self.assertEqual(0, mise_installer.install("2026.12.7", hashlib.sha256(program).hexdigest(), apply=True))
+            finally:
+                os.umask(before)
+            self.assertTrue((local / "state/mise").is_dir())
+            for folder in (local, local / "bin", local / "state"):
+                self.assertEqual(0o755, folder.stat().st_mode & 0o777, folder)
+                self.assertIn(str(folder), output.getvalue())
+
 
 class ExecutionJourneyTests(unittest.TestCase):
     def test_real_process_preview_apply_resume_and_drift_in_disposable_kit(self):
@@ -950,16 +1061,16 @@ class MacWorkloadJourneyTests(unittest.TestCase):
             scripts = folder / "kit/scripts"
             (scripts / "lib").mkdir(parents=True)
             shutil.copyfile(ROOT / "scripts/lib/common.sh", scripts / "lib/common.sh")
-            app = folder / "OrbStack.app"
-            app.mkdir()
             helper = scripts / "check-project-workloads.sh"
-            helper.write_text((ROOT / "scripts/check-project-workloads.sh").read_text().replace("'/Applications/OrbStack.app'", repr(str(app))))
+            shutil.copyfile(ROOT / "scripts/check-project-workloads.sh", helper)
             binaries = folder / "bin"
             binaries.mkdir()
             events = folder / "events.txt"
             for name, body in {
                 "uname": "echo Darwin",
                 "id": 'if [ "${1:-}" = -un ]; then echo agent-01; else echo 501; fi',
+                "stat": "echo agent-01",
+                "colima": 'echo "colima $*" >> "$EVENTS"',
                 "docker": 'echo "docker $*" >> "$EVENTS"',
                 "node": 'echo "node $*" >> "$EVENTS"',
             }.items():
@@ -988,11 +1099,28 @@ class MacWorkloadJourneyTests(unittest.TestCase):
             applied = subprocess.run([*command, "--apply"], env=env, text=True, capture_output=True)
             self.assertEqual(0, applied.returncode, applied.stderr)
             ran = events.read_text()
-            self.assertIn("docker --context orbstack info", ran)
+            self.assertIn("docker --context colima info", ran)
+            self.assertNotIn("colima start", ran)
             self.assertIn("playwright install chromium", ran)
             self.assertIn("node -e", ran)
             self.assertIn("--network none --read-only --cap-drop ALL", ran)
             self.assertNotIn("context use", ran)
+            events.unlink()
+            # The command of the workloads phase. It leaves the active Docker context alone.
+            started = subprocess.run([*command[:4], "--start-colima", "--apply"], env=env, text=True, capture_output=True)
+            self.assertEqual(0, started.returncode, started.stderr)
+            self.assertEqual(["colima start --activate=false", "docker --context colima info"], events.read_text().splitlines())
+            # The time to start and the time until docker answers are two different numbers.
+            self.assertRegex(started.stdout, r"Colima started after \d+ seconds\.")
+            self.assertRegex(started.stdout, r"docker answered \d+ seconds after that\.")
+            events.unlink()
+            # A docker that never answers: each question ends by itself, so the wait does too.
+            answering = (binaries / "docker").read_text()
+            (binaries / "docker").write_text("#!/bin/sh\nexec sleep 60\n")
+            silent = subprocess.run([*command[:4], "--start-colima", "--engine-timeout", "1", "--apply"], env=env, text=True, capture_output=True, timeout=20)
+            self.assertNotEqual(0, silent.returncode)
+            self.assertIn("Colima does not answer", silent.stderr)
+            (binaries / "docker").write_text(answering)
             events.unlink()
             (project / "package-lock.json").unlink()
             unlocked = subprocess.run([*command, "--apply"], env=env, text=True, capture_output=True)

@@ -1,0 +1,3 @@
+page = "docs/shell.md"
+ubuntu = "Adds one marked block to `~/.zshrc` and writes the plugin list `~/.zsh_plugins.txt`."
+mac = "The same."

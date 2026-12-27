@@ -219,6 +219,38 @@ right_checksum_installs() {
     nothing_left
 }
 
+says() { grep -F -- "$1" "$fixture/output" >/dev/null || fail "the installer does not say: $1"; }
+
+# A fresh account does not have the folder in the PATH of the open terminal.
+installer_says_how_to_find_the_program() {
+    # shellcheck disable=SC2016 # the line that a person copies
+    line='export PATH="'$HOME'/.local/bin:$PATH"'
+    installs "$pinned" --apply
+    says 'This terminal does not find wskit yet.'
+    says "$line"
+    (eval "$line" && test "$(command -v wskit)" = "$HOME/$wskit") || fail 'the shown line does not find the program'
+    # Another program with this name comes first.
+    printf '#!/bin/sh\n' > "$fixture/bin/wskit"
+    chmod +x "$fixture/bin/wskit"
+    installs "$pinned" --apply plan
+    rm "$fixture/bin/wskit"
+    says "wskit is another program: $fixture/bin/wskit."
+    says "$line"
+    # Nothing to say when the terminal finds it.
+    (PATH="$HOME/.local/bin:$PATH" installs "$pinned" --apply plan)
+    if grep -F 'export PATH' "$fixture/output" >/dev/null; then fail 'the installer names a step that is not needed'; fi
+}
+
+exit_status_of_the_program_is_kept() {
+    asset_file=$(asset "$pinned")
+    printf 'exit 3\n' >> "$asset_file"
+    sums "$pinned"
+    result=0
+    bootstrap "$pinned" --apply plan || result=$?
+    test "$result" -eq 3 || fail "the exit status is $result, not the 3 of the program"
+    nothing_left
+}
+
 # The checks below rely on the fake download to reject every other curl call.
 other_download_options_fail_the_check() {
     good=$root/scripts/bootstrap.sh
@@ -336,8 +368,9 @@ newer_version_is_kept() {
 
 versions_replace_in_order() {
     # Ascending; each replaces the one before it and none is replaced by it.
+    # No release reaches these versions, so none of them is ever the pinned one.
     last=''
-    for next in v1.0.0-alpha.2 v1.0.0-alpha.10 v1.0.0-beta.1 v1.0.0-rc.1 v1.0.0 v1.0.1-alpha.1 v1.2.0 v1.10.0; do
+    for next in v98.0.0-alpha.2 v98.0.0-alpha.10 v98.0.0-beta.1 v98.0.0-rc.1 v98.0.0 v98.0.1-alpha.1 v98.2.0 v98.10.0; do
         release "$next"
         installs "$next" --apply
         same "$(asset "$next")" "$HOME/$wskit"
@@ -598,7 +631,8 @@ EOF
 if [ "$#" -eq 0 ]; then
     set -- preview_changes_nothing help_names_the_check \
         wrong_system_is_refused wrong_use_is_refused \
-        right_checksum_installs each_system_gets_its_program other_download_options_fail_the_check \
+        right_checksum_installs installer_says_how_to_find_the_program exit_status_of_the_program_is_kept \
+        each_system_gets_its_program other_download_options_fail_the_check \
         changed_file_is_refused wrong_checksum_is_refused missing_checksum_list_is_refused \
         missing_or_bad_entry_is_refused entry_of_another_form_is_refused two_entries_are_refused \
         cut_download_is_refused stopped_download_leaves_nothing \

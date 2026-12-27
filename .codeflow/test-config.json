@@ -45,13 +45,13 @@
       "runner": "custom",
       "modes": {
         "quick": {
-          "command": "go vet ./..."
+          "command": "make go-vet"
         },
         "essential": {
-          "command": "go vet ./..."
+          "command": "make go-vet"
         },
         "full": {
-          "command": "go vet ./..."
+          "command": "make go-vet"
         }
       }
     },

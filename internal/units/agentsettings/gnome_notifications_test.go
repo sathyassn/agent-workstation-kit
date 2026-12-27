@@ -333,7 +333,10 @@ func TestGnomeNotificationsHeadlessAndNonLinuxSkip(t *testing.T) {
 				t.Fatalf("Preview = %+v, want OutcomeSkipped and 0 changes", plan)
 			}
 
-			desc, _ := u.Describe(ctx)
+			desc, err := u.Describe(ctx)
+			if err != nil || len(desc.OwnedStateKeys) != 0 {
+				t.Fatalf("Describe = %q, %v, want no setting: the engine reads each one before a change", desc.OwnedStateKeys, err)
+			}
 			tx := contracttest.NewFakeTx(desc, contracttest.NewFakeSink(16))
 			if err := u.Apply(ctx, tx, plan); err != nil {
 				t.Fatalf("Apply skipped plan: %v", err)

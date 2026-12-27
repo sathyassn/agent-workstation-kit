@@ -21,6 +21,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/engine"
 	"github.com/sathyassn/agent-workstation-kit/internal/planner"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/agentplacement"
@@ -35,11 +36,15 @@ const (
 	apMoveHint         = "To move these running processes now, run: wskit agent-placement verify --move"
 	apPreviewNotice    = "Preview only; pass --apply to make these changes."
 	apRevertPreview    = "Preview only; pass --apply to revert."
-	apReadOnlyRule     = "read-only-command"
 	apNoReceiptRule    = "no-verified-receipt"
+	apReadOnlyRule     = "read-only-command"
 	apReceiptDirName   = "receipts"
 	apJournalDirName   = "journal"
 	apHostLockFileName = "host.lock"
+
+	lineDrift    = "  drift "
+	lineRestore  = "  restore "
+	lineRestored = "  restored "
 )
 
 // AgentPlacementHooks lets tests override host-bound dependencies of the
@@ -80,6 +85,11 @@ type unitStatusDocument struct {
 	Applied       bool              `json:"applied"`
 	Drift         []string          `json:"drift"`
 	LastReceipt   *contract.Receipt `json:"last_receipt,omitempty"`
+	// NotKnown says what the command could not find out.
+	NotKnown string `json:"not_known,omitempty"`
+	// WaitsForCheck says why the part waits for a check after an undo of another part,
+	// and which command checks it.
+	WaitsForCheck string `json:"waits_for_check,omitempty"`
 }
 
 type agentPlacementApplyDocument struct {
@@ -109,20 +119,27 @@ type agentPlacementVerifyDocument struct {
 }
 
 type agentPlacementRevertDocument struct {
-	SchemaVersion int             `json:"schema_version"`
-	Unit          contract.UnitID `json:"unit"`
-	Applied       bool            `json:"applied"`
-	ReceiptRunID  contract.RunID  `json:"receipt_run_id"`
-	Targets       []string        `json:"targets"`
+	SchemaVersion int                         `json:"schema_version"`
+	Unit          contract.UnitID             `json:"unit"`
+	Applied       bool                        `json:"applied"`
+	ReceiptRunID  contract.RunID              `json:"receipt_run_id"`
+	Targets       []string                    `json:"targets"`
+	Steps         []agentplacement.RevertStep `json:"steps,omitempty"`
+	// Digest starts with the approval value.
+	Digest contract.Digest `json:"digest,omitempty"`
 }
 
 type resolvedAgentPlacement struct {
 	unit     *agentplacement.Unit
 	topology contract.Topology
+	config   planner.AgentPlacementConfig
 	osName   string
 	home     string
 	account  string
 	machine  string
+	// lost says for a command that changes nothing that the options of the last apply
+	// are not known. It is empty when they are.
+	lost string
 }
 
 func wireAgentPlacementUnit(unitCmd *cobra.Command, opts Options, flags *sharedFlags) {
@@ -237,28 +254,26 @@ func resolveAgentPlacement(ctx context.Context, opts Options, flags *sharedFlags
 		}
 	}
 
-	topology := contract.TopologySingle
-	if cfg.Purpose == planner.AgentHost {
-		topology = contract.TopologySeparate
+	switch {
+	case planData != nil:
+		// A plan file excludes --config, so cfg holds nothing else.
+		cfg.Topology = planData.Topology
+	case flags.config == "" && topologyFlag == "":
+		last, err := rememberedPlacement(ctx, opts, placementHome(opts))
+		if err != nil {
+			return resolvedAgentPlacement{}, err
+		}
+		cfg.Topology, cfg.AgentPlacement = last.Topology, last.config()
 	}
-	if cfg.Topology != "" {
-		topology = cfg.Topology
-	}
-	if planData != nil && planData.Topology != "" {
-		topology = planData.Topology
-	}
-	if topologyFlag != "" {
-		topology = contract.Topology(topologyFlag)
-	}
-	if !topology.Valid() {
-		return resolvedAgentPlacement{}, NewError(ClassUsage, fmt.Errorf("%w: unknown topology %q", ErrUsage, topology))
+	topology, err := accountTopology(cfg, topologyFlag)
+	if err != nil {
+		return resolvedAgentPlacement{}, err
 	}
 
 	osName := runtime.GOOS
 	if planData != nil && planData.Target.OS != "" {
 		osName = planData.Target.OS
 	}
-	home := resolveAccountHome(opts)
 	account := resolveAccountName(opts, cfg, planData)
 
 	apCfg := cfg.AgentPlacement
@@ -267,16 +282,13 @@ func resolveAgentPlacement(ctx context.Context, opts Options, flags *sharedFlags
 	}
 
 	apOpts := agentplacement.Options{
-		Home:      home,
+		Home:      placementHome(opts),
 		OS:        osName,
 		Topology:  topology,
 		ShellHook: apCfg.ShellHook,
 		Launchers: apCfg.Launchers,
 	}
 	if opts.AgentPlacement != nil {
-		if opts.AgentPlacement.Home != "" {
-			apOpts.Home = opts.AgentPlacement.Home
-		}
 		if opts.AgentPlacement.OS != "" {
 			apOpts.OS = opts.AgentPlacement.OS
 		}
@@ -287,11 +299,6 @@ func resolveAgentPlacement(ctx context.Context, opts Options, flags *sharedFlags
 		apOpts.MoveScope = opts.AgentPlacement.MoveScope
 		apOpts.MoveProcess = opts.AgentPlacement.MoveProcess
 	}
-	if apOpts.Home != "" {
-		if resolved, rerr := filepath.EvalSymlinks(apOpts.Home); rerr == nil {
-			apOpts.Home = resolved
-		}
-	}
 	u, err := agentplacement.New(apOpts)
 	if err != nil {
 		return resolvedAgentPlacement{}, mapAgentPlacementError(err)
@@ -299,11 +306,31 @@ func resolveAgentPlacement(ctx context.Context, opts Options, flags *sharedFlags
 	return resolvedAgentPlacement{
 		unit:     u,
 		topology: topology,
+		config:   apCfg,
 		osName:   apOpts.OS,
 		home:     apOpts.Home,
 		account:  account,
 		machine:  apMachineLabel,
 	}, nil
+}
+
+// accountTopology takes the topology from the flag, then the configuration,
+// then its purpose. Without any of them the account is the person's own.
+func accountTopology(cfg planner.Config, topologyFlag string) (contract.Topology, error) {
+	topology := contract.TopologySingle
+	if cfg.Purpose == planner.AgentHost {
+		topology = contract.TopologySeparate
+	}
+	if cfg.Topology != "" {
+		topology = cfg.Topology
+	}
+	if topologyFlag != "" {
+		topology = contract.Topology(topologyFlag)
+	}
+	if !topology.Valid() {
+		return "", NewError(ClassUsage, fmt.Errorf("%w: unknown topology %q", ErrUsage, topology))
+	}
+	return topology, nil
 }
 
 func resolveAccountHome(opts Options) string {
@@ -458,28 +485,53 @@ func formatPlanChanges(changes []contract.Change) string {
 }
 
 func runAgentPlacementPlan(cmd *cobra.Command, opts Options, flags *sharedFlags, topologyFlag string) error {
-	r, err := resolveAgentPlacement(cmd.Context(), opts, flags, topologyFlag, "")
+	r, err := readAgentPlacement(cmd.Context(), opts, flags, topologyFlag, "")
 	if err != nil {
 		return err
 	}
-	in := contract.Inputs{Platform: contract.PlatformFacts{OS: r.osName}, Topology: r.topology}
-	p, err := r.unit.Plan(cmd.Context(), in)
+	p, text, err := placementPreview(cmd.Context(), opts, r)
 	if err != nil {
-		return mapAgentPlacementError(err)
+		return err
 	}
 	doc, err := makeUnitPlanDocument(p)
 	if err != nil {
 		return err
 	}
-	var text strings.Builder
-	text.WriteString(r.unit.PlanText())
-	text.WriteString("Changes:\n")
-	text.WriteString(formatPlanChanges(p.Changes))
 	out := configRenderer(cmd, flags.json)
-	if err := out.WriteResult(doc, strings.TrimSuffix(text.String(), "\n")); err != nil {
+	if err := out.WriteResult(doc, strings.TrimSuffix(text, "\n")); err != nil {
 		return fmt.Errorf("write agent-placement plan: %w", err)
 	}
 	return nil
+}
+
+// foreignToPlacement names what stands in the way of an apply: what it would
+// replace or remove although the last apply in the journal of agent-placement does
+// not know it, and folders in which others could replace that journal. While a run
+// is interrupted, that run is the answer. It only reads.
+func foreignToPlacement(ctx context.Context, opts Options, r resolvedAgentPlacement) ([]string, error) {
+	dir, last, left, err := lastPlacement(opts, r)
+	if err != nil {
+		return nil, err
+	}
+	foreign, err := r.unit.Foreign(ctx, last, left)
+	if err != nil {
+		return nil, mapAgentPlacementError(err)
+	}
+	if reason := unsafeFolders(dir); reason != "" {
+		foreign = append([]string{reason}, foreign...)
+	}
+	if len(foreign) > 0 {
+		err = interruptedFirst(ctx, opts, contract.UnitAgentPlacement, nil)
+	}
+	return foreign, err
+}
+
+func formatBlockers(blockedBy []string) string {
+	var b strings.Builder
+	for _, reason := range blockedBy {
+		b.WriteString("  blocked: " + reason + "\n")
+	}
+	return b.String()
 }
 
 func resolveAgentPlacementStatePaths(opts Options, home string) (journalDir, hostLock, stateDir string, err error) {
@@ -491,32 +543,16 @@ func ensureAgentPlacementStatePaths(opts Options, home string) (journalDir, host
 }
 
 func agentPlacementStatePaths(opts Options, home string, create bool) (journalDir, hostLock, stateDir string, err error) {
-	if opts.AgentPlacement != nil && opts.AgentPlacement.StateDir != "" {
-		stateDir = opts.AgentPlacement.StateDir
-	} else {
-		stateDir = planStateDir(opts)
-		if stateDir == "" && home != "" {
-			stateDir = filepath.Join(home, ".local", "state", "agent-workstation-kit")
-		}
+	override := ""
+	if opts.AgentPlacement != nil {
+		override = opts.AgentPlacement.StateDir
 	}
-	if stateDir == "" {
-		return "", "", "", errors.New("cannot determine state folder for agent-placement journal")
-	}
-	if create {
-		if err := os.MkdirAll(stateDir, 0o700); err != nil {
-			return "", "", "", fmt.Errorf("create agent-placement state folder: %w", err)
-		}
-	}
-	resolvedState, err := filepath.EvalSymlinks(stateDir)
+	stateDir, err = accountStateDir(opts, override, home, create)
 	if err != nil {
-		if !create && errors.Is(err, fs.ErrNotExist) {
-			resolvedState = filepath.Clean(stateDir)
-		} else {
-			return "", "", "", fmt.Errorf("resolve agent-placement state folder: %w", err)
-		}
+		return "", "", "", err
 	}
-	journalDir = filepath.Join(resolvedState, apJournalDirName)
-	hostLock = filepath.Join(resolvedState, apHostLockFileName)
+	journalDir = filepath.Join(stateDir, apJournalDirName)
+	hostLock = filepath.Join(stateDir, apHostLockFileName)
 	if opts.AgentPlacement != nil {
 		if opts.AgentPlacement.JournalDir != "" {
 			journalDir = opts.AgentPlacement.JournalDir
@@ -525,11 +561,44 @@ func agentPlacementStatePaths(opts Options, home string, create bool) (journalDi
 			hostLock = opts.AgentPlacement.HostLock
 		}
 	}
-	return journalDir, hostLock, resolvedState, nil
+	return journalDir, hostLock, stateDir, nil
+}
+
+// accountStateDir finds the kit's private state folder of the account and
+// resolves links in its path. It creates the folder only when create is set,
+// so a read-only command leaves nothing behind.
+func accountStateDir(opts Options, override, home string, create bool) (string, error) {
+	stateDir := override
+	if stateDir == "" {
+		stateDir = planStateDir(opts)
+	}
+	if stateDir == "" && home != "" {
+		stateDir = filepath.Join(home, ".local", "state", kitFolderName)
+	}
+	if stateDir == "" {
+		return "", fmt.Errorf("%w has no place, because the account has no home folder", errStateFolder)
+	}
+	if create {
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			return "", fmt.Errorf("%w cannot be made: %w", errStateFolder, err)
+		}
+	}
+	resolved, err := filepath.EvalSymlinks(stateDir)
+	if err == nil {
+		return resolved, nil
+	}
+	if !create && errors.Is(err, fs.ErrNotExist) {
+		return filepath.Clean(stateDir), nil
+	}
+	return "", fmt.Errorf("%w cannot be read: %w", errStateFolder, err)
 }
 
 func runAgentPlacementApply(cmd *cobra.Command, opts Options, flags *sharedFlags, topologyFlag, planFile string) error {
-	r, err := resolveAgentPlacement(cmd.Context(), opts, flags, topologyFlag, planFile)
+	resolve := readAgentPlacement
+	if flags.apply { // a change needs the options
+		resolve = resolveAgentPlacement
+	}
+	r, err := resolve(cmd.Context(), opts, flags, topologyFlag, planFile)
 	if err != nil {
 		return err
 	}
@@ -538,20 +607,15 @@ func runAgentPlacementApply(cmd *cobra.Command, opts Options, flags *sharedFlags
 	handoverText := r.unit.HandoverText(r.machine, r.account)
 
 	if !flags.apply {
-		p, err := r.unit.Plan(cmd.Context(), in)
+		p, text, err := placementPreview(cmd.Context(), opts, r)
 		if err != nil {
-			return mapAgentPlacementError(err)
+			return err
 		}
 		doc, err := makeUnitPlanDocument(p)
 		if err != nil {
 			return err
 		}
-		var text strings.Builder
-		text.WriteString(r.unit.PlanText())
-		text.WriteString("Changes:\n")
-		text.WriteString(formatPlanChanges(p.Changes))
-		text.WriteString(apPreviewNotice + "\n\n")
-		text.WriteString(handoverText)
+		text += apPreviewNotice + "\n\n" + handoverText
 		res := agentPlacementApplyDocument{
 			SchemaVersion: apSchemaVersion,
 			Unit:          contract.UnitAgentPlacement,
@@ -560,29 +624,50 @@ func runAgentPlacementApply(cmd *cobra.Command, opts Options, flags *sharedFlags
 			Handover:      handover,
 		}
 		out := configRenderer(cmd, flags.json)
-		if err := out.WriteResult(res, strings.TrimSuffix(text.String(), "\n")); err != nil {
+		if err := out.WriteResult(res, strings.TrimSuffix(text, "\n")); err != nil {
 			return fmt.Errorf("write agent-placement preview: %w", err)
 		}
 		return nil
 	}
 
+	if err := interruptedFirst(cmd.Context(), opts, contract.UnitAgentPlacement, nil); err != nil {
+		return err
+	}
+	foreign, err := foreignToPlacement(cmd.Context(), opts, r)
+	if err == nil && len(foreign) > 0 {
+		err = NewRefusal(rulePartBlocked, fmt.Errorf("agent-placement was not applied, and wskit changed nothing: %s", strings.Join(foreign, "; ")))
+	}
+	if err != nil {
+		return interruptedFirst(cmd.Context(), opts, contract.UnitAgentPlacement, err)
+	}
 	journalDir, hostLock, stateDir, err := ensureAgentPlacementStatePaths(opts, r.home)
 	if err != nil {
 		return err
 	}
-	eng, err := newUserEngine(journalDir, hostLock, stateDir)
+	eng, err := newUserEngine(cmd.Context(), opts, recoveryJournal{
+		unit: contract.UnitAgentPlacement, dir: journalDir, hostLock: hostLock, stateDir: stateDir,
+		applied: func(run contract.RunID) {
+			if err := rememberPlacement(stateDir, run, r); err != nil {
+				cmd.PrintErrln("The change is made, but the next command needs the same options again: " + err.Error())
+			}
+		},
+	})
 	if err != nil {
 		return err
 	}
 	ep, err := eng.Plan(cmd.Context(), r.unit, in)
 	if err != nil {
-		return mapAgentPlacementError(err)
+		return interruptedFirst(cmd.Context(), opts, contract.UnitAgentPlacement, mapAgentPlacementError(err))
 	}
 	if err := eng.RecordAccountBaseline(cmd.Context(), r.unit); err != nil {
 		return rootStepError(err)
 	}
-	if err := eng.Apply(cmd.Context(), r.unit, ep); err != nil {
+	st, err := eng.Status(cmd.Context(), r.unit)
+	if err != nil {
 		return rootStepError(err)
+	}
+	if err := eng.ApplyWithDrift(cmd.Context(), r.unit, ep, choiceForMissing(st.Drift, ep.Changes)); err != nil {
+		return rootStepError(wayOnForWrapper(err, r.unit.WrapperPath()))
 	}
 	verifyRes, err := r.unit.Verify(cmd.Context(), ep)
 	if err != nil {
@@ -620,8 +705,38 @@ func runAgentPlacementApply(cmd *cobra.Command, opts Options, flags *sharedFlags
 	return nil
 }
 
+// choiceForMissing lets an apply write a file again that is gone since the last
+// apply: that replaces nothing. The unit stops if the file is back by then. Every
+// other difference stops the apply.
+func choiceForMissing(drift []string, changes []contract.Change) engine.DriftChoice {
+	for _, path := range drift {
+		if !slices.ContainsFunc(changes, func(ch contract.Change) bool {
+			return ch.Target == path && ch.Action == contract.ActionCreate
+		}) {
+			return ""
+		}
+	}
+	if len(drift) == 0 {
+		return ""
+	}
+	return engine.DriftReapply
+}
+
+// wayOnForWrapper adds what a person can do about a changed wrapper.
+func wayOnForWrapper(err error, wrapper string) error {
+	var drift *engine.DriftError
+	if errors.As(err, &drift) && slices.Contains(drift.Details, wrapper) {
+		return fmt.Errorf("%w. If you do not need what is in it, delete %s and run the same command again. wskit then writes it anew", err, wrapper)
+	}
+	return err
+}
+
 func runAgentPlacementVerify(cmd *cobra.Command, opts Options, flags *sharedFlags, topologyFlag string, moveFlag bool) error {
-	r, err := resolveAgentPlacement(cmd.Context(), opts, flags, topologyFlag, "")
+	resolve := readAgentPlacement
+	if moveFlag { // which programs to move depends on the topology
+		resolve = resolveAgentPlacement
+	}
+	r, err := resolve(cmd.Context(), opts, flags, topologyFlag, "")
 	if err != nil {
 		return err
 	}
@@ -659,9 +774,9 @@ func runAgentPlacementVerify(cmd *cobra.Command, opts Options, flags *sharedFlag
 		}
 	}
 
-	verifyRes, err := r.unit.Verify(cmd.Context(), p)
+	verifyRes, err := verifyPlacement(cmd.Context(), opts, r, p)
 	if err != nil {
-		return mapAgentPlacementError(err)
+		return err
 	}
 
 	var text strings.Builder
@@ -716,17 +831,24 @@ func runAgentPlacementVerify(cmd *cobra.Command, opts Options, flags *sharedFlag
 	if verifyRes.Outcome == contract.OutcomeStale {
 		return NewError(ClassDrift, errNextReported)
 	}
+	if r.lost != "" {
+		return NewError(ClassPersonMustAct, errNextReported)
+	}
 	return nil
 }
 
 func runAgentPlacementStatus(cmd *cobra.Command, opts Options, flags *sharedFlags, topologyFlag string) error {
-	r, err := resolveAgentPlacement(cmd.Context(), opts, flags, topologyFlag, "")
+	// As for the other parts: while a run is open, "applied" or "drifted" would mislead.
+	if err := interruptedFirst(cmd.Context(), opts, contract.UnitAgentPlacement, nil); err != nil {
+		return err
+	}
+	r, err := readAgentPlacement(cmd.Context(), opts, flags, topologyFlag, "")
 	if err != nil {
 		return err
 	}
-	st, err := r.unit.Status(cmd.Context())
+	st, err := placementStatus(cmd.Context(), opts, r)
 	if err != nil {
-		return mapAgentPlacementError(err)
+		return err
 	}
 	outside, err := r.unit.Outside(cmd.Context())
 	if err != nil {
@@ -748,15 +870,26 @@ func runAgentPlacementStatus(cmd *cobra.Command, opts Options, flags *sharedFlag
 		Applied:       st.Applied,
 		Drift:         drift,
 		LastReceipt:   lastReceipt,
+		NotKnown:      r.notKnown(),
 	}
-	var text strings.Builder
 	stateWord := "applied"
-	if !st.Applied {
+	switch {
+	case st.Applied && doc.NotKnown != "":
+		stateWord = "applied, but not fully checked"
+	case st.Applied:
+	case lastReceipt == nil:
+		// Nothing differs from what the kit left when it left nothing.
+		stateWord, drift, doc.Drift = "not in place", nil, []string{}
+	default:
 		stateWord = "drifted"
 	}
+	var text strings.Builder
 	text.WriteString("Status agent-placement: " + stateWord + "\n")
 	for _, path := range drift {
-		text.WriteString("  drift " + path + "\n")
+		text.WriteString(lineDrift + path + "\n")
+	}
+	if doc.NotKnown != "" {
+		text.WriteString("  not known: " + doc.NotKnown + "\n")
 	}
 	text.WriteString("  " + outside.Summary() + "\n")
 	if len(outside.Groups) > 0 {
@@ -770,9 +903,12 @@ func runAgentPlacementStatus(cmd *cobra.Command, opts Options, flags *sharedFlag
 }
 
 func runAgentPlacementExplain(cmd *cobra.Command, opts Options, flags *sharedFlags, topologyFlag string) error {
-	r, err := resolveAgentPlacement(cmd.Context(), opts, flags, topologyFlag, "")
+	r, err := readAgentPlacement(cmd.Context(), opts, flags, topologyFlag, "")
 	if err != nil {
 		return err
+	}
+	if r.lost != "" {
+		cmd.PrintErrln("The settings below are the defaults, not those of this account: " + r.lost)
 	}
 	settings := r.unit.Settings()
 	optList := make([]string, 0, len(settings))
@@ -793,7 +929,7 @@ func runAgentPlacementExplain(cmd *cobra.Command, opts Options, flags *sharedFla
 		Options:       optList,
 		Default:       rawDefault,
 		Risk:          "low",
-		Undo:          "wskit agent-placement revert --apply removes the hook block, wrapper, drop-ins, desktop overrides and LaunchAgents while keeping your own shell startup lines.",
+		Undo:          "wskit agent-placement revert shows the undo. With --apply and --approve-plan it removes the hook block, wrapper, drop-ins, desktop overrides and LaunchAgents while keeping your own shell startup lines.",
 		ManualEquivalent: "Install " + r.unit.WrapperPath() + ", add the guarded hook block to your shell startup files, " +
 			"and point the agent manager terminal shell at " + r.unit.WrapperPath() + ".",
 		Sources: []contract.ExplainSource{
@@ -847,50 +983,110 @@ func (s agentPlacementRevertStep) Verify(ctx context.Context, _ contract.Plan) (
 	return contract.Result{Unit: s.ID(), Outcome: contract.OutcomeVerified}, nil
 }
 
+// placementUndo is what an undo would do now.
+type placementUndo struct {
+	active []contract.Receipt
+	steps  []agentplacement.RevertStep
+	digest contract.Digest
+}
+
+func planPlacementUndo(ctx context.Context, u *agentplacement.Unit, journalDir string) (placementUndo, error) {
+	var p placementUndo
+	var err error
+	if p.active, err = activeAgentPlacementReceipts(journalDir, u.WrapperPath()); err != nil {
+		return p, err
+	}
+	if len(uniqueActiveRevertTargets(p.active)) == 0 {
+		p.active = nil
+		return p, nil
+	}
+	saved := func(run contract.RunID, path string) ([]byte, error) {
+		return engine.ReadSavedCopy(journalDir, contract.UnitAgentPlacement, run, path)
+	}
+	if p.steps, err = u.PlanRevert(ctx, p.active, saved); err != nil {
+		return p, mapAgentPlacementError(err)
+	}
+	if err := refuseChangedPlacement(p.steps); err != nil {
+		return p, err
+	}
+	p.digest, err = placementUndoDigest(p.active, p.steps)
+	return p, err
+}
+
 func runAgentPlacementRevert(cmd *cobra.Command, opts Options, flags *sharedFlags, topologyFlag string) error {
 	r, err := resolveAgentPlacement(cmd.Context(), opts, flags, topologyFlag, "")
+	if errors.Is(err, errChoiceLost) { // the journal alone says what goes back
+		r, err = resolveAgentPlacement(cmd.Context(), opts, flags, contract.TopologySeparate.String(), "")
+	}
 	if err != nil {
+		return err
+	}
+	// Before anything else: a run that was cut off is the answer, also when no
+	// finished one is recorded.
+	if err := interruptedFirst(cmd.Context(), opts, contract.UnitAgentPlacement, nil); err != nil {
 		return err
 	}
 	journalDir, _, _, err := resolveAgentPlacementStatePaths(opts, r.home)
 	if err != nil {
 		return err
 	}
-	active, err := activeAgentPlacementReceipts(journalDir, r.unit.WrapperPath())
+	undo, err := planPlacementUndo(cmd.Context(), r.unit, journalDir)
 	if err != nil {
 		return err
 	}
-	targets := uniqueActiveRevertTargets(active)
-	if len(active) == 0 || len(targets) == 0 {
-		return NewRefusal(apNoReceiptRule, errors.New("no verified agent-placement installation receipt found in journal"))
+	active, steps := undo.active, undo.steps
+	if len(active) == 0 {
+		doc := agentPlacementRevertDocument{SchemaVersion: apSchemaVersion, Unit: contract.UnitAgentPlacement, Targets: []string{}}
+		nothing := strings.TrimSuffix(partUndoCommand(contract.UnitAgentPlacement).nothing, "\n")
+		if err := configRenderer(cmd, flags.json).WriteResult(doc, nothing); err != nil {
+			return fmt.Errorf("write agent-placement revert result: %w", err)
+		}
+		return nil
 	}
-	receiptRunID := active[len(active)-1].RunID
+	doc := agentPlacementRevertDocument{
+		SchemaVersion: apSchemaVersion,
+		Unit:          contract.UnitAgentPlacement,
+		ReceiptRunID:  active[len(active)-1].RunID,
+		Targets:       uniqueActiveRevertTargets(active),
+		Steps:         steps,
+		Digest:        undo.digest,
+	}
+	phrase := engine.ApprovalPhrase(doc.Digest)
 	if !flags.apply {
-		var text strings.Builder
-		text.WriteString("Revert agent-placement (receipt " + string(receiptRunID) + "):\n")
-		for _, target := range targets {
-			text.WriteString("  restore " + target + "\n")
-		}
-		text.WriteString(apRevertPreview)
-		doc := agentPlacementRevertDocument{
-			SchemaVersion: apSchemaVersion,
-			Unit:          contract.UnitAgentPlacement,
-			Applied:       false,
-			ReceiptRunID:  receiptRunID,
-			Targets:       targets,
-		}
-		out := configRenderer(cmd, flags.json)
-		if err := out.WriteResult(doc, text.String()); err != nil {
+		warnLooseFolders(cmd, journalDir)
+		text := formatPlacementUndo("Undo all changes of agent-placement:", steps, false) +
+			"Nothing was changed yet. To do this, run:\n  " + programName + " " + partUndoCommand(contract.UnitAgentPlacement).args +
+			" " + strings.Join(approveArgs(phrase), " ")
+		if err := configRenderer(cmd, flags.json).WriteResult(doc, text); err != nil {
 			return fmt.Errorf("write agent-placement revert preview: %w", err)
 		}
 		return nil
+	}
+	changed := engineCLIError(fmt.Errorf("%w. Read the new preview: run the command without --%s", engine.ErrApprovalChanged, flagApply))
+	switch flags.approvePlan {
+	case phrase:
+	case "":
+		return approvalMissing()
+	default:
+		return changed
 	}
 
 	journalDir, hostLock, stateDir, err := ensureAgentPlacementStatePaths(opts, r.home)
 	if err != nil {
 		return err
 	}
-	eng, err := newUserEngine(journalDir, hostLock, stateDir)
+	eng, err := newUserEngine(cmd.Context(), opts, recoveryJournal{
+		unit: contract.UnitAgentPlacement, dir: journalDir, hostLock: hostLock, stateDir: stateDir,
+		// Another command can have made a change since the approval was checked. An
+		// undo of the old list would then leave that change behind.
+		underLock: func(ctx context.Context) error {
+			now, err := planPlacementUndo(ctx, r.unit, journalDir)
+			if err == nil && now.digest != undo.digest {
+				return changed
+			}
+			return err
+		},
+	})
 	if err != nil {
 		return err
 	}
@@ -901,26 +1097,88 @@ func runAgentPlacementRevert(cmd *cobra.Command, opts Options, flags *sharedFlag
 	if err := eng.Apply(cmd.Context(), step, contract.Plan{Unit: r.unit.ID()}); err != nil {
 		return rootStepError(err)
 	}
-	var text strings.Builder
-	text.WriteString("Reverted agent-placement (receipt " + string(receiptRunID) + ").\n")
-	for _, target := range targets {
-		text.WriteString("  restored " + target + "\n")
-	}
-	doc := agentPlacementRevertDocument{
-		SchemaVersion: apSchemaVersion,
-		Unit:          contract.UnitAgentPlacement,
-		Applied:       true,
-		ReceiptRunID:  receiptRunID,
-		Targets:       targets,
-	}
-	out := configRenderer(cmd, flags.json)
-	if err := out.WriteResult(doc, strings.TrimSuffix(text.String(), "\n")); err != nil {
+	doc.Applied = true
+	text := formatPlacementUndo("Reverted agent-placement:", steps, true)
+	if err := configRenderer(cmd, flags.json).WriteResult(doc, strings.TrimSuffix(text, "\n")); err != nil {
 		return fmt.Errorf("write agent-placement revert result: %w", err)
 	}
 	return nil
 }
 
-func readVerifiedAgentPlacementReceipts(journalDir string) ([]contract.Receipt, error) {
+// refuseChangedPlacement stops an undo that could not put a file back, because
+// somebody changed a file that belongs to the kit as a whole, or the block of the kit
+// in a startup file.
+func refuseChangedPlacement(steps []agentplacement.RevertStep) error {
+	var changed, blocks []string
+	for _, s := range steps {
+		switch s.Effect {
+		case agentplacement.RevertRefuse:
+			changed = append(changed, s.Path)
+		case agentplacement.RevertRefuseBlock:
+			blocks = append(blocks, s.Path)
+		}
+	}
+	if len(blocks) > 0 {
+		return NewError(ClassDrift, fmt.Errorf("nothing was undone, because somebody edited the block of wskit in %s. Copy what you need from it to another place in the file, "+
+			"delete everything from the line \"# BEGIN wskit agent-placement\" to the line \"# END wskit agent-placement\" with both lines, and run the undo again", strings.Join(blocks, ", ")))
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	return NewError(ClassDrift, fmt.Errorf("nothing was undone, because this is not as wskit left it: %s. If you do not need what is in it, "+
+		"delete it and run: %s agent-placement apply --%s. That writes it anew, and then the undo works", strings.Join(changed, ", "), programName, flagApply))
+}
+
+// placementUndoDigest binds the approval to the runs that the undo takes back, to
+// what it does with each file and to what the file holds now.
+func placementUndoDigest(active []contract.Receipt, steps []agentplacement.RevertStep) (contract.Digest, error) {
+	runs := make([]contract.RunID, 0, len(active))
+	for _, r := range active {
+		runs = append(runs, r.RunID)
+	}
+	raw, err := json.Marshal(struct {
+		Runs  []contract.RunID            `json:"runs"`
+		Steps []agentplacement.RevertStep `json:"steps"`
+	}{runs, steps})
+	if err != nil {
+		return "", fmt.Errorf("encode the undo of agent-placement: %w", err)
+	}
+	sum := sha256.Sum256(raw)
+	return contract.Digest(hex.EncodeToString(sum[:])), nil
+}
+
+// formatPlacementUndo uses the words of the undo of every other account part.
+func formatPlacementUndo(title string, steps []agentplacement.RevertStep, done bool) string {
+	var b strings.Builder
+	b.WriteString(title + "\n")
+	for _, s := range steps {
+		switch s.Effect {
+		case agentplacement.RevertRemove:
+			switch {
+			case s.Block && done:
+				b.WriteString("  removed   the file " + s.Path + ", which held only the block of the kit\n")
+			case s.Block:
+				b.WriteString("  remove    the file " + s.Path + ", which holds only the block of the kit\n")
+			case done:
+				b.WriteString("  removed   " + s.Path + "\n")
+			default:
+				b.WriteString("  remove    " + s.Path + " (it did not exist before)\n")
+			}
+		case agentplacement.RevertTakeOut:
+			word := "take out "
+			if done {
+				word = "taken out"
+			}
+			b.WriteString("  " + word + " the block of the kit in " + s.Path + "; your other lines stay\n")
+		default:
+			b.WriteString("  put back  " + s.Path + "\n")
+		}
+	}
+	return b.String()
+}
+
+// readVerifiedReceipts returns one unit's verified receipts, oldest first.
+func readVerifiedReceipts(journalDir string, unit contract.UnitID) ([]contract.Receipt, error) {
 	dir := filepath.Join(journalDir, apReceiptDirName)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -948,7 +1206,7 @@ func readVerifiedAgentPlacementReceipts(journalDir string) ([]contract.Receipt, 
 		if err := json.Unmarshal(data, &rec); err != nil {
 			continue
 		}
-		if rec.Unit != contract.UnitAgentPlacement || rec.Outcome != contract.OutcomeVerified || rec.RunID == "" {
+		if rec.Unit != unit || rec.Outcome != contract.OutcomeVerified || rec.RunID == "" {
 			continue
 		}
 		info, _ := e.Info()
@@ -1003,12 +1261,15 @@ func foldReceiptChanges(receipts []contract.Receipt) ([]string, map[string]*fold
 	return order, folded
 }
 
-func isRevertReceipt(rec contract.Receipt, wrapperPath string) bool {
+// isRevertReceipt recognises a revert by its missing plan digest, or by the
+// removal of keyFile, a file that every apply of the unit leaves in place.
+// An empty keyFile leaves only the first sign.
+func isRevertReceipt(rec contract.Receipt, keyFile string) bool {
 	if rec.PlanDigest == "" {
 		return true
 	}
 	_, folded := foldReceiptChanges([]contract.Receipt{rec})
-	if f, ok := folded[wrapperPath]; ok && f.before != "" && f.after == "" {
+	if f, ok := folded[keyFile]; ok && f.before != "" && f.after == "" {
 		return true
 	}
 	return false
@@ -1033,13 +1294,19 @@ func isHexDigest(d contract.Digest) bool {
 }
 
 func activeAgentPlacementReceipts(journalDir, wrapperPath string) ([]contract.Receipt, error) {
-	receipts, err := readVerifiedAgentPlacementReceipts(journalDir)
+	return activeReceipts(journalDir, contract.UnitAgentPlacement, wrapperPath)
+}
+
+// activeReceipts returns the unit's receipts since its last revert that
+// changed something.
+func activeReceipts(journalDir string, unit contract.UnitID, keyFile string) ([]contract.Receipt, error) {
+	receipts, err := readVerifiedReceipts(journalDir, unit)
 	if err != nil {
 		return nil, err
 	}
 	var active []contract.Receipt
 	for _, rec := range receipts {
-		if isRevertReceipt(rec, wrapperPath) {
+		if isRevertReceipt(rec, keyFile) {
 			active = nil
 			continue
 		}
@@ -1051,14 +1318,19 @@ func activeAgentPlacementReceipts(journalDir, wrapperPath string) ([]contract.Re
 }
 
 func latestAgentPlacementApplyReceipt(journalDir, wrapperPath string) (contract.Receipt, bool, error) {
-	receipts, err := readVerifiedAgentPlacementReceipts(journalDir)
+	return latestApplyReceipt(journalDir, contract.UnitAgentPlacement, wrapperPath)
+}
+
+// latestApplyReceipt returns the unit's last apply, unless a revert followed.
+func latestApplyReceipt(journalDir string, unit contract.UnitID, keyFile string) (contract.Receipt, bool, error) {
+	receipts, err := readVerifiedReceipts(journalDir, unit)
 	if err != nil {
 		return contract.Receipt{}, false, err
 	}
 	var latest *contract.Receipt
 	for i := range receipts {
 		rec := receipts[i]
-		if isRevertReceipt(rec, wrapperPath) {
+		if isRevertReceipt(rec, keyFile) {
 			latest = nil
 			continue
 		}
