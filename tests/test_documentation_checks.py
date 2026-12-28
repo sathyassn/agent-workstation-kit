@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -168,6 +170,56 @@ class DocumentationCheckTests(unittest.TestCase):
         self.assertNotIn("install-machine-identity.py", macos_guide)
         self.assertIn("--scope machine --apply", macos_guide)
         self.assertIn("--confirm-recovery-tested --connection-context local-console", macos_guide)
+
+
+class WayBackToTheEarlierZshrcTests(unittest.TestCase):
+    """Runs the command of the runbook in a home folder of its own."""
+
+    EARLIER, PRESENT, UNDO = ".zshrc.v0.2.0-rc.7", ".zshrc", ".zshrc.before-undo"
+
+    def setUp(self) -> None:
+        runbook = (ROOT / "docs/runbooks/resumable-setup.md").read_text(encoding="utf-8")
+        section = runbook[runbook.index("To go back to the earlier file"):]
+        self.command = section.split("```sh\n", 1)[1].split("```", 1)[0]
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        (self.home / self.EARLIER).write_text("earlier\n", encoding="utf-8")
+        (self.home / self.PRESENT).write_text("present\n", encoding="utf-8")
+
+    def run_command(self) -> str:
+        done = subprocess.run(
+            ["/bin/sh", "-c", self.command],
+            env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"},
+            capture_output=True, text=True, check=False,
+        )
+        return done.stdout + done.stderr
+
+    def content(self, name: str) -> str:
+        return (self.home / name).read_text(encoding="utf-8")
+
+    def test_it_keeps_the_present_file_and_brings_the_earlier_one_back(self) -> None:
+        self.assertIn("present", self.run_command())
+        self.assertEqual("earlier\n", self.content(self.PRESENT))
+        self.assertEqual("present\n", self.content(self.UNDO))
+        # A second run does not copy over the kept file.
+        self.run_command()
+        self.assertEqual("present\n", self.content(self.UNDO))
+
+    def test_it_stops_at_a_link_and_says_so(self) -> None:
+        linked = self.home / "dotfiles-zshrc"
+        (self.home / self.PRESENT).rename(linked)
+        (self.home / self.PRESENT).symlink_to(linked)
+        self.assertIn("is a link. Nothing was changed.", self.run_command())
+        self.assertEqual("present\n", linked.read_text(encoding="utf-8"))
+        self.assertFalse((self.home / self.UNDO).exists())
+
+    def test_it_stops_when_the_name_of_the_kept_file_is_a_link(self) -> None:
+        missing = self.home / "somewhere-else"
+        (self.home / self.UNDO).symlink_to(missing)
+        self.assertIn("is a link. Nothing was changed.", self.run_command())
+        self.assertFalse(missing.exists())
+        self.assertEqual("present\n", self.content(self.PRESENT))
 
 
 if __name__ == "__main__":

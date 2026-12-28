@@ -2,7 +2,9 @@
 """Unit tests for scripts/agent-runaway-watchdog.py and its user service templates."""
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -712,6 +714,343 @@ class TestDarwinFourDimensionsAndParsers(unittest.TestCase):
         self.assertEqual(df_map["/"], 400000 * 1024)
 
 
+def _mac_proc(pid: int, comm: str, cmdline: str = "", **fields) -> wd.ProcessInfo:
+    return wd.ProcessInfo(
+        pid=pid, ppid=10, pgid=pid, uid=501, comm=comm, cmdline=cmdline or comm, **fields
+    )
+
+
+def _mac_host(timestamp: float, **fields) -> wd.HostMetrics:
+    defaults = dict(
+        platform="darwin",
+        timestamp=timestamp,
+        mem_total_bytes=32 * GIB,
+        mem_available_bytes=12 * GIB,
+    )
+    defaults.update(fields)
+    return wd.HostMetrics(**defaults)
+
+
+class TestInstalledMacWatch(unittest.TestCase):
+    """What the watch must do before a Mac runs it all day."""
+
+    def test_framework_python_is_watched(self) -> None:
+        cfg = _darwin_config()
+        python = _mac_proc(
+            5301,
+            "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework"
+            "/Versions/3.9/Resources/Python.app/Contents/MacOS/Python",
+            "Python3.framework/Resources/Python.app/Contents/MacOS/Python -m pytest",
+            rss_bytes=7 * GIB,
+        )
+        self.assertTrue(wd.is_eligible_worker(python, cfg, {python.pid: python}))
+        engine = wd.WatchdogEngine(cfg)
+        engine.evaluate(wd.Snapshot(host=_mac_host(10.0), processes=[python]))
+        actions = engine.evaluate(wd.Snapshot(host=_mac_host(13.0), processes=[python]))
+        self.assertEqual([a.pid for a in actions], [5301])
+
+    def test_orca_and_agents_behind_an_interpreter_are_left_alone(self) -> None:
+        cfg = _darwin_config()
+        for comm, cmdline in (
+            ("/Applications/Orca.app/Contents/Resources/bin/node", "node server.js"),
+            ("/Applications/Orca Beta.app/Contents/Frameworks/node", "node server.js"),
+            ("bash", "/bin/bash /Applications/Orca.app/Contents/Resources/bin/start"),
+            ("node", "node --no-warnings /Applications/Orca.app/Contents/Resources/cli.js serve"),
+            ("node", "node /opt/homebrew/bin/orca serve"),
+            ("node", "node /opt/homebrew/bin/codex"),
+            ("node", "node /opt/homebrew/bin/claude --resume"),
+        ):
+            with self.subTest(cmdline=cmdline, comm=comm):
+                proc = _mac_proc(5310, comm, cmdline, rss_bytes=30 * GIB)
+                self.assertTrue(wd.is_protected_process(proc, cfg))
+                self.assertFalse(wd.is_eligible_worker(proc, cfg, {proc.pid: proc}))
+
+    def test_a_worker_that_only_mentions_orca_stays_a_worker(self) -> None:
+        cfg = _darwin_config()
+        for comm, cmdline in (
+            ("python3", "python3 orca_test.py"),
+            ("python3", "python3 -m pytest tests/orca"),
+            ("node", "node build.js --out /Applications/Orca.app/x"),
+        ):
+            with self.subTest(cmdline=cmdline):
+                proc = _mac_proc(5320, comm, cmdline)
+                self.assertTrue(wd.is_eligible_worker(proc, cfg, {proc.pid: proc}))
+
+    def test_swap_rule_pauses_between_two_programs(self) -> None:
+        engine = wd.WatchdogEngine(_darwin_config())
+        first = _mac_proc(5401, "cargo", rss_bytes=3 * GIB)
+        second = _mac_proc(5402, "clang", rss_bytes=2 * GIB)
+        full = dict(swap_used_bytes=9 * GIB, macos_memory_pressure="WARN")
+
+        def stopped(at: float, *procs: wd.ProcessInfo) -> list[int]:
+            actions = engine.evaluate(wd.Snapshot(host=_mac_host(at, **full), processes=list(procs)))
+            return [a.pid for a in actions]
+
+        self.assertEqual(stopped(10.0, first, second), [5401])
+        self.assertEqual(stopped(13.0, second), [])
+        self.assertEqual(stopped(41.0, second), [5402])
+
+    def test_swap_rule_leaves_small_programs_alone(self) -> None:
+        engine = wd.WatchdogEngine(_darwin_config())
+        small = _mac_proc(5403, "git", rss_bytes=200 * MIB)
+        host = _mac_host(10.0, swap_used_bytes=9 * GIB, macos_memory_pressure="WARN")
+        self.assertEqual(engine.evaluate(wd.Snapshot(host=host, processes=[small])), [])
+
+    def test_low_disk_in_warn_mode_stops_nothing(self) -> None:
+        engine = wd.WatchdogEngine(_darwin_config(disk_floor_action="warn"))
+        free = {"/System/Volumes/Data": 10 * GIB}
+        for tick, written in enumerate((500 * MIB, 900 * MIB, 1400 * MIB)):
+            proc = _mac_proc(5501, "gradle", write_bytes=written)
+            host = _mac_host(10.0 + 3 * tick, disk_free_bytes=free)
+            self.assertEqual(engine.evaluate(wd.Snapshot(host=host, processes=[proc])), [])
+
+    def test_write_limit_still_counts_in_warn_mode(self) -> None:
+        engine = wd.WatchdogEngine(_darwin_config(disk_floor_action="warn"))
+        free = {"/System/Volumes/Data": 10 * GIB}
+        engine.evaluate(
+            wd.Snapshot(
+                host=_mac_host(10.0, disk_free_bytes=free),
+                processes=[_mac_proc(5502, "gradle", write_bytes=0)],
+            )
+        )
+        actions = engine.evaluate(
+            wd.Snapshot(
+                host=_mac_host(40.0, disk_free_bytes=free),
+                processes=[_mac_proc(5502, "gradle", write_bytes=11 * GIB)],
+            )
+        )
+        self.assertEqual([a.pid for a in actions], [5502])
+        self.assertIn("disk_write_60s_exceeded", actions[0].reason)
+
+    def test_low_disk_warning_repeats_hourly_and_starts_again(self) -> None:
+        warner = wd.DiskFloorWarner(_darwin_config(disk_floor_action="warn"))
+
+        def check(at: float, free_gib: float) -> dict[str, object] | None:
+            free = {"/": 500 * GIB, "/System/Volumes/Data": int(free_gib * GIB)}
+            return warner.check(_mac_host(at, disk_free_bytes=free))
+
+        self.assertIsNone(check(0.0, 30.0))
+        warning = check(3.0, 20.0)
+        assert warning is not None
+        self.assertEqual(warning["mode"], "warning")
+        self.assertEqual(warning["signals"], [])
+        self.assertEqual(warning["metrics"], {"free_gib": 20.0, "floor_gib": 25.0})
+        self.assertTrue(str(warning["reason"]).startswith("disk_free_space_low "))
+        self.assertNotIn("pid", warning)
+        self.assertIsNone(check(3000.0, 19.0))
+        self.assertIsNotNone(check(3603.0, 19.0))
+        # Enough space again, then low again: this is news, whatever the hour.
+        self.assertIsNone(check(3606.0, 30.0))
+        self.assertIsNotNone(check(3609.0, 20.0))
+
+    def test_no_warning_when_the_floor_stops_the_writer(self) -> None:
+        warner = wd.DiskFloorWarner(_darwin_config())
+        self.assertIsNone(warner.check(_mac_host(3.0, disk_free_bytes={"/": 1 * GIB})))
+
+    def test_status_file_says_what_the_watch_sees(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "logs" / "watch-status.json"
+            writer = wd.StatusWriter(_darwin_config(enforce=True, status_file=path))
+            procs = [_mac_proc(5601, "node"), _mac_proc(5602, "Finder")]
+            snapshot = wd.Snapshot(
+                host=_mac_host(10.0, disk_free_bytes={"/": 50 * GIB}), processes=procs
+            )
+            self.assertTrue(writer.update(snapshot))
+            record = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(record["schema"], "agent-runaway-watchdog-status/1")
+            self.assertEqual(record["pid"], 99999)
+            self.assertEqual(record["mode"], "enforce")
+            self.assertEqual((record["programs_seen"], record["programs_watched"]), (2, 1))
+            self.assertEqual((record["disk_free_gib"], record["disk_floor_gib"]), (50.0, 25.0))
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            # Not every three seconds, but every thirty.
+            self.assertFalse(writer.update(wd.Snapshot(host=_mac_host(13.0), processes=procs)))
+            self.assertTrue(writer.update(wd.Snapshot(host=_mac_host(40.0), processes=procs)))
+
+    def test_a_log_that_cannot_be_written_does_not_end_the_watch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            blocker = Path(tmp) / "file"
+            blocker.write_text("x", encoding="utf-8")
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                wd.append_incident_log(blocker / "kills.jsonl", {"reason": "made up"})
+                status = wd.StatusWriter(_darwin_config(status_file=blocker / "status.json"))
+                self.assertFalse(status.update(wd.Snapshot(host=_mac_host(1.0), processes=[])))
+            self.assertIn("cannot write the log", errors.getvalue())
+            self.assertIn("made up", errors.getvalue())
+            self.assertIn("cannot write the status file", errors.getvalue())
+
+    def test_new_flags_reach_the_rules(self) -> None:
+        def config(*flags: str) -> wd.WatchdogConfig:
+            return wd.config_from_args(
+                wd.build_parser().parse_args(["--platform", "darwin", "--uid", "501", *flags])
+            )
+
+        plain = config()
+        self.assertEqual(plain.disk_floor_action, "stop")
+        self.assertEqual(plain.macos_free_ram_floor_gib, 4.0)
+        self.assertIsNone(plain.status_file)
+        chosen = config(
+            "--disk-floor-action", "warn",
+            "--free-memory-floor-gib", "2.5",
+            "--status-file", "/made/up/status.json",
+            "--heavy-jobs-dir", "/made/up/heavy-jobs",
+        )
+        self.assertEqual(chosen.disk_floor_action, "warn")
+        self.assertEqual(chosen.macos_free_ram_floor_gib, 2.5)
+        self.assertEqual(chosen.status_file, Path("/made/up/status.json"))
+        self.assertIsNone(plain.heavy_jobs_dir)
+        self.assertEqual(chosen.heavy_jobs_dir, Path("/made/up/heavy-jobs"))
+
+
+class TestHeavyJobsAndTheWatch(unittest.TestCase):
+    """The memory hold stops its newest job itself; the watch gives it 60 seconds."""
+
+    HOLD, JOB, CHILD, OUTSIDE = 6001, 6002, 6003, 6010
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.engine = wd.WatchdogEngine(_darwin_config(heavy_jobs_dir=self.folder))
+        self.ticket()
+
+    def ticket(self, name: str = f"job-{1:020d}.json", **fields) -> Path:
+        entry = dict(
+            schema_version=1, name="make", state="running", arrival=1, start=1,
+            reads_pressure=True, runner_pid=self.HOLD,
+        )
+        entry.update(fields)
+        path = self.folder / name
+        path.write_text(json.dumps(entry), encoding="utf-8")
+        return path
+
+    def programs(self, *, hold: bool = True, outside_gib: float = 0.0) -> list[wd.ProcessInfo]:
+        """A hold with make, its large compiler, and perhaps a program outside."""
+        procs = [
+            wd.ProcessInfo(
+                pid=self.JOB, ppid=self.HOLD if hold else 1, pgid=self.JOB, uid=501,
+                comm="make", cmdline="make ci-check", rss_bytes=20 * MIB,
+            ),
+            wd.ProcessInfo(
+                pid=self.CHILD, ppid=self.JOB, pgid=self.JOB, uid=501,
+                comm="clang", cmdline="clang -c x.c", rss_bytes=5 * GIB,
+            ),
+        ]
+        if hold:
+            procs.append(
+                wd.ProcessInfo(
+                    pid=self.HOLD, ppid=10, pgid=self.HOLD, uid=501, comm="/made/up/wskit",
+                    cmdline="/made/up/wskit resource-limits run --wait 45m -- make ci-check",
+                )
+            )
+        if outside_gib:
+            procs.append(_mac_proc(self.OUTSIDE, "node", rss_bytes=int(outside_gib * GIB)))
+        return procs
+
+    def tick(self, at: float, procs: list[wd.ProcessInfo], **host) -> list[wd.PlannedAction]:
+        host = host or dict(macos_memory_pressure="CRITICAL")
+        held = wd.heavy_job_programs(self.folder, procs, 501)
+        return self.engine.evaluate(
+            wd.Snapshot(host=_mac_host(at, **host), processes=procs, heavy_job_pids=held)
+        )
+
+    def stopped(self, at: float, procs: list[wd.ProcessInfo], **host) -> list[int]:
+        return [action.pid for action in self.tick(at, procs, **host)]
+
+    def test_a_short_shortage_is_left_to_the_living_hold(self) -> None:
+        for at in range(10, 70, 3):
+            self.assertEqual(self.stopped(float(at), self.programs()), [], at)
+        # Enough memory again, then short again: the time starts anew.
+        self.assertEqual(self.stopped(70.0, self.programs(), macos_memory_pressure="NORMAL"), [])
+        for at in range(73, 133, 3):
+            self.assertEqual(self.stopped(float(at), self.programs()), [], at)
+
+    def test_a_shortage_longer_than_60_seconds_is_for_the_watch(self) -> None:
+        self.assertEqual(self.stopped(10.0, self.programs()), [])
+        self.assertEqual(self.stopped(13.0, self.programs()), [])  # here it would have acted
+        self.assertEqual(self.stopped(72.9, self.programs()), [])
+        actions = self.tick(73.0, self.programs())
+        self.assertEqual([a.pid for a in actions], [self.CHILD])
+        self.assertTrue(actions[0].reason.startswith("macos_memory_pressure_critical"))
+        self.assertEqual(actions[0].metrics["heavy_job_waited_sec"], 60.0)
+        self.assertEqual(actions[0].parents, (self.JOB, self.HOLD, 10))
+
+    def test_without_the_hold_the_watch_acts_at_once(self) -> None:
+        # Its file is still there: nobody removes it after a crash.
+        self.assertEqual(self.stopped(10.0, self.programs(hold=False)), [])
+        self.assertEqual(self.stopped(13.0, self.programs(hold=False)), [self.CHILD])
+
+    def test_a_hold_that_dies_during_the_shortage_ends_the_wait(self) -> None:
+        self.assertEqual(self.stopped(10.0, self.programs()), [])
+        self.assertEqual(self.stopped(13.0, self.programs()), [])
+        self.assertEqual(self.stopped(16.0, self.programs(hold=False)), [self.CHILD])
+
+    def test_a_program_outside_every_heavy_job_is_stopped_as_before(self) -> None:
+        procs = self.programs(outside_gib=2.0)
+        self.assertEqual(self.stopped(10.0, procs), [])
+        self.assertEqual(self.stopped(13.0, procs), [self.OUTSIDE])
+
+    def test_low_free_memory_and_swap_leave_the_job_to_the_hold_too(self) -> None:
+        for host in (
+            dict(mem_available_bytes=1 * GIB),
+            dict(swap_used_bytes=9 * GIB, macos_memory_pressure="WARN"),
+        ):
+            with self.subTest(host=host):
+                self.engine = wd.WatchdogEngine(_darwin_config(heavy_jobs_dir=self.folder))
+                self.assertEqual(self.stopped(10.0, self.programs(), **host), [])
+                self.assertEqual(self.stopped(13.0, self.programs(), **host), [])
+                self.assertEqual(self.stopped(73.0, self.programs(), **host), [self.CHILD])
+
+    def test_the_limit_for_one_program_still_counts(self) -> None:
+        procs = [
+            wd.replace(p, rss_bytes=7 * GIB) if p.pid == self.CHILD else p for p in self.programs()
+        ]
+        self.assertEqual(self.stopped(10.0, procs, macos_memory_pressure="NORMAL"), [])
+        self.assertEqual(
+            self.stopped(13.0, procs, macos_memory_pressure="NORMAL"), [self.CHILD]
+        )
+
+    def test_only_a_living_hold_that_can_stop_its_job_counts(self) -> None:
+        procs = self.programs()
+        held = frozenset({self.JOB, self.CHILD})
+        self.assertEqual(wd.heavy_job_programs(self.folder, procs, 501), held)
+        self.assertEqual(wd.heavy_job_programs(None, procs, 501), frozenset())
+        self.assertEqual(wd.heavy_job_programs(self.folder / "gone", procs, 501), frozenset())
+
+        # A child whose parent has ended is found through the group of the job.
+        orphan = [wd.replace(p, ppid=1) if p.pid == self.CHILD else p for p in procs]
+        self.assertEqual(wd.heavy_job_programs(self.folder, orphan, 501), held)
+
+        def changed(**fields) -> list[wd.ProcessInfo]:
+            return [wd.replace(p, **fields) if p.pid == self.HOLD else p for p in procs]
+
+        for name, other in {
+            "suspended": changed(state="T"),
+            "ended": changed(state="Z"),
+            "another account": changed(uid=502),
+            "another program with the number": changed(cmdline="vim resource-limits.md"),
+        }.items():
+            with self.subTest(hold=name):
+                self.assertEqual(wd.heavy_job_programs(self.folder, other, 501), frozenset())
+
+        for fields in (dict(reads_pressure=False), dict(state="waiting"), dict(runner_pid="6001")):
+            with self.subTest(file=fields):
+                self.ticket(**fields)
+                self.assertEqual(wd.heavy_job_programs(self.folder, procs, 501), frozenset())
+
+        path = self.ticket()
+        silent = path.stat().st_mtime + 30
+        self.assertEqual(wd.heavy_job_programs(self.folder, procs, 501, silent), frozenset())
+        path.write_text("not JSON", encoding="utf-8")
+        self.assertEqual(wd.heavy_job_programs(self.folder, procs, 501), frozenset())
+        path.unlink()
+        self.ticket("job-mine.json")
+        self.assertEqual(wd.heavy_job_programs(self.folder, procs, 501), frozenset())
+        path.symlink_to(self.folder / "job-mine.json")
+        self.assertEqual(wd.heavy_job_programs(self.folder, procs, 501), frozenset())
+
+
 class TestEscalationDryRunAndRedactedLogging(unittest.TestCase):
     def test_dry_run_sends_zero_signals_and_logs_planned_action(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1154,13 +1493,60 @@ class TestLinuxProcFixtureAndTemplates(unittest.TestCase):
         self.assertEqual(parsed["Label"], "__LAUNCHD_LABEL__")
         self.assertTrue(parsed["RunAtLoad"])
         self.assertTrue(parsed["KeepAlive"])
-        self.assertIn("-I", parsed["ProgramArguments"])
-        self.assertIn("--uid", parsed["ProgramArguments"])
-        self.assertIn("__TARGET_UID__", parsed["ProgramArguments"])
-        self.assertIn("--enforce", parsed["ProgramArguments"])
-        self.assertIn("darwin", parsed["ProgramArguments"])
+        # wskit runaway-watch fills these in and tests the result.
+        self.assertEqual(parsed["ProgramArguments"], ["__PROGRAM_ARGUMENTS__"])
+        self.assertEqual(parsed["StandardErrorPath"], "__ERROR_LOG__")
+        self.assertEqual(parsed["StandardOutPath"], "/dev/null")
+        self.assertEqual(parsed["ThrottleInterval"], 30)
         self.assertEqual(parsed["Nice"], 5)
         self.assertTrue(parsed["LowPriorityIO"])
+
+    def test_darwin_failed_vm_stat_never_triggers_free_memory_stop(self) -> None:
+        cfg = _darwin_config()
+        engine = wd.WatchdogEngine(cfg)
+        avail_empty, pin, pout = wd.parse_macos_vm_stat("")
+        self.assertIsNone(avail_empty)
+        self.assertEqual((pin, pout), (0, 0))
+        avail_header_only, _, _ = wd.parse_macos_vm_stat(
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+        )
+        self.assertIsNone(avail_header_only)
+
+        worker = _mac_proc(600, "cargo", rss_bytes=2 * GIB)
+        # First tick: genuinely low memory (1 tick, below threshold of 2).
+        low1 = wd.HostMetrics(
+            platform="darwin", timestamp=10.0, mem_total_bytes=32 * GIB, mem_available_bytes=2 * GIB
+        )
+        self.assertEqual(engine.evaluate(wd.Snapshot(host=low1, processes=[worker])), [])
+        # Two ticks with failed vm_stat: must plan no action and reset the low-memory count.
+        for ts in (13.0, 16.0):
+            unknown = wd.HostMetrics(
+                platform="darwin",
+                timestamp=ts,
+                mem_total_bytes=32 * GIB,
+                mem_available_bytes=avail_empty,
+            )
+            self.assertEqual(engine.evaluate(wd.Snapshot(host=unknown, processes=[worker])), [])
+        # A single low tick afterwards must still be tick 1 (reset held), so no action yet.
+        low2 = wd.HostMetrics(
+            platform="darwin", timestamp=19.0, mem_total_bytes=32 * GIB, mem_available_bytes=2 * GIB
+        )
+        self.assertEqual(engine.evaluate(wd.Snapshot(host=low2, processes=[worker])), [])
+
+    def test_darwin_missing_args_keeps_interpreter_protected(self) -> None:
+        cfg = _darwin_config()
+        ps_comm = (
+            "  700     1   700   501 7000000 10.0 R    Fri Dec 18 21:51:54 2026 /opt/homebrew/bin/node\n"
+            "  701   700   700   501 7000000 10.0 R    Fri Dec 18 21:51:54 2026 /opt/homebrew/bin/cargo\n"
+        )
+        procs = wd.parse_darwin_ps_output(ps_comm, "", target_uid=501)
+        by_pid = {p.pid: p for p in procs}
+        self.assertFalse(by_pid[700].args_known)
+        self.assertTrue(wd.is_protected_process(by_pid[700], cfg))
+        self.assertFalse(wd.is_eligible_worker(by_pid[700], cfg, by_pid))
+        # A non-interpreter worker sharing the process group must fall back to pid scope.
+        self.assertTrue(wd.is_eligible_worker(by_pid[701], cfg, by_pid))
+        self.assertEqual(wd.resolve_target_scope(by_pid[701], procs, cfg, by_pid), "pid")
 
 
 if __name__ == "__main__":

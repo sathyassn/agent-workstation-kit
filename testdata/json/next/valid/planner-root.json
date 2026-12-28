@@ -17,7 +17,7 @@
     "schema_version": 1,
     "machine": "target workstation",
     "account": "setup-user",
-    "step": "Review the baseline preview.",
+    "step": "Read the preview of baseline. Then apply it with the approval value that it shows.",
     "command": {
       "argv": [],
       "display": "Build a plan on the target before applying."

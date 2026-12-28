@@ -95,6 +95,16 @@ func (u *Unit) Outside(ctx context.Context) (Report, error) {
 		}
 		return p.Cgroup != "" && !linux.InAgentWork(p.Cgroup) && !userManager(p.Cgroup)
 	}
+	// The sh of the shell hook, and the wrapper on Linux, only wait for a shell that
+	// runs inside the ceiling. They are no work.
+	var waits func(p Process) bool
+	waits = func(p Process) bool {
+		name := filepath.Base(p.Command)
+		if name != "sh" && !isWrapper(name) || len(children[p.PID]) == 0 {
+			return false
+		}
+		return !slices.ContainsFunc(children[p.PID], func(pid int) bool { return outside(mine[pid]) && !waits(mine[pid]) })
+	}
 	agent := map[int]bool{}
 	var mark func(pid int)
 	mark = func(pid int) {
@@ -114,7 +124,7 @@ func (u *Unit) Outside(ctx context.Context) (Report, error) {
 	byWhere := map[string]*Group{}
 	var keys []string
 	for _, p := range sortedProcesses(mine) {
-		if !agent[p.PID] || !outside(p) {
+		if !agent[p.PID] || !outside(p) || waits(p) {
 			continue
 		}
 		key := p.Cgroup
@@ -137,6 +147,10 @@ func (u *Unit) Outside(ctx context.Context) (Report, error) {
 	}
 	return r, contextError(ctx)
 }
+
+// isWrapper reports whether name is the one of the wrapper. Linux keeps only the first
+// 15 characters of the name of a process.
+func isWrapper(name string) bool { return name == WrapperName || name == WrapperName[:15] }
 
 // userManager reports whether a cgroup holds a service manager itself,
 // which is never agent work.

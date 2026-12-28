@@ -170,7 +170,6 @@ next_review = "2027-05-19"
 [[source]]
 id = "apple-apfs-volumes"
 url = "https://support.apple.com/guide/disk-utility/add-delete-or-erase-apfs-volumes-dskua9e6a110/mac"
-units = ["indexing"]
 capabilities = ["CAP-002", "CAP-003"]
 topics = ["indexing", "apfs", "macos"]
 purpose = "Adding a dedicated APFS volume inside an existing APFS container for development repositories and build output."
@@ -183,14 +182,13 @@ url = "https://support.apple.com/guide/mac-help/prevent-spotlight-searches-in-fi
 units = ["indexing"]
 capabilities = ["CAP-002", "CAP-003"]
 topics = ["indexing", "spotlight", "macos"]
-purpose = "Excluding development folders or dedicated volumes from Spotlight indexing through System Settings or mdutil."
+purpose = "Folders that the search of macOS leaves out, in System Settings."
 last_verified = "2026-12-19"
 next_review = "2027-06-19"
 
 [[source]]
 id = "apple-fsevents"
 url = "https://developer.apple.com/documentation/coreservices/file_system_events"
-units = ["indexing"]
 capabilities = ["CAP-002", "CAP-003"]
 topics = ["indexing", "fsevents", "macos"]
 purpose = "File System Events architecture on macOS: live event delivery continues while the per-volume on-disk log is disabled with .fseventsd/no_log."
@@ -200,7 +198,6 @@ next_review = "2027-06-19"
 [[source]]
 id = "apple-file-provider"
 url = "https://developer.apple.com/documentation/fileprovider"
-units = ["indexing"]
 capabilities = ["CAP-002", "CAP-003"]
 topics = ["indexing", "file-provider", "macos"]
 purpose = "File Provider domains and cloud storage sync roots that must never receive volume-level indexing suppression."
@@ -210,9 +207,83 @@ next_review = "2027-06-19"
 [[source]]
 id = "apple-timemachine-exclusions"
 url = "https://support.apple.com/guide/mac-help/exclude-files-from-a-time-machine-backup-mh15622/mac"
-units = ["indexing"]
 capabilities = ["CAP-002", "CAP-003"]
 topics = ["indexing", "time-machine", "macos"]
 purpose = "Excluding high-churn dedicated development volumes from Time Machine backups when a backup destination is configured."
 last_verified = "2026-12-19"
 next_review = "2027-06-19"
+
+[[source]]
+id = "apple-energy-settings-desktop"
+url = "https://support.apple.com/guide/mac-help/change-energy-settings-mchlp1168/mac"
+units = ["power"]
+capabilities = ["CAP-002", "CAP-003"]
+topics = ["power", "sleep", "macos"]
+purpose = "Energy settings of a desktop Mac, including starting up automatically after a power failure. Some settings are missing on some Macs."
+last_verified = "2026-12-23"
+next_review = "2027-06-23"
+
+[[source]]
+id = "apple-filevault-management"
+url = "https://support.apple.com/guide/security/managing-filevault-sec8447f5049/web"
+units = ["power"]
+capabilities = ["CAP-003"]
+topics = ["power", "disk-encryption", "macos"]
+purpose = "Who can unlock an encrypted Mac at startup, and unlocking over SSH on a Mac with Apple silicon and macOS 26 or later when Remote Login is on."
+last_verified = "2026-12-23"
+next_review = "2027-06-23"
+
+[[source]]
+id = "apple-filevault-intro"
+url = "https://support.apple.com/guide/deployment/intro-to-filevault-dep82064ec40/web"
+units = ["power"]
+capabilities = ["CAP-003"]
+topics = ["power", "disk-encryption", "macos"]
+purpose = "How FileVault keeps the data volume locked after a start until a person with a secure token unlocks it."
+last_verified = "2026-12-23"
+next_review = "2027-06-23"
+
+[[source]]
+id = "orca-install"
+url = "https://orca.dev/docs/install"
+units = ["orca"]
+topics = ["orca", "macos"]
+purpose = "Orca downloads for a Mac, the oldest supported macOS version, signature and updates."
+last_verified = "2026-12-23"
+next_review = "2027-03-23"
+
+[[source]]
+id = "orca-releases"
+url = "https://github.com/stablyai/orca/releases"
+units = ["orca"]
+topics = ["orca", "macos"]
+purpose = "Orca files of each version with the SHA-256 that the profile names."
+last_verified = "2026-12-23"
+next_review = "2027-03-23"
+
+[[source]]
+id = "orca-build-file"
+url = "https://raw.githubusercontent.com/stablyai/orca/main/config/electron-builder.config.cjs"
+units = ["orca"]
+topics = ["orca", "macos", "security"]
+purpose = "The app identifier and the Apple team that sign Orca, which the kit checks."
+last_verified = "2026-12-23"
+next_review = "2027-03-23"
+
+[[source]]
+id = "orca-settings"
+url = "https://orca.dev/docs/settings"
+units = ["orca"]
+topics = ["orca", "macos"]
+purpose = "The names of Orca's settings for the terminal shell, its arguments and updates."
+last_verified = "2026-12-23"
+next_review = "2027-03-23"
+
+[[source]]
+id = "orca-remote-servers"
+url = "https://orca.dev/docs/remote-servers"
+units = ["orca"]
+topics = ["orca", "remote-access", "macos"]
+purpose = "Pairing two computers, and when to use the desktop app or the server command."
+last_verified = "2026-12-23"
+next_review = "2027-03-23"

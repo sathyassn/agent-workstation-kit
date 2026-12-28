@@ -7,4 +7,7 @@
 // files, stashes, unpushed commits, or git command errors), removes only the
 // receipt delta via sibling tombstone renames, checks symlink ancestors, and
 // preserves non-empty directories.
+//
+// The commands use FolderUnit instead of Unit. It makes only the folders, one
+// journal entry each, so a later command can take them back.
 package workspace

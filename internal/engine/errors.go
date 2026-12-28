@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 
+	"github.com/sathyassn/agent-workstation-kit/internal/block"
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/redact"
@@ -29,6 +30,24 @@ var (
 	// ErrRecoveryPending reports an interrupted run that resume must handle
 	// first. Exit 4.
 	ErrRecoveryPending = errors.New("an interrupted run must be resumed first")
+	// ErrRecordUnusable reports a journal that a put-back or undo cannot rely
+	// on: damaged, contradictory, incomplete, or from an unknown version.
+	// Nothing was changed. Exit 4.
+	ErrRecordUnusable = errors.New("the journal cannot be used safely, so nothing was changed")
+	// ErrApprovalChanged reports an approval that does not name the present
+	// plan. Nothing was changed. Exit 3.
+	ErrApprovalChanged = errors.New("the approval does not name what would happen now, so nothing was changed")
+	// ErrJournalWrite reports that a put-back or an undo could not write the
+	// journal. Exit 4.
+	ErrJournalWrite = errors.New("the journal could not be written")
+	// ErrSettingsUnknown reports an interrupted run of 1.0.0-alpha.1 that may
+	// have changed settings. That version does not record which. Exit 2.
+	ErrSettingsUnknown = errors.New("this version cannot put back settings that 1.0.0-alpha.1 changed")
+	// ErrUndoNotAvailable reports a journal whose runs this version cannot
+	// undo. Exit 2.
+	ErrUndoNotAvailable = errors.New("undo is not available for this journal")
+	// ErrNotForRoot reports a root journal. Exit 2.
+	ErrNotForRoot = errors.New("not available as root in this version")
 	// ErrCancelled reports a step stopped by a cancel request at the end of
 	// its grace period. The intent record is left for the next start.
 	// Exit 130.
@@ -41,9 +60,9 @@ var (
 	// failed receipt records it. Exit 1.
 	ErrApplyFailed = errors.New("apply failed and was restored")
 	// ErrFilesLeft reports a run whose restore left files alone because they
-	// are neither as before the run nor as the run recorded them. The other
+	// are neither as before the run nor proven to be the run's own. The other
 	// files are restored and a failed receipt closes the run. Exit 1.
-	ErrFilesLeft = errors.New("the run was not fully put back: these files are neither as before the run nor as it recorded them, so they stay as they are")
+	ErrFilesLeft = errors.New("the run was not fully put back: the journal does not prove that these are the kit's own finished work, so they stay as they are")
 	// ErrVerifyFailed reports a Verify that did not return verified.
 	ErrVerifyFailed = errors.New("verify did not pass")
 	// ErrEventLog reports that an event could not be written, so the step
@@ -107,7 +126,7 @@ var (
 	ErrPlanChanged = errors.New("plan changed since the interrupted run")
 	// ErrBlockMarkers reports managed-block markers that are missing,
 	// repeated or out of order.
-	ErrBlockMarkers = errors.New("managed block markers are invalid")
+	ErrBlockMarkers = block.ErrMarkers
 	// ErrOwnerChange reports a requested owner this process cannot set.
 	ErrOwnerChange = errors.New("cannot set the requested owner")
 	// ErrLockOrder reports an attempt to take the host lock while holding
@@ -128,6 +147,9 @@ var (
 	// ErrBaselineImmutable reports an attempt to revert or delete the baseline
 	// outside the documented uninstall.
 	ErrBaselineImmutable = errors.New("baseline is immutable and cannot be reverted")
+	// ErrBaselineInUse reports an undo of the root baseline while another
+	// administrator part is applied. Exit 2.
+	ErrBaselineInUse = errors.New("the baseline stays while other administrator parts are applied; undo them first")
 	// ErrInvalidStateView reports a malformed or inconsistent StateView.
 	ErrInvalidStateView = errors.New("invalid state view")
 	// ErrInvalidClosure reports a malformed protected-access closure.
@@ -200,7 +222,12 @@ func ExitCode(err error) contract.ExitCode {
 		return contract.ExitDriftFound
 	case errors.Is(err, ErrCancelled):
 		return contract.ExitCancelled
+	case errors.Is(err, ErrUndoNotAvailable), errors.Is(err, ErrNotForRoot), errors.Is(err, ErrSettingsUnknown):
+		return contract.ExitRefused
+	case errors.Is(err, ErrRecordUnusable), errors.Is(err, ErrJournalWrite):
+		return contract.ExitRecoveryBlocks
 	case errors.Is(err, ErrRootApprovalRequired),
+		errors.Is(err, ErrApprovalChanged),
 		errors.Is(err, ErrAdoptDrafted),
 		errors.Is(err, ErrHandoverPending):
 		return contract.ExitPersonMustAct
@@ -235,6 +262,7 @@ func ExitCode(err error) contract.ExitCode {
 		errors.Is(err, ErrBaselineRequired),
 		errors.Is(err, ErrBaselineExists),
 		errors.Is(err, ErrBaselineImmutable),
+		errors.Is(err, ErrBaselineInUse),
 		errors.Is(err, ErrInvalidStateView),
 		errors.Is(err, ErrInvalidClosure),
 		errors.Is(err, ErrInvalidPoint),

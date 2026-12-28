@@ -19,7 +19,9 @@ import (
 
 // TestLiveHostJourneyMacOS is AC-7 / M2 on a real macOS host: it uses real
 // /usr/sbin/taskpolicy, /usr/bin/nice, /usr/bin/renice, /bin/ps, /bin/bash
-// and /bin/zsh with NO fake placement tools.
+// and /bin/zsh with NO fake placement tools. The block leaves /bin/bash, which
+// is bash 3, alone; the placed bash cases run with bash 4.4 or later when the
+// host has one, and are skipped otherwise.
 //
 // Linux real-cgroup host verification (real systemd-run --user --scope into
 // agent-work.slice and /proc/self/cgroup inspection) requires an Ubuntu host
@@ -29,16 +31,18 @@ func TestLiveHostJourneyMacOS(t *testing.T) {
 	zsh := zshPath(t)
 
 	// probe runs a real shell (with no mocked placement tools) and captures
-	// the live process nice, Mach priority, WSKIT_AGENT_PLACED, and --inside
-	// exit code from inside the running shell.
-	probe := func(t *testing.T, home, wrapper, argv0, bin string, args []string, extraEnv ...string) (nice, pri int, placed string, insideOK bool) {
+	// the live process nice, Mach priority, WSKIT_AGENT_PLACED, --inside exit
+	// code and BASH_VERSION (empty in zsh) from inside the running shell. A
+	// PATH in extraEnv replaces the default one, because exec uses the last
+	// value of a key.
+	probe := func(t *testing.T, home, wrapper, argv0, bin string, args []string, extraEnv ...string) (nice, pri int, placed string, insideOK bool, bashVersion string) {
 		t.Helper()
 		outFile := filepath.Join(t.TempDir(), "probe.out")
 		// Write a command to stdin so the interactive shell runs it after
 		// sourcing its startup files (and after any hook exec).
 		stdinScript := "out=$(/bin/ps -o nice=,pri= -p $$)\n" +
 			"if " + shellQuote(wrapper) + " --inside; then in_ok=1; else in_ok=0; fi\n" +
-			"printf '%s|%s|%s\\n' \"$out\" \"${WSKIT_AGENT_PLACED:-}\" \"$in_ok\" > " + shellQuote(outFile) + "\n" +
+			"printf '%s|%s|%s|%s\\n' \"$out\" \"${WSKIT_AGENT_PLACED:-}\" \"$in_ok\" \"${BASH_VERSION:-}\" > " + shellQuote(outFile) + "\n" +
 			"exit 0\n"
 		cmd := exec.CommandContext(t.Context(), bin, args...) // #nosec G204 -- real shell binaries
 		cmd.Args[0] = argv0
@@ -58,7 +62,7 @@ func TestLiveHostJourneyMacOS(t *testing.T) {
 			t.Fatalf("read probe output for %s %v: %v (stderr=%q)", argv0, args, err, stderr.String())
 		}
 		parts := strings.Split(strings.TrimSpace(string(raw)), "|")
-		if len(parts) != 3 {
+		if len(parts) != 4 {
 			t.Fatalf("unexpected probe output %q", string(raw))
 		}
 		nums := strings.Fields(parts[0])
@@ -69,7 +73,7 @@ func TestLiveHostJourneyMacOS(t *testing.T) {
 		must(t, err)
 		pri, err = strconv.Atoi(nums[1])
 		must(t, err)
-		return nice, pri, parts[1], parts[2] == "1"
+		return nice, pri, parts[1], parts[2] == "1", parts[3]
 	}
 
 	t.Run("dedicated agent account places login, interactive, SSH and wrapper shells", func(t *testing.T) {
@@ -78,6 +82,55 @@ func TestLiveHostJourneyMacOS(t *testing.T) {
 		must(t, err)
 		run(t, h, u, plan(t, h, u, contract.TopologySeparate))
 
+		// The block leaves bash 3, the bash of macOS, alone on purpose (hook.go,
+		// blockPlainOnly). A shell left alone keeps the state it inherited from
+		// the runner, so only WSKIT_AGENT_PLACED shows that the block did not act.
+		out, err := exec.CommandContext(t.Context(), bash, "-c", "echo ${BASH_VERSINFO[0]}").Output() // #nosec G204 -- real shell binary
+		must(t, err)
+		bash3 := strings.TrimSpace(string(out)) == "3"
+		bashCases := []struct {
+			name  string
+			argv0 string
+			args  []string
+			env   []string
+		}{
+			{"bash SSH login", "-bash", []string{"-i"}, []string{"SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22"}},
+			{"bash interactive non-login", "bash", []string{"-i"}, nil},
+		}
+		for _, tc := range bashCases {
+			t.Run(tc.name+" with bash 3 stays as it is", func(t *testing.T) {
+				if !bash3 {
+					t.Skipf("%s is not bash 3", bash)
+				}
+				nice, pri, placed, insideOK, _ := probe(t, home, u.WrapperPath(), tc.argv0, bash, tc.args, tc.env...)
+				if placed != "" {
+					t.Fatalf("%s: the block placed bash 3: nice=%d pri=%d WSKIT_AGENT_PLACED=%q", tc.name, nice, pri, placed)
+				}
+				// --inside always reports the live state that ps shows.
+				if insideOK != darwin.Placed(nice, pri) {
+					t.Fatalf("%s: --inside=%v disagrees with live nice=%d pri=%d", tc.name, insideOK, nice, pri)
+				}
+			})
+			t.Run(tc.name, func(t *testing.T) {
+				t.Log("the block places bash 4 or later; this case runs with bash 4.4 or later, such as the one of Homebrew")
+				modern := modernBash(t)
+				version, err := exec.CommandContext(t.Context(), modern, "-c", "echo $BASH_VERSION").Output() // #nosec G204 -- real shell binary
+				must(t, err)
+				want := strings.TrimSpace(string(version))
+				// The hook restarts the shell by the name in argv[0], looked up on
+				// PATH, so the folder of the later bash comes first there.
+				env := append([]string{"PATH=" + filepath.Dir(modern) + ":/usr/bin:/bin"}, tc.env...)
+				nice, pri, placed, insideOK, got := probe(t, home, u.WrapperPath(), tc.argv0, modern, tc.args, env...)
+				if nice < darwin.AgentNice || pri > darwin.AgentMaxPriority || placed != "1" || !insideOK {
+					t.Fatalf("%s (%s) not placed on live macOS: nice=%d pri=%d WSKIT_AGENT_PLACED=%q inside=%v",
+						tc.name, modern, nice, pri, placed, insideOK)
+				}
+				if got != want {
+					t.Fatalf("%s: the placed shell runs bash %q, want %q of %s", tc.name, got, want, modern)
+				}
+			})
+		}
+
 		for _, tc := range []struct {
 			name  string
 			argv0 string
@@ -85,14 +138,12 @@ func TestLiveHostJourneyMacOS(t *testing.T) {
 			args  []string
 			env   []string
 		}{
-			{"bash SSH login", "-bash", bash, []string{"-i"}, []string{"SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22"}},
-			{"bash interactive non-login", "bash", bash, []string{"-i"}, nil},
 			{"zsh login", "-zsh", zsh, []string{"-i"}, nil},
 			{"zsh interactive non-login", "zsh", zsh, []string{"-i"}, nil},
 			{"agent-manager wrapper", u.WrapperPath(), u.WrapperPath(), []string{zsh, "-i"}, nil},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				nice, pri, placed, insideOK := probe(t, home, u.WrapperPath(), tc.argv0, tc.bin, tc.args, tc.env...)
+				nice, pri, placed, insideOK, _ := probe(t, home, u.WrapperPath(), tc.argv0, tc.bin, tc.args, tc.env...)
 				if nice < darwin.AgentNice || pri > darwin.AgentMaxPriority || placed != "1" || !insideOK {
 					t.Fatalf("%s not placed on live macOS: nice=%d pri=%d WSKIT_AGENT_PLACED=%q inside=%v",
 						tc.name, nice, pri, placed, insideOK)
@@ -118,7 +169,7 @@ func TestLiveHostJourneyMacOS(t *testing.T) {
 			{"person bash", "bash", bash, []string{"-i"}},
 			{"person zsh", "zsh", zsh, []string{"-i"}},
 		} {
-			nice, pri, placed, insideOK := probe(t, home, u.WrapperPath(), tc.argv0, tc.bin, tc.args)
+			nice, pri, placed, insideOK, _ := probe(t, home, u.WrapperPath(), tc.argv0, tc.bin, tc.args)
 			// The wrapper exports WSKIT_AGENT_PLACED=1 before it execs, so an
 			// empty value proves the startup hook never ran it.
 			if placed != "" {
@@ -144,7 +195,7 @@ func TestLiveHostJourneyMacOS(t *testing.T) {
 		}
 
 		// Agent-manager terminal started through agent-work-shell lands inside.
-		nice, pri, placed, insideOK := probe(t, home, u.WrapperPath(), u.WrapperPath(), u.WrapperPath(), []string{zsh, "-i"})
+		nice, pri, placed, insideOK, _ := probe(t, home, u.WrapperPath(), u.WrapperPath(), u.WrapperPath(), []string{zsh, "-i"})
 		if !darwin.Placed(nice, pri) || placed != "1" || !insideOK {
 			t.Fatalf("agent-manager terminal not placed: nice=%d pri=%d placed=%q inside=%v", nice, pri, placed, insideOK)
 		}

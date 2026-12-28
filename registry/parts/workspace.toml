@@ -1,0 +1,3 @@
+page = "docs/workspace.md"
+ubuntu = "Makes `~/workspace` with `projects` and `scratch` in it, or the folders that you name in the file of `--config`. An undo removes only folders that it made and that are empty. It clones no repository yet."
+mac = "The same."

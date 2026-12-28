@@ -80,6 +80,29 @@ type Options struct {
 	// HostLock is the explicit execution lock file. For a root journal it
 	// is the shared host lock.
 	HostLock string
+	// UnderLock, when set, runs each time the engine has taken the execution
+	// lock, before it reads or writes anything else. Its error ends the operation
+	// with nothing changed.
+	UnderLock func(context.Context) error
+	// BeforeChange, when set, runs in every apply, and in every approved undo of an
+	// administrator part, after the backup is on disk and before the run is
+	// recorded as begun. Its error ends the run with nothing changed. The safety
+	// timer starts here, because only now does the run have both a number and a way
+	// back. The run then also counts as one with a safety timer: TakeBack can
+	// return a file that it was cut off while writing.
+	BeforeChange func(context.Context, StartingRun) error
+	// Around, when set, carries every approved apply and undo of an administrator
+	// part. It runs after the approval is checked and before a lock is taken, and
+	// must call change with its context once. The safety timer needs it to know
+	// when the change is finished. Closing an interrupted run is not carried.
+	Around func(ctx context.Context, change func(context.Context) error) error
+	// LockHeld, when set, runs when another process has the execution lock, so
+	// this one waits. What this one planned can be out of date after that.
+	LockHeld func()
+	// Applied, when set, runs after an apply has ended and its receipt is written,
+	// while this process still has the execution lock. The apply counts whatever
+	// happens here.
+	Applied func(contract.RunID)
 	// AccountRunDir selects account-setup.lock for user-scoped transactions.
 	// Use the same run directory for client and planned work on the account.
 	AccountRunDir string
@@ -91,6 +114,11 @@ type Options struct {
 	// macOS packages-user fail closed when PublicExportDir is empty or lacks a
 	// verified root baseline receipt.
 	PublicExportDir string
+	// BaselineRecord is the baseline record of the machine, which only an
+	// administrator reads. With it, a unit that needs the root baseline needs the
+	// record as well as its receipt: an interrupted baseline can leave the receipt
+	// alone. Empty means that only the receipt is looked at.
+	BaselineRecord string
 	// Scope is the journal's scope; it selects the service manager.
 	Scope       contract.Scope
 	Containment Containment
@@ -99,6 +127,12 @@ type Options struct {
 	// pre-apply snapshots, declarative operations (Package, Service,
 	// UserGroup) and cross-process recovery restores.
 	Providers map[contract.StateProviderName]contract.StateProvider
+	// Blocks are the managed blocks that the unit of this journal keeps in the
+	// files of a person, by file name. An undo takes such a block out of a file
+	// that changed since. Without them it returns only unchanged files.
+	Blocks map[string]contract.ManagedBlock
+	// Answer is the file with the answer of the unit of this journal, if it has one.
+	Answer *AnswerFile
 	// Validators run after a restore replays and verifies the manifest
 	// (ADR 0005 section 5). Any failure leaves the intent unfinished (exit 4).
 	Validators []RestoreValidator
@@ -115,6 +149,9 @@ type Options struct {
 	// UnitStage optionally resolves the stage for a unit ID when overriding
 	// or extending the embedded unit catalog (for example in unit tests).
 	UnitStage func(contract.UnitID) contract.Stage
+	// CatalogOS is the system whose dependencies of the unit catalog count, as in
+	// runtime.GOOS. Empty is this one.
+	CatalogOS string
 	// Grace is how long a step may run on after a cancel request.
 	Grace time.Duration
 	// KillWait bounds terminate-then-kill when a containment is emptied.
@@ -133,6 +170,9 @@ type Options struct {
 	// traceFn, set only by tests in this package, sees every folder entry
 	// and folder fsync for the durability model.
 	traceFn func(op, dir, name string)
+	// failSync, set only by tests in this package, makes the sync of a folder
+	// fail.
+	failSync func(dir string) error
 	// metaOps, set only by tests in this package, overrides OS metadata
 	// capture and application (for example to simulate ENOTSUP).
 	metaOps metadataOps
@@ -178,6 +218,8 @@ type Engine struct {
 	emitMu          sync.Mutex
 	seqMu           sync.Mutex
 	seq             uint64
+	// afterApply is the check of CheckAfterApply.
+	afterApply func(ctx context.Context, mark StaleUnit, partial bool) bool
 }
 
 // sequencedSink is an optional interface implemented by events.Sink so Seq
@@ -240,6 +282,8 @@ func New(opts Options) (*Engine, error) {
 		return nil, fmt.Errorf("%w: Root must be absolute", ErrInvalidOptions)
 	case opts.PublicExportDir != "" && !filepath.IsAbs(opts.PublicExportDir):
 		return nil, fmt.Errorf("%w: PublicExportDir must be absolute", ErrInvalidOptions)
+	case opts.BaselineRecord != "" && !filepath.IsAbs(opts.BaselineRecord):
+		return nil, fmt.Errorf("%w: BaselineRecord must be absolute", ErrInvalidOptions)
 	case opts.Containment == nil || opts.Inspector == nil:
 		return nil, fmt.Errorf("%w: Containment and Inspector are required", ErrInvalidOptions)
 	case !opts.Scope.Valid():
@@ -880,6 +924,11 @@ func (e *Engine) executeRevert(
 	if err != nil {
 		return err
 	}
+	if hook := e.opts.BeforeChange; hook != nil {
+		if err := hook(ctx, StartingRun{RunID: rec.RunID, Unit: desc.Unit, Executor: self}); err != nil {
+			return fmt.Errorf("revert %s: nothing was changed: %w", u.ID(), err)
+		}
+	}
 	rec.Op = OpRevert
 	rec.Status = StatusReverting
 	rec.Executor = self
@@ -897,6 +946,12 @@ func (e *Engine) executeRevert(
 	e.fault(PointIntent)
 
 	t := newTx(e, l, rec, desc, m)
+	t.staged = true
+	if e.opts.BeforeChange != nil {
+		if t.after, err = e.readAfter(m); err != nil {
+			return err
+		}
+	}
 	step, stop := e.withGrace(ctx)
 	defer stop()
 	stepErr := e.withRetriedStepLog(rec.RunID, contract.StepRevert, func(log io.Writer) error {
@@ -924,7 +979,7 @@ func (e *Engine) executeRevert(
 		RunID: rec.RunID, Unit: desc.Unit, PlanDigest: p.Digest, Changes: t.Changes(),
 		Time: e.opts.Now().UTC(), Outcome: contract.OutcomeVerified,
 	}); err != nil {
-		return err
+		return e.notRecorded(rec, err)
 	}
 	e.fault(PointReceipt)
 	if err := l.withJournal(bk, func() error {
@@ -935,7 +990,7 @@ func (e *Engine) executeRevert(
 		rec.Claim = nil
 		return e.writeRecord(rec)
 	}); err != nil {
-		return err
+		return e.notRecorded(rec, err)
 	}
 	e.fault(PointIdle)
 	return nil
@@ -1049,7 +1104,7 @@ func (e *Engine) runReceiptRevert(ctx context.Context, l *locks, self platform.P
 		RunID: runID, Unit: desc.Unit, PlanDigest: rec.PlanDigest, Changes: t.Changes(),
 		Time: e.opts.Now().UTC(), Outcome: contract.OutcomeVerified,
 	}); err != nil {
-		return e.failStep(rec, contract.StepReceipt, err, true)
+		return e.failStep(rec, contract.StepReceipt, e.notRecorded(rec, err), true)
 	}
 	e.fault(PointReceipt)
 	if err := l.withJournal(bk, func() error {
@@ -1059,10 +1114,16 @@ func (e *Engine) runReceiptRevert(ctx context.Context, l *locks, self platform.P
 		rec.Status = StatusIdle
 		return e.writeRecord(rec)
 	}); err != nil {
-		return e.failStep(rec, contract.StepReceipt, err, true)
+		return e.failStep(rec, contract.StepReceipt, e.notRecorded(rec, err), true)
 	}
 	e.fault(PointIdle)
 	return nil
+}
+
+// notRecorded reports work of a run that is done and could not be noted. The run
+// stays open.
+func (e *Engine) notRecorded(rec *Record, err error) error {
+	return fmt.Errorf("%w: run %s is still open, because its work could not be noted: %w", ErrJournalWrite, rec.RunID, err)
 }
 
 // closePreflight closes a run that its unit refused before it changed
@@ -1097,10 +1158,35 @@ func (e *Engine) prepareRevertManifest(runID contract.RunID, desc contract.Descr
 		}
 		m.Entries = append(m.Entries, en)
 	}
+	if e.opts.BeforeChange != nil {
+		if err := e.prepareGuardedRevert(m, desc); err != nil {
+			return nil, err
+		}
+	}
 	if err := e.writeJSON(filepath.Join(dir, manifestFile), m); err != nil {
 		return nil, err
 	}
 	return m, nil
+}
+
+// prepareGuardedRevert writes the record of changes of an undo with a safety
+// timer, before its manifest, as backup does for an apply. It names the runs that
+// the undo returns, because they count again when it is taken back.
+func (e *Engine) prepareGuardedRevert(m *Manifest, desc contract.Description) error {
+	if len(m.Entries) > 0 {
+		// The undo of a file keeps no copy of what is there now.
+		return fmt.Errorf("%w: a take-back cannot return the file %s after an undo", ErrUndoNotAvailable, m.Entries[0].Path)
+	}
+	idx, err := e.readUnitIndex()
+	if err != nil {
+		return err
+	}
+	after := e.newAfter(m)
+	after.rec.DependsOn, after.rec.Guarded = desc.DependsOn, true
+	if en := idx.find(m.Unit); en != nil {
+		after.rec.Undoes = slices.Clone(en.Receipts)
+	}
+	return after.write(after.rec)
 }
 
 // blockedBy says why an unfinished record blocks a new apply.
@@ -1143,6 +1229,18 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 		return e.failStep(rec, contract.StepBackup, err, false)
 	}
 	e.emitBackupWarnings(runID, desc.Unit, m)
+	if hook := e.opts.BeforeChange; hook != nil {
+		for _, st := range m.States {
+			// TakeBack returns settings one key at a time.
+			if p, ok := e.lookupProvider(st.Provider); !ok || !e.byKey(p, true) {
+				err := fmt.Errorf("%w: a take-back cannot return the settings of %q", ErrUndoNotAvailable, st.Provider)
+				return e.failStep(rec, contract.StepBackup, fmt.Errorf("nothing was changed: %w", err), false)
+			}
+		}
+		if err := hook(ctx, StartingRun{RunID: runID, Unit: desc.Unit, Executor: self}); err != nil {
+			return e.failStep(rec, contract.StepBackup, fmt.Errorf("nothing was changed: %w", err), false)
+		}
+	}
 	if err := l.withJournal(bk, func() error {
 		if approval != nil {
 			if err := e.writeRootApproval(runID, approval); err != nil {
@@ -1156,6 +1254,7 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 	e.fault(PointIntent)
 
 	t := newTx(e, l, rec, desc, m)
+	t.after.rec.Guarded = e.opts.BeforeChange != nil // as backup wrote it
 	step, stop := e.withGrace(ctx)
 	defer stop()
 	preflight, receiptOutcome, stepErr := e.step(step, t, u, p)
@@ -1178,7 +1277,7 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 	}); err != nil {
 		// The receipt rename may already have happened. Resume checks it
 		// before deciding whether to restore.
-		return e.failStep(rec, contract.StepReceipt, err, true)
+		return e.failStep(rec, contract.StepReceipt, e.notRecorded(rec, err), true)
 	}
 	e.fault(PointReceipt)
 	if err := l.withJournal(bk, func() error {
@@ -1197,12 +1296,20 @@ func (e *Engine) runApply(ctx context.Context, l *locks, self platform.ProcessId
 	}); err != nil {
 		if receiptOutcome == contract.OutcomeDeferred {
 			err = fmt.Errorf("%w: %s (cannot record hand-over: %w)", ErrHandoverPending, u.ID(), err)
+		} else {
+			err = e.notRecorded(rec, err)
 		}
 		return e.failStep(rec, contract.StepReceipt, err, true)
 	}
 	e.fault(PointIdle)
 	if receiptOutcome == contract.OutcomeDeferred {
 		return fmt.Errorf("%w: %s hand-over awaits operator action and verification", ErrHandoverPending, u.ID())
+	}
+	if err := e.checkOwnMark(ctx, l, desc.Unit, t.partial); err != nil {
+		return err
+	}
+	if e.opts.Applied != nil {
+		e.opts.Applied(runID)
 	}
 	return nil
 }
@@ -1230,6 +1337,7 @@ func (e *Engine) step(ctx context.Context, t *tx, u contract.Unit, p contract.Pl
 		runner := t.containedRunner(false)
 		runner.lock = &t.opMu
 		res, err := u.Verify(platform.WithCommandRunner(ctx, runner), p)
+		t.partial = isPartial(res)
 		e.fault(PointVerified)
 		switch {
 		case err != nil || res.Outcome == contract.OutcomeVerified:
@@ -1263,7 +1371,7 @@ func (e *Engine) failRun(ctx context.Context, l *locks, rec *Record, m *Manifest
 		return err
 	}
 	left, restoreLogErr, restoreErr := e.restoreRun(ctx, l, rec, m, after, StatusIdle)
-	err = errors.Join(err, restoreLogErr)
+	err = errors.Join(err, restoreLogErr, e.keptAfterRestore(after))
 	if restoreErr != nil {
 		return errors.Join(err, e.failStep(rec, contract.StepRevert, restoreErr, true))
 	}
@@ -1312,7 +1420,10 @@ func (e *Engine) emitBackupWarnings(runID contract.RunID, unit contract.UnitID, 
 func (e *Engine) restoreRun(ctx context.Context, l *locks, rec *Record, m *Manifest, after *afterLog, next Status) (left *FilesLeftError, logErr, err error) {
 	rec.Status, rec.Step = StatusRestoring, contract.StepRevert
 	if err := l.withJournal(ctx, func() error { return e.writeRecord(rec) }); err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%w: nothing was put back: %w", ErrRestoreFailed, err)
+	}
+	notClosed := func(err error) error {
+		return fmt.Errorf("%w: the files are put back, but the run could not be closed: %w", ErrRestoreFailed, err)
 	}
 	e.fault(PointRestoreStart)
 	var output io.Writer
@@ -1329,6 +1440,7 @@ func (e *Engine) restoreRun(ctx context.Context, l *locks, rec *Record, m *Manif
 		logErr = fmt.Errorf("%w: %w", ErrToolLog, openErr)
 	}
 	left, err = e.restore(ctx, l, rec, m, after, output)
+	left.forScope(e.opts.Scope)
 	if err != nil {
 		return left, logErr, err
 	}
@@ -1336,7 +1448,7 @@ func (e *Engine) restoreRun(ctx context.Context, l *locks, rec *Record, m *Manif
 		RunID: rec.RunID, Unit: rec.Unit, PlanDigest: rec.PlanDigest,
 		Time: e.opts.Now().UTC(), Outcome: contract.OutcomeFailed,
 	}); err != nil {
-		return left, logErr, err
+		return left, logErr, notClosed(err)
 	}
 	e.fault(PointRestored)
 	if left.orNil() != nil {
@@ -1344,12 +1456,12 @@ func (e *Engine) restoreRun(ctx context.Context, l *locks, rec *Record, m *Manif
 	}
 	rec.Status = next
 	if err := l.withJournal(ctx, func() error {
-		if _, err := e.markDependantsStaleLocked(rec.Unit, rec.RunID, staleReasonRestore); err != nil {
+		if err := e.markDependantsStaleLocked(rec.Unit, rec.RunID, staleReasonRestore); err != nil {
 			return err
 		}
 		return e.writeRecord(rec)
 	}); err != nil {
-		return left, logErr, err
+		return left, logErr, notClosed(err)
 	}
 	return left, logErr, nil
 }

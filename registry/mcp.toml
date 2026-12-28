@@ -1,6 +1,10 @@
 # MCP server catalog (EPC-012, ADR 0005 sections 2e and 10).
 # Every stdio server is pinned to an exact SemVer version; chat-account
 # connectors are off by default in coding-agent sessions.
+#
+# When you raise a version that a published wskit has written, add the old one to
+# earlier_versions = ["1.2.3"]. Without it an undo would leave the old entry, as if
+# a person had changed it.
 
 schema_version = 1
 
@@ -9,8 +13,8 @@ id = "context7"
 kind = "coding"
 transport = "stdio"
 command = "npx"
-args = ["-y", "@upstash/context7-mcp@1.0.21"]
-version = "1.0.21"
+args = ["-y", "@upstash/context7-mcp@4.9.15"]
+version = "4.9.15"
 default_enabled = false
 requires_signin = false
 source = "https://github.com/upstash/context7"
@@ -21,8 +25,8 @@ id = "playwright"
 kind = "coding"
 transport = "stdio"
 command = "npx"
-args = ["-y", "@playwright/mcp@0.0.28"]
-version = "0.0.28"
+args = ["-y", "@playwright/mcp@0.0.87"]
+version = "0.0.87"
 default_enabled = false
 requires_signin = false
 source = "https://github.com/microsoft/playwright-mcp"
@@ -36,18 +40,6 @@ url = "https://api.githubcopilot.com/mcp/"
 version = "1.0.0"
 default_enabled = false
 requires_signin = true
-signin_note = "Sign in to GitHub MCP through the agent client OAuth flow; never store raw PATs in config files."
+signin_note = "Nobody has tested the sign-in to GitHub yet. If a program asks for a token instead, leave this server out: a token must not stand in a settings file."
 source = "https://github.com/github/github-mcp-server"
 purpose = "GitHub repository, issue, and pull-request access"
-
-[[mcp_server]]
-id = "chat-workspace"
-kind = "chat-connector"
-transport = "http"
-url = "https://mcp.example.com/chat"
-version = "1.0.0"
-default_enabled = false
-requires_signin = true
-signin_note = "Complete OAuth sign-in in the interactive session only when explicitly opted in."
-source = "https://modelcontextprotocol.io/specification"
-purpose = "Chat-account workspace connector (off by default in coding-agent sessions)"

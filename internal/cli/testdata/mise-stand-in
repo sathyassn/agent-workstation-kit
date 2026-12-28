@@ -1,0 +1,20 @@
+#!/bin/sh
+# Stand-in for mise in a test home. It answers the two questions that the
+# runtimes part asks. The file "installed" says that the version is there. As mise does,
+# every command writes into the folders for state and cache.
+state=${MISE_STATE_DIR:-$HOME/.local/state/mise}
+cache=${MISE_CACHE_DIR:-$HOME/.cache/mise}
+mkdir -p "$state/tracked-configs" "$cache"
+echo "$1" >> "$state/tracked-configs/made-up"
+echo "$1" >> "$cache/latest-version"
+case "$1" in
+current)
+  if [ -f "$HOME/.config/mise/config.toml" ]; then echo 24.18.0; fi
+  ;;
+where)
+  [ "$2" = "node@24.18.0" ] && [ -f "$HOME/installed" ]
+  ;;
+*)
+  exit 64
+  ;;
+esac

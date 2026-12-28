@@ -1,987 +1,691 @@
-package firewall_test
+package firewall
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io/fs"
+	"maps"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
-	"github.com/sathyassn/agent-workstation-kit/internal/engine"
-	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
+	"github.com/sathyassn/agent-workstation-kit/internal/guard"
+	"github.com/sathyassn/agent-workstation-kit/internal/guard/guardtest"
+	"github.com/sathyassn/agent-workstation-kit/internal/managed"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform/darwin"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
-	"github.com/sathyassn/agent-workstation-kit/internal/units/firewall"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/meshvpn"
 )
 
-type fakeInspector struct {
-	id       platform.ProcessIdentity
-	deadPIDs map[int]bool
-}
+const (
+	privateName = "tailscale0"
+	localName   = "enp1s0"
+)
 
-func (f fakeInspector) Self(context.Context) (platform.ProcessIdentity, error) { return f.id, nil }
-func (f fakeInspector) Alive(_ context.Context, id platform.ProcessIdentity) (bool, error) {
-	if f.deadPIDs != nil && f.deadPIDs[id.PID] {
-		return false, nil
-	}
-	return true, nil
-}
-
-type fakeDeadMan struct {
-	proof         firewall.DeadManArmProof
-	bootID        string
-	expectedRunID contract.RunID
-	recoveryClaim firewall.DeadManRecoveryClaim
-	earlierBoot   bool
-	consoleOnly   bool
-}
-
-func (d *fakeDeadMan) ArmProof(context.Context) (firewall.DeadManArmProof, error) {
-	return d.proof, nil
-}
-func (d *fakeDeadMan) CurrentBootID(context.Context) (string, error) { return d.bootID, nil }
-func (d *fakeDeadMan) ExpectedRunID(context.Context) (contract.RunID, error) {
-	if d.expectedRunID != "" {
-		return d.expectedRunID, nil
-	}
-	return d.proof.RunID, nil
-}
-func (d *fakeDeadMan) RecoveryClaim(_ context.Context, _ contract.RunID) (firewall.DeadManRecoveryClaim, error) {
-	return d.recoveryClaim, nil
-}
-func (d *fakeDeadMan) EarlierBootArmed(context.Context) (bool, error) { return d.earlierBoot, nil }
-func (d *fakeDeadMan) ConsoleOnly(context.Context) (bool, error)      { return d.consoleOnly, nil }
-
-type fakeUFW struct {
-	snap          firewall.UFWSnapshot
-	applies       int
-	failApplyOnce bool
-	onApply       func(context.Context) error
-}
-
-func (f *fakeUFW) Read(context.Context) (firewall.UFWSnapshot, error) {
-	s := f.snap
-	s.MDNSInterfaces = slices.Clone(s.MDNSInterfaces)
-	return s, nil
-}
-
-func (f *fakeUFW) Apply(ctx context.Context, snap firewall.UFWSnapshot) error {
-	f.applies++
-	if f.onApply != nil {
-		if err := f.onApply(ctx); err != nil {
-			return err
+func TestOptions(t *testing.T) {
+	t.Parallel()
+	type options = map[contract.ConfigKey]string
+	for name, tc := range map[string]struct {
+		in   options
+		want config
+		bad  contract.ConfigKey
+	}{
+		"none":             {in: options{KeyRemoteAccess: "on"}, want: config{mdns: mdnsOff, sshPort: 22, remoteAccess: true}},
+		"no access":        {in: options{KeyRemoteAccess: "false"}, want: config{mdns: mdnsOff, sshPort: 22}},
+		"unknown access":   {in: options{KeyRemoteAccess: "no"}, bad: KeyRemoteAccess},
+		"nothing said":     {in: options{}, bad: KeyRemoteAccess},
+		"all":              {in: options{KeyMDNS: "on-interfaces", KeyMDNSInterfaces: "wlan0, eth0,eth0", KeySSHPort: "2222", KeyRemoteAccess: "off"}, want: config{mdns: mdnsInterfaces, interfaces: []string{"eth0", "wlan0"}, sshPort: 2222}},
+		"true":             {in: options{KeyMDNS: "true", KeyRemoteAccess: "true"}, want: config{mdns: mdnsOn, sshPort: 22, remoteAccess: true}},
+		"another word":     {in: options{KeyMDNS: "maybe"}, bad: KeyMDNS},
+		"no names":         {in: options{KeyMDNS: "on-interfaces", KeyMDNSInterfaces: " , "}, bad: KeyMDNSInterfaces},
+		"names without it": {in: options{KeyMDNS: "on", KeyMDNSInterfaces: "eth0"}, bad: KeyMDNSInterfaces},
+		"an option":        {in: options{KeyMDNS: "on-interfaces", KeyMDNSInterfaces: "--force"}, bad: KeyMDNSInterfaces},
+		"every name":       {in: options{KeyMDNS: "on-interfaces", KeyMDNSInterfaces: "eth+"}, bad: KeyMDNSInterfaces},
+		"port 0":           {in: options{KeySSHPort: "0"}, bad: KeySSHPort},
+		"port 65536":       {in: options{KeySSHPort: "65536"}, bad: KeySSHPort},
+	} {
+		got, err := parseConfig(tc.in)
+		if tc.bad != "" {
+			if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), string(tc.bad)) {
+				t.Errorf("%s: %v, want an error about %s", name, err, tc.bad)
+			}
+			continue
+		}
+		if err != nil || got.mdns != tc.want.mdns || !slices.Equal(got.interfaces, tc.want.interfaces) || got.sshPort != tc.want.sshPort || got.remoteAccess != tc.want.remoteAccess {
+			t.Errorf("%s: %+v, %v, want %+v", name, got, err, tc.want)
 		}
 	}
-	if f.failApplyOnce {
-		f.failApplyOnce = false
-		return errors.New("injected UFW apply failure")
+}
+
+func TestAvahiFile(t *testing.T) {
+	t.Parallel()
+	const before = "# mine\n[server]\nuse-ipv4=yes\n#allow-interfaces=eth0\ndeny-interfaces=eth9\n\n[publish]\npublish-workstation=yes\n# end\n"
+	const after = "# mine\n[server]\nuse-ipv4=yes\n#allow-interfaces=eth0\ndeny-interfaces=eth9,tailscale0\nallow-interfaces=enp1s0,wlp2s0\n\n[publish]\npublish-workstation=no\n# end\n"
+	names := []string{localName, "wlp2s0"}
+	got := avahiFile(before, names, privateName)
+	if got != after {
+		t.Errorf("file =\n%s\nwant\n%s", got, after)
 	}
-	snap.MDNSInterfaces = slices.Clone(snap.MDNSInterfaces)
-	f.snap = snap
-	return nil
-}
-
-type fakeAvahi struct {
-	snap           firewall.AvahiSnapshot
-	applies        int
-	reloads        int
-	failReloadOnce bool
-}
-
-func (f *fakeAvahi) Read(context.Context) (firewall.AvahiSnapshot, error) { return f.snap, nil }
-func (f *fakeAvahi) Apply(_ context.Context, snap firewall.AvahiSnapshot) error {
-	f.applies++
-	f.snap = snap
-	return nil
-}
-func (f *fakeAvahi) Reload(context.Context) error {
-	if f.failReloadOnce {
-		f.failReloadOnce = false
-		return errors.New("injected avahi reload failure")
+	if again := avahiFile(got, names, privateName); again != got {
+		t.Errorf("the second time =\n%s", again)
 	}
-	f.reloads++
-	return nil
+	const empty = "[server]\nallow-interfaces=enp1s0\n[publish]\npublish-workstation=no\n"
+	if got := avahiFile("", names[:1], ""); got != empty {
+		t.Errorf("without a file =\n%s", got)
+	}
+	// The end of the file stays as the person left it.
+	for _, end := range []string{"", "\n", "\n\n"} {
+		if got, want := avahiFile(strings.TrimSuffix(before, "\n")+end, names, privateName), strings.TrimSuffix(after, "\n")+end; got != want {
+			t.Errorf("with the end %q =\n%q\nwant\n%q", end, got, want)
+		}
+		if got, want := avahiFile("[server]\n[publish]"+end, names[:1], ""), "[server]\nallow-interfaces=enp1s0\n[publish]\npublish-workstation=no"+end; got != want {
+			t.Errorf("a new line before the end %q = %q, want %q", end, got, want)
+		}
+	}
 }
 
-type fakeAppFW struct {
-	snap    firewall.AppFirewallSnapshot
-	applies int
+func TestAvahiFileThatNamesAValueTwice(t *testing.T) {
+	t.Parallel()
+	for text, want := range map[string]string{
+		"[server]\nallow-interfaces=a\n\n[publish]\npublish-workstation=yes\npublish-workstation=no\n": "publish-workstation more than once, in the lines 5, 6",
+		"[server]\ndeny-interfaces=a\n[wide]\n[server]\ndeny-interfaces=b":                             "deny-interfaces more than once, in the lines 2, 5",
+		"[server]\nallow-interfaces=a\n#allow-interfaces=b\n[wide]\nallow-interfaces=c\n":              "",
+		"[server]\nuse-ipv4=yes\nuse-ipv4=yes\n":                                                       "",
+	} {
+		if got := namedTwice(text); (want == "") != (got == "") || !strings.Contains(got, want) {
+			t.Errorf("%q: %q, want %q", text, got, want)
+		}
+	}
 }
 
-func (f *fakeAppFW) Read(context.Context) (firewall.AppFirewallSnapshot, error) { return f.snap, nil }
-func (f *fakeAppFW) Apply(_ context.Context, snap firewall.AppFirewallSnapshot) error {
-	f.applies++
-	f.snap = snap
-	return nil
-}
-
-// rootedHost reads declared paths under the test root, as the engine does.
-type rootedHost struct {
-	*firewall.OSHost
-	root string
-}
-
-func (h *rootedHost) ReadFile(ctx context.Context, path string) (firewall.FileState, error) {
-	return h.OSHost.ReadFile(ctx, filepath.Join(h.root, path))
-}
-
-type revertTx struct {
-	root          string
-	declared      map[string]bool
-	backups       map[contract.BackupRef][]byte
-	modes         map[contract.BackupRef]fs.FileMode
-	owners        map[contract.BackupRef]contract.Owner
-	writtenOwners map[string]contract.Owner
-	events        []contract.Event
-}
-
-type runIDTx struct {
-	*revertTx
-	runID contract.RunID
-}
-
-func (r *runIDTx) RunID() contract.RunID { return r.runID }
-
+// Logins of the tests. The addresses are for documentation.
 var (
-	_ contract.Tx               = (*revertTx)(nil)
-	_ firewall.BackupReader     = (*revertTx)(nil)
-	_ firewall.BackupMetaReader = (*revertTx)(nil)
-	_ firewall.RunIDProvider    = (*runIDTx)(nil)
+	overPrivate = Login{Way: guard.PrivateNetworkSSH, Local: netip.MustParseAddrPort("192.0.2.7:22")}
+	overLocal   = Login{Local: netip.MustParseAddrPort("198.51.100.7:22")}
+	overDesktop = Login{Way: guard.RemoteDesktop, Local: netip.MustParseAddrPort("192.0.2.7:4000")}
+	overScreen  = Login{Way: guard.RemoteDesktop, Local: netip.MustParseAddrPort("192.0.2.7:5900")}
+	atMachine   = Login{Way: guard.Console}
 )
 
-func (r *revertTx) Backup(ref contract.BackupRef) ([]byte, bool) {
-	b, ok := r.backups[ref]
-	if !ok {
-		return nil, false
+func networkOf(a netip.Addr) (string, error) {
+	switch a {
+	case overPrivate.Local.Addr():
+		return privateName, nil
+	case overLocal.Local.Addr():
+		return localName, nil
 	}
-	return bytes.Clone(b), true
-}
-func (r *revertTx) BackupMode(ref contract.BackupRef) (fs.FileMode, bool) {
-	m, ok := r.modes[ref]
-	return m, ok
-}
-func (r *revertTx) BackupOwner(ref contract.BackupRef) (contract.Owner, bool) {
-	o, ok := r.owners[ref]
-	return o, ok
-}
-func (r *revertTx) resolve(path string) string {
-	if r.root == "" {
-		return path
-	}
-	return filepath.Join(r.root, path)
-}
-func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm fs.FileMode, owner contract.Owner) error {
-	if !r.declared[path] {
-		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
-	}
-	realPath := r.resolve(path)
-	if err := os.WriteFile(realPath, data, perm); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	if err := os.Chmod(realPath, perm); err != nil {
-		return fmt.Errorf("chmod %s: %w", path, err)
-	}
-	if r.writtenOwners == nil {
-		r.writtenOwners = make(map[string]contract.Owner)
-	}
-	r.writtenOwners[path] = owner
-	return nil
-}
-func (r *revertTx) Remove(_ context.Context, path string) error {
-	if !r.declared[path] {
-		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
-	}
-	if err := os.Remove(r.resolve(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove %s: %w", path, err)
-	}
-	return nil
-}
-func (r *revertTx) Emit(e contract.Event) { r.events = append(r.events, e) }
-func (r *revertTx) RenderTemplate(context.Context, string, contract.TemplateID, contract.TemplateVars, fs.FileMode, contract.Owner) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) EnsureBlock(context.Context, string, contract.ManagedBlock) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) RemoveBlock(context.Context, string, contract.BlockID) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) Package(context.Context, contract.PackageState) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) Service(context.Context, contract.ServiceState) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) UserGroup(context.Context, contract.UserGroupState) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) Check(context.Context, contract.CheckSpec) (contract.CheckResult, error) {
-	return contract.CheckResult{}, errors.New("not implemented")
-}
-func (r *revertTx) SetState(ctx context.Context, p contract.StateProvider, k contract.StateKey, want contract.State) error {
-	if err := p.Write(ctx, k, want); err != nil {
-		return fmt.Errorf("set state %s: %w", k, err)
-	}
-	return nil
-}
-func (r *revertTx) Run(context.Context, contract.Command) (contract.CommandResult, error) {
-	return contract.CommandResult{}, errors.New("not implemented")
+	return "", nil
 }
 
-func loadVerifiedReceiptAndBackups(t *testing.T, journalDir, root string, desc contract.Description) (contract.Receipt, *revertTx) {
+// scene is one machine and one person.
+type scene struct {
+	on     bool     // UFW before
+	rules  []string // of UFW before
+	login  Login
+	lost   bool // nobody can say how the person is connected
+	state  meshvpn.State
+	in     map[contract.ConfigKey]string
+	change func(t *testing.T, m *platformtest.UFW)
+}
+
+// folder is a temporary folder without a link in its path. The record needs that.
+func folder(t *testing.T) string {
 	t.Helper()
-	entries, err := os.ReadDir(filepath.Join(journalDir, "receipts"))
-	if err != nil || len(entries) == 0 {
-		t.Fatalf("expected receipts, got %v err=%v", entries, err)
-	}
-	var receipt contract.Receipt
-	found := false
-	for _, ent := range entries {
-		raw, err := os.ReadFile(filepath.Join(journalDir, "receipts", ent.Name())) //nolint:gosec // temp receipt
-		if err != nil {
-			t.Fatalf("read receipt: %v", err)
-		}
-		var cand contract.Receipt
-		if err := json.Unmarshal(raw, &cand); err != nil {
-			t.Fatalf("unmarshal receipt: %v", err)
-		}
-		if cand.Outcome == contract.OutcomeVerified {
-			receipt = cand
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Fatal("no verified receipt found")
-	}
-
-	backupDir := filepath.Join(journalDir, "backups", string(receipt.RunID))
-	rawManifest, err := os.ReadFile(filepath.Join(backupDir, "manifest.json")) //nolint:gosec // temp manifest
+	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
-		t.Fatalf("read manifest: %v", err)
+		t.Fatal(err)
 	}
-	var manifest engine.Manifest
-	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
-		t.Fatalf("unmarshal manifest: %v", err)
-	}
+	return dir
+}
 
-	rtx := &revertTx{
-		root:     root,
-		declared: make(map[string]bool, len(desc.OwnedPaths)),
-		backups:  make(map[contract.BackupRef][]byte, len(manifest.Entries)+len(manifest.States)),
-		modes:    make(map[contract.BackupRef]fs.FileMode, len(manifest.Entries)),
-		owners:   make(map[contract.BackupRef]contract.Owner, len(manifest.Entries)),
+func (s scene) unit(t *testing.T) (*managed.Unit, *platformtest.UFW) {
+	t.Helper()
+	m, err := platformtest.NewUFW(folder(t), s.on, s.rules...)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, p := range desc.OwnedPaths {
-		rtx.declared[p] = true
+	if err := m.AddCards(localName, "wlp2s0"); err != nil {
+		t.Fatal(err)
 	}
-	for _, ent := range manifest.Entries {
-		if ent.Data == "" {
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join(backupDir, ent.Data)) //nolint:gosec // temp file backup
-		if err != nil {
-			t.Fatalf("read file backup %s: %v", ent.Data, err)
-		}
-		for _, ch := range receipt.Changes {
-			if ch.Target == ent.Path && ch.Backup != "" {
-				rtx.backups[ch.Backup] = b
-				rtx.modes[ch.Backup] = ent.Mode
-				rtx.owners[ch.Backup] = contract.Owner{UID: ent.UID, GID: ent.GID}
+	if s.change != nil {
+		s.change(t, m)
+	}
+	if s.state == "" {
+		s.state = meshvpn.Up
+	}
+	u, err := New(Options{
+		OS: platform.Linux, Host: m.Host(), Dir: "/record", Guard: &guardtest.Timer{}, InterfaceOf: networkOf,
+		Login: func(context.Context) (Login, error) {
+			if s.lost {
+				return Login{}, ErrNoLogin
 			}
-		}
-	}
-	for _, st := range manifest.States {
-		if st.Data == "" {
-			continue
-		}
-		snapBytes, err := os.ReadFile(filepath.Join(backupDir, st.Data)) //nolint:gosec // temp state backup
-		if err != nil {
-			t.Fatalf("read state backup %s: %v", st.Data, err)
-		}
-		for _, ch := range receipt.Changes {
-			if ch.Action == contract.ActionSet && strings.HasPrefix(ch.Target, string(st.Provider)+":") {
-				rtx.backups[ch.Backup] = snapBytes
+			return s.login, nil
+		},
+		PrivateNetwork: func(context.Context) (meshvpn.Network, error) {
+			n := meshvpn.Network{State: s.state}
+			if s.state == meshvpn.Up {
+				n.Interface = privateName
 			}
-		}
-	}
-	return receipt, rtx
-}
-
-func TestConfigParsingAndMDNSValidation(t *testing.T) {
-	t.Parallel()
-
-	// Work default: mdns=off, ssh.port=22, remote_access=on.
-	cfg, nonDef, err := firewall.ParseConfig(firewall.OSLinux, nil)
-	if err != nil {
-		t.Fatalf("ParseConfig(default): %v", err)
-	}
-	if cfg.MDNS != firewall.MDNSOff || cfg.SSHPort != 22 || !cfg.RemoteAccess || len(nonDef) != 0 {
-		t.Fatalf("unexpected defaults: cfg=%+v nonDef=%v", cfg, nonDef)
-	}
-	notices := strings.Join(firewall.PlanNotices(cfg), "\n")
-	if !strings.Contains(notices, "printer") || !strings.Contains(notices, "AirPlay") {
-		t.Fatalf("mdns=off notice missing discovery impact: %s", notices)
-	}
-
-	// Valid on-interfaces.
-	cfgIf, nonDefIf, err := firewall.ParseConfig(firewall.OSLinux, map[contract.ConfigKey]string{
-		firewall.ConfigKeyMDNS:           "on-interfaces",
-		firewall.ConfigKeyMDNSInterfaces: "wlan0, eth0",
+			return n, nil
+		},
 	})
 	if err != nil {
-		t.Fatalf("ParseConfig(on-interfaces): %v", err)
+		t.Fatal(err)
 	}
-	if !slices.Equal(cfgIf.MDNSInterfaces, []string{"eth0", "wlan0"}) || len(nonDefIf) != 2 {
-		t.Fatalf("unexpected on-interfaces parse: cfg=%+v nonDef=%v", cfgIf, nonDefIf)
-	}
+	return u, m
+}
 
-	// Refusals with field paths (TSK-038 AC-1).
-	for _, tc := range []struct {
-		name string
-		raw  map[contract.ConfigKey]string
-		want string
+// withAccess are the options in on a machine that takes incoming access, unless they
+// say something else.
+func withAccess(in map[contract.ConfigKey]string) contract.Inputs {
+	out := map[contract.ConfigKey]string{KeyRemoteAccess: "on"}
+	maps.Copy(out, in)
+	return contract.Inputs{Config: out}
+}
+
+func (s scene) preview(t *testing.T) (plan contract.Plan, notes string, ways []guard.Way) {
+	t.Helper()
+	u, m := s.unit(t)
+	in := withAccess(s.in)
+	plan, err := u.Plan(t.Context(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines, err := u.PlanNotes(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ways, err = u.Ways(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Changes(); len(got) != 0 {
+		t.Errorf("the preview ran %q", got)
+	}
+	notes = strings.Join(lines, "\n")
+	for _, address := range []string{"192.0.2.", "198.51.100.", "2001:db8"} {
+		if strings.Contains(notes+strings.Join(plan.BlockedBy, "\n"), address) {
+			t.Errorf("the preview names an address:\n%s\n%q", notes, plan.BlockedBy)
+		}
+	}
+	return plan, notes, ways
+}
+
+// settings are the targets that the plan changes, in its order.
+func settings(p contract.Plan) []string {
+	var out []string
+	for _, ch := range p.Changes {
+		if name, ok := strings.CutPrefix(ch.Target, "ufw:"); ok && ch.Action != contract.ActionNone {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func TestThePreviewNamesYourConnection(t *testing.T) {
+	t.Parallel()
+	const sshRule, localRule, desktopRule = "ufw.rule:tailscale0:22/tcp", "ufw.rule:enp1s0:22/tcp", "ufw.rule:tailscale0:4000/tcp"
+	ssh, console := []guard.Way{guard.PrivateNetworkSSH}, []guard.Way{guard.Console}
+	for name, tc := range map[string]struct {
+		scene
+		first []string // the first changes
+		says  string
+		ways  []guard.Way
 	}{
-		{"invalid_mdns", map[contract.ConfigKey]string{firewall.ConfigKeyMDNS: "maybe"}, "firewall.mdns"},
-		{"empty_on_interfaces", map[contract.ConfigKey]string{firewall.ConfigKeyMDNS: "on-interfaces"}, "firewall.mdns_interfaces"},
-		{"ifaces_with_off", map[contract.ConfigKey]string{firewall.ConfigKeyMDNS: "off", firewall.ConfigKeyMDNSInterfaces: "eth0"}, "firewall.mdns_interfaces"},
-		{"mesh_iface_in_mdns", map[contract.ConfigKey]string{firewall.ConfigKeyMDNS: "on-interfaces", firewall.ConfigKeyMDNSInterfaces: "eth0,tailscale0"}, "firewall.mdns_interfaces"},
-		{"unknown_key", map[contract.ConfigKey]string{"firewall.bogus": "1"}, "firewall.bogus"},
+		"over the private network": {scene{login: overPrivate}, []string{sshRule}, "over SSH, port 22, over the private network (tailscale0). The rule for this comes first", ssh},
+		"with a remote desktop":    {scene{login: overDesktop}, []string{desktopRule, sshRule}, "over the remote desktop, port 4000", ssh},
+		"over a local network":     {scene{login: overLocal}, []string{localRule, sshRule}, "over the network of enp1s0. The rule for this comes first", ssh},
+		// With UFW off the kit counts only on an exact rule of yours (A12): it adds its own
+		// rule for your connection, and yours stays.
+		"your own rule for it": {scene{login: overLocal, rules: []string{"allow 22/tcp"}}, []string{localRule, sshRule}, "allow 22/tcp (lets in from every network)", ssh},
+		"the firewall is on":   {scene{login: overLocal, on: true}, []string{sshRule}, "closes nothing that is open now", ssh},
+		"at the machine":       {scene{login: atMachine}, []string{sshRule}, "You are at the machine itself", ssh},
+		"another port":         {scene{login: overPrivate, in: map[contract.ConfigKey]string{KeySSHPort: "2222"}}, []string{sshRule, "ufw.rule:tailscale0:2222/tcp"}, "port 22", ssh},
+		"without the SSH server": {scene{login: atMachine, change: func(_ *testing.T, m *platformtest.UFW) {
+			m.SetUnit("ssh.socket", platformtest.FakeUnit{File: "disabled"})
+		}}, []string{sshRule}, "a new login at the machine itself", console},
+		"no incoming access": {scene{login: atMachine, in: map[contract.ConfigKey]string{KeyRemoteAccess: "off"}}, nil, "You are at the machine itself", console},
 	} {
-		_, _, err := firewall.ParseConfig(firewall.OSLinux, tc.raw)
-		if !errors.Is(err, firewall.ErrInvalidConfig) || !strings.Contains(err.Error(), tc.want) {
-			t.Fatalf("%s: got err=%v, want ErrInvalidConfig naming %q", tc.name, err, tc.want)
-		}
-	}
-}
-
-func TestAvahiConfigRenderAndCheck(t *testing.T) {
-	t.Parallel()
-	orig := []byte("# avahi\n[server]\nuse-ipv4=yes\ndeny-interfaces=docker0,virbr0\nallow-interfaces=eth0,tailscale0\n[publish]\npublish-workstation=yes\n")
-
-	// mdns=off preserves operator deny-interfaces (docker0,virbr0) while appending tailscale0,
-	// removes allow-interfaces, and sets publish-workstation=no.
-	offBytes := firewall.RenderAvahiConfig(orig, firewall.MDNSOff, nil, "tailscale0")
-	if issues := firewall.CheckAvahiConfig(offBytes, firewall.MDNSOff, nil, "tailscale0"); len(issues) != 0 {
-		t.Fatalf("CheckAvahiConfig(off): %v\n%s", issues, offBytes)
-	}
-	if !strings.Contains(string(offBytes), "use-ipv4=yes") {
-		t.Fatalf("unrelated line lost:\n%s", offBytes)
-	}
-	if !strings.Contains(string(offBytes), "deny-interfaces=docker0,virbr0,tailscale0") {
-		t.Fatalf("operator deny-interfaces not preserved:\n%s", offBytes)
-	}
-
-	// mdns=on with empty discovered LAN interfaces omits allow-interfaces cleanly.
-	onEmpty := firewall.RenderAvahiConfig(orig, firewall.MDNSOn, nil, "tailscale0")
-	if issues := firewall.CheckAvahiConfig(onEmpty, firewall.MDNSOn, nil, "tailscale0"); len(issues) != 0 {
-		t.Fatalf("CheckAvahiConfig(on empty): %v\n%s", issues, onEmpty)
-	}
-
-	// mdns=on-interfaces sets allow-interfaces=eth0,wlan0 and preserves operator deny-interfaces.
-	onBytes := firewall.RenderAvahiConfig(orig, firewall.MDNSOnInterfaces, []string{"wlan0", "eth0"}, "tailscale0")
-	if issues := firewall.CheckAvahiConfig(onBytes, firewall.MDNSOnInterfaces, []string{"eth0", "wlan0"}, "tailscale0"); len(issues) != 0 {
-		t.Fatalf("CheckAvahiConfig(on-interfaces): %v\n%s", issues, onBytes)
-	}
-	// Idempotent second render.
-	onBytes2 := firewall.RenderAvahiConfig(onBytes, firewall.MDNSOnInterfaces, []string{"eth0", "wlan0"}, "tailscale0")
-	if !bytes.Equal(onBytes, onBytes2) {
-		t.Fatalf("RenderAvahiConfig not idempotent:\n1:\n%s\n2:\n%s", onBytes, onBytes2)
-	}
-}
-
-func TestDeadManGatesAndMeshVPNPreservation(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	tmp := t.TempDir()
-	avahiPath := filepath.Join(tmp, "avahi-daemon.conf")
-	if err := os.WriteFile(avahiPath, []byte("[server]\n[publish]\n"), 0o644); err != nil { //nolint:gosec // temp fixture
-		t.Fatalf("write avahi: %v", err)
-	}
-
-	ufw := &fakeUFW{snap: firewall.UFWSnapshot{Version: 1, Enabled: false}}
-	avahi := &fakeAvahi{snap: firewall.AvahiSnapshot{Version: 1, Enabled: true, Active: true}}
-
-	// 1. Missing tx.RunID() fails closed with ErrDeadManRequired even when timer arm matches ExpectedRunID.
-	dm := &fakeDeadMan{
-		proof:         firewall.DeadManArmProof{RunID: "run-fw-1", BootID: "boot-1", Acknowledged: true},
-		bootID:        "boot-1",
-		expectedRunID: "run-fw-1",
-	}
-	host := firewall.NewOSHost(firewall.OSLinux,
-		firewall.WithAvahiConfigPath(avahiPath),
-		firewall.WithDeadManStatus(dm),
-		firewall.WithUFWController(ufw),
-		firewall.WithAvahiController(avahi),
-		firewall.WithMeshVPNProof(firewall.MeshVPNProof{Proven: true, Interface: "tailscale0", Port: 22}),
-	)
-	u := firewall.New(host)
-	plan, err := u.Plan(ctx, contract.Inputs{})
-	if err != nil {
-		t.Fatalf("Plan: %v", err)
-	}
-	// Blocking 1: Plan() directly surfaces mDNS default reason, source, and discovery impact.
-	foundMDNSNotice := false
-	for _, ch := range plan.Changes {
-		if ch.Action == contract.ActionNone &&
-			strings.Contains(ch.Target, "registry/presets.toml") &&
-			strings.Contains(ch.Target, "AirPlay") {
-			foundMDNSNotice = true
-		}
-	}
-	if !foundMDNSNotice {
-		t.Fatalf("expected Plan.Changes to surface mDNS default reason/source/impact, got %+v", plan.Changes)
-	}
-	if err := u.Apply(ctx, &revertTx{declared: map[string]bool{avahiPath: true}}, plan); !errors.Is(err, firewall.ErrDeadManRequired) {
-		t.Fatalf("Apply without tx.RunID() = %v, want ErrDeadManRequired", err)
-	}
-	if ufw.applies != 0 || avahi.applies != 0 {
-		t.Fatalf("mutated state despite missing tx.RunID(): ufw=%d avahi=%d", ufw.applies, avahi.applies)
-	}
-
-	// 2. Another run on same boot is refused with zero mutations.
-	if err := u.Apply(ctx, &runIDTx{revertTx: &revertTx{declared: map[string]bool{avahiPath: true}}, runID: "run-other"}, plan); !errors.Is(err, firewall.ErrDeadManRequired) {
-		t.Fatalf("Apply(another run, same boot) = %v, want ErrDeadManRequired", err)
-	}
-
-	// 3. remote_access=off without DeadManConsoleOnly() blocks Plan and refuses Apply.
-	dmNoConsole := &fakeDeadMan{bootID: "boot-1", consoleOnly: false}
-	uNoConsole := firewall.New(firewall.NewOSHost(firewall.OSLinux,
-		firewall.WithAvahiConfigPath(avahiPath),
-		firewall.WithDeadManStatus(dmNoConsole),
-		firewall.WithUFWController(ufw),
-		firewall.WithAvahiController(avahi),
-	))
-	inConsole := contract.Inputs{Config: map[contract.ConfigKey]string{firewall.ConfigKeyRemoteAccess: "off"}}
-	planNC, err := uNoConsole.Plan(ctx, inConsole)
-	if err != nil {
-		t.Fatalf("Plan(no console): %v", err)
-	}
-	if len(planNC.BlockedBy) == 0 {
-		t.Fatal("expected blocker when remote_access=off without consoleOnly")
-	}
-	if err := uNoConsole.Apply(ctx, &revertTx{declared: map[string]bool{avahiPath: true}}, planNC); !errors.Is(err, firewall.ErrDeadManRequired) {
-		t.Fatalf("Apply(no console) = %v, want ErrDeadManRequired", err)
-	}
-
-	// 4. Mesh-VPN preservation: Apply refuses if ssh.port mismatches proven mesh-VPN port.
-	planWrongPort, err := u.Plan(ctx, contract.Inputs{Config: map[contract.ConfigKey]string{firewall.ConfigKeySSHPort: "2222"}})
-	if err != nil {
-		t.Fatalf("Plan(wrong port): %v", err)
-	}
-	if err := u.Apply(ctx, &runIDTx{revertTx: &revertTx{declared: map[string]bool{avahiPath: true}}, runID: "run-fw-1"}, planWrongPort); !errors.Is(err, firewall.ErrMeshListenerSevered) {
-		t.Fatalf("Apply(severing proven mesh SSH port) = %v, want ErrMeshListenerSevered", err)
-	}
-	if ufw.applies != 0 {
-		t.Fatalf("UFW mutated despite ErrMeshListenerSevered: %d", ufw.applies)
-	}
-
-	// 5. Revert refuses wrong r.Unit, refuses UFW backup that severs proven mesh-VPN SSH,
-	// and honours run-bound DeadManRecoveryClaim on earlier boot.
-	if err := u.Revert(ctx, &revertTx{}, contract.Receipt{Unit: contract.UnitSSH, RunID: "run-fw-1"}); !errors.Is(err, firewall.ErrInvalidConfig) {
-		t.Fatalf("Revert(wrong unit) = %v, want ErrInvalidConfig", err)
-	}
-	badUFWSnap, _ := json.Marshal(firewall.UFWSnapshot{Version: 1, Enabled: true, DefaultIncoming: "deny", MeshSSHAllowed: false})
-	badRec := contract.Receipt{
-		Unit:  contract.UnitFirewall,
-		RunID: "run-fw-1",
-		Changes: []contract.AppliedChange{
-			{Change: contract.Change{Target: string(contract.ProviderUFW) + ":" + string(firewall.StateKeyUFW), Action: contract.ActionSet}, Backup: "b-ufw"},
-		},
-	}
-	if err := u.Revert(ctx, &revertTx{backups: map[contract.BackupRef][]byte{"b-ufw": badUFWSnap}}, badRec); !errors.Is(err, firewall.ErrMeshListenerSevered) {
-		t.Fatalf("Revert(severing mesh SSH) = %v, want ErrMeshListenerSevered", err)
-	}
-
-	// 5b. Blocking 2: Revert verifies state snapshot digest (ErrChecksumMismatch),
-	// live state drift (ErrPlanDrifted), and fails closed on unknown state target!
-	corruptRec := contract.Receipt{
-		Unit:  contract.UnitFirewall,
-		RunID: "run-fw-1",
-		Changes: []contract.AppliedChange{
-			{Change: contract.Change{Target: string(contract.ProviderUFW) + ":" + string(firewall.StateKeyUFW), Action: contract.ActionSet, Before: "deadbeef"}, Backup: "b-ufw"},
-		},
-	}
-	if err := u.Revert(ctx, &revertTx{backups: map[contract.BackupRef][]byte{"b-ufw": badUFWSnap}}, corruptRec); !errors.Is(err, firewall.ErrChecksumMismatch) {
-		t.Fatalf("Revert(state snapshot checksum mismatch) = %v, want ErrChecksumMismatch", err)
-	}
-	driftRec := contract.Receipt{
-		Unit:  contract.UnitFirewall,
-		RunID: "run-fw-1",
-		Changes: []contract.AppliedChange{
-			{Change: contract.Change{Target: string(contract.ProviderUFW) + ":" + string(firewall.StateKeyUFW), Action: contract.ActionSet, After: "wrong-after-digest"}, Backup: "b-ufw"},
-		},
-	}
-	if err := u.Revert(ctx, &revertTx{backups: map[contract.BackupRef][]byte{"b-ufw": badUFWSnap}}, driftRec); !errors.Is(err, firewall.ErrPlanDrifted) {
-		t.Fatalf("Revert(live state drifted) = %v, want ErrPlanDrifted", err)
-	}
-	unknownStateRec := contract.Receipt{
-		Unit:  contract.UnitFirewall,
-		RunID: "run-fw-1",
-		Changes: []contract.AppliedChange{
-			{Change: contract.Change{Target: "unknown:firewall.unknown", Action: contract.ActionSet}, Backup: "b-unk"},
-		},
-	}
-	if err := u.Revert(ctx, &revertTx{backups: map[contract.BackupRef][]byte{"b-unk": []byte("{}")}}, unknownStateRec); !errors.Is(err, firewall.ErrInvalidConfig) {
-		t.Fatalf("Revert(unknown state target) = %v, want ErrInvalidConfig", err)
-	}
-
-	// 5c. Revert restores UFW when ONLY DefaultOutgoing differs (deny -> allow -> deny).
-	ufwOut := &fakeUFW{snap: firewall.UFWSnapshot{
-		Version:         1,
-		Enabled:         true,
-		DefaultIncoming: "deny",
-		DefaultOutgoing: "allow",
-		DefaultRouted:   "deny",
-		MeshSSHAllowed:  true,
-		MeshInterface:   "tailscale0",
-		SSHPort:         22,
-		MDNSInterfaces:  []string{},
-	}}
-	wantDenyOut, _ := json.Marshal(firewall.UFWSnapshot{
-		Version:         1,
-		Enabled:         true,
-		DefaultIncoming: "deny",
-		DefaultOutgoing: "deny",
-		DefaultRouted:   "deny",
-		MeshSSHAllowed:  true,
-		MeshInterface:   "tailscale0",
-		SSHPort:         22,
-		MDNSInterfaces:  []string{},
-	})
-	uOut := firewall.New(firewall.NewOSHost(firewall.OSLinux,
-		firewall.WithDeadManStatus(&fakeDeadMan{bootID: "boot-1", consoleOnly: true}),
-		firewall.WithUFWController(ufwOut),
-	))
-	recOut := contract.Receipt{
-		Unit:  contract.UnitFirewall,
-		RunID: "run-out",
-		Changes: []contract.AppliedChange{
-			{Change: contract.Change{Target: string(contract.ProviderUFW) + ":" + string(firewall.StateKeyUFW), Action: contract.ActionSet}, Backup: "b-out"},
-		},
-	}
-	if err := uOut.Revert(ctx, &revertTx{backups: map[contract.BackupRef][]byte{"b-out": wantDenyOut}}, recOut); err != nil {
-		t.Fatalf("Revert(DefaultOutgoing=deny): %v", err)
-	}
-	if ufwOut.snap.DefaultOutgoing != "deny" {
-		t.Fatalf("Revert did not restore DefaultOutgoing=deny: got %q", ufwOut.snap.DefaultOutgoing)
-	}
-
-	dmRec := &fakeDeadMan{
-		earlierBoot:   true,
-		bootID:        "boot-2",
-		recoveryClaim: firewall.DeadManRecoveryClaim{RunID: "run-earlier", EarlierBoot: true, Authorized: true},
-	}
-	uRec := firewall.New(firewall.NewOSHost(firewall.OSLinux, firewall.WithDeadManStatus(dmRec)))
-	if err := uRec.Revert(ctx, &revertTx{}, contract.Receipt{Unit: contract.UnitFirewall, RunID: "run-earlier"}); err != nil {
-		t.Fatalf("Revert(matching recovery claim) = %v, want nil", err)
-	}
-}
-
-func TestLinuxApplyVerifyDriftRollbackResumeAndRevertThroughRealEngine(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	tmp := t.TempDir()
-	realTmp, err := filepath.EvalSymlinks(tmp)
-	if err != nil {
-		t.Fatalf("EvalSymlinks: %v", err)
-	}
-	fsRoot := filepath.Join(realTmp, "fsroot")
-	avahiRel := firewall.DefaultAvahiConfigPath
-	avahiPath := filepath.Join(fsRoot, avahiRel)
-	journalDir := filepath.Join(realTmp, "journal")
-	lockPath := filepath.Join(realTmp, "host.lock")
-	for _, d := range []string{filepath.Dir(avahiPath), journalDir} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			t.Fatalf("mkdir %s: %v", d, err)
-		}
-	}
-	origAvahi := []byte("# prior avahi\n[server]\nuse-ipv4=yes\n[publish]\npublish-workstation=yes\n")
-	if err := os.WriteFile(avahiPath, origAvahi, 0o640); err != nil { //nolint:gosec // temp fixture
-		t.Fatalf("write avahi: %v", err)
-	}
-
-	lanIfaces := []string{"lo", "eth0", "wlan0", "tailscale0"}
-	ufw := &fakeUFW{snap: firewall.UFWSnapshot{Version: 1, Enabled: false, DefaultIncoming: "allow", DefaultOutgoing: "allow", DefaultRouted: "deny"}}
-	avahi := &fakeAvahi{snap: firewall.AvahiSnapshot{Version: 1, Enabled: true, Active: true}}
-	ufwProv := firewall.NewUFWStateProvider(ufw)
-	avahiProv := firewall.NewAvahiStateProvider(avahi)
-	dm := &fakeDeadMan{bootID: "boot-fw", consoleOnly: true}
-	owner := contract.Owner{UID: os.Getuid(), GID: os.Getgid()}
-
-	host := &rootedHost{root: fsRoot, OSHost: firewall.NewOSHost(firewall.OSLinux,
-		firewall.WithAvahiConfigPath(avahiRel),
-		firewall.WithOwner(owner),
-		firewall.WithLANInterfaceLister(func(context.Context) ([]string, error) { return lanIfaces, nil }),
-		firewall.WithDeadManStatus(dm),
-		firewall.WithUFWController(ufw),
-		firewall.WithUFWProvider(ufwProv),
-		firewall.WithAvahiController(avahi),
-		firewall.WithAvahiProvider(avahiProv),
-	)}
-	origAvahiState, err := host.ReadFile(ctx, avahiRel)
-	if err != nil || !origAvahiState.HasOwner {
-		t.Fatalf("ReadFile(orig avahi): state=%+v err=%v", origAvahiState, err)
-	}
-	u := firewall.New(host)
-	// A test Root with ScopeUser passes the Wave 1 root admission check; the
-	// unit still describes its own scope.
-	eng, err := engine.New(engine.Options{
-		JournalDir:      journalDir,
-		HostLock:        lockPath,
-		Root:            fsRoot,
-		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
-		Scope:           contract.ScopeUser,
-		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-fw")),
-		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-fw"}},
-		Providers: map[contract.StateProviderName]contract.StateProvider{
-			contract.ProviderUFW:       ufwProv,
-			contract.ProviderUnitMasks: avahiProv,
-		},
-	})
-	if err != nil {
-		t.Fatalf("engine.New: %v", err)
-	}
-
-	// 1. mdns=on-interfaces (eth0): injected UFW failure rolls back avahi-daemon.conf byte-for-byte!
-	inOnIf := contract.Inputs{Config: map[contract.ConfigKey]string{
-		firewall.ConfigKeyMDNS:           "on-interfaces",
-		firewall.ConfigKeyMDNSInterfaces: "eth0",
-		firewall.ConfigKeyRemoteAccess:   "off",
-	}}
-	plan, err := eng.Plan(ctx, u, inOnIf)
-	if err != nil {
-		t.Fatalf("eng.Plan(on-interfaces): %v", err)
-	}
-	ufw.failApplyOnce = true
-	if err := eng.Apply(ctx, u, plan); err == nil {
-		t.Fatal("expected injected UFW failure")
-	}
-	if got, _ := os.ReadFile(avahiPath); !bytes.Equal(got, origAvahi) { //nolint:gosec // temp file
-		t.Fatalf("avahi-daemon.conf not rolled back after UFW failure: %q", got)
-	}
-
-	// 2. Clean Apply succeeds, Verify passes all 3 checks, Status reports zero drift.
-	if err := eng.Apply(ctx, u, plan); err != nil {
-		t.Fatalf("eng.Apply(on-interfaces): %v", err)
-	}
-	res, err := u.Verify(ctx, plan)
-	if err != nil || res.Outcome != contract.OutcomeVerified {
-		t.Fatalf("Verify(on-interfaces) = %q err=%v checks=%+v", res.Outcome, err, res.Checks)
-	}
-	stClean, err := u.Status(ctx)
-	if err != nil || !stClean.Applied || len(stClean.Drift) != 0 {
-		t.Fatalf("Status(clean) = %+v err=%v", stClean, err)
-	}
-
-	// Blocking 5: Previewing a different Plan (mdns=off) MUST NOT mutate Status baseline!
-	if _, err := u.Plan(ctx, contract.Inputs{Config: map[contract.ConfigKey]string{
-		firewall.ConfigKeyMDNS:         "off",
-		firewall.ConfigKeyRemoteAccess: "off",
-	}}); err != nil {
-		t.Fatalf("preview Plan(off): %v", err)
-	}
-	stAfterPreview, err := u.Status(ctx)
-	if err != nil || !stAfterPreview.Applied || len(stAfterPreview.Drift) != 0 {
-		t.Fatalf("Status drifted after preview-only Plan: %+v err=%v", stAfterPreview, err)
-	}
-
-	// 3. Interrupted Revert (avahi Reload fails after file restore) resumes cleanly!
-	desc, _ := u.Describe(ctx)
-	receipt, rtx := loadVerifiedReceiptAndBackups(t, journalDir, fsRoot, desc)
-	avahi.failReloadOnce = true
-	reloadsBefore := avahi.reloads
-	if err := firewall.New(host).Revert(ctx, rtx, receipt); err == nil {
-		t.Fatal("expected injected avahi Reload failure during Revert")
-	}
-	if got, _ := os.ReadFile(avahiPath); !bytes.Equal(got, origAvahi) { //nolint:gosec // temp file
-		t.Fatalf("expected avahi-daemon.conf restored before reload failure: %q", got)
-	}
-	if err := firewall.New(host).Revert(ctx, rtx, receipt); err != nil {
-		t.Fatalf("retry Revert: %v", err)
-	}
-	if avahi.reloads != reloadsBefore+1 || ufw.snap.Enabled {
-		t.Fatalf("retry Revert did not complete: reloads=%d ufw=%+v", avahi.reloads, ufw.snap)
-	}
-	if gotOwner := rtx.writtenOwners[avahiRel]; gotOwner != origAvahiState.Owner {
-		t.Fatalf("Revert did not preserve owner: got %+v want %+v", gotOwner, origAvahiState.Owner)
-	}
-
-	// 4. mdns=on discovers non-mesh LAN interfaces (eth0, wlan0), excludes tailscale0,
-	// detects a newly added LAN interface (eth1) as drift in Verify & Status (TSK-038 AC-2),
-	// and reverts cleanly!
-	onJournal := filepath.Join(realTmp, "journal-on")
-	onLock := filepath.Join(realTmp, "host-on.lock")
-	if err := os.MkdirAll(onJournal, 0o700); err != nil {
-		t.Fatalf("mkdir onJournal: %v", err)
-	}
-	engOn, err := engine.New(engine.Options{
-		JournalDir:      onJournal,
-		HostLock:        onLock,
-		Root:            fsRoot,
-		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
-		Scope:           contract.ScopeUser,
-		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-fw")),
-		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-fw"}},
-		Providers: map[contract.StateProviderName]contract.StateProvider{
-			contract.ProviderUFW:       ufwProv,
-			contract.ProviderUnitMasks: avahiProv,
-		},
-	})
-	if err != nil {
-		t.Fatalf("engine.New(on): %v", err)
-	}
-	inOn := contract.Inputs{Config: map[contract.ConfigKey]string{
-		firewall.ConfigKeyMDNS:         "on",
-		firewall.ConfigKeyRemoteAccess: "off",
-	}}
-	planOn, err := engOn.Plan(ctx, u, inOn)
-	if err != nil {
-		t.Fatalf("engOn.Plan(on): %v", err)
-	}
-	if err := engOn.Apply(ctx, u, planOn); err != nil {
-		t.Fatalf("engOn.Apply(on): %v", err)
-	}
-	if !slices.Equal(ufw.snap.MDNSInterfaces, []string{"eth0", "wlan0"}) {
-		t.Fatalf("mdns=on UFW interfaces = %v, want [eth0 wlan0]", ufw.snap.MDNSInterfaces)
-	}
-	// Add new LAN interface after apply -> Verify & Status MUST report drift!
-	lanIfaces = append(lanIfaces, "eth1")
-	resDrift, err := u.Verify(ctx, planOn)
-	if err != nil || resDrift.Outcome != contract.OutcomeFailed {
-		t.Fatalf("Verify after new LAN iface = %q err=%v, want failed", resDrift.Outcome, err)
-	}
-	stDrift, err := u.Status(ctx)
-	if err != nil || len(stDrift.Drift) == 0 {
-		t.Fatalf("Status after new LAN iface = %+v err=%v, want drift", stDrift, err)
-	}
-	// Revert mdns=on restores exact earlier UFW + Avahi state.
-	recOn, rtxOn := loadVerifiedReceiptAndBackups(t, onJournal, fsRoot, desc)
-	if err := firewall.New(host).Revert(ctx, rtxOn, recOn); err != nil {
-		t.Fatalf("Revert(linux mdns=on): %v", err)
-	}
-	if ufw.snap.Enabled || len(ufw.snap.MDNSInterfaces) != 0 {
-		t.Fatalf("Revert(linux mdns=on) did not restore UFW: %+v", ufw.snap)
-	}
-
-	// 5. mdns=off stops & disables avahi-daemon, removes 5353/udp rules, verifies, and reverts!
-	offJournal := filepath.Join(realTmp, "journal-off")
-	offLock := filepath.Join(realTmp, "host-off.lock")
-	if err := os.MkdirAll(offJournal, 0o700); err != nil {
-		t.Fatalf("mkdir offJournal: %v", err)
-	}
-	engOff, err := engine.New(engine.Options{
-		JournalDir:      offJournal,
-		HostLock:        offLock,
-		Root:            fsRoot,
-		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
-		Scope:           contract.ScopeUser,
-		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-fw")),
-		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-fw"}},
-		Providers: map[contract.StateProviderName]contract.StateProvider{
-			contract.ProviderUFW:       ufwProv,
-			contract.ProviderUnitMasks: avahiProv,
-		},
-	})
-	if err != nil {
-		t.Fatalf("engine.New(off): %v", err)
-	}
-	inOff := contract.Inputs{Config: map[contract.ConfigKey]string{
-		firewall.ConfigKeyMDNS:         "off",
-		firewall.ConfigKeyRemoteAccess: "off",
-	}}
-	planOff, err := engOff.Plan(ctx, u, inOff)
-	if err != nil {
-		t.Fatalf("engOff.Plan(off): %v", err)
-	}
-	if err := engOff.Apply(ctx, u, planOff); err != nil {
-		t.Fatalf("engOff.Apply(off): %v", err)
-	}
-	if len(ufw.snap.MDNSInterfaces) != 0 || avahi.snap.Active || avahi.snap.Enabled {
-		t.Fatalf("mdns=off expected no 5353/udp and avahi stopped/disabled: ufw=%+v avahi=%+v", ufw.snap, avahi.snap)
-	}
-	recOff, rtxOff := loadVerifiedReceiptAndBackups(t, offJournal, fsRoot, desc)
-	if err := firewall.New(host).Revert(ctx, rtxOff, recOff); err != nil {
-		t.Fatalf("Revert(linux mdns=off): %v", err)
-	}
-	if ufw.snap.Enabled || !avahi.snap.Active || !avahi.snap.Enabled {
-		t.Fatalf("Revert(linux mdns=off) did not restore UFW/avahi: ufw=%+v avahi=%+v", ufw.snap, avahi.snap)
-	}
-
-	// 6. Real-engine interrupted Apply + eng.Resume(RestoreOnly: true) restores prior state!
-	resJournal := filepath.Join(realTmp, "journal-res")
-	resLock := filepath.Join(realTmp, "host-res.lock")
-	if err := os.MkdirAll(resJournal, 0o700); err != nil {
-		t.Fatalf("mkdir resJournal: %v", err)
-	}
-	preResumeAvahi, _ := os.ReadFile(avahiPath) //nolint:gosec // temp file
-	applyCtx, cancelApply := context.WithCancel(ctx)
-	ufw.onApply = func(rctx context.Context) error {
-		ufw.onApply = nil
-		cancelApply()
-		<-rctx.Done()
-		return rctx.Err()
-	}
-	deadPID := 999993
-	eng1, err := engine.New(engine.Options{
-		JournalDir:      resJournal,
-		HostLock:        resLock,
-		Root:            fsRoot,
-		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
-		Scope:           contract.ScopeUser,
-		Grace:           15 * time.Millisecond,
-		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-fw-res")),
-		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: deadPID, BootID: "boot-fw-res"}},
-		Providers: map[contract.StateProviderName]contract.StateProvider{
-			contract.ProviderUFW:       ufwProv,
-			contract.ProviderUnitMasks: avahiProv,
-		},
-	})
-	if err != nil {
-		t.Fatalf("engine.New(res 1): %v", err)
-	}
-	planRes, err := eng1.Plan(ctx, u, inOnIf)
-	if err != nil {
-		t.Fatalf("eng1.Plan: %v", err)
-	}
-	if err := eng1.Apply(applyCtx, u, planRes); !errors.Is(err, engine.ErrCancelled) {
-		t.Fatalf("eng1.Apply(cancelled) = %v, want engine.ErrCancelled", err)
-	}
-	ufw.onApply = nil
-	eng2, err := engine.New(engine.Options{
-		JournalDir:      resJournal,
-		HostLock:        resLock,
-		Root:            fsRoot,
-		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
-		Scope:           contract.ScopeUser,
-		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-fw-res")),
-		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-fw-res"}, deadPIDs: map[int]bool{deadPID: true}},
-		Providers: map[contract.StateProviderName]contract.StateProvider{
-			contract.ProviderUFW:       ufwProv,
-			contract.ProviderUnitMasks: avahiProv,
-		},
-	})
-	if err != nil {
-		t.Fatalf("engine.New(res 2): %v", err)
-	}
-	resAct, err := eng2.Resume(ctx, nil, engine.ResumeOptions{RestoreOnly: true})
-	if err != nil || resAct.Action != engine.ResumeRestored {
-		t.Fatalf("eng2.Resume = %+v err=%v, want restored", resAct, err)
-	}
-	if got, _ := os.ReadFile(avahiPath); !bytes.Equal(got, preResumeAvahi) { //nolint:gosec // temp file
-		t.Fatalf("eng.Resume did not restore avahi-daemon.conf: %q", got)
-	}
-}
-
-func TestMacOSAppFirewallModesAndRevert(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	tmp := t.TempDir()
-	realTmp, err := filepath.EvalSymlinks(tmp)
-	if err != nil {
-		t.Fatalf("EvalSymlinks: %v", err)
-	}
-	fsRoot := filepath.Join(realTmp, "fsroot")
-	journalDir := filepath.Join(realTmp, "journal-mac")
-	lockPath := filepath.Join(realTmp, "host-mac.lock")
-	for _, d := range []string{fsRoot, journalDir} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			t.Fatalf("mkdir %s: %v", d, err)
-		}
-	}
-
-	origSnap := firewall.AppFirewallSnapshot{Version: 1, GlobalEnabled: false, StealthMode: false, BlockBonjourIncoming: false}
-	appFW := &fakeAppFW{snap: origSnap}
-	appProv := firewall.NewMacOSAppFirewallStateProvider(appFW)
-	dm := &fakeDeadMan{bootID: "boot-mac-fw", consoleOnly: true}
-	host := firewall.NewOSHost(firewall.OSMacOS,
-		firewall.WithDeadManStatus(dm),
-		firewall.WithMacOSAppFirewallController(appFW),
-		firewall.WithMacOSAppFirewallProvider(appProv),
-	)
-	u := firewall.New(host)
-	eng, err := engine.New(engine.Options{
-		JournalDir:      journalDir,
-		HostLock:        lockPath,
-		Root:            fsRoot,
-		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
-		Scope:           contract.ScopeUser,
-		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-mac-fw")),
-		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-mac-fw"}},
-		Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderAppFirewall: appProv},
-	})
-	if err != nil {
-		t.Fatalf("engine.New: %v", err)
-	}
-
-	// Exercise all 3 macOS mDNS modes (off, on, on-interfaces) with Plan notice check,
-	// Apply, Verify, and exact Revert!
-	desc, _ := u.Describe(ctx)
-	for _, tc := range []struct {
-		name        string
-		cfg         map[contract.ConfigKey]string
-		wantStealth bool
-	}{
-		{"off", map[contract.ConfigKey]string{firewall.ConfigKeyMDNS: "off", firewall.ConfigKeyRemoteAccess: "off"}, true},
-		{"on", map[contract.ConfigKey]string{firewall.ConfigKeyMDNS: "on", firewall.ConfigKeyRemoteAccess: "off"}, false},
-		{"on_interfaces", map[contract.ConfigKey]string{firewall.ConfigKeyMDNS: "on-interfaces", firewall.ConfigKeyMDNSInterfaces: "en0", firewall.ConfigKeyRemoteAccess: "off"}, false},
-	} {
-		modeJournal := filepath.Join(realTmp, "journal-mac-"+tc.name)
-		modeLock := filepath.Join(realTmp, "host-mac-"+tc.name+".lock")
-		if err := os.MkdirAll(modeJournal, 0o700); err != nil {
-			t.Fatalf("mkdir %s: %v", modeJournal, err)
-		}
-		modeEng, err := engine.New(engine.Options{
-			JournalDir:      modeJournal,
-			HostLock:        modeLock,
-			Root:            fsRoot,
-			PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, realTmp),
-			Scope:           contract.ScopeUser,
-			Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-mac-fw")),
-			Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-mac-fw"}},
-			Providers:       map[contract.StateProviderName]contract.StateProvider{contract.ProviderAppFirewall: appProv},
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			plan, notes, ways := tc.preview(t)
+			got := settings(plan)
+			if len(plan.BlockedBy) != 0 || len(got) < len(tc.first) || !strings.Contains(notes, tc.says) || !slices.Equal(ways, tc.ways) {
+				t.Fatalf("blocked %q, changes %q, ways %q, notes\n%s", plan.BlockedBy, got, ways, notes)
+			}
+			if name == "no incoming access" {
+				// UFW is off, so it is turned on, and no rule opens anything.
+				if slices.ContainsFunc(got, func(key string) bool { return strings.HasPrefix(key, "ufw.rule:") }) || !slices.Contains(got, "ufw.on") {
+					t.Errorf("changes = %q", got)
+				}
+				return
+			}
+			if !slices.Equal(got[:len(tc.first)], tc.first) {
+				t.Errorf("changes = %q, want %q first", got, tc.first)
+			}
 		})
-		if err != nil {
-			t.Fatalf("engine.New(%s): %v", tc.name, err)
-		}
-		plan, err := modeEng.Plan(ctx, u, contract.Inputs{Config: tc.cfg})
-		if err != nil {
-			t.Fatalf("Plan(mac %s): %v", tc.name, err)
-		}
-		foundGap := false
-		for _, ch := range plan.Changes {
-			if ch.Action == contract.ActionNone && strings.Contains(ch.Target, "mDNSResponder") {
-				foundGap = true
-			}
-		}
-		if !foundGap {
-			t.Fatalf("Plan(mac %s) did not surface mDNSResponder gap: %+v", tc.name, plan.Changes)
-		}
-		if err := modeEng.Apply(ctx, u, plan); err != nil {
-			t.Fatalf("Apply(mac %s): %v", tc.name, err)
-		}
-		if !appFW.snap.GlobalEnabled || appFW.snap.StealthMode != tc.wantStealth || appFW.snap.BlockBonjourIncoming != tc.wantStealth {
-			t.Fatalf("macOS mdns=%s mismatch: %+v", tc.name, appFW.snap)
-		}
-		res, err := u.Verify(ctx, plan)
-		if err != nil || res.Outcome != contract.OutcomeVerified {
-			t.Fatalf("Verify(mac %s) = %q err=%v", tc.name, res.Outcome, err)
-		}
-		receipt, rtx := loadVerifiedReceiptAndBackups(t, modeJournal, fsRoot, desc)
-		if err := firewall.New(host).Revert(ctx, rtx, receipt); err != nil {
-			t.Fatalf("Revert(mac %s): %v", tc.name, err)
-		}
-		if appFW.snap != origSnap {
-			t.Fatalf("Revert(mac %s) did not restore app-firewall: got %+v want %+v", tc.name, appFW.snap, origSnap)
+	}
+}
+
+func TestWhatStopsTheFirewall(t *testing.T) {
+	t.Parallel()
+	const own = "allow in on tailscale0 to any port 22 proto tcp"
+	mdns := func(mode, names string) map[contract.ConfigKey]string {
+		return map[contract.ConfigKey]string{KeyMDNS: mode, KeyMDNSInterfaces: names}
+	}
+	avahi := func(service, socket string) func(*testing.T, *platformtest.UFW) {
+		return func(_ *testing.T, m *platformtest.UFW) {
+			m.SetUnit("avahi-daemon.service", platformtest.FakeUnit{File: service})
+			m.SetUnit("avahi-daemon.socket", platformtest.FakeUnit{File: socket})
 		}
 	}
-	_ = eng
+	remove := func(path string) func(*testing.T, *platformtest.UFW) {
+		return func(t *testing.T, m *platformtest.UFW) {
+			t.Helper()
+			if err := os.Remove(filepath.Join(m.Root, path)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	replace := func(path, old, text string) func(*testing.T, *platformtest.UFW) {
+		return func(t *testing.T, m *platformtest.UFW) {
+			t.Helper()
+			name := filepath.Join(m.Root, path)
+			if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(name) //nolint:gosec // below the test's own folder
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			if old != "" {
+				text = strings.Replace(string(data), old, text, 1)
+			}
+			if err := os.WriteFile(name, []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	withoutIPv6 := func(addresses string) func(*testing.T, *platformtest.UFW) {
+		return func(t *testing.T, m *platformtest.UFW) {
+			t.Helper()
+			replace("/etc/default/ufw", "IPV6=yes", "IPV6=no")(t, m)
+			replace("/proc/net/if_inet6", "", addresses)(t, m)
+		}
+	}
+	const (
+		getsAhead        = "the rule of the kit would come before it"
+		unknownOrderSays = "cannot read the order of the rules for IPv6 while UFW is not active, so it cannot tell"
+		loopback         = "00000000000000000000000000000001 01 80 10 80       lo\n"
+		onCard           = "20010db8000000000000000000000007 02 40 00 80   enp1s0\n"
+	)
+	for name, tc := range map[string]struct {
+		scene
+		blocks string // "" is not blocked
+	}{
+		"nobody knows how you came":   {scene{lost: true}, "cannot tell how you are connected"},
+		"an address of nobody":        {scene{login: Login{Local: netip.MustParseAddrPort("203.0.113.9:22")}}, "cannot tell how you are connected"},
+		"from the machine to itself":  {scene{login: Login{Local: netip.MustParseAddrPort("[::1]:22")}}, "cannot tell how you are connected"},
+		"unknown, and nothing closes": {scene{lost: true, on: true}, ""},
+		"unknown, and a rule goes":    {scene{lost: true, on: true, rules: []string{"allow in on enp1s0 to any port 22 proto tcp comment 'agent-workstation-kit'"}}, "cannot tell how you are connected"},
+		"no private network":          {scene{login: atMachine, state: meshvpn.NeedsSignIn}, "nobody signed this machine in to the private network yet"},
+		"connected without access":    {scene{login: overPrivate, in: map[contract.ConfigKey]string{KeyRemoteAccess: "off"}}, "takes no incoming access"},
+		"no UFW":                      {scene{login: atMachine, change: remove("/usr/sbin/ufw")}, "Apply the part packages first"},
+		"on, and not loaded":          {scene{login: atMachine, on: true, change: func(_ *testing.T, m *platformtest.UFW) { m.SetLoaded(false) }}, "sudo ufw disable"},
+		"ufw does not start": {scene{login: atMachine, change: func(_ *testing.T, m *platformtest.UFW) {
+			m.SetUnit("ufw.service", platformtest.FakeUnit{File: "masked"})
+		}}, "sudo systemctl unmask ufw"},
+		"your rule against it": {scene{login: atMachine, rules: []string{"deny in on tailscale0 to any port 22 proto tcp"}}, "sudo ufw delete deny in on tailscale0 to any port 22 proto tcp"},
+		// The kit writes only allow rules: a deny with its comment is somebody else's.
+		"a deny with the comment of the kit": {scene{login: atMachine, rules: []string{"deny in on tailscale0 to any port 22 proto tcp comment 'agent-workstation-kit'"}}, "your rule keeps it out. Take the rule away first: sudo ufw delete deny in on tailscale0 to any port 22 proto tcp"},
+		"your rule comes too late":           {scene{login: atMachine, on: true, rules: []string{"deny 22", own}}, "an earlier one can stop it: deny 22"},
+		"your rule is enough":                {scene{login: atMachine, on: true, rules: []string{own}}, ""},
+		"a wider rule against it":            {scene{login: atMachine, on: true, rules: []string{"deny 22"}}, "your rule `deny 22` keeps some or all of this out, and " + getsAhead},
+		"a range against it":                 {scene{login: atMachine, on: true, rules: []string{"reject 20:30/tcp"}}, getsAhead},
+		"the whole network is out":           {scene{login: atMachine, on: true, rules: []string{"deny in on tailscale0"}}, "sudo ufw prepend allow in on tailscale0 to any port 22 proto tcp"},
+		"one address is out":                 {scene{login: atMachine, on: true, rules: []string{"deny from 192.0.2.5"}}, "`deny from (an address)` keeps some"},
+		"a rule against mDNS":                {scene{login: atMachine, on: true, rules: []string{"deny 5353"}, in: mdns("on-interfaces", localName)}, getsAhead},
+		"let in before it is denied":         {scene{login: atMachine, on: true, rules: []string{"allow 22/tcp", "deny 22"}}, ""},
+		// The allow of the kit before it would take the limit away on that network.
+		"your limit":                {scene{login: atMachine, on: true, rules: []string{"limit 22/tcp"}}, "your rule `limit 22/tcp` keeps some or all of this out, and " + getsAhead},
+		"your limit on the network": {scene{login: atMachine, on: true, rules: []string{"limit in on tailscale0 to any port 22"}}, "sudo ufw prepend allow in on tailscale0 to any port 22 proto tcp"},
+		"your limit after an allow": {scene{login: atMachine, on: true, rules: []string{"allow 22/tcp", "limit 22/tcp"}}, ""},
+		"a limit of another port":   {scene{login: atMachine, rules: []string{"limit 2222/tcp"}}, ""},
+		// Your own limit for exactly this is your choice, and the kit counts on it (A11).
+		"your own limit": {scene{login: atMachine, on: true, rules: []string{"limit in on tailscale0 to any port 22 proto tcp"}}, ""},
+		// UFW is off, so wskit cannot read the order of the rules for IPv6 (A12).
+		"off: let in before it is denied": {scene{login: atMachine, rules: []string{"allow 22/tcp", "deny 22"}}, unknownOrderSays},
+		"off: your rule, then a deny":     {scene{login: atMachine, rules: []string{own, "deny 22"}}, unknownOrderSays},
+		"off: your limit":                 {scene{login: atMachine, rules: []string{"limit 22/tcp"}}, unknownOrderSays},
+		// The rule of a person came while UFW left IPv6 out, so only IPv4 has it. The
+		// kit counts only on what holds for both, and adds its own rule (A12).
+		"your rule only for IPv4": {scene{login: atMachine, on: true, change: func(_ *testing.T, m *platformtest.UFW) {
+			m.SetFamilyRules([]string{own}, nil)
+		}}, ""},
+		"your limit only for IPv4": {scene{login: atMachine, on: true, change: func(_ *testing.T, m *platformtest.UFW) {
+			m.SetFamilyRules([]string{"limit in on tailscale0 to any port 22 proto tcp"}, nil)
+		}}, "would take the place of your limit `limit in on tailscale0 to any port 22 proto tcp`"},
+		"off: your rule alone": {scene{login: atMachine, rules: []string{own}}, ""},
+		// An exact allow of a person behind a wider limit is accepted as before (A11).
+		"your rule behind a wider limit": {scene{login: atMachine, on: true, rules: []string{"limit 22/tcp", own}}, ""},
+		// The allow came while UFW left IPv6 out, so only IPv4 has it.
+		"an IPv6 deny behind an IPv4 allow": {scene{login: atMachine, on: true, change: func(_ *testing.T, m *platformtest.UFW) {
+			m.SetFamilyRules([]string{"allow 22/tcp", "deny 22/tcp"}, []string{"deny 22/tcp"})
+		}}, "your rule `deny 22/tcp` keeps some or all of this out, and " + getsAhead},
+		"another port is denied":      {scene{login: atMachine, rules: []string{"deny 25/tcp", "deny in on enp1s0", "route deny in on tailscale0", "deny out 22/tcp"}}, ""},
+		"denied behind the kit":       {scene{login: atMachine, on: true, rules: []string{own + " comment 'agent-workstation-kit'", "deny 22"}}, ""},
+		"IPv6 is left out":            {scene{login: atMachine, change: withoutIPv6(loopback + onCard)}, "Set IPV6=yes in that file first"},
+		"IPv6 without an address":     {scene{login: atMachine, change: withoutIPv6(loopback)}, ""},
+		"a value of Avahi twice":      {scene{login: atMachine, in: mdns("on", ""), change: replace("/etc/avahi/avahi-daemon.conf", "", "[server]\nallow-interfaces=a\nallow-interfaces=b\n")}, "names allow-interfaces more than once, in the lines 2, 3"},
+		"mDNS on no card":             {scene{login: atMachine, in: mdns("on-interfaces", "eth7")}, "no such network card. It has: enp1s0, wlp2s0"},
+		"mDNS on the private network": {scene{login: atMachine, in: mdns("on-interfaces", privateName)}, "keeps mDNS off it"},
+		"mDNS without Avahi":          {scene{login: atMachine, in: mdns("on", ""), change: remove("/usr/sbin/avahi-daemon")}, "Install the package avahi-daemon"},
+		"mDNS off without Avahi":      {scene{login: atMachine, change: remove("/usr/sbin/avahi-daemon")}, ""},
+		"half of Avahi":               {scene{login: atMachine, change: avahi("disabled", "enabled")}, "disable --now avahi-daemon.service avahi-daemon.socket"},
+		"Avahi is masked":             {scene{login: atMachine, change: avahi("masked", "masked")}, ""},
+		"mDNS and a masked Avahi":     {scene{login: atMachine, in: mdns("on", ""), change: avahi("masked", "masked")}, "unmask avahi-daemon.service"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			plan, notes, _ := tc.preview(t)
+			text := strings.Join(plan.BlockedBy, "|")
+			if (tc.blocks == "") != (text == "") || !strings.Contains(text, tc.blocks) || len(plan.BlockedBy) > 1 {
+				t.Errorf("blocked by %q, want one with %q; notes\n%s", plan.BlockedBy, tc.blocks, notes)
+			}
+			for says, only := range map[string][]string{
+				"wskit cannot say what comes in over IPv6. This machine has no address": {"IPv6 without an address"},
+				"your rule `deny 22` comes after the rule of the kit":                   {"denied behind the kit"},
+				"The kit counts on your own rules above":                                {"your rule is enough", "your own limit", "your rule behind a wider limit", "off: your rule alone"},
+				"so it cannot tell whether your rule holds for IPv4 and IPv6":           {"off: your rule alone"},
+				"comes before it and keeps counting":                                    {"your rule behind a wider limit"},
+				"does not hold for both IPv4 and IPv6. The kit adds its own rule":       {"your rule only for IPv4"},
+			} {
+				if strings.Contains(notes, says) != slices.Contains(only, name) {
+					t.Errorf("the notes say %q: %t\n%s", says, !slices.Contains(only, name), notes)
+				}
+			}
+		})
+	}
+}
+
+func TestThePreviewListsYourRules(t *testing.T) {
+	t.Parallel()
+	_, notes, _ := scene{login: overPrivate, rules: []string{
+		"allow 8080/tcp comment 'a name'", "allow from 192.0.2.9", "deny in on enp1s0 to any port 25 proto tcp",
+	}}.preview(t)
+	for _, want := range []string{
+		"These rules are not from the kit, and they stay:", "  allow 8080/tcp (lets in from every network)", "  allow from (an address)\n",
+		"  deny in on enp1s0 to any port 25 proto tcp", "lets in everything on tailscale0", "Printers and screens are no longer found",
+	} {
+		if !strings.Contains(notes+"\n", want) {
+			t.Errorf("the preview does not say %q:\n%s", want, notes)
+		}
+	}
+	if strings.Contains(notes, "a name") {
+		t.Errorf("the preview has the comment of a person:\n%s", notes)
+	}
+}
+
+// UFW was on before the kit and let no SSH in, so the undo closes it again and a person
+// confirms at the machine.
+func TestWaysOfTheUndo(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		scene
+		want []guard.Way
+	}{
+		"off before":              {scene{login: overPrivate}, nil},
+		"on, and SSH closed":      {scene{login: atMachine, on: true}, []guard.Way{guard.Console}},
+		"on, and SSH open before": {scene{login: atMachine, on: true, rules: []string{"allow 22/tcp"}}, nil},
+	} {
+		u, m := tc.unit(t)
+		p := &part{o: Options{
+			OS: platform.Linux, Host: m.Host(), InterfaceOf: networkOf,
+			Login: func(context.Context) (Login, error) { return tc.login, nil },
+			PrivateNetwork: func(context.Context) (meshvpn.Network, error) {
+				return meshvpn.Network{State: meshvpn.Up, Interface: privateName}, nil
+			},
+		}, unit: u}
+		p.ufw.Host = m.Host()
+		w, err := p.want(t.Context(), withAccess(nil))
+		if err != nil || !slices.Equal(w.UndoWays, tc.want) {
+			t.Errorf("%s: %q, %v, want %q", name, w.UndoWays, err, tc.want)
+		}
+	}
+}
+
+// remoteControlSays is the one sentence for a known program for remote control without
+// a connection that the system shows (A04).
+const remoteControlSays = "ARDAgent is running. The Kit cannot tell whether somebody is connected through it. If you are, do not go on."
+
+func TestTheFirewallOfAMac(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		change func(m *platformtest.AppFirewall)
+		login  Login
+		lost   bool
+		off    bool // no incoming access
+		blocks string
+		says   string
+		atMac  bool // a person confirms at the Mac
+	}{
+		"over Screen Sharing": {login: overScreen, says: "over the remote desktop, port 5900. The firewall lets Screen Sharing in"},
+		"a rule against Screen Sharing": {
+			login: overScreen, change: func(m *platformtest.AppFirewall) { m.ScreenSharing = "blocked." },
+			blocks: "--unblockapp /System/Library/CoreServices/RemoteManagement/screensharingd",
+		},
+		"nobody can tell about Screen Sharing": {
+			login: overScreen, change: func(m *platformtest.AppFirewall) { m.ScreenSharing = "somehow." },
+			says: "wskit cannot tell whether the firewall lets that program in", atMac: true,
+		},
+		"another remote desktop": {login: overDesktop, says: "confirm the change with a new login at the Mac itself", atMac: true},
+		"over Screen Sharing, and on": {
+			login: overScreen, change: func(m *platformtest.AppFirewall) { m.Set("globalstate", true) }, says: "The firewall is on already",
+		},
+		"over SSH":   {login: overPrivate, says: "You are connected over SSH, port 22. The firewall lets that program in"},
+		"at the Mac": {login: atMachine, says: "stays reachable from every network"},
+		// A04: the program is named, also when the firewall is on already.
+		"at the Mac, Remote Management runs": {login: Login{Way: guard.Console, RemoteControl: "ARDAgent"}, off: true, says: remoteControlSays},
+		"at the Mac, on, Remote Management runs": {
+			login: Login{Way: guard.Console, RemoteControl: "ARDAgent"}, off: true, change: func(m *platformtest.AppFirewall) { m.Set("globalstate", true) },
+			says: remoteControlSays,
+		},
+		"unknown":                {lost: true, blocks: "cannot tell how you are connected"},
+		"unknown, and on":        {lost: true, change: func(m *platformtest.AppFirewall) { m.Set("globalstate", true) }},
+		"block all":              {login: atMachine, change: func(m *platformtest.AppFirewall) { m.Set("blockall", true) }, blocks: "--setblockall off"},
+		"a rule against SSH":     {login: atMachine, change: func(m *platformtest.AppFirewall) { m.SSHBlocked = true }, blocks: "--unblockapp"},
+		"built-in programs out":  {login: atMachine, change: func(m *platformtest.AppFirewall) { m.Set("allowsigned", false) }, blocks: "--setallowsigned on"},
+		"no access, over SSH":    {login: overPrivate, off: true, blocks: "takes no incoming access"},
+		"no access, all blocked": {login: atMachine, off: true, change: func(m *platformtest.AppFirewall) { m.Set("blockall", true) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			m := platformtest.NewAppFirewall(true)
+			if tc.change != nil {
+				tc.change(m)
+			}
+			u, err := New(Options{
+				OS: platform.Darwin, Host: m.Host(folder(t)), Dir: "/record", Guard: &guardtest.Timer{}, InterfaceOf: networkOf,
+				Login: func(context.Context) (Login, error) {
+					if tc.lost {
+						return Login{}, ErrNoLogin
+					}
+					return tc.login, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			in := contract.Inputs{Config: map[contract.ConfigKey]string{KeyRemoteAccess: map[bool]string{true: "off", false: "on"}[tc.off]}}
+			plan, err := u.Plan(t.Context(), in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			notes, err := u.PlanNotes(plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text, said := strings.Join(plan.BlockedBy, "|"), strings.Join(notes, "\n")
+			if (tc.blocks == "") != (text == "") || !strings.Contains(text, tc.blocks) || !strings.Contains(said, tc.says) || strings.Contains(said, "192.0.2") {
+				t.Errorf("blocked by %q, want one with %q; notes\n%s\nwant %q", text, tc.blocks, said, tc.says)
+			}
+			// A04: beside the sentence about the program, nothing says that no
+			// connection can be cut.
+			if tc.login.RemoteControl != "" && strings.Contains(said, "no connection of yours can be cut") {
+				t.Errorf("the notes promise that no connection can be cut:\n%s", said)
+			}
+			ways, err := u.Ways(t.Context(), in)
+			if want := map[bool]guard.Way{true: guard.Console, false: guard.PrivateNetworkSSH}[tc.off || tc.atMac]; err != nil || !slices.Equal(ways, []guard.Way{want}) {
+				t.Errorf("ways = %q, %v, want %q", ways, err, want)
+			}
+			if got := m.Changes(); len(got) != 0 {
+				t.Errorf("the preview ran %q", got)
+			}
+		})
+	}
+}
+
+// Somebody sets a default policy to allow after the apply. The check fails, because
+// what no rule lets in gets in then.
+func TestFirewallVerifyIncomingAllowed(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		incoming, routed string
+		fails            bool
+	}{
+		"deny":           {"DROP", "DROP", false},
+		"reject":         {"REJECT", "REJECT", false},
+		"incoming allow": {"ACCEPT", "DROP", true},
+		"routed allow":   {"DROP", "ACCEPT", true},
+		"both allow":     {"ACCEPT", "ACCEPT", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, m := scene{on: true, change: func(t *testing.T, m *platformtest.UFW) {
+				t.Helper()
+				text := "IPV6=yes\nDEFAULT_INPUT_POLICY=\"" + tc.incoming + "\"\nDEFAULT_OUTPUT_POLICY=\"ACCEPT\"\nDEFAULT_FORWARD_POLICY=\"" + tc.routed + "\"\n"
+				if err := os.WriteFile(filepath.Join(m.Root, "/etc/default/ufw"), []byte(text), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}}.unit(t)
+			p := &part{o: Options{Host: m.Host()}}
+			p.ufw.Host = m.Host()
+			checks, err := p.checkUbuntu(t.Context(), config{mdns: mdnsOff, sshPort: defaultSSHPort})
+			if err != nil {
+				t.Fatal(err)
+			}
+			i := slices.IndexFunc(checks, func(c contract.CheckResult) bool { return c.Name == "What no rule lets in" })
+			if i < 0 || checks[i].OK == tc.fails {
+				t.Fatalf("checks = %+v, want a failure: %t", checks, tc.fails)
+			}
+			if tc.fails && !strings.Contains(checks[i].Detail, "sudo ufw default deny") {
+				t.Errorf("the check names no way back: %s", checks[i].Detail)
+			}
+		})
+	}
+}
+
+// The verify looks at what the system does now, not only at the file of UFW (A09).
+// Without an answer it says so, and it does not pass.
+func TestFirewallVerifyLoadedPolicy(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		loaded, forward string
+		fileAllows      bool // the file of UFW lets incoming traffic in too
+		fail            bool
+		says            string // "" passes
+		not             string
+	}{
+		"as the file":           {},
+		"loaded allow":          {loaded: "ACCEPT", says: "sudo ufw reload"},
+		"loaded drop":           {loaded: "DROP"},
+		"routed loaded allow":   {forward: "ACCEPT", says: "routed traffic that no rule lets in, although the settings of UFW say otherwise"},
+		"file and system allow": {fileAllows: true, says: "lets in incoming traffic that no rule lets in", not: "reload"},
+		"iptables says nothing": {fail: true, says: "cannot tell"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, m := scene{on: true, change: func(t *testing.T, m *platformtest.UFW) {
+				t.Helper()
+				if tc.fileAllows {
+					text := "IPV6=yes\nDEFAULT_INPUT_POLICY=\"ACCEPT\"\nDEFAULT_OUTPUT_POLICY=\"ACCEPT\"\nDEFAULT_FORWARD_POLICY=\"DROP\"\n"
+					if err := os.WriteFile(filepath.Join(m.Root, "/etc/default/ufw"), []byte(text), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}}.unit(t)
+			m.SetLoadedInput(tc.loaded, tc.fail)
+			m.SetLoadedForward(tc.forward)
+			p := &part{o: Options{Host: m.Host()}}
+			p.ufw.Host = m.Host()
+			checks, err := p.checkUbuntu(t.Context(), config{mdns: mdnsOff, sshPort: defaultSSHPort})
+			if err != nil {
+				t.Fatal(err)
+			}
+			i := slices.IndexFunc(checks, func(c contract.CheckResult) bool { return c.Name == "What no rule lets in now" })
+			if i < 0 || checks[i].OK != (tc.says == "") || !strings.Contains(checks[i].Detail, tc.says) || (tc.not != "" && strings.Contains(checks[i].Detail, tc.not)) {
+				t.Fatalf("checks = %+v, want %q without %q", checks, tc.says, tc.not)
+			}
+		})
+	}
+}
+
+// A firewall of macOS that blocks all incoming connections is on, so the plan keeps it
+// as it is and never turns Block All off.
+func TestTheFirewallOfAMacKeepsBlockAll(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		separate, on bool // separate: an earlier macOS that says Block All only in its switch (A16)
+		changes      bool
+	}{
+		"on":                    {on: true},
+		"on, an earlier macOS":  {separate: true, on: true},
+		"off, an earlier macOS": {separate: true, changes: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			m := platformtest.NewAppFirewall(true)
+			m.SeparateBlockAll = tc.separate
+			m.Set("globalstate", tc.on)
+			m.Set("blockall", true)
+			u, err := New(Options{
+				OS: platform.Darwin, Host: m.Host(folder(t)), Dir: "/record", Guard: &guardtest.Timer{}, InterfaceOf: networkOf,
+				Login: func(context.Context) (Login, error) { return atMachine, nil },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := u.Plan(t.Context(), contract.Inputs{Config: map[contract.ConfigKey]string{KeyRemoteAccess: "off"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(plan.BlockedBy) != 0 {
+				t.Errorf("blocked by %q", plan.BlockedBy)
+			}
+			changes := false
+			for _, ch := range plan.Changes {
+				changes = changes || (strings.HasSuffix(ch.Target, string(darwin.AppFirewallKeyOn)) && ch.Action != contract.ActionNone)
+			}
+			if changes != tc.changes {
+				t.Errorf("the plan changes the switch: %t, want %t; %+v", changes, tc.changes, plan.Changes)
+			}
+			// What the plan wants is Block All, which the kit can only keep.
+			p := &part{o: Options{OS: platform.Darwin, Login: func(context.Context) (Login, error) { return atMachine, nil }}, mac: darwin.AppFirewall{Host: m.Host(folder(t))}}
+			w, err := p.want(t.Context(), contract.Inputs{Config: map[contract.ConfigKey]string{KeyRemoteAccess: "off"}})
+			if err != nil || len(w.Settings) == 0 || w.Settings[0].Value != darwin.FirewallBlockAll {
+				t.Errorf("want = %+v, %v", w.Settings, err)
+			}
+			if got := m.Changes(); len(got) != 0 {
+				t.Errorf("the preview ran %q", got)
+			}
+			// SSH would be kept out.
+			plan, err = u.Plan(t.Context(), contract.Inputs{Config: map[contract.ConfigKey]string{KeyRemoteAccess: "on"}})
+			if err != nil || !strings.Contains(strings.Join(plan.BlockedBy, "|"), "--setblockall off") {
+				t.Errorf("with remote access: blocked by %q, %v", plan.BlockedBy, err)
+			}
+		})
+	}
 }

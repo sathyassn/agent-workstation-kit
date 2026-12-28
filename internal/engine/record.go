@@ -7,10 +7,9 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
@@ -147,7 +146,11 @@ type Record struct {
 	Command          *CommandRecord           `json:"command,omitempty"`
 	Claim            *Claim                   `json:"claim,omitempty"`
 	RestoreOnly      bool                     `json:"restore_only,omitempty"`
-	RootApproval     *rootApproval            `json:"root_approval,omitempty"`
+	// TakeBack: the safety timer takes the run back, which can have finished.
+	// Copies names what it saved of targets that a person may have changed.
+	TakeBack     bool          `json:"take_back,omitempty"`
+	Copies       []SavedCopy   `json:"copies,omitempty"`
+	RootApproval *rootApproval `json:"root_approval,omitempty"`
 	// Revert is the state of a revert to a restore point or of one unit. It is
 	// nil for an approved root unit revert, which its staged bundle describes,
 	// and for a receipt revert, which names the run it undoes in RevertedRun.
@@ -201,6 +204,13 @@ func (e *Engine) readRecord() (*Record, error) {
 		if r.receiptRevert() {
 			if r.Status == StatusReverting || r.Unit == "" || !r.RestoreOnly || platform.ValidateRunID(r.RevertedRun) != nil {
 				return nil, fmt.Errorf("%w: %q: invalid receipt revert record", ErrCorruptRecord, e.recordPath())
+			}
+			break
+		}
+		if r.TakeBack && r.rootUnitRevert() {
+			// The safety timer takes the undo back, also one that had finished.
+			if r.Unit == "" || r.Status == StatusApplying || !r.RestoreOnly {
+				return nil, fmt.Errorf("%w: %q: invalid record of an undo that is taken back", ErrCorruptRecord, e.recordPath())
 			}
 			break
 		}
@@ -270,12 +280,31 @@ func (e *Engine) LatestVerifiedReceipt(unit contract.UnitID) (contract.Receipt, 
 	return contract.Receipt{}, false, nil
 }
 
-func (e *Engine) writeJSON(path string, v any) error {
+// PlanUsed reports whether a verified run of unit in this journal carried out the
+// plan with this digest, an apply or an undo. It says nothing about a run that is
+// still open.
+func (e *Engine) PlanUsed(unit contract.UnitID, digest contract.Digest) (bool, error) {
+	infos, err := e.readUnitReceiptsChronological(unit)
+	if err != nil {
+		return false, err
+	}
+	for _, info := range infos {
+		if info.receipt.PlanDigest == digest && info.receipt.Outcome == contract.OutcomeVerified {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (e *Engine) writeJSON(path string, v any) error { return e.writeJSONOf("", path, v) }
+
+// writeJSONOf is writeJSON with the run in the name of the temporary file.
+func (e *Engine) writeJSONOf(run contract.RunID, path string, v any) error {
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode %q: %w", path, err)
 	}
-	return e.atomicWrite(path, fileSpec{data: append(data, '\n'), perm: 0o600})
+	return e.atomicWrite(path, fileSpec{run: run, data: append(data, '\n'), perm: 0o600})
 }
 
 // readJSON decodes path strictly. It reports false for a missing file.
@@ -332,14 +361,7 @@ func (e *Engine) prepareJournal() error {
 		}
 		names, err := listDir(dir)
 		if err == nil {
-			for _, n := range names {
-				if strings.Contains(n, tempMarker) {
-					if rmErr := unix.Unlinkat(int(dir.Fd()), n, 0); rmErr != nil && !errors.Is(rmErr, unix.ENOENT) {
-						err = fmt.Errorf("remove stale journal temp %q: %w", n, rmErr)
-						break
-					}
-				}
-			}
+			err = removeTempFiles(dir, slices.DeleteFunc(names, func(n string) bool { return !isTempName(n) }))
 		}
 		_ = dir.Close()
 		if err != nil {

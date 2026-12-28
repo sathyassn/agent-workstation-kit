@@ -15,6 +15,9 @@ sequence.
 | Set up another Linux host | [Day-zero Linux](runbooks/day-zero-linux.md) |
 | Draft a fleet machine's handoff and check readiness | [Guided fleet setup](runbooks/guided-fleet-setup.md) |
 | Plan, run and resume the setup of a host | [Automated and resumable setup](runbooks/resumable-setup.md) |
+| Set up a first Mac mini by hand, without a fleet and without knowing the Kit | [First Mac mini](runbooks/first-mac-mini.md) |
+| Do the same on a first Ubuntu machine | [What is different on Ubuntu](runbooks/first-ubuntu-machine.md) |
+| Set up a whole machine with `wskit setup` | [Setup](setup.md) |
 | Set up a Mac | [Day-zero macOS](runbooks/day-zero-macos.md) |
 | Configure an already prepared host | [Linux setup](02-linux-setup.md) or [macOS setup](03-macos-setup.md) |
 | Converge an existing host onto `wskit` (`wskit` 1.0.0+) | [Converge an existing host](runbooks/converge-existing-host.md) |
@@ -77,32 +80,47 @@ restating changing product choices, field definitions, or operating rules.
 | Schema 4 generated configuration reference (`wskit config explain`) | [Configuration schema reference](reference/config-schema.md) |
 | Linux configuration phases | [Linux setup](02-linux-setup.md) |
 | macOS configuration phases | [macOS setup](03-macos-setup.md) |
+| What each part of `wskit` does on Ubuntu and on a Mac | [Parts that `wskit` can apply](parts.md) |
+| How the remaining parts are built side by side | [Agreement for the remaining parts](plan/full-kit-agreement.md) |
 | Local users, privileges, and `agentctl` | [Accounts and access](04-accounts-and-access.md) |
-| Hostnames and Linux `/etc/hosts` loopback | [Machine identity unit](machine-identity.md) |
-| Narrow `agentctl` sudoers unit | [Agentctl unit](agentctl.md) |
-| Rootless containers and agent workloads | [Workloads unit](workloads.md) |
-| Local account topologies and safe archives | [Accounts unit](accounts.md) |
+| The names of a machine | [Machine identity](machine-identity.md) |
+| How people work in the account of the agents | [agentctl](agentctl.md) |
+| Containers and a browser for the agents | [Workloads](workloads.md) |
+| Who works on the machine | [Accounts](accounts.md) |
 | Installed developer tools | [Development tooling](05-tooling.md) |
 | Pinned language runtimes (`mise`) | [Runtimes unit](runtimes.md) |
-| Exact-pinned OS packages and S5 masks | [Packages unit](packages.md) |
+| The programs of the kit on Ubuntu | [Packages](packages.md) |
+| The programs of the kit on a Mac, with Homebrew | [Packages for a Mac](packages-user.md) |
+| The exact versions of the tools of an account | [Tools](tools.md) |
 | Shell baseline, managed `.zshrc` block, and `CLAUDECODE` guard | [Shell unit](shell.md) |
-| Workspace layout and repositories | [Workspace unit](workspace.md) |
-| Catalog-driven MCP servers (`mcp` unit) | [MCP unit](mcp.md) |
-| Agent CLI settings, trust sync, and placeholders (`wskit agent-settings`) | [Agent-settings unit](agent-settings.md) |
-| macOS development-volume indexing | [Indexing unit](units/indexing.md) |
+| Name and address that Git writes into commits | [Git identity unit](git-identity.md) |
+| Project folders of an account, and repositories | [Workspace unit](workspace.md) |
+| The same MCP servers for every agent program (`wskit mcp`) | [Extra services for agents](mcp.md) |
+| Who uses a login, and whether the agent programs ask first (`wskit agent-settings`) | [Agent settings](agent-settings.md) |
+| Record of the machine before the first administrator change (`wskit baseline`) | [Baseline](units/baseline.md) |
+| Project folders out of the Mac search | [Indexing unit](units/indexing.md) |
+| Sleep and restart after a power failure on a fixed Mac | [Power unit](units/power.md) |
 | GitHub, GitLab, Atlassian, and model identities | [Agent and provider identities](06-agent-and-source-control-identities.md) |
 | Host security and resource controls | [Security and resource controls](07-security-and-resources.md) |
+| Agent work cannot take the whole machine | [Resource limits unit](units/resource-limits.md) |
 | Agent work inside the ceiling from any terminal or app | [Agent placement unit](agent-placement.md) |
-| Hardened SSH drop-in and S5 release | [SSH unit](ssh.md) |
-| Mesh VPN daemon and hand-over sign-in | [Mesh VPN unit](mesh-vpn.md) |
-| Filesystem snapshots at baseline and stable points | [Snapshots unit](snapshots.md) |
-| Firewall unit (UFW, Avahi mDNS, macOS Application Firewall) | [Firewall unit](firewall.md) |
-| Agent-account audit and stable gate | [Audit-agent unit](audit-agent.md) |
+| Heavy jobs that wait when a Mac is short of memory | [Heavy jobs on a Mac](units/heavy-jobs.md) |
+| Watch that stops a runaway program on a Mac and shows what it stopped | [Runaway watch unit](runaway-watch.md) |
+| Orca on a Mac: install, start at sign-in, terminal check | [Orca unit](units/orca.md) |
+| Changes that can shut you out, and how they go back by themselves | [Safety timer](safety-timer.md) |
+| Who gets in over SSH | [SSH](ssh.md) |
+| The private network with Tailscale, and who signs in | [Mesh VPN](mesh-vpn.md) |
+| The VPN of your office, only for the hosts that you name | [VPN](vpn.md) |
+| Snapshots of a disk | [Snapshots unit](snapshots.md) |
+| The firewall on Ubuntu and on a Mac | [Firewall](firewall.md) |
+| Whether an account in which agents work is still set up | [Audit-agent](audit-agent.md) |
+| Mark a machine on which everything answers as `stable` | [Stable point](stable-point.md) |
 | Network, remote desktop, KVM, and file movement | [Network, remote access, and files](08-network-remote-access-and-files.md) |
-| Browser tunnel unit (loopback remote sign-in) | [Browser tunnel unit](browser-tunnel.md) |
-| Remote desktop unit (NoMachine & Screen Sharing) | [Remote desktop unit](remote-desktop.md) |
+| Finish the sign-in of a remote program in your own browser (`wskit tunnel`) | [Browser tunnel](browser-tunnel.md) |
+| Your NoMachine server on the private network only | [Remote desktop](remote-desktop.md) |
 | Acceptance, burn-in, and maintenance | [Validation and operations](09-validation-and-operations.md) |
-| Crash-report check (`wskit doctor`), and the doctor unit's drift checks and reboot plan | [Doctor unit](doctor.md) |
+| A repository's own full test and its kept result (`wskit repository-test`) | [Repository test](repository-test.md) |
+| Health check of every part and of the machine (`wskit doctor`) | [Doctor unit](doctor.md) |
 | Human/script/setup-agent boundaries | [Responsibility matrix](10-human-script-agent-matrix.md) |
 | Vendor claims and research dates | [Primary-source register](11-primary-sources.md) |
 | Inventory, migrations, canaries, and cohorts | [Fleet rollout and change management](12-fleet-rollout-and-change-management.md) |
@@ -120,12 +138,14 @@ restating changing product choices, field definitions, or operating rules.
 
 | Task | Runbook |
 |---|---|
-| Install the pinned Go binary as the setup user | [Bootstrap `wskit`](runbooks/bootstrap-wskit.md) |
+| Install the pinned Go binary as the setup user, and for administrator steps | [Bootstrap `wskit`](runbooks/bootstrap-wskit.md) |
 | Start and hand off a Linux host | [Day-zero Linux](runbooks/day-zero-linux.md) |
 | Start and hand off a Mac | [Day-zero macOS](runbooks/day-zero-macos.md) |
 | Draft a handoff and check readiness for a fleet machine | [Guided fleet setup](runbooks/guided-fleet-setup.md) |
 | Plan, preview, apply and resume each setup scope | [Automated and resumable setup](runbooks/resumable-setup.md) |
 | Accept remote access to a Mac (listener, pairing, Screen Sharing) | [Remote Mac](runbooks/remote-mac.md) |
+| Bring a Mac that runs agents back after a power cut | [After a power cut](runbooks/after-power-cut.md) |
+| Test the kit on the first real Mac mini, smallest risk first | [Order of the tests](runbooks/first-real-mac-tests.md) |
 | Stage reviewed macOS inputs | [Root-owned macOS snapshots](runbooks/stage-approved-macos-snapshots.md) |
 | Record first-node evidence | [First Linux pilot](runbooks/first-linux-pilot.md) |
 | Accept Minisforum MS-S1 Max hardware | [MS-S1 Max acceptance](hardware/minisforum-ms-s1-max.md) |
@@ -140,6 +160,7 @@ restating changing product choices, field definitions, or operating rules.
 | Task | Page |
 |---|---|
 | Prepare and publish a release | [Releasing](maintenance/releasing.md) |
+| Know which tool versions GitHub's runners use | [Runner tools](maintenance/hosted-runner-tools.md) |
 | Work in this repository as an agent | [Agent operating manual](../AGENTS.md) |
 | Write a new decision record | [Decision template](decisions/template.md) |
 | Meet the engineering standard for a pull request | [Engineering standard](standards/engineering.md) |
@@ -155,6 +176,10 @@ Architecture decision records explain why the current design was selected:
 - [Named humans plus a shared agent workspace](decisions/0003-shared-agent-account.md)
 - [mise first; reproducibility and backup remain separate](decisions/0004-reproducibility-and-backup.md)
 - [Setup architecture: one apply path, transactions, restore points and a conductor agent (proposed)](design/setup-architecture.md)
+- [Agent programs run commands without a question only in a login that agents alone use](decisions/0006-commands-without-questions.md)
+- [The health check asks every part and changes nothing (proposed)](decisions/0007-health-check-reads-only.md)
+- [Project folders leave the Mac search through the list Search Privacy (proposed)](decisions/0008-mac-search-through-the-privacy-list.md)
+- [A person installs the NoMachine server](decisions/0009-a-person-installs-the-nomachine-server.md)
 
 Current automated checks and outstanding live-host proof are maintained in the
 [production and public-release checklist](13-public-release-checklist.md).

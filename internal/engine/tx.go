@@ -33,6 +33,9 @@ const (
 	stateOpPrefix = "state-op-"
 	newFileMode   = fs.FileMode(0o600)
 	systemPath    = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	// rootPath leaves out /usr/local: on an Intel Mac Homebrew's account owns
+	// /usr/local/bin, so a tool found there would run that account's program as root.
+	rootPath = "/usr/sbin:/usr/bin:/sbin:/bin"
 )
 
 // passEnv is the tool environment allowlist (SPC-001 "Interfaces and
@@ -58,6 +61,12 @@ type tx struct {
 	keptDriftPaths map[string]bool
 	log            io.Writer // set before the unit enters a step
 	after          *afterLog // the states this run leaves, for a restore
+	// staged is set for a root revert and for a step back to a restore point.
+	// They compare the targets with their own staged inputs, so lastLook does
+	// not apply.
+	staged bool
+	// partial says that the check at the end of the apply could not look at everything.
+	partial bool
 
 	// opMu serialises mutating calls; mu guards the fields below it.
 	opMu         sync.Mutex
@@ -75,6 +84,10 @@ var (
 	_ contract.FileTx = (*tx)(nil)
 )
 
+// RunID is the number of the run that this transaction belongs to. A part that
+// needs the safety timer compares it with the run that the timer guards.
+func (t *tx) RunID() contract.RunID { return t.rec.RunID }
+
 func newTx(e *Engine, l *locks, rec *Record, desc contract.Description, m *Manifest) *tx {
 	t := &tx{
 		e: e, l: l, rec: rec, desc: desc, m: m,
@@ -84,6 +97,7 @@ func newTx(e *Engine, l *locks, rec *Record, desc contract.Description, m *Manif
 		droppedNoted: map[string]bool{},
 		after:        e.newAfter(m),
 	}
+	t.after.rec.DependsOn = desc.DependsOn
 	for _, en := range m.Entries {
 		t.paths[en.Path] = true
 	}
@@ -148,6 +162,175 @@ func (t *tx) begin(ctx context.Context, path string) (ManifestEntry, error) {
 	return en, t.sinkErr()
 }
 
+// firstLook returns the live target at p, which must be as before the run or as
+// the run left it. It comes before the next state is recorded.
+func (t *tx) firstLook(p parent, en ManifestEntry) (ManifestEntry, error) {
+	if t.unlooked(en) {
+		return ManifestEntry{}, nil
+	}
+	cur, err := t.e.lookAt(p, en.Path)
+	if err == nil && !t.after.known(en, cur) {
+		err = fmt.Errorf("%w: %q", errEditedMeanwhile, en.Path)
+	}
+	return cur, err
+}
+
+// unlooked is for changes that need no comparison here: staged ones, and the
+// run's own created file, which its entry identifies.
+func (t *tx) unlooked(en ManifestEntry) bool { return t.staged || en.Kind == KindCreated }
+
+// lastLook compares the live target at p directly before its rename or removal
+// with read, what the change was made from, so that a person's edit is not
+// replaced. free reports that nothing is at the name.
+//
+// What is left is the moment between this comparison and the change: no file
+// system offers a replace that depends on the content.
+func (t *tx) lastLook(p parent, en, read ManifestEntry) (free bool, err error) {
+	if t.unlooked(en) {
+		return false, nil
+	}
+	cur, err := t.e.lookAt(p, en.Path)
+	if err != nil {
+		return false, err
+	}
+	if !matchesTarget(read, cur) {
+		return false, fmt.Errorf("%w: %q", errEditedMeanwhile, en.Path)
+	}
+	return cur.Kind == KindAbsent, nil
+}
+
+// lookLast makes lastLook the last step of a write.
+func (t *tx) lookLast(spec *fileSpec, p parent, en, read ManifestEntry) {
+	spec.create = new(bool)
+	spec.beforeRename = func() (err error) {
+		*spec.create, err = t.lastLook(p, en, read)
+		return err
+	}
+}
+
+// remove records the removal of the target at p, looks once more and unlinks.
+// A file that holds somebody's edit is never removed.
+func (t *tx) remove(p parent, en ManifestEntry) error {
+	read, err := t.firstLook(p, en)
+	if err != nil {
+		return err
+	}
+	if err := t.after.add(ManifestEntry{Path: en.Path, Kind: KindAbsent}); err != nil {
+		return err
+	}
+	if _, err := t.lastLook(p, en, read); err != nil {
+		return err
+	}
+	if err := unix.Unlinkat(p.fd(), p.name, 0); err != nil {
+		return fmt.Errorf("remove %q: %w", en.Path, err)
+	}
+	if err := t.e.syncDir(p); err != nil {
+		return err
+	}
+	return t.after.place(en.Path)
+}
+
+// selfRestorer is a provider whose Restore takes back only what the run made,
+// and refuses when somebody has worked with it since. What it is told to write
+// is an instruction, such as a list of repositories to clone, so no live value
+// can be compared with it.
+type selfRestorer interface {
+	RestoresOnlyItsOwnWork()
+}
+
+// byKey reports whether the values of p are recorded and put back one key at a
+// time. The others go back as a whole, from the snapshot. guarded says that the
+// run has a safety timer.
+func (e *Engine) byKey(p contract.StateProvider, guarded bool) bool {
+	_, whole := p.(selfRestorer)
+	return !whole && (guarded || e.opts.Scope == contract.ScopeUser)
+}
+
+// readSetting returns the value of key. In an administrator part, a key without a
+// value reads as "", and writing "" takes the value away. A file that is not there
+// is such a key.
+func (e *Engine) readSetting(ctx context.Context, p contract.StateProvider, key contract.StateKey) (string, error) {
+	live, err := p.Read(ctx, key)
+	if e.opts.Scope == contract.ScopeRoot && noValue(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", settingAfter{Provider: p.Name(), Key: key}.label(), err)
+	}
+	return live.Value, nil
+}
+
+func noValue(err error) bool {
+	return errors.Is(err, platform.ErrStateKeyNotFound) || errors.Is(err, fs.ErrNotExist)
+}
+
+// intermediateStates is an optional provider interface for writes that pass
+// through intermediate live states (such as enabling a service before starting
+// it), so recovery recognises a cut between steps as the kit's own write.
+type intermediateStates interface {
+	IntermediateStates(key contract.StateKey, from, to string) []string
+}
+
+func intermediateOf(p contract.StateProvider, key contract.StateKey, from, to string) []string {
+	if m, ok := p.(intermediateStates); ok {
+		return m.IntermediateStates(key, from, to)
+	}
+	return nil
+}
+
+// recordSetting makes the next value of a key durable and then compares the
+// key with now, the value that was just read.
+func (t *tx) recordSetting(ctx context.Context, p contract.StateProvider, key contract.StateKey, now, next string) error {
+	if !t.e.byKey(p, t.after.rec.Guarded) {
+		if t.after.rec.Guarded {
+			return fmt.Errorf("%w: a take-back cannot return the settings of %q", ErrUndoNotAvailable, p.Name())
+		}
+		return nil // its undo is not built on this record
+	}
+	label := settingAfter{Provider: p.Name(), Key: key}.label()
+	if last, ok := t.after.lastSetting(label); ok && last != now {
+		return fmt.Errorf("%w: %s", errEditedMeanwhile, label)
+	}
+	if err := t.after.addSetting(p.Name(), key, now, next, intermediateOf(p, key, now, next)); err != nil {
+		return err
+	}
+	live, err := t.e.readSetting(ctx, p, key)
+	if err != nil {
+		return fmt.Errorf("directly before the write: %w", err)
+	}
+	if live != now {
+		return fmt.Errorf("%w: %s", errEditedMeanwhile, label)
+	}
+	return nil
+}
+
+// takeBack gives key its earlier value now again after the write of failed did
+// not succeed. It writes only this key, and only while the key has the value
+// failed or a declared intermediate state of that write. Any other value, and
+// every other setting of the provider, can be a person's and stays.
+func (t *tx) takeBack(ctx context.Context, p contract.StateProvider, key contract.StateKey, now, failed string) error {
+	label := settingAfter{Provider: p.Name(), Key: key}.label()
+	live, err := t.e.readSetting(ctx, p, key)
+	inter := intermediateOf(p, key, now, failed)
+	isOwn := live == failed || slices.Contains(inter, live)
+	if err == nil && isOwn && live != now {
+		// The value afterwards decides: a write that reports a failure can
+		// still have changed the setting.
+		writeErr := t.e.writeBack(ctx, p, key, live, now)
+		if live, err = t.e.readSetting(ctx, p, key); err != nil || live == failed || slices.Contains(inter, live) {
+			err = errors.Join(errNotTaken, writeErr, err)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("%w for %q: %w", ErrStateRestoreFailed, key, err)
+	}
+	if live != now {
+		return fmt.Errorf("%w: %s", errEditedMeanwhile, label)
+	}
+	// The key has its earlier value again, which a second try must find.
+	return t.after.dropSetting(label, failed)
+}
+
 func (t *tx) record(en ManifestEntry, action contract.ChangeAction, after contract.Digest) {
 	ref := contract.BackupRef(string(t.m.RunID) + ":" + en.Path)
 	ch := contract.AppliedChange{
@@ -209,8 +392,13 @@ func (t *tx) WriteFile(ctx context.Context, path string, data []byte, perm fs.Fi
 	if err := p.refuseUnsafeTarget(); err != nil {
 		return err
 	}
-	spec := fileSpec{data: data, perm: perm, owner: &owner}
+	read, err := t.firstLook(p, en)
+	if err != nil {
+		return err
+	}
+	spec := fileSpec{run: t.m.RunID, data: data, perm: perm, owner: &owner}
 	t.after.track(&spec, path)
+	t.lookLast(&spec, p, en, read)
 	if err := t.e.atomicWriteAt(p, spec); err != nil {
 		return err
 	}
@@ -297,26 +485,24 @@ func (t *tx) editFile(
 	if (next == nil) == (cur == nil) && bytes.Equal(next, cur) {
 		return nil
 	}
+	read := currentEntry(path, cur, spec)
 	if next == nil {
-		if err := t.after.add(ManifestEntry{Path: path, Kind: KindAbsent}); err != nil {
-			return err
-		}
-		if err := unix.Unlinkat(p.fd(), p.name, 0); err != nil {
-			return fmt.Errorf("remove %q: %w", path, err)
-		}
-		t.after.done(path)
-		if err := t.e.syncDir(p); err != nil {
+		if err := t.remove(p, en); err != nil {
 			return err
 		}
 		t.record(en, contract.ActionRemove, "")
 		return nil
 	}
 	spec.data = next
-	if t.after.known(en, currentEntry(path, cur, spec)) {
-		t.after.track(&spec, path)
+	if !t.after.known(en, read) {
+		// The file holds somebody's edit made since the backup, and so will
+		// the result. With this mark a restore keeps it, and an undo names it.
+		if err := t.after.markLeft(path); err != nil {
+			return err
+		}
 	}
-	// Otherwise the file holds somebody's edit made since the backup, and so
-	// will the result. It stays unrecorded, so a restore keeps it.
+	t.after.track(&spec, path)
+	t.lookLast(&spec, p, en, read)
 	if err := t.e.atomicWriteAt(p, spec); err != nil {
 		return err
 	}
@@ -340,7 +526,7 @@ func currentEntry(path string, cur []byte, spec fileSpec) ManifestEntry {
 }
 
 func (t *tx) readEditableFile(p parent) ([]byte, fileSpec, error) {
-	spec := fileSpec{perm: newFileMode}
+	spec := fileSpec{run: t.m.RunID, perm: newFileMode}
 	st, err := p.lstat()
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -425,14 +611,7 @@ func (t *tx) Remove(ctx context.Context, path string) error {
 	if err := p.refuseUnsafeTarget(); err != nil {
 		return err
 	}
-	if err := t.after.add(ManifestEntry{Path: path, Kind: KindAbsent}); err != nil {
-		return err
-	}
-	if err := unix.Unlinkat(p.fd(), p.name, 0); err != nil {
-		return fmt.Errorf("remove %q: %w", path, err)
-	}
-	t.after.done(path)
-	if err := t.e.syncDir(p); err != nil {
+	if err := t.remove(p, en); err != nil {
 		return err
 	}
 	t.record(en, contract.ActionRemove, "")
@@ -452,9 +631,10 @@ func sameProvider(a, b contract.StateProvider) bool {
 // SetState updates one declared state key through p in SPC-001's exact order:
 // refuse an undeclared key or unregistered provider before any provider call,
 // take a Snapshot as the durable backup, call Write, and only then record the
-// receipt row. A failed Write restores the snapshot under an uncancelled,
-// bounded context and records no receipt row; a failed restore is joined as
-// ErrStateRestoreFailed. One lock covers the whole sequence.
+// receipt row. After a failed Write a root run restores the snapshot, and a
+// user run gives only this key its earlier value again (see takeBack). Both use
+// an uncancelled, bounded context and record no receipt row; a failure of it is
+// joined as ErrStateRestoreFailed. One lock covers the whole sequence.
 func (t *tx) SetState(ctx context.Context, p contract.StateProvider, key contract.StateKey, want contract.State) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("set state %q: %w", key, err)
@@ -508,8 +688,11 @@ func (t *tx) setStateLocked(
 	switch {
 	case readErr == nil:
 		before = digest([]byte(prev.Value))
-	case errors.Is(readErr, platform.ErrStateKeyNotFound) || errors.Is(readErr, fs.ErrNotExist):
+	case noValue(readErr):
 		// Key absent before this write; before digest stays empty.
+		if t.e.opts.Scope == contract.ScopeUser {
+			return fmt.Errorf("%w: %s has no value yet, and the journal could not take it back", platform.ErrStateKeyNotFound, target)
+		}
 	default:
 		return fmt.Errorf("read %s key %q before write: %w", name, key, readErr)
 	}
@@ -533,6 +716,11 @@ func (t *tx) setStateLocked(
 
 	t.e.fault(PointStateBackup)
 
+	if readErr == nil || t.after.rec.Guarded { // prev is empty for a key without a value
+		if err := t.recordSetting(ctx, p, key, prev.Value, want.Value); err != nil {
+			return err
+		}
+	}
 	pkgTxn := name == contract.ProviderPackages
 	writeCtx := platform.WithCommandRunner(ctx, t.containedRunner(pkgTxn))
 	if err := p.Write(writeCtx, key, want); err != nil {
@@ -543,6 +731,9 @@ func (t *tx) setStateLocked(
 		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), t.e.opts.StateRestoreTimeout)
 		defer cancel()
 		restoreCtx = platform.WithCommandRunner(restoreCtx, t.containedRunner(pkgTxn))
+		if t.e.byKey(p, t.after.rec.Guarded) {
+			return errors.Join(writeErr, t.takeBack(restoreCtx, p, key, prev.Value, want.Value))
+		}
 		if restoreErr := p.Restore(restoreCtx, snap); restoreErr != nil {
 			return errors.Join(writeErr, fmt.Errorf("%w for %q: %w", ErrStateRestoreFailed, key, restoreErr))
 		}
@@ -550,6 +741,9 @@ func (t *tx) setStateLocked(
 	}
 	if sinkErr := t.sinkErr(); sinkErr != nil {
 		return sinkErr
+	}
+	if err := t.after.place(settingAfter{Provider: name, Key: key}.label()); err != nil {
+		return err
 	}
 	t.e.fault(PointStateWrite)
 
@@ -839,7 +1033,11 @@ func (t *tx) fail(err error) {
 }
 
 func (t *tx) toolEnv(keys []string) []string {
-	env := []string{"PATH=" + systemPath}
+	path := systemPath
+	if t.desc.Scope == contract.ScopeRoot || (t.e.opts.isRoot != nil && t.e.opts.isRoot()) {
+		path = rootPath
+	}
+	env := []string{"PATH=" + path}
 	if runtime.GOOS == "linux" {
 		env = append(env, "DEBIAN_FRONTEND=noninteractive")
 	}

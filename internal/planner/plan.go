@@ -21,6 +21,10 @@ import (
 // SchemaVersion identifies the published workflow plan format.
 const SchemaVersion = 1
 
+// InputConfig is the key in Plan.InputDigests for the configuration file. It is
+// there only when the plan was made with one.
+const InputConfig = "config"
+
 // GateID names a workflow gate.
 type GateID string
 
@@ -130,6 +134,7 @@ func Build(ctx context.Context, c Config, s Selectors) (Plan, error) {
 		seeds = s.Units
 	}
 	g := newGraph(entries, target.OS, settings.RemoteAccess, c.Topology, c.Remove, reg.gaps)
+	g.refusePower(settings.AlwaysOnServices, factor)
 	p := Plan{
 		SchemaVersion: SchemaVersion, Target: target, Purpose: c.Purpose, Tier: c.Tier,
 		PreviewOnly: s.Platform != "" || s.FormFactor != "",
@@ -137,7 +142,7 @@ func Build(ctx context.Context, c Config, s Selectors) (Plan, error) {
 		Warnings: warnings(c.Purpose, factor), Gaps: g.gaps, InputDigests: reg.hashes,
 	}
 	if c.digest != "" {
-		p.InputDigests["config"] = c.digest
+		p.InputDigests[InputConfig] = c.digest
 	}
 	for _, entry := range entries {
 		id := entry.ID
@@ -154,7 +159,7 @@ func Build(ctx context.Context, c Config, s Selectors) (Plan, error) {
 			g.selectUnit(id)
 		}
 	}
-	p.Units = g.planUnits(entries, reg.presets)
+	p.Units = g.planUnits(entries)
 	if g.selected[contract.UnitAgentPlacement] || c.AgentPlacement.ShellHook != nil || len(c.AgentPlacement.Launchers) > 0 {
 		p.AgentPlacement = c.AgentPlacement.resolve(c.Topology)
 	}
@@ -282,14 +287,14 @@ func (p Plan) validateExport() error {
 			return fmt.Errorf("%w: %s has changed since export", ErrInput, path)
 		}
 	}
-	if hash, ok := p.InputDigests["config"]; ok {
+	if hash, ok := p.InputDigests[InputConfig]; ok {
 		raw, err := hex.DecodeString(string(hash))
 		if err != nil || len(raw) != 32 || hex.EncodeToString(raw) != string(hash) {
 			return fmt.Errorf("%w: invalid exported configuration digest", ErrInput)
 		}
 	}
 	for path := range p.InputDigests {
-		if _, ok := reg.hashes[path]; !ok && path != "config" {
+		if _, ok := reg.hashes[path]; !ok && path != InputConfig {
 			return fmt.Errorf("%w: unknown exported input", ErrInput)
 		}
 	}
@@ -312,6 +317,7 @@ func (p Plan) validateExport() error {
 	}
 	entries := catalog.Entries()
 	g := newGraph(entries, target.OS, p.Settings.RemoteAccess, p.Topology, nil, reg.gaps)
+	g.refusePower(p.Settings.AlwaysOnServices, p.FormFactor)
 	if !reflect.DeepEqual(p.Gaps, g.gaps) || !reflect.DeepEqual(p.Warnings, warnings(p.Purpose, p.FormFactor)) {
 		return fmt.Errorf("%w: exported capability gaps or warnings do not match the plan", ErrInput)
 	}
@@ -333,7 +339,7 @@ func (p Plan) validateExport() error {
 			}
 			continue
 		}
-		if g.refused[u.ID] != "" || u.Reason != selectedUnitReason(u.ID, reg.presets) {
+		if g.refused[u.ID] != "" || u.Reason != selectedUnitReason(u.ID) {
 			return fmt.Errorf("%w: unsupported unit selected", ErrInput)
 		}
 		for _, dep := range u.Depends {
@@ -411,9 +417,21 @@ func newGraph(entries []catalog.Entry, os string, remote bool, topology contract
 		}
 	}
 	for _, id := range removed {
-		g.refused[id] = "Removed in the planning configuration."
+		g.refused[id] = ReasonRemoved
 	}
 	return g
+}
+
+// refusePower skips the power unit unless the workstation stands in one place
+// and runs services all the time.
+func (g *graph) refusePower(alwaysOn bool, factor contract.FormFactor) {
+	switch {
+	case g.refused[contract.UnitPower] != "":
+	case factor != contract.FormFactorFixed:
+		g.refused[contract.UnitPower] = "This Mac is portable. The kit changes power settings only on a Mac that stands in one place."
+	case !alwaysOn:
+		g.refused[contract.UnitPower] = "The setting always_on_services is off, so this Mac may sleep."
+	}
 }
 
 func (g *graph) check(id contract.UnitID) error {
@@ -449,25 +467,18 @@ func (g *graph) selectUnit(id contract.UnitID) {
 	g.order = append(g.order, id)
 }
 
-func selectedUnitReason(id contract.UnitID, p presets) string {
+// ReasonRemoved is why the plan leaves out a part that the file removes. A part that
+// needs it is left out with a reason that ends with this one.
+const ReasonRemoved = "Removed in the planning configuration."
+
+func selectedUnitReason(id contract.UnitID) string {
 	if id != contract.UnitIndexing {
 		return ""
 	}
-	volDefault := "off"
-	if v, ok := p.Defaults.Indexing["macos_development_volumes"].(string); ok && v != "" {
-		volDefault = v
-	}
-	keepSpot := false
-	if v, ok := p.Defaults.Indexing["keep_spotlight"].(bool); ok {
-		keepSpot = v
-	}
-	return fmt.Sprintf(
-		"On by default for developer and agent-host at every tier (principle 13) so heavy file churn does not stall Spotlight and fseventsd (macos_development_volumes=%s, keep_spotlight=%t; source: registry/presets.toml [defaults.indexing], registry/sources.toml).",
-		volDefault, keepSpot,
-	)
+	return "Leaves the folders with projects out of the search of macOS. A person adds them in System Settings."
 }
 
-func (g *graph) planUnits(entries []catalog.Entry, p presets) []Unit {
+func (g *graph) planUnits(entries []catalog.Entry) []Unit {
 	units := make([]Unit, 0, len(entries))
 	add := func(id contract.UnitID, outcome *contract.Outcome, reason string) {
 		u := Unit{ID: id, Depends: g.deps[id], Outcome: outcome, Reason: reason}
@@ -477,7 +488,7 @@ func (g *graph) planUnits(entries []catalog.Entry, p presets) []Unit {
 		units = append(units, u)
 	}
 	for _, id := range g.order {
-		add(id, nil, selectedUnitReason(id, p))
+		add(id, nil, selectedUnitReason(id))
 	}
 	skipped := contract.OutcomeSkipped
 	for _, entry := range entries {

@@ -143,6 +143,7 @@ func TestStaleTransitiveDependantsAndReverify(t *testing.T) {
 	// ReverifyStale runs in topological order: runtimes -> tools (verify fails -> reapplies) -> agent-settings.
 	toolsNeedsReapply = true
 	verifyOrder = nil
+	freshEng.CheckAfterApply(look(true))
 	res, err := freshEng.ReverifyStale(ctx, mapResolver(units))
 	if err != nil {
 		t.Fatalf("ReverifyStale: %v", err)
@@ -251,6 +252,7 @@ func TestRevertMarksRemainingDependantsStale(t *testing.T) {
 	if err := freshEng.Apply(ctx, uTools, uTools.plan()); !errors.Is(err, engine.ErrStaleDependant) {
 		t.Fatalf("Apply(tools) while stale = %v, want ErrStaleDependant", err)
 	}
+	freshEng.CheckAfterApply(look(true))
 	if _, err := freshEng.ReverifyStale(ctx, mapResolver(units)); err != nil {
 		t.Fatalf("ReverifyStale: %v", err)
 	}

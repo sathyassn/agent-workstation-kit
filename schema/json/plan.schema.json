@@ -76,9 +76,92 @@
         "stale",
         null
       ]
+    },
+    "login": {
+      "$ref": "#/$defs/login"
     }
   },
   "$defs": {
+    "login": {
+      "description": "Who uses the login. Only agent-settings writes it. With answered false nobody answered the question, and the plan is the one for a person.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "answered"
+      ],
+      "properties": {
+        "answered": {
+          "type": "boolean"
+        },
+        "used_by": {
+          "type": "string",
+          "enum": [
+            "person",
+            "agents-only"
+          ]
+        },
+        "answer_problem": {
+          "description": "What is wrong with the file with the answer: no run of wskit recorded it, it is gone, or it stayed when its run was put back.",
+          "type": "string",
+          "minLength": 1
+        },
+        "left_out": {
+          "description": "Settings folders of agent programs that are not there, each with the reason.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "programs": {
+          "description": "What the plan does with the mode of each agent program, which decides whether the program asks. In kept, wskit did not write the mode and leaves it. In not-managed, wskit leaves the program alone, and file is then the file or the folder that is the reason.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "program",
+              "file",
+              "state",
+              "text"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "minLength": 1
+              },
+              "file": {
+                "type": "string",
+                "minLength": 1
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "stores",
+                  "asks",
+                  "kept",
+                  "put-back",
+                  "no-questions",
+                  "not-managed"
+                ]
+              },
+              "text": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "new_folders": {
+          "description": "Settings folders that the plan makes, for installed programs that never started. An undo removes the ones that are still empty.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
     "unit_id": {
       "type": "string",
       "enum": [
@@ -104,7 +187,10 @@
         "workspace",
         "resource-limits",
         "agent-placement",
+        "runaway-watch",
+        "orca",
         "indexing",
+        "power",
         "snapshots",
         "doctor",
         "audit-agent"

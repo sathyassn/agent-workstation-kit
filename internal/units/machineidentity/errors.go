@@ -7,18 +7,10 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 )
 
-// Sentinel errors returned by the machine-identity unit.
-var (
-	ErrInvalidConfig    = errors.New("machine-identity: invalid configuration")
-	ErrHostsConflict    = errors.New("machine-identity: conflicting non-loopback entry in /etc/hosts")
-	ErrInvalidMarkers   = errors.New("machine-identity: invalid managed block markers")
-	ErrPlanUnknown      = errors.New("machine-identity: unknown plan id")
-	ErrPlanDrifted      = errors.New("machine-identity: host state drifted since plan")
-	ErrBackupMissing    = errors.New("machine-identity: missing revert backup")
-	ErrChecksumMismatch = errors.New("machine-identity: backup checksum mismatch")
-)
+// ErrInvalidConfig reports an option that is missing or not valid.
+var ErrInvalidConfig = errors.New("an option of machine-identity is not valid")
 
-// ValidationError describes a rejected configuration value on a specific field.
+// ValidationError names the option and what is wrong with it.
 type ValidationError struct {
 	Field   contract.ConfigKey
 	Message string

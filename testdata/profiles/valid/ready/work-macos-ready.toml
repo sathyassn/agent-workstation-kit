@@ -76,6 +76,7 @@ os_cpu_reserve_threads = 2
 reserve_fixed_gib = 8.5
 reserve_cores = 2
 cpu_weight = 50
+heavy_jobs = 2
 
 [backup]
 target = "corporate-backup"

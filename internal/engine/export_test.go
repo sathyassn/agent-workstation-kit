@@ -15,6 +15,22 @@ func SetIsRootForTest(o *Options, root bool) {
 	o.isRoot = func() bool { return root }
 }
 
+// SetFailSyncForTest makes the sync of a folder fail when fail says so.
+func SetFailSyncForTest(o *Options, fail func(dir string) error) { o.failSync = fail }
+
+// SetAfterWriteForTest calls after each time that the engine put a file or a
+// folder in place, in the journal and outside it.
+func SetAfterWriteForTest(o *Options, after func()) {
+	o.traceFn = func(op, _, _ string) {
+		if op == traceEntry {
+			after()
+		}
+	}
+}
+
+// SetEngineAfterWriteForTest is SetAfterWriteForTest for an engine that is open.
+func SetEngineAfterWriteForTest(e *Engine, after func()) { SetAfterWriteForTest(&e.opts, after) }
+
 // SetHostPackageDBPrefixesForTest replaces the host package-DB roots that New
 // walks when Root is empty, so an external test never scans the real host.
 func SetHostPackageDBPrefixesForTest(o *Options, prefixes []string) {

@@ -30,16 +30,33 @@ const (
 	domainGUIPref = "gui/"
 	// launchctlNotFound is launchctl's exit status for a service that is
 	// not loaded.
-	launchctlNotFound   = 113
+	launchctlNotFound = 113
+	// launchctlNoSession is its exit status for every question about the gui domain
+	// of an account that is not signed in at the screen, and launchctlNoDomain the
+	// one for an account that launchd does not know.
+	launchctlNoSession  = 125
+	launchctlNoDomain   = 112
+	launchctlPrint      = "print"
+	launchctlBootstrap  = "bootstrap"
 	defaultPollInterval = 25 * time.Millisecond
 	defaultAckTimeout   = 10 * time.Second
 	plistMode           = 0o600
 	stateNotRunning     = "not running"
+	// signalExitBase is added to the number of a signal, as a shell does.
+	signalExitBase = 128
 )
 
-// ErrInvalidEnv reports an environment entry without a name. It is a
-// sentinel for errors.Is and is never reassigned.
-var ErrInvalidEnv = errors.New("environment entry has no name")
+// Errors of a Containment. They are sentinels for errors.Is and are never reassigned.
+var (
+	// ErrInvalidEnv reports an environment entry without a name.
+	ErrInvalidEnv = errors.New("environment entry has no name")
+	// ErrNoSession reports that the account is not signed in at the screen. launchd
+	// has no place for its jobs then, also when it is signed in over SSH.
+	ErrNoSession = errors.New("this account is not signed in at the screen of the Mac, and macOS starts its programs only there. " +
+		"Sign in with it at the screen or through Screen Sharing, stay signed in, and run the command again. That also works over SSH then")
+	// ErrCommandSignal reports a command that a signal ended.
+	ErrCommandSignal = errors.New("a signal ended the command")
+)
 
 // launchctlEnv is the whole environment launchctl gets. The tool's own
 // variables are in the job definition, never in launchctl's environment.
@@ -47,10 +64,13 @@ func launchctlEnv() []string { return []string{"PATH=/usr/bin:/bin:/usr/sbin:/sb
 
 // Patterns compiled once and never changed.
 var (
-	validLabel   = regexp.MustCompile(`^dev\.agent-workstation-kit\.run\.[a-z0-9][a-z0-9_-]{0,63}\.[0-9]{1,6}$`)
-	printPID     = regexp.MustCompile(`(?m)^\s*pid = ([0-9]+)\s*$`)
-	printState   = regexp.MustCompile(`(?m)^\s*state = ([a-z ]+?)\s*$`)
-	printLastRun = regexp.MustCompile(`(?m)^\s*last exit code = ([0-9]+)\s*$`)
+	validLabel = regexp.MustCompile(`^dev\.agent-workstation-kit\.run\.[a-z0-9][a-z0-9_-]{0,63}\.[0-9]{1,6}$`)
+	printPID   = regexp.MustCompile(`(?m)^\s*pid = ([0-9]+)\s*$`)
+	printState = regexp.MustCompile(`(?m)^\s*state = ([a-z ]+?)\s*$`)
+	// The name of a status can follow it, as in "78: EX_CONFIG".
+	printLastRun = regexp.MustCompile(`(?m)^\s*last exit code = ([0-9]+)(?:[^0-9\n].*)?$`)
+	// After a signal, such as "Killed: 9", there is no line with an exit code.
+	printLastSignal = regexp.MustCompile(`(?m)^\s*last terminating signal = (.*?([0-9]+))\s*$`)
 )
 
 // processControl reads a supervisor's identity and inspects and signals it
@@ -140,7 +160,7 @@ func (c *Containment) Run(ctx context.Context, spec platform.LaunchSpec, onSuper
 	sel := platform.ScopeSelector{User: spec.Scope != contract.ScopeRoot}
 	target := c.target(spec.Name, sel)
 	res, err := c.Runner.Run(ctx, platform.ExecSpec{
-		Argv:      []string{launchctlBin, "bootstrap", c.domain(sel), files.plist},
+		Argv:      []string{launchctlBin, launchctlBootstrap, c.domain(sel), files.plist},
 		Env:       launchctlEnv(),
 		GateShell: shellBin,
 		Gate: func(pid int) error {
@@ -158,7 +178,16 @@ func (c *Containment) Run(ctx context.Context, spec platform.LaunchSpec, onSuper
 		return contract.CommandResult{}, fmt.Errorf("launchctl bootstrap %s: %w", target, err)
 	}
 	if res.ExitCode != 0 {
-		return contract.CommandResult{}, fmt.Errorf("%w: launchctl bootstrap %s exited %d", platform.ErrLaunchNotAcknowledged, target, res.ExitCode)
+		err := fmt.Errorf("%w: launchctl bootstrap %s exited %d", platform.ErrLaunchNotAcknowledged, target, res.ExitCode)
+		if sel.User {
+			switch in, serr := c.SignedIn(ctx); {
+			case serr != nil:
+				err = fmt.Errorf("%w. wskit could not find out whether this account is signed in at the screen: %w", err, serr)
+			case !in:
+				err = fmt.Errorf("%w: %w", ErrNoSession, err)
+			}
+		}
+		return contract.CommandResult{}, err
 	}
 	st, err := c.waitStarted(ctx, target)
 	if err != nil {
@@ -179,8 +208,31 @@ func (c *Containment) Run(ctx context.Context, spec platform.LaunchSpec, onSuper
 	if spec.Stderr != nil {
 		copyOutput(dir, filepath.Base(files.errOut), spec.Stderr)
 	}
-	return contract.CommandResult{ExitCode: st.exitCode, Duration: time.Since(start)}, nil
+	out := contract.CommandResult{ExitCode: st.exitCode, Duration: time.Since(start)}
+	if st.signal != "" {
+		return out, fmt.Errorf("%w: %s", ErrCommandSignal, st.signal)
+	}
+	return out, nil
 }
+
+// SignedIn reports whether the account is signed in at the screen. Without that,
+// launchd cannot start a command of this account. An answer that says neither is an
+// error.
+func (c *Containment) SignedIn(ctx context.Context) (bool, error) {
+	args := []string{launchctlPrint, c.domain(platform.ScopeSelector{User: true})}
+	res, err := c.launchctl(ctx, args...)
+	switch {
+	case err != nil:
+		return false, err
+	case res.ExitCode == 0:
+		return true, nil
+	case noDomain(res.ExitCode):
+		return false, nil
+	}
+	return false, refused(res, args...)
+}
+
+func noDomain(status int) bool { return status == launchctlNoSession || status == launchctlNoDomain }
 
 // Empty empties the job within its bound (platform.EmptyBounded), then
 // unloads it and verifies launchd no longer knows it. A package-manager
@@ -286,13 +338,16 @@ type jobState struct {
 	loaded   bool
 	exited   bool
 	exitCode int
-	pid      int
+	// signal is what ended the job, such as "Killed: 9". It is empty when the job ended
+	// by itself.
+	signal string
+	pid    int
 }
 
 // print reads the job's state with launchctl print. A job that is not
 // loaded is gone.
 func (c *Containment) print(ctx context.Context, target string) (jobState, error) {
-	res, err := c.launchctl(ctx, "print", target)
+	res, err := c.launchctl(ctx, launchctlPrint, target)
 	if err != nil {
 		return jobState{}, err
 	}
@@ -300,15 +355,19 @@ func (c *Containment) print(ctx context.Context, target string) (jobState, error
 		return jobState{state: platform.StateGone}, nil
 	}
 	if res.ExitCode != 0 {
-		return jobState{}, fmt.Errorf("%w: launchctl print %s exited %d", platform.ErrSupervisorState, target, res.ExitCode)
+		err := fmt.Errorf("%w: launchctl print %s exited %d", platform.ErrSupervisorState, target, res.ExitCode)
+		if noDomain(res.ExitCode) {
+			err = fmt.Errorf("%w: %w", ErrNoSession, err)
+		}
+		return jobState{}, err
 	}
 	return parsePrint(res.Stdout)
 }
 
 // parsePrint reads a loaded job's state from launchctl print output. A
-// running job, or one with a PID, is active; one that has exited, with a
-// numeric last exit code, is gone; one that has never run is pending. Any
-// other state is an error.
+// running job, or one with a PID, is active; one that has ended, with a
+// last exit code or by a signal, is gone; one that has never run is pending.
+// Any other state is an error.
 func parsePrint(out string) (jobState, error) {
 	m := printState.FindStringSubmatch(out)
 	if m == nil {
@@ -325,10 +384,18 @@ func parsePrint(out string) (jobState, error) {
 		}
 		st.exited, st.exitCode = true, code
 	}
+	if s := printLastSignal.FindStringSubmatch(out); s != nil {
+		number, err := strconv.Atoi(s[2])
+		if err != nil {
+			return jobState{}, fmt.Errorf("%w: signal %q", platform.ErrSupervisorState, s[1])
+		}
+		st.exited, st.exitCode, st.signal = true, signalExitBase+number, s[1]
+	}
 	switch {
-	case m[1] == "running" || st.pid > 0:
+	// xpcproxy is the program of launchd that turns into the one of the job.
+	case m[1] == "running" || m[1] == "xpcproxy" || st.pid > 0:
 		st.state = platform.StateActive
-	case m[1] == stateNotRunning && st.exited:
+	case (m[1] == stateNotRunning || m[1] == "spawn failed") && st.exited:
 		st.state = platform.StateGone
 	case m[1] == stateNotRunning || m[1] == "spawn scheduled" || m[1] == "waiting":
 		st.state = platform.StatePending
@@ -489,28 +556,28 @@ func RenderPlist(label string, argv, env []string, dir, outPath, errPath string)
 	b.WriteString(xml.Header)
 	b.WriteString(`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">` + "\n")
 	b.WriteString("<plist version=\"1.0\">\n<dict>\n")
-	kv := func(k, v string) error {
-		b.WriteString("<key>")
-		if err := xml.EscapeText(&b, []byte(k)); err != nil {
-			return fmt.Errorf("escape plist key: %w", err)
+	kv := func(k, v string, safe func(string) (string, error)) error {
+		key, err := PlistLine(k)
+		if err != nil {
+			return fmt.Errorf("the name of a value for launchd: %w", err)
 		}
-		b.WriteString("</key><string>")
-		if err := xml.EscapeText(&b, []byte(v)); err != nil {
-			return fmt.Errorf("escape plist value: %w", err)
+		value, err := safe(v)
+		if err != nil {
+			return fmt.Errorf("the value %s for launchd: %w", k, err)
 		}
-		b.WriteString("</string>\n")
+		b.WriteString("<key>" + key + "</key><string>" + value + "</string>\n")
 		return nil
 	}
-	if err := kv("Label", label); err != nil {
+	if err := kv("Label", label, PlistLine); err != nil {
 		return nil, err
 	}
 	b.WriteString("<key>ProgramArguments</key>\n<array>\n")
-	for _, a := range argv {
-		b.WriteString("<string>")
-		if err := xml.EscapeText(&b, []byte(a)); err != nil {
-			return nil, fmt.Errorf("escape plist argument: %w", err)
+	for i, a := range argv {
+		text, err := PlistText(a)
+		if err != nil {
+			return nil, fmt.Errorf("argument %d of %s for launchd: %w", i, argv[0], err)
 		}
-		b.WriteString("</string>\n")
+		b.WriteString("<string>" + text + "</string>\n")
 	}
 	b.WriteString("</array>\n<key>EnvironmentVariables</key>\n<dict>\n")
 	for _, e := range env {
@@ -518,7 +585,7 @@ func RenderPlist(label string, argv, env []string, dir, outPath, errPath string)
 		if !ok || k == "" {
 			return nil, fmt.Errorf("%w: %q", ErrInvalidEnv, e)
 		}
-		if err := kv(k, v); err != nil {
+		if err := kv(k, v, PlistText); err != nil {
 			return nil, err
 		}
 	}
@@ -527,7 +594,7 @@ func RenderPlist(label string, argv, env []string, dir, outPath, errPath string)
 		if p[1] == "" {
 			continue
 		}
-		if err := kv(p[0], p[1]); err != nil {
+		if err := kv(p[0], p[1], PlistLine); err != nil {
 			return nil, err
 		}
 	}

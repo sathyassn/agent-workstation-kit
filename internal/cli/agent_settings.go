@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,27 +28,38 @@ const (
 	ruleNonRootAgentSetting  = "non-root-agent-settings"
 	ruleReadOnlyVerb         = "verb-is-read-only"
 	ruleAgentSettingsHistory = "agent-settings-history"
+	ruleAgentSettingsFile    = "agent-settings-file"
 	agentSettingsJournalSub  = "agent-settings"
 	journalDirName           = "journal"
 	hostLockFileName         = "host.lock"
 	// sourcesCheckedOn20261220 is the LastVerified date of explain sources
 	// that were last checked on 20 December 2026.
 	sourcesCheckedOn20261220 = "2026-12-20"
+	// modesCheckedOn is the day on which the pages about the modes of the agent
+	// programs were read.
+	modesCheckedOn = "2026-12-24"
 )
 
 type unitPlanWire struct {
 	SchemaVersion int `json:"schema_version"`
 	contract.Plan
+	Login *loginWire `json:"login,omitempty"`
 }
 
 type unitStatusWire struct {
 	SchemaVersion int `json:"schema_version"`
 	contract.Status
+	Login *loginWire `json:"login,omitempty"`
+	// KeptCopies are copies of what files held after a command and do not hold
+	// now.
+	KeptCopies []engine.KeptCopy `json:"kept_copies,omitempty"`
 }
 
 type unitVerifyWire struct {
 	SchemaVersion int `json:"schema_version"`
 	contract.Result
+	// LastRun is the last apply, for a part that compares itself with it.
+	LastRun contract.RunID `json:"last_run,omitempty"`
 }
 
 type unitApplyWire struct {
@@ -56,6 +68,7 @@ type unitApplyWire struct {
 	Applied       bool             `json:"applied"`
 	Outcome       contract.Outcome `json:"outcome"`
 	Plan          contract.Plan    `json:"plan"`
+	Login         *loginWire       `json:"login,omitempty"`
 }
 
 type unitRevertWire struct {
@@ -75,14 +88,18 @@ func wireAgentSettingsUnit(unit *cobra.Command, opts Options, f *sharedFlags) {
 			Short: fmt.Sprintf("%s the %s unit", v, contract.UnitAgentSettings),
 			Args:  cobra.NoArgs,
 		}
+		var login string
+		if v == contract.VerbPlan || v == contract.VerbApply {
+			cmd.Flags().StringVar(&login, flagLoginUsedBy, "", "say who uses this login: agents-only or person")
+		}
 		switch v {
 		case contract.VerbPlan:
 			cmd.RunE = runE(func(cmd *cobra.Command, _ []string) error {
-				return runAgentSettingsPlan(cmd, opts, f)
+				return runAgentSettingsPlan(cmd, opts, f, login)
 			})
 		case contract.VerbApply:
 			cmd.RunE = runE(func(cmd *cobra.Command, _ []string) error {
-				return runAgentSettingsApply(cmd, opts, f)
+				return runAgentSettingsApply(cmd, opts, f, login)
 			})
 			wireRootApply(cmd, opts, f, func() RootSelection {
 				return RootSelection{Units: []contract.UnitID{contract.UnitAgentSettings}, Config: f.config}
@@ -125,6 +142,9 @@ func buildAgentSettingsUnit(opts Options) (*agentsettings.GnomeNotificationsUnit
 			return v, v != ""
 		}
 		gp.Geteuid = geteuid
+		if opts.gsettings != nil {
+			opts.gsettings(gp)
+		}
 		prov = gp
 	}
 	u, err := agentsettings.NewGnomeNotifications(agentsettings.GnomeNotificationsOptions{
@@ -156,29 +176,50 @@ func formatUnitPlan(p contract.Plan, previewOnlyNote bool) string {
 	return string(b)
 }
 
-func runAgentSettingsPlan(cmd *cobra.Command, opts Options, f *sharedFlags) error {
+func runAgentSettingsPlan(cmd *cobra.Command, opts Options, f *sharedFlags, login string) error {
 	if f.apply {
 		return NewRefusal("plan-is-read-only", errors.New("plan does not accept --apply"))
 	}
-	u, _, osName, _, err := buildAgentSettingsUnit(opts)
+	r, _, p, err := planAgentSettings(cmd, opts, f, login, false)
 	if err != nil {
 		return err
 	}
-	p, err := u.Preview(cmd.Context(), contract.Inputs{
-		Platform: contract.PlatformFacts{OS: osName},
-	})
+	return r.writePlan(cmd, p, false)
+}
+
+// planAgentSettings settles the answer and plans with it. It asks only when ask
+// is set and a person is at the terminal.
+func planAgentSettings(cmd *cobra.Command, opts Options, f *sharedFlags, login string, ask bool) (*agentSettingsRun, contract.Unit, contract.Plan, error) {
+	r, err := openAgentSettings(cmd.Context(), opts, f)
 	if err != nil {
-		return fmt.Errorf("preview agent-settings: %w", err)
+		return nil, nil, contract.Plan{}, err
 	}
-	wire := unitPlanWire{SchemaVersion: unitSchemaVersion, Plan: p}
-	out := configRenderer(cmd, f.json)
-	if err := out.WriteResult(wire, formatUnitPlan(p, false)); err != nil {
+	if err := r.answer(cmd, login, ask); err != nil {
+		return nil, nil, contract.Plan{}, err
+	}
+	u, p, err := r.plan(cmd.Context())
+	return r, u, p, err
+}
+
+// writePlan shows a plan. With next it says how to make the changes.
+func (r *agentSettingsRun) writePlan(cmd *cobra.Command, p contract.Plan, next bool) error {
+	text := formatUnitPlan(p, false) + r.describe()
+	if next {
+		text += "\nPreview only; pass --apply to make changes."
+		if r.home != "" {
+			text += "\n  " + r.applyCommand()
+		}
+	}
+	if err := configRenderer(cmd, r.flags.json).WriteResult(unitPlanWire{SchemaVersion: unitSchemaVersion, Plan: p, Login: r.wire()}, text); err != nil {
 		return fmt.Errorf("write agent-settings plan: %w", err)
+	}
+	if len(p.Changes) > 0 {
+		warnAgentSettingsFolders(cmd, r.opts)
 	}
 	return nil
 }
 
-func newAgentSettingsEngine(opts Options, prov agentsettings.NotificationProvider) (*engine.Engine, error) {
+func newAgentSettingsEngine(ctx context.Context, opts Options, prov agentsettings.NotificationProvider) (*engine.Engine, error) {
 	if opts.AgentSettingsEngine != nil {
 		return opts.AgentSettingsEngine(prov)
 	}
@@ -186,53 +227,50 @@ func newAgentSettingsEngine(opts Options, prov agentsettings.NotificationProvide
 	if stateDir == "" {
 		return nil, errors.New("cannot resolve private state directory for user engine (HOME or XDG_STATE_HOME not set)")
 	}
+	j := recoveryJournal{
+		unit:     contract.UnitAgentSettings,
+		dir:      agentSettingsJournal(stateDir),
+		hostLock: filepath.Join(stateDir, hostLockFileName),
+		stateDir: stateDir,
+		providers: map[contract.StateProviderName]contract.StateProvider{
+			contract.ProviderGSettings: prov,
+		},
+	}
+	// Before the state folder is made, so that a refusal changes nothing.
+	if err := refuseLooseFolders(j); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create state directory: %w", err)
 	}
-	cont, err := linux.NewContainment()
-	if err != nil {
-		return nil, fmt.Errorf("create user containment: %w", err)
-	}
-	eng, err := engine.New(engine.Options{
-		JournalDir:  filepath.Join(stateDir, journalDirName, agentSettingsJournalSub),
-		HostLock:    filepath.Join(stateDir, hostLockFileName),
-		Scope:       contract.ScopeUser,
-		Containment: cont,
-		Inspector:   linux.NewProcessInspector(),
-		Providers: map[contract.StateProviderName]contract.StateProvider{
-			contract.ProviderGSettings: prov,
-		},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("create user engine: %w", err)
-	}
-	return eng, nil
+	return newUserEngine(ctx, opts, j)
 }
 
-func runAgentSettingsApply(cmd *cobra.Command, opts Options, f *sharedFlags) error {
-	u, prov, osName, geteuid, err := buildAgentSettingsUnit(opts)
+func agentSettingsJournal(stateDir string) string {
+	return filepath.Join(stateDir, journalDirName, agentSettingsJournalSub)
+}
+
+// warnAgentSettingsFolders adds to a preview that the change cannot start yet.
+func warnAgentSettingsFolders(cmd *cobra.Command, opts Options) {
+	if stateDir := planStateDir(opts); stateDir != "" {
+		warnLooseFolders(cmd, agentSettingsJournal(stateDir))
+	}
+}
+
+func runAgentSettingsApply(cmd *cobra.Command, opts Options, f *sharedFlags, login string) error {
+	if f.apply {
+		if _, _, _, geteuid, err := buildAgentSettingsUnit(opts); err != nil {
+			return err
+		} else if geteuid() == 0 {
+			return NewRefusal(ruleNonRootAgentSetting, agentsettings.ErrGnomeNotificationsRoot)
+		}
+	}
+	r, u, p, err := planAgentSettings(cmd, opts, f, login, true)
 	if err != nil {
 		return err
 	}
-	in := contract.Inputs{Platform: contract.PlatformFacts{OS: osName}}
 	if !f.apply {
-		p, perr := u.Preview(cmd.Context(), in)
-		if perr != nil {
-			return fmt.Errorf("preview agent-settings: %w", perr)
-		}
-		wire := unitPlanWire{SchemaVersion: unitSchemaVersion, Plan: p}
-		out := configRenderer(cmd, f.json)
-		if werr := out.WriteResult(wire, formatUnitPlan(p, true)); werr != nil {
-			return fmt.Errorf("write agent-settings preview: %w", werr)
-		}
-		return nil
-	}
-	if geteuid() == 0 {
-		return NewRefusal(ruleNonRootAgentSetting, agentsettings.ErrGnomeNotificationsRoot)
-	}
-	p, err := u.Preview(cmd.Context(), in)
-	if err != nil {
-		return fmt.Errorf("preview agent-settings before apply: %w", err)
+		return r.writePlan(cmd, p, true)
 	}
 	if p.Outcome != nil && *p.Outcome == contract.OutcomeSkipped && len(p.Changes) == 0 {
 		wire := unitApplyWire{
@@ -241,23 +279,38 @@ func runAgentSettingsApply(cmd *cobra.Command, opts Options, f *sharedFlags) err
 			Applied:       false,
 			Outcome:       contract.OutcomeSkipped,
 			Plan:          p,
+			Login:         r.wire(),
 		}
 		out := configRenderer(cmd, f.json)
-		if werr := out.WriteResult(wire, formatUnitPlan(p, false)); werr != nil {
+		if werr := out.WriteResult(wire, formatUnitPlan(p, false)+r.describe()); werr != nil {
 			return fmt.Errorf("write agent-settings skipped result: %w", werr)
 		}
-		return nil
+		return r.openStep()
 	}
-	eng, err := newAgentSettingsEngine(opts, prov)
+	eng, err := newAgentSettingsEngine(cmd.Context(), opts, r.prov)
 	if err != nil {
 		return err
 	}
 	if err := eng.RecordAccountBaseline(cmd.Context(), u); err != nil {
 		return rootStepError(err)
 	}
-	if err := eng.Apply(cmd.Context(), u, p); err != nil {
+	var choice engine.DriftChoice
+	if r.answered {
+		// The preview shows a desktop setting that somebody changed since. It must
+		// not hold back the answer, which decides whether the programs ask.
+		choice = engine.DriftReapply
+	}
+	if err := eng.ApplyWithDrift(cmd.Context(), u, p, choice); err != nil {
 		if engine.ExitCode(err) == contract.ExitRecoveryBlocks {
 			return rootStepError(err)
+		}
+		if errors.Is(err, contract.ErrApplyPreflight) && errors.Is(err, agentsettings.ErrPlanDrifted) {
+			return NewError(ClassDrift, fmt.Errorf("nothing was changed, because something is not as this command found it at its start. Run the command again: %w", err))
+		}
+		if !errors.Is(err, contract.ErrApplyPreflight) {
+			// The checks before the first change found these folders missing, so this
+			// run made them. The files in them went back, so they are empty.
+			agentsettings.RemoveFolders(r.newFolders)
 		}
 		if errors.Is(err, agentsettings.ErrGnomeNotificationsRoot) ||
 			errors.Is(err, agentsettings.ErrGnomeNotificationsLocked) ||
@@ -266,17 +319,32 @@ func runAgentSettingsApply(cmd *cobra.Command, opts Options, f *sharedFlags) err
 		}
 		return rootStepError(err)
 	}
+	r.done = true
+	outcome := contract.OutcomeVerified
+	if len(r.notSetUp()) > 0 {
+		outcome = contract.OutcomeDeferred
+	}
 	wire := unitApplyWire{
 		SchemaVersion: unitSchemaVersion,
 		Unit:          u.ID(),
 		Applied:       true,
-		Outcome:       contract.OutcomeVerified,
+		Outcome:       outcome,
 		Plan:          p,
+		Login:         r.wire(),
 	}
-	plain := fmt.Sprintf("Applied %s (%s): %s", u.ID(), p.ID, contract.OutcomeVerified)
+	plain := fmt.Sprintf("Applied %s (%s): %s", u.ID(), p.ID, outcome) + r.describe()
 	out := configRenderer(cmd, f.json)
 	if err := out.WriteResult(wire, plain); err != nil {
 		return fmt.Errorf("write agent-settings apply result: %w", err)
+	}
+	return r.openStep()
+}
+
+// openStep fails when wskit left a program alone that is there. The result names
+// it, and a person has to act.
+func (r *agentSettingsRun) openStep() error {
+	if len(r.notSetUp()) > 0 {
+		return NewError(ClassPersonMustAct, errResultReported)
 	}
 	return nil
 }
@@ -285,17 +353,17 @@ func runAgentSettingsVerify(cmd *cobra.Command, opts Options, f *sharedFlags) er
 	if f.apply {
 		return NewRefusal(ruleReadOnlyVerb, errors.New("verify does not accept --apply"))
 	}
-	u, _, osName, _, err := buildAgentSettingsUnit(opts)
+	r, u, p, err := checkAgentSettings(cmd, opts, f)
 	if err != nil {
 		return err
-	}
-	p, err := u.Preview(cmd.Context(), contract.Inputs{Platform: contract.PlatformFacts{OS: osName}})
-	if err != nil {
-		return fmt.Errorf("preview agent-settings for verify: %w", err)
 	}
 	res, err := u.Verify(cmd.Context(), p)
 	if err != nil {
 		return fmt.Errorf("verify agent-settings: %w", err)
+	}
+	if left := r.notSetUp(); len(left) > 0 {
+		res.Outcome = contract.OutcomeFailed
+		res.Checks = append(res.Checks, contract.CheckResult{Name: agentsettings.CheckPrograms, Detail: strings.Join(left, " ")})
 	}
 	b := make([]byte, 0, 256)
 	b = fmt.Appendf(b, "Unit %s: %s", res.Unit, res.Outcome)
@@ -310,7 +378,7 @@ func runAgentSettingsVerify(cmd *cobra.Command, opts Options, f *sharedFlags) er
 	}
 	wire := unitVerifyWire{SchemaVersion: unitSchemaVersion, Result: res}
 	out := configRenderer(cmd, f.json)
-	if err := out.WriteResult(wire, string(b)); err != nil {
+	if err := out.WriteResult(wire, string(b)+r.describe()); err != nil {
 		return fmt.Errorf("write agent-settings verify result: %w", err)
 	}
 	switch res.Outcome {
@@ -327,7 +395,7 @@ func runAgentSettingsStatus(cmd *cobra.Command, opts Options, f *sharedFlags) er
 	if f.apply {
 		return NewRefusal(ruleReadOnlyVerb, errors.New("status does not accept --apply"))
 	}
-	u, _, _, _, err := buildAgentSettingsUnit(opts)
+	r, u, p, err := checkAgentSettings(cmd, opts, f)
 	if err != nil {
 		return err
 	}
@@ -338,17 +406,44 @@ func runAgentSettingsStatus(cmd *cobra.Command, opts Options, f *sharedFlags) er
 	if st.Drift == nil {
 		st.Drift = []string{}
 	}
+	needs := " is not as the answer needs it"
+	if !r.answered {
+		needs = " does not have what wskit stores for the login of a person"
+	}
+	for _, ch := range p.Changes {
+		if filepath.IsAbs(ch.Target) && ch.Action != contract.ActionNone {
+			st.Applied = false
+			st.Drift = append(st.Drift, ch.Target+needs)
+		}
+	}
+	nothing := p.Outcome != nil && *p.Outcome == contract.OutcomeSkipped
+	st.Applied = st.Applied && !nothing && len(r.notSetUp()) == 0
 	b := make([]byte, 0, 128)
 	b = fmt.Appendf(b, "Unit %s: applied=%v", st.Unit, st.Applied)
 	for _, d := range st.Drift {
 		b = fmt.Appendf(b, "\n  drift: %s", d)
 	}
-	wire := unitStatusWire{SchemaVersion: unitSchemaVersion, Status: st}
+	wire := unitStatusWire{SchemaVersion: unitSchemaVersion, Status: st, Login: r.wire()}
 	out := configRenderer(cmd, f.json)
-	if err := out.WriteResult(wire, string(b)); err != nil {
+	if err := out.WriteResult(wire, string(b)+r.describe()); err != nil {
 		return fmt.Errorf("write agent-settings status: %w", err)
 	}
 	return nil
+}
+
+// checkAgentSettings plans for verify and status. They compare with what an apply
+// would store now, and that also is so before the question has an answer.
+func checkAgentSettings(cmd *cobra.Command, opts Options, f *sharedFlags) (*agentSettingsRun, contract.Unit, contract.Plan, error) {
+	r, err := openAgentSettings(cmd.Context(), opts, f)
+	if err != nil {
+		return nil, nil, contract.Plan{}, err
+	}
+	if err := r.answer(cmd, "", false); err != nil {
+		return nil, nil, contract.Plan{}, err
+	}
+	r.checking = true
+	u, p, err := r.plan(cmd.Context())
+	return r, u, p, err
 }
 
 func hasChangingAppliedOp(rec contract.Receipt) bool {
@@ -416,7 +511,7 @@ func loadLatestAgentSettingsReceipt(opts Options) (contract.Receipt, error) {
 	if stateDir == "" {
 		return empty, nil
 	}
-	journalDir := filepath.Join(stateDir, journalDirName, agentSettingsJournalSub)
+	journalDir := agentSettingsJournal(stateDir)
 	receiptsPath := filepath.Join(journalDir, "receipts")
 	entries, err := os.ReadDir(receiptsPath)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -464,7 +559,59 @@ func loadLatestAgentSettingsReceipt(opts Options) (contract.Receipt, error) {
 	return empty, nil
 }
 
+// revertFiles undoes the runs of agent-settings when one of them wrote a file.
+// It is the undo that every other part has. handled is false when no run did.
+func revertFiles(cmd *cobra.Command, opts Options, f *sharedFlags) (handled bool, err error) {
+	r, err := openAgentSettings(cmd.Context(), opts, f)
+	if err != nil && r == nil {
+		return true, err
+	}
+	// An error of the stored answer does not matter here: the undo itself looks
+	// whether the file is as wskit left it.
+	recorded := !errors.Is(r.historyErr, engine.ErrUndoNotAvailable) && !errors.Is(r.historyErr, engine.ErrSettingsUnknown)
+	if r.home == "" || !recorded || (r.historyErr == nil && len(r.history.Files) == 0) {
+		return false, nil
+	}
+	err = runRecovery(cmd, recoverySelection{opts: opts, flags: f, part: contract.UnitAgentSettings}, partUndoCommand(contract.UnitAgentSettings))
+	if ExitCodeFor(err) == contract.ExitDriftFound && r.applied() == agentsettings.LoginAgentsOnly {
+		return true, NewError(ClassDrift, fmt.Errorf("%w\nThe agent programs write these files themselves. To take only the modes without questions out, and keep everything else, run `%s %s %s --%s %s --%s`",
+			err, programName, contract.UnitAgentSettings, contract.VerbApply, flagLoginUsedBy, agentsettings.LoginPerson, flagApply))
+	}
+	if ExitCodeFor(err) == contract.ExitDriftFound {
+		return true, NewError(ClassDrift, fmt.Errorf("%w\nThe agent programs write these files themselves. docs/agent-settings.md lists what wskit writes in each file, so you can take only that out by hand", err))
+	}
+	return true, err
+}
+
+// leftToUndo says whether an earlier undo left something that can go back now, such
+// as the desktop settings when the desktop was gone. A journal that cannot tell has
+// nothing left here.
+func (s recoverySelection) leftToUndo(ctx context.Context) bool {
+	left, err := s.undoLeft(ctx)
+	return err == nil && left
+}
+
+// undoLeft is leftToUndo with the error of a journal that cannot tell.
+func (s recoverySelection) undoLeft(ctx context.Context) (bool, error) {
+	journals, err := s.journals()
+	if err != nil || len(journals) == 0 {
+		return false, err
+	}
+	inspector, err := s.inspector()
+	if err != nil {
+		return false, err
+	}
+	p, err := engine.PreviewUndo(ctx, journals[0].dir, journals[0].access(inspector))
+	if err != nil {
+		return false, fmt.Errorf("look at the undo of %s: %w", s.part, err)
+	}
+	return p.Action != engine.RecoveryNothing, nil
+}
+
 func runAgentSettingsRevert(cmd *cobra.Command, opts Options, f *sharedFlags) error {
+	if handled, err := revertFiles(cmd, opts, f); handled {
+		return err
+	}
 	u, prov, _, geteuid, err := buildAgentSettingsUnit(opts)
 	if err != nil {
 		return err
@@ -473,7 +620,14 @@ func runAgentSettingsRevert(cmd *cobra.Command, opts Options, f *sharedFlags) er
 	if err != nil {
 		return fmt.Errorf("check agent-settings before revert: %w", err)
 	}
+	part := recoverySelection{opts: opts, flags: f, part: contract.UnitAgentSettings}
 	if !rep.Applicable {
+		// The desktop can be gone after an apply that changed its settings. The undo of
+		// the account says that they stay, and what to do when the desktop is back. For a
+		// journal that cannot be read it gives the error.
+		if left, err := part.undoLeft(cmd.Context()); err != nil || left {
+			return runRecovery(cmd, part, partUndoCommand(contract.UnitAgentSettings))
+		}
 		plain := fmt.Sprintf("Unit %s revert skipped: %s", u.ID(), rep.SkipReason)
 		out := configRenderer(cmd, f.json)
 		if werr := out.WriteResult(unitRevertWire{
@@ -496,6 +650,9 @@ func runAgentSettingsRevert(cmd *cobra.Command, opts Options, f *sharedFlags) er
 			targets = append(targets, ch.Target)
 		}
 	}
+	if len(targets) == 0 && part.leftToUndo(cmd.Context()) {
+		return runRecovery(cmd, part, partUndoCommand(contract.UnitAgentSettings))
+	}
 	if !f.apply {
 		plain := fmt.Sprintf("Unit %s revert preview (0 target(s)): nothing to revert.\nPreview only; pass --apply to revert.", u.ID())
 		if len(targets) > 0 {
@@ -511,12 +668,15 @@ func runAgentSettingsRevert(cmd *cobra.Command, opts Options, f *sharedFlags) er
 		}, plain); werr != nil {
 			return fmt.Errorf("write agent-settings revert preview: %w", werr)
 		}
+		if len(targets) > 0 {
+			warnAgentSettingsFolders(cmd, opts)
+		}
 		return nil
 	}
 	if geteuid() == 0 {
 		return NewRefusal(ruleNonRootAgentSetting, agentsettings.ErrGnomeNotificationsRoot)
 	}
-	eng, err := newAgentSettingsEngine(opts, prov)
+	eng, err := newAgentSettingsEngine(cmd.Context(), opts, prov)
 	if err != nil {
 		return err
 	}
@@ -553,20 +713,44 @@ func runAgentSettingsExplain(cmd *cobra.Command, f *sharedFlags) error {
 		return NewRefusal(ruleReadOnlyVerb, errors.New("explain does not accept --apply"))
 	}
 	exp := contract.Explain{
-		SchemaVersion:    unitSchemaVersion,
-		Subject:          contract.UnitAgentSettings.String(),
-		What:             "Configures non-root user-level GNOME desktop notification settings on Linux workstations.",
-		Why:              "Suppresses noisy lock-screen and gnome-settings-daemon banners for the desktop agent account without running as root or mutating headless hosts.",
-		Options:          []string{"show-in-lock-screen=false", "gnome-settings-daemon enable=false"},
-		Default:          json.RawMessage(`{"show-in-lock-screen":false,"gnome-settings-daemon-enable":false}`),
-		Risk:             string(contract.RiskLow),
-		Undo:             "Run wskit agent-settings revert --apply to restore the recorded prior values or GNOME default true.",
-		ManualEquivalent: "gsettings set org.gnome.desktop.notifications show-in-lock-screen false && gsettings set org.gnome.desktop.notifications.application:/org/gnome/desktop/notifications/application/gnome-settings-daemon/ enable false",
+		SchemaVersion: unitSchemaVersion,
+		Subject:       contract.UnitAgentSettings.String(),
+		What: "Sets up Claude Code, Codex, Grok and agy for one login, and the GNOME notification settings of a Linux desktop. " +
+			"It asks once who uses the login. If only agents use it, the programs run commands without a question first. " +
+			"If a person uses it, or nobody answered, wskit stores the asking mode of each program and leaves a mode that it did not write.",
+		Why: "An agent alone in a login has nobody to ask. In the login of a person, a question before a command protects that person's files. " +
+			"The GNOME settings keep notifications of the desktop off the lock screen.",
+		Options: []string{"login_used_by=person", "login_used_by=agents-only", "show-in-lock-screen=false", "gnome-settings-daemon enable=false"},
+		Default: json.RawMessage(`{"login_used_by":"person","show-in-lock-screen":false,"gnome-settings-daemon-enable":false}`),
+		Risk:    "high with login_used_by=agents-only, otherwise low",
+		Undo: "Run wskit agent-settings apply --login-used-by person --apply to put the earlier modes back and keep the rest. " +
+			"Run wskit agent-settings revert to undo everything that agent-settings changed.",
+		ManualEquivalent: "docs/agent-settings.md lists the settings of each program. For the desktop: gsettings set org.gnome.desktop.notifications show-in-lock-screen false && gsettings set org.gnome.desktop.notifications.application:/org/gnome/desktop/notifications/application/gnome-settings-daemon/ enable false",
 		Sources: []contract.ExplainSource{
 			{
 				URL:          "https://docs.gtk.org/gio/class.Settings.html",
 				Purpose:      "GSettings schema and key behaviour on GNOME desktops",
 				LastVerified: sourcesCheckedOn20261220,
+			},
+			{
+				URL:          "https://code.claude.com/docs/en/permission-modes",
+				Purpose:      "modes of Claude Code, and the one in which it starts",
+				LastVerified: modesCheckedOn,
+			},
+			{
+				URL:          "https://github.com/openai/codex/blob/main/codex-rs/core/config.schema.json",
+				Purpose:      "approval settings of Codex, and who answers its questions",
+				LastVerified: modesCheckedOn,
+			},
+			{
+				URL:          "https://docs.x.ai/build/features/permissions",
+				Purpose:      "modes of Grok, and the one in which it starts",
+				LastVerified: modesCheckedOn,
+			},
+			{
+				URL:          "https://antigravity.google/docs/cli/modes",
+				Purpose:      "modes of agy, and how the asking mode is stored",
+				LastVerified: modesCheckedOn,
 			},
 		},
 	}

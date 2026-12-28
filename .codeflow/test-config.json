@@ -21,7 +21,8 @@
         "full": {
           "command": "make ci-check && make public-check"
         }
-      }
+      },
+      "timeout_seconds": 1800
     },
     {
       "name": "go-format",
@@ -45,13 +46,13 @@
       "runner": "custom",
       "modes": {
         "quick": {
-          "command": "go vet ./..."
+          "command": "make go-vet"
         },
         "essential": {
-          "command": "go vet ./..."
+          "command": "make go-vet"
         },
         "full": {
-          "command": "go vet ./..."
+          "command": "make go-vet"
         }
       }
     },
@@ -63,7 +64,8 @@
         "full": {
           "command": "go tool golangci-lint run ./... && go tool golangci-lint run --build-tags faultinject ./..."
         }
-      }
+      },
+      "timeout_seconds": 1800
     },
     {
       "name": "go-test-core",
@@ -79,7 +81,8 @@
         "full": {
           "command": "go mod verify && make go-test-core go-release-check"
         }
-      }
+      },
+      "timeout_seconds": 4200
     },
     {
       "name": "go-test-units",
@@ -89,7 +92,8 @@
         "full": {
           "command": "make go-test-units"
         }
-      }
+      },
+      "timeout_seconds": 4200
     },
     {
       "name": "go-test-faultinject-core",
@@ -99,7 +103,8 @@
         "full": {
           "command": "make go-test-faultinject-core"
         }
-      }
+      },
+      "timeout_seconds": 4200
     },
     {
       "name": "go-test-faultinject-crash",
@@ -109,7 +114,8 @@
         "full": {
           "command": "make go-test-faultinject-crash"
         }
-      }
+      },
+      "timeout_seconds": 4200
     },
     {
       "name": "go-vuln",
@@ -122,7 +128,8 @@
         "full": {
           "command": "go tool govulncheck ./..."
         }
-      }
+      },
+      "timeout_seconds": 1800
     }
   ]
 }

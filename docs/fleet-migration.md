@@ -90,11 +90,11 @@ canary onto `wskit` by following
    session:
 
    ```sh
-   sudo /opt/agent-workstation-kit/current/bin/wskit disarm --run RUN-ID --apply
+   sudo /opt/agent-workstation-kit/bin/wskit disarm --run RUN-ID --apply
    ```
 
 3. Re-run the `remote` stage
-   (`sudo /opt/agent-workstation-kit/current/bin/wskit setup --stage remote --config /path/to/machines/acme-ws-001.toml --apply --approve-plan SHORT-DIGEST`)
+   (`sudo /opt/agent-workstation-kit/bin/wskit setup --stage remote --config /path/to/machines/acme-ws-001.toml --apply --approve-plan SHORT-DIGEST`)
    so any other unit gated on the remote-access disarm barrier (such as
    `remote-desktop`) applies, and confirm `wskit status` shows `remote`
    verified before starting Step 4.
@@ -133,9 +133,9 @@ by fleet values (`EPC-032` AC-2):
      Account:  the admin account (root via sudo)
      Step:     Preview, then apply and verify the vpn unit with fleet values
      Command:  wskit vpn plan --config /path/to/machines/acme-ws-001.toml
-               sudo /opt/agent-workstation-kit/current/bin/wskit vpn apply --config /path/to/machines/acme-ws-001.toml --apply --approve-plan SHORT-DIGEST
-               sudo /opt/agent-workstation-kit/current/bin/wskit vpn verify --config /path/to/machines/acme-ws-001.toml
-     Verify:   Confirm `wskit vpn verify` passes and VPN routing works locally, then run `sudo /opt/agent-workstation-kit/current/bin/wskit disarm --run RUN-ID --apply` if armed; open a fresh mesh-VPN SSH session as the remote-access check and run `wskit doctor`
+               sudo /opt/agent-workstation-kit/bin/wskit vpn apply --config /path/to/machines/acme-ws-001.toml --apply --approve-plan SHORT-DIGEST
+               sudo /opt/agent-workstation-kit/bin/wskit vpn verify --config /path/to/machines/acme-ws-001.toml
+     Verify:   Confirm `wskit vpn verify` passes and VPN routing works locally, then run `sudo /opt/agent-workstation-kit/bin/wskit disarm --run RUN-ID --apply` if armed; open a fresh mesh-VPN SSH session as the remote-access check and run `wskit doctor`
    ```
 
 6. Record the canary VPN verification in `records/acme-ws-001.toml` via

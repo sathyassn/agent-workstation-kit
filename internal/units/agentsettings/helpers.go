@@ -1,9 +1,11 @@
 package agentsettings
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +16,20 @@ const (
 	managedBegin          = "# >>> agent-workstation-kit agent-settings >>>"
 	managedEnd            = "# <<< agent-workstation-kit agent-settings <<<"
 	settingsLocalFileName = "settings.local.json"
+
+	permissionsKey      = "permissions"
+	claudeModeKey       = "defaultMode"
+	claudeSkipPromptKey = "skipDangerousModePermissionPrompt"
+	agyModeKey          = "agentMode"
+	codexApprovalKey    = "approval_policy"
+	codexPermsKey       = "default_permissions"
+	codexSandboxKey     = "sandbox_mode"
+	codexReviewerKey    = "approvals_reviewer"
+	claudePluginsKey    = "pluginConfigs"
+	claudeAgentsPlugin  = "cc-plugin-agents-md@builtin"
+	grokTable           = "ui"
+	grokModeKey         = "permission_mode"
+	grokOldModeKey      = "approval_mode"
 )
 
 // claudePlaceholderNames returns the exact 11 file names that the Claude Code
@@ -38,63 +54,56 @@ func claudePlaceholderNames() [11]string {
 // (permissions.defaultMode, skipDangerousModePermissionPrompt, and the AC-13
 // instructions route) into existing JSON without clobbering unrelated keys.
 func RenderClaudeSettings(existing []byte, cfg Config) ([]byte, error) {
-	root, err := parseJSONObject(existing)
+	out, err := editJSON(existing, func(root map[string]any) {
+		ensureMap(root, permissionsKey)[claudeModeKey] = cfg.ClaudeMode
+		if cfg.ClaudeMode == claudeModeBypass {
+			root[claudeSkipPromptKey] = true
+		} else {
+			delete(root, claudeSkipPromptKey)
+		}
+		setClaudeInstructions(root)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("parse claude settings: %w", err)
+		return nil, fmt.Errorf("claude settings: %w", err)
 	}
+	return out, nil
+}
 
-	perms := ensureMap(root, "permissions")
-	perms["defaultMode"] = cfg.ClaudeMode
-	if cfg.ClaudeMode == claudeModeBypass {
-		root["skipDangerousModePermissionPrompt"] = true
-	} else {
-		delete(root, "skipDangerousModePermissionPrompt")
-	}
-
-	// AC-13 (TSK-051): set user-scope Claude instructions route by default.
-	pluginCfgs := ensureMap(root, "pluginConfigs")
-	agentsPlugin := ensureMap(pluginCfgs, "cc-plugin-agents-md@builtin")
-	opts := ensureMap(agentsPlugin, "options")
-	opts["instructionFiles"] = ClaudeInstructionFilesValue
-
-	out, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("marshal claude settings: %w", err)
-	}
-	return append(out, '\n'), nil
+// setClaudeInstructions sets the user-scope Claude instructions route (AC-13,
+// TSK-051).
+func setClaudeInstructions(root map[string]any) {
+	plugin := ensureMap(ensureMap(root, claudePluginsKey), claudeAgentsPlugin)
+	ensureMap(plugin, "options")["instructionFiles"] = ClaudeInstructionFilesValue
 }
 
 // RenderAgySettings merges agentMode and the narrow AC-9 Orca orchestration
 // permission rule into existing agy settings.json without duplicating entries
 // or dropping unrelated user settings.
 func RenderAgySettings(existing []byte, cfg Config) ([]byte, error) {
-	root, err := parseJSONObject(existing)
+	out, err := editJSON(existing, func(root map[string]any) {
+		root[agyModeKey] = cfg.AgyMode
+		addAgyAllowRule(root)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("parse agy settings: %w", err)
+		return nil, fmt.Errorf("agy settings: %w", err)
 	}
-	root["agentMode"] = cfg.AgyMode
+	return out, nil
+}
 
-	perms := ensureMap(root, "permissions")
-	var allow []string
-	if rawAllow, ok := perms["allow"]; ok && rawAllow != nil {
-		if arr, ok := rawAllow.([]any); ok {
-			for _, item := range arr {
-				if s, ok := item.(string); ok {
-					allow = append(allow, s)
-				}
-			}
-		}
-	}
-	if !slices.Contains(allow, AgyOrcaAllowRule) {
-		allow = append(allow, AgyOrcaAllowRule)
-	}
-	perms["allow"] = allow
+func hasAgyAllowRule(root map[string]any) bool {
+	perms, _ := root[permissionsKey].(map[string]any)
+	allow, _ := perms["allow"].([]any)
+	return slices.Contains(allow, any(AgyOrcaAllowRule))
+}
 
-	out, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("marshal agy settings: %w", err)
+// addAgyAllowRule adds the one narrow rule of AC-9. It keeps every other rule.
+func addAgyAllowRule(root map[string]any) {
+	if hasAgyAllowRule(root) {
+		return
 	}
-	return append(out, '\n'), nil
+	perms := ensureMap(root, permissionsKey)
+	allow, _ := perms["allow"].([]any)
+	perms["allow"] = append(allow, AgyOrcaAllowRule)
 }
 
 // RenderCodexConfig updates the kit-managed block in Codex config.toml with
@@ -102,9 +111,13 @@ func RenderAgySettings(existing []byte, cfg Config) ([]byte, error) {
 // pre-existing duplicate top-level copies of those keys outside the managed
 // block and preserving unrelated user TOML and any existing [table] sections.
 func RenderCodexConfig(existing []byte, cfg Config) []byte {
-	cleaned := stripTopLevelTOMLKeys(existing, "approval_policy", "default_permissions")
-	body := fmt.Sprintf("approval_policy = %q\ndefault_permissions = %q", cfg.CodexApproval, codexDefaultPerms)
-	return upsertTopLevelManagedBlock(cleaned, body)
+	cleaned := removeTopLevelKeys(keepForeignLines(existing), codexApprovalKey, codexPermsKey)
+	body := fmt.Sprintf("%s = %q\n%s = %q", codexApprovalKey, cfg.CodexApproval, codexPermsKey, codexDefaultPerms)
+	out := upsertTopLevelManagedBlock(cleaned, body)
+	if sameTOML(existing, out) {
+		return existing
+	}
+	return out
 }
 
 // RenderGrokConfig updates [ui] permission_mode in Grok config.toml while
@@ -112,15 +125,19 @@ func RenderCodexConfig(existing []byte, cfg Config) []byte {
 // # comment) already exists outside a managed block, permission_mode is
 // updated inside that [ui] table without emitting a duplicate [ui] header.
 func RenderGrokConfig(existing []byte, cfg Config) []byte {
-	body := fmt.Sprintf("[ui]\npermission_mode = %q", cfg.GrokMode)
-	content := string(existing)
-	if strings.Contains(content, managedBegin) && strings.Contains(content, managedEnd) {
-		return upsertManagedBlock(existing, body)
+	header := "[" + grokTable + "]"
+	mode := fmt.Sprintf("%q", cfg.GrokMode)
+	var out []byte
+	if hasTOMLTable(existing, header) {
+		// Also when the table is in the block: Grok can add its own keys there.
+		out = upsertKeyInTOMLTable(existing, header, grokModeKey, mode)
+	} else {
+		out = appendBlock(existing, header+"\n"+grokModeKey+" = "+mode)
 	}
-	if hasTOMLTable(content, "[ui]") {
-		return upsertKeyInTOMLTable(existing, "[ui]", "permission_mode", fmt.Sprintf("%q", cfg.GrokMode))
+	if sameTOML(existing, out) {
+		return existing
 	}
-	return upsertManagedBlock(existing, body)
+	return out
 }
 
 // StripKitKeysFromAgySettings removes only kit-owned keys (AgyOrcaAllowRule
@@ -144,46 +161,21 @@ func RestoreKitKeysFromAgyBackup(live, backup []byte) ([]byte, error) {
 		return nil, fmt.Errorf("parse backup agy settings: %w", err)
 	}
 
+	if place, want := otherForm(kindAgy, root); place != "" {
+		return nil, fmt.Errorf("live agy settings: %s is not %s", place, want)
+	}
+
 	if origMode, ok := orig["agentMode"]; ok {
 		root["agentMode"] = origMode
 	} else {
 		delete(root, "agentMode")
 	}
 
-	origHadOrca := false
-	if origPerms, ok := orig["permissions"].(map[string]any); ok && origPerms != nil {
-		if rawAllow, ok := origPerms["allow"].([]any); ok {
-			for _, item := range rawAllow {
-				if s, ok := item.(string); ok && s == AgyOrcaAllowRule {
-					origHadOrca = true
-					break
-				}
-			}
-		}
-	}
-
-	if origHadOrca {
-		perms := ensureMap(root, "permissions")
-		var allow []string
-		if rawAllow, ok := perms["allow"].([]any); ok {
-			for _, item := range rawAllow {
-				if s, ok := item.(string); ok {
-					allow = append(allow, s)
-				}
-			}
-		}
-		if !slices.Contains(allow, AgyOrcaAllowRule) {
-			allow = append(allow, AgyOrcaAllowRule)
-		}
-		perms["allow"] = allow
+	if hasAgyAllowRule(orig) {
+		addAgyAllowRule(root)
 	} else if perms, ok := root["permissions"].(map[string]any); ok && perms != nil {
 		if rawAllow, ok := perms["allow"].([]any); ok {
-			kept := make([]string, 0, len(rawAllow))
-			for _, item := range rawAllow {
-				if s, ok := item.(string); ok && s != AgyOrcaAllowRule {
-					kept = append(kept, s)
-				}
-			}
+			kept := slices.DeleteFunc(slices.Clone(rawAllow), func(item any) bool { return item == any(AgyOrcaAllowRule) })
 			if len(kept) == 0 {
 				delete(perms, "allow")
 			} else {
@@ -229,10 +221,10 @@ func SyncCodexTrust(existing []byte, repos []RepoCandidate, allowOwners []string
 		}
 		clean := filepath.Clean(r.Path)
 		header := fmt.Sprintf("[projects.%q]", clean)
-		if !hasTOMLTable(content, header) {
+		if !hasTOMLTable(existing, header) {
 			additions = append(additions, fmt.Sprintf("%s\ntrust_level = \"trusted\"", header))
 			trusted = append(trusted, clean)
-		} else if tomlTableHasKeyValue(content, header, "trust_level", `"trusted"`) {
+		} else if tomlTableHasKeyValue(existing, header, "trust_level", `"trusted"`) {
 			trusted = append(trusted, clean)
 		}
 	}
@@ -308,7 +300,7 @@ func DetectProjectModeOverrides(codeRoots []string) ([]string, error) {
 				}
 				return nil, fmt.Errorf("read %s: %w", p, err)
 			}
-			obj, err := parseJSONObject(raw)
+			obj, err := readJSONObject(raw)
 			if err != nil {
 				continue
 			}
@@ -323,14 +315,73 @@ func DetectProjectModeOverrides(codeRoots []string) ([]string, error) {
 	return overrides, nil
 }
 
+// parseJSONObject reads a settings file that can be written again. A file with a
+// double key cannot: one of the two values would be lost.
 func parseJSONObject(raw []byte) (map[string]any, error) {
+	root, err := readJSONObject(raw)
+	if err != nil {
+		return nil, err
+	}
+	if place := doubleKey(raw); place != "" {
+		return nil, fmt.Errorf("read JSON settings: %s is there twice", place)
+	}
+	return root, nil
+}
+
+// doubleKey returns the place of the first key that a group of a JSON file has
+// twice. raw must be valid JSON. It is empty without one.
+func doubleKey(raw []byte) string {
+	return findDoubleKey(json.NewDecoder(bytes.NewReader(raw)), "")
+}
+
+func findDoubleKey(dec *json.Decoder, at string) string {
+	start, err := dec.Token()
+	if err != nil || (start != json.Delim('{') && start != json.Delim('[')) {
+		return ""
+	}
+	seen := map[string]bool{}
+	for i := 0; dec.More(); i++ {
+		place := fmt.Sprintf("%s[%d]", at, i)
+		if start == json.Delim('{') {
+			key, err := dec.Token()
+			name, ok := key.(string)
+			if err != nil || !ok {
+				return ""
+			}
+			if place = name; at != "" {
+				place = at + "." + name
+			}
+			if seen[name] {
+				return place
+			}
+			seen[name] = true
+		}
+		if found := findDoubleKey(dec, place); found != "" {
+			return found
+		}
+	}
+	_, _ = dec.Token() // the end of the group or the list
+	return ""
+}
+
+func readJSONObject(raw []byte) (map[string]any, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
 		return map[string]any{}, nil
 	}
 	var out map[string]any
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, fmt.Errorf("unmarshal json object: %w", err)
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber() // a large number of a program must come out as it went in
+	if err := dec.Decode(&out); err != nil {
+		// The message of the reader is not used, because it repeats what stands there.
+		var at *json.SyntaxError
+		if errors.As(err, &at) {
+			return nil, fmt.Errorf("read JSON settings: byte %d is not valid JSON", at.Offset)
+		}
+		return nil, errors.New("read JSON settings: the file is not one complete group of settings")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("read JSON settings: there is more after the first object")
 	}
 	if out == nil {
 		return map[string]any{}, nil
@@ -345,188 +396,4 @@ func ensureMap(parent map[string]any, key string) map[string]any {
 	m := map[string]any{}
 	parent[key] = m
 	return m
-}
-
-func upsertTopLevelManagedBlock(existing []byte, body string) []byte {
-	block := managedBegin + "\n" + body + "\n" + managedEnd + "\n"
-	content := string(existing)
-	start := strings.Index(content, managedBegin)
-	end := strings.Index(content, managedEnd)
-	if start >= 0 && end > start {
-		afterEnd := end + len(managedEnd)
-		if afterEnd < len(content) && content[afterEnd] == '\n' {
-			afterEnd++
-		}
-		return []byte(content[:start] + block + content[afterEnd:])
-	}
-	// Insert before the first [table] header so top-level keys stay at TOML root.
-	lines := strings.SplitAfter(content, "\n")
-	offset := 0
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "[") {
-			prefix := content[:offset]
-			if len(prefix) > 0 && !strings.HasSuffix(prefix, "\n") {
-				prefix += "\n"
-			}
-			return []byte(prefix + block + "\n" + content[offset:])
-		}
-		offset += len(line)
-	}
-	if len(content) > 0 && !strings.HasSuffix(content, "\n") {
-		content += "\n"
-	}
-	return []byte(content + block)
-}
-
-func stripTopLevelTOMLKeys(existing []byte, keys ...string) []byte {
-	if len(existing) == 0 {
-		return existing
-	}
-	lines := strings.SplitAfter(string(existing), "\n")
-	var out strings.Builder
-	inManaged := false
-	inTable := false
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == managedBegin {
-			inManaged = true
-		}
-		if !inManaged && !inTable {
-			noComment := stripTOMLComment(trimmed)
-			if strings.HasPrefix(noComment, "[") {
-				inTable = true
-			} else if matchesTOMLKey(noComment, keys...) {
-				continue
-			}
-		}
-		out.WriteString(line)
-		if trimmed == managedEnd {
-			inManaged = false
-		}
-	}
-	return []byte(out.String())
-}
-
-func matchesTOMLKey(trimmed string, keys ...string) bool {
-	for _, k := range keys {
-		if strings.HasPrefix(trimmed, k) {
-			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, k))
-			if strings.HasPrefix(rest, "=") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func stripTOMLComment(s string) string {
-	inQuote := false
-	escaped := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if c == '\\' && inQuote {
-			escaped = true
-			continue
-		}
-		if c == '"' {
-			inQuote = !inQuote
-			continue
-		}
-		if c == '#' && !inQuote {
-			return strings.TrimSpace(s[:i])
-		}
-	}
-	return strings.TrimSpace(s)
-}
-
-func hasTOMLTable(content, header string) bool {
-	for _, line := range strings.Split(content, "\n") {
-		if stripTOMLComment(strings.TrimSpace(line)) == header {
-			return true
-		}
-	}
-	return false
-}
-
-func tomlTableHasKeyValue(content, header, key, wantVal string) bool {
-	inTable := false
-	for _, line := range strings.Split(content, "\n") {
-		trimmed := stripTOMLComment(strings.TrimSpace(line))
-		if strings.HasPrefix(trimmed, "[") {
-			if inTable {
-				return false
-			}
-			if trimmed == header {
-				inTable = true
-			}
-			continue
-		}
-		if inTable && matchesTOMLKey(trimmed, key) {
-			val := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(strings.TrimPrefix(trimmed, key)), "="))
-			return val == wantVal
-		}
-	}
-	return false
-}
-
-func upsertKeyInTOMLTable(existing []byte, header, key, renderedVal string) []byte {
-	lines := strings.Split(string(existing), "\n")
-	if len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
-	inTable := false
-	keyUpdated := false
-	tableEnd := len(lines)
-	for i, line := range lines {
-		trimmed := stripTOMLComment(strings.TrimSpace(line))
-		if strings.HasPrefix(trimmed, "[") {
-			if inTable {
-				tableEnd = i
-				break
-			}
-			if trimmed == header {
-				inTable = true
-			}
-			continue
-		}
-		if inTable && strings.HasPrefix(trimmed, key) {
-			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, key))
-			if strings.HasPrefix(rest, "=") {
-				lines[i] = key + " = " + renderedVal
-				keyUpdated = true
-				break
-			}
-		}
-	}
-	if !keyUpdated {
-		inserted := make([]string, 0, len(lines)+1)
-		inserted = append(inserted, lines[:tableEnd]...)
-		inserted = append(inserted, key+" = "+renderedVal)
-		inserted = append(inserted, lines[tableEnd:]...)
-		lines = inserted
-	}
-	return []byte(strings.Join(lines, "\n") + "\n")
-}
-
-func upsertManagedBlock(existing []byte, body string) []byte {
-	block := managedBegin + "\n" + body + "\n" + managedEnd + "\n"
-	content := string(existing)
-	start := strings.Index(content, managedBegin)
-	end := strings.Index(content, managedEnd)
-	if start >= 0 && end > start {
-		afterEnd := end + len(managedEnd)
-		if afterEnd < len(content) && content[afterEnd] == '\n' {
-			afterEnd++
-		}
-		return []byte(content[:start] + block + content[afterEnd:])
-	}
-	if len(content) > 0 && !strings.HasSuffix(content, "\n") {
-		content += "\n"
-	}
-	return []byte(content + block)
 }

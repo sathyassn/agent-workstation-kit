@@ -1,0 +1,3 @@
+page = "docs/git-identity.md"
+ubuntu = "Sets the name and the email address that Git writes into commits: one file of the kit, and one marked block in `~/.gitconfig` that makes Git read it. Both values come from the file of `--config`."
+mac = "The same."

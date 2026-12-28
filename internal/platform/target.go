@@ -23,6 +23,8 @@ const (
 	Darwin = "darwin"
 )
 
+const macOSIDPrefix = "macos-"
+
 // ErrUnsupported reports a target outside the platform registry.
 var ErrUnsupported = errors.New("unsupported platform")
 
@@ -143,18 +145,27 @@ func hostID(ctx context.Context) (string, error) {
 		}
 		return linuxID(string(data))
 	case Darwin:
-		out, err := exec.CommandContext(ctx, "/usr/bin/sw_vers", "-productVersion").Output()
+		release, err := macOSRelease(ctx)
 		if err != nil {
-			return "", fmt.Errorf("read macOS version: %w", err)
+			return "", err
 		}
-		major, _, _ := strings.Cut(strings.TrimSpace(string(out)), ".")
+		major, _, _ := strings.Cut(release, ".")
 		if _, err := strconv.Atoi(major); err != nil {
 			return "", fmt.Errorf("%w: invalid macOS version", ErrUnsupported)
 		}
-		return "macos-" + major, nil
+		return macOSIDPrefix + major, nil
 	default:
 		return runtime.GOOS, nil
 	}
+}
+
+// macOSRelease returns the full version, such as "27.2".
+func macOSRelease(ctx context.Context) (string, error) {
+	out, err := exec.CommandContext(ctx, "/usr/bin/sw_vers", "-productVersion").Output()
+	if err != nil {
+		return "", fmt.Errorf("read macOS version: %w", err)
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 func linuxID(data string) (string, error) {

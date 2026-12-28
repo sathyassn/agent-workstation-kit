@@ -372,7 +372,11 @@ func TestJourneyKillInsideSetStateDrainsContainmentAndRestores(t *testing.T) {
 				return u, journeyPlan(), nil
 			}
 			res, err := e.Resume(ctx, resolve, engine.ResumeOptions{RestoreOnly: true})
-			if err != nil || res.Action != engine.ResumeRestored {
+			// The value is written and nothing proves whose it is, so it stays.
+			cutOff := killPoint == engine.PointCommandDone
+			if cutOff {
+				assertLeft(t, w, err, string(contract.ProviderHostname)+":"+string(platform.HostnameKeyStatic))
+			} else if err != nil || res.Action != engine.ResumeRestored {
 				t.Fatalf("Resume after kill at %s = %+v, %v; want ResumeRestored", killPoint, res, err)
 			}
 			if expectDrain && !w.cont.Killed(rec.Command.Name) {
@@ -387,8 +391,8 @@ func TestJourneyKillInsideSetStateDrainsContainmentAndRestores(t *testing.T) {
 			if gotACL := readACLText(t, target); gotACL != wantACL {
 				t.Fatalf("restored ACL =\n%q\nwant:\n%q", gotACL, wantACL)
 			}
-			if gotHost, err := hostProv.Read(ctx, platform.HostnameKeyStatic); err != nil || gotHost.Value != journeyOrigHost {
-				t.Fatalf("restored hostname = %+v, %v; want %q", gotHost, err, journeyOrigHost)
+			if gotHost, err := hostProv.Read(ctx, platform.HostnameKeyStatic); err != nil || (gotHost.Value == journeyOrigHost) == cutOff {
+				t.Fatalf("hostname after the recovery = %+v, %v", gotHost, err)
 			}
 		})
 	}

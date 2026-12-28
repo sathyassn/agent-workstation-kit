@@ -156,8 +156,12 @@ jobs:
           gh release upload "$tag" "${files[@]}"
           gh release download "$tag" --dir "$RUNNER_TEMP/wskit-uploaded"
           diff -r . "$RUNNER_TEMP/wskit-uploaded"
-          if [[ "$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)" != "$GITHUB_SHA" ]]; then
-            echo '::error::The tag moved while the release was built.'
+          if ! commit="$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha)" || [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::GitHub gave no answer about the tag. The release stays a draft; docs/maintenance/releasing.md says what to do.'
+            exit 1
+          fi
+          if [[ "$commit" != "$GITHUB_SHA" ]]; then
+            echo '::error::The tag names another commit than this build. The release stays a draft; docs/maintenance/releasing.md says what to do.'
             exit 1
           fi
           gh release edit "$tag" --draft=false

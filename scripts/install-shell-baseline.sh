@@ -89,9 +89,9 @@ cleanup_temporary_files() {
 }
 trap cleanup_temporary_files EXIT
 
-# publish DESTINATION COMMAND...: COMMAND writes a temporary file beside
-# DESTINATION, and a rename puts it in place, so no partial file is left there.
-publish() {
+# prepare DESTINATION COMMAND...: COMMAND writes a temporary file beside
+# DESTINATION, so no partial file is ever at DESTINATION.
+prepare() {
   local destination=$1
   shift
   publish_tmp="$destination.tmp.REVIEW"
@@ -99,7 +99,34 @@ publish() {
     publish_tmp=$(mktemp "$destination.tmp.XXXXXX")
   fi
   run "$@" "$publish_tmp"
-  run mv -f -- "$publish_tmp" "$destination"
+}
+
+# publish_new DESTINATION COMMAND...: puts a file at a name that must be free.
+# A hard link never replaces what appeared there since the check. With -n, ln
+# does not follow a link either.
+publish_new() {
+  local destination=$1
+  prepare "$@"
+  local refused="$destination was not created: something appeared there during setup, or the file system has no hard links. Nothing was replaced. Look at $destination, then preview again."
+  run ln -n -- "$publish_tmp" "$destination" || die "$refused"
+  if [[ "$APPLY_CHANGES" == true && ! "$destination" -ef "$publish_tmp" ]]; then
+    # A folder appeared, and ln put the new name into it.
+    rm -f -- "$destination/${publish_tmp##*/}"
+    die "$refused"
+  fi
+  run rm -f -- "$publish_tmp"
+  publish_tmp=''
+}
+
+# replace_earlier_file COMMAND...: puts a file in the place of the unchanged
+# earlier template. A rename replaces whatever is there, so the last comparison
+# comes directly before it. An edit saved between the two is still lost.
+replace_earlier_file() {
+  prepare "$HOME/.zshrc" "$@"
+  if [[ "$APPLY_CHANGES" == true ]] && ! is_earlier_zshrc "$HOME/.zshrc"; then
+    die "$HOME/.zshrc changed during setup and was not replaced. Preview again."
+  fi
+  run mv -f -- "$publish_tmp" "$HOME/.zshrc"
   publish_tmp=''
 }
 
@@ -131,14 +158,14 @@ if [[ "$replace_earlier_zshrc" == true ]]; then
   is_earlier_zshrc "$HOME/.zshrc" || die "$HOME/.zshrc changed during setup. Preview again."
   log "$HOME/.zshrc is the unchanged template of v0.2.0-rc.7; it is copied, then replaced by the current template."
   if [[ ! -e "$earlier_zshrc_copy" ]]; then
-    publish "$earlier_zshrc_copy" cp -p -- "$HOME/.zshrc"
+    publish_new "$earlier_zshrc_copy" cp -p -- "$HOME/.zshrc"
   fi
-fi
-if [[ "$replace_earlier_zshrc" == true || ( ! -e "$HOME/.zshrc" && ! -L "$HOME/.zshrc" ) ]]; then
-  publish "$HOME/.zshrc" install -m 0644 "$repo_dir/dotfiles/zshrc.managed"
+  replace_earlier_file install -m 0644 "$repo_dir/dotfiles/zshrc.managed"
+elif [[ ! -e "$HOME/.zshrc" && ! -L "$HOME/.zshrc" ]]; then
+  publish_new "$HOME/.zshrc" install -m 0644 "$repo_dir/dotfiles/zshrc.managed"
 fi
 if [[ ! -e "$HOME/.zsh_plugins.txt" && ! -L "$HOME/.zsh_plugins.txt" ]]; then
-  run install -m 0644 "$repo_dir/dotfiles/zsh_plugins.txt" "$HOME/.zsh_plugins.txt"
+  publish_new "$HOME/.zsh_plugins.txt" install -m 0644 "$repo_dir/dotfiles/zsh_plugins.txt"
 fi
 
 log 'Open a new Zsh session and verify completion, suggestions, highlighting, history, and mise activation.'

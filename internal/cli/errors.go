@@ -103,11 +103,26 @@ func NewRefusal(rule string, err error) *Error {
 	return &Error{Class: ClassRefused, Rule: rule, Err: err}
 }
 
+// jobExitError carries the exit status of a heavy job, or the heavy-job
+// runner's own one, through the command tree. It can be any number, so it is
+// not a class. The command has already said what there is to say.
+type jobExitError struct{ code int }
+
+// Error names the exit status.
+func (e *jobExitError) Error() string {
+	return fmt.Sprintf("the job ended with exit status %d", e.code)
+}
+
 // ExitCodeFor maps err to its SPC-001 exit code: nil is 0, a cancelled
-// context is 130, an *Error uses its class, and anything else is 1.
+// context is 130, an *Error uses its class, and anything else is 1. The exit
+// status of a heavy job passes through unchanged.
 func ExitCodeFor(err error) contract.ExitCode {
 	if err == nil {
 		return contract.ExitDone
+	}
+	var job *jobExitError
+	if errors.As(err, &job) {
+		return contract.ExitCode(job.code)
 	}
 	var e *Error
 	if errors.As(err, &e) {

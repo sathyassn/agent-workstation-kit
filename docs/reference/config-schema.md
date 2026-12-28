@@ -36,3 +36,4 @@ Secrets are never stored in configuration files (`ErrSecretForbidden`).
 | `git.email` | `string` | prompted (no default) | low | Commit author email; never guessed by the kit. |
 | `tools.enabled` | `list` | empty | low | Optional agent CLI tools enabled for this machine. |
 | `mcp.enabled` | `list` | empty | medium | Optional MCP servers enabled for this machine. |
+| `agent_settings.login_used_by` | `string` | `person` | high | Who uses the login: `person` or `agents-only`. Only with `agents-only` do the agent programs run commands without a question first. With `person`, their asking mode is stored. |

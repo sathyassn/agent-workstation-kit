@@ -25,6 +25,30 @@ def asset_name(version, system, architecture):
     return "mise-v" + version + "-" + os_name + "-" + arch
 
 
+def missing_folders():
+    """The folders below ~ that mise needs and that do not exist yet, parents first.
+
+    mise would make them with the umask of the account. With 0002 the group could then
+    write into them, and every part of wskit refuses such a ~/.local/state. An existing
+    folder that others may write into stays as it is, and the error names the command.
+    """
+    missing, open_to = [], {}
+    for name in (".local", ".local/bin", ".local/state"):
+        folder = Path.home() / name
+        if not os.path.lexists(folder):
+            missing.append(folder)
+            continue
+        if not folder.is_dir():
+            raise ValueError(str(folder) + " is no folder; move it away first")
+        mode = folder.stat().st_mode
+        if mode & 0o022:
+            open_to.setdefault("go-w" if mode & 0o002 else "g-w", []).append("~/" + name)
+    if open_to:
+        commands = " && ".join("chmod " + right + " " + " ".join(names) for right, names in open_to.items())
+        raise ValueError("other accounts may write into " + ", ".join(sum(open_to.values(), [])) + "; to take that right away, run: " + commands)
+    return missing
+
+
 def install(version, expected, *, apply=False):
     if not re.fullmatch(r"[a-f0-9]{64}", expected):
         raise ValueError("supply the independently reviewed official binary SHA-256")
@@ -43,24 +67,31 @@ def install(version, expected, *, apply=False):
     if target.exists():
         if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
             raise ValueError("existing mise differs from the approved binary; no automatic replacement or downgrade")
+        if not os.access(target, os.X_OK):
+            raise ValueError("existing mise matches approved SHA-256, but this account has no right to run it; to give that right, run: chmod u+x ~/.local/bin/mise")
         print("NO-OP existing mise matches approved SHA-256")
         return 0
     existing = shutil.which("mise")
     if existing:
         raise ValueError("mise already exists elsewhere on PATH; preserve it and review a single installation method")
-    print(("APPLY " if apply else "PREVIEW ") + "download " + url + "; verify SHA-256 " + expected + "; install " + str(target))
+    missing = missing_folders()
+    if target.parent not in missing and (target.parent.is_symlink() or target.parent.stat().st_uid != os.geteuid()):
+        raise ValueError("user binary directory must be a real folder that this account owns: " + str(target.parent))
+    folders = "make the missing folders with mode 0755: " + ", ".join(map(str, missing)) + "; " if missing else ""
+    print(("APPLY " if apply else "PREVIEW ") + folders + "download " + url + "; verify SHA-256 " + expected + "; install " + str(target))
     if not apply:
         return 0
-    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    info = target.parent.stat()
-    if target.parent.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o022:
-        raise ValueError("user binary directory must be owned by this account and not group/world writable")
-    descriptor, temporary_name = tempfile.mkstemp(prefix=".mise-", dir=target.parent)
-    temporary = Path(temporary_name)
+    for made in missing:
+        # One by one: with parents=True the parents would get the umask of the account.
+        made.mkdir(mode=0o755)
+    # mise takes itself for a shim, and stops, when its file has another name.
+    # So the download is called mise, in a private folder of its own.
+    folder = Path(tempfile.mkdtemp(prefix=".mise-", dir=target.parent))
+    temporary = folder / "mise"
     try:
         checksum = hashlib.sha256()
         size = 0
-        with os.fdopen(descriptor, "wb") as stream, urllib.request.urlopen(url, timeout=30) as response:
+        with temporary.open("xb") as stream, urllib.request.urlopen(url, timeout=30) as response:
             while True:
                 chunk = response.read(1024 * 1024)
                 if not chunk:
@@ -82,13 +113,14 @@ def install(version, expected, *, apply=False):
         return 0
     finally:
         temporary.unlink(missing_ok=True)
+        folder.rmdir()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version")
     parser.add_argument("--sha256")
-    parser.add_argument("--baseline", action="store_true", help="use the signature-reviewed Linux binary catalog")
+    parser.add_argument("--baseline", action="store_true", help="on Linux, take the version and the SHA-256 from config/mise-bootstrap.toml; no signature is checked")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     try:

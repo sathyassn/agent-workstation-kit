@@ -25,6 +25,12 @@ const lockCreateRetries = 10
 // the open descriptor, that the folder is private: owned by this user and
 // not writable by group or others.
 func acquireLock(ctx context.Context, path string, poll time.Duration) (*fileLock, error) {
+	return acquireLockNoting(ctx, path, poll, nil)
+}
+
+// acquireLockNoting is acquireLock that calls held once if somebody else has the
+// lock and this call has to wait for it.
+func acquireLockNoting(ctx context.Context, path string, poll time.Duration, held func()) (*fileLock, error) {
 	if err := platform.CheckTrustedAncestors(filepath.Dir(path)); err != nil {
 		return nil, fmt.Errorf("lock folder: %w", err)
 	}
@@ -57,6 +63,10 @@ func acquireLock(ctx context.Context, path string, poll time.Duration) (*fileLoc
 		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
 			_ = f.Close()
 			return nil, fmt.Errorf("lock %q: %w", path, err)
+		}
+		if held != nil && errors.Is(err, unix.EWOULDBLOCK) {
+			held()
+			held = nil
 		}
 		t := time.NewTimer(poll)
 		select {
@@ -102,9 +112,15 @@ func (l *locks) takeHost(ctx context.Context) error {
 	if l.journal != nil {
 		return ErrLockOrder
 	}
-	h, err := acquireLock(ctx, l.e.executionLock, l.e.opts.LockPoll)
+	h, err := acquireLockNoting(ctx, l.e.executionLock, l.e.opts.LockPoll, l.e.opts.LockHeld)
 	if err != nil {
 		return err
+	}
+	if check := l.e.opts.UnderLock; check != nil {
+		if err := check(ctx); err != nil {
+			h.release()
+			return err
+		}
 	}
 	l.host = h
 	return nil

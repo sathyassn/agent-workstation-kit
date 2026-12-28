@@ -1,449 +1,255 @@
 package ssh
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/managed"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/accounts"
 )
 
-// Configuration keys for the ssh unit.
+// The options of the part.
 const (
-	ConfigKeyAllowUsers    contract.ConfigKey = "ssh.allow_users"
-	ConfigKeyPort          contract.ConfigKey = "ssh.port"
-	ConfigKeyListenAddress contract.ConfigKey = "ssh.listen_address"
-	ConfigKeyRemoteAccess  contract.ConfigKey = "network.remote_access"
+	// KeyAllowUsers names the accounts that may come in, with commas. Without it
+	// they are the administrator and the people from [accounts].
+	KeyAllowUsers contract.ConfigKey = "ssh.allow_users"
+	// KeyPort and KeyListenAddress are where the SSH server of Ubuntu listens.
+	KeyPort          contract.ConfigKey = "ssh.port"
+	KeyListenAddress contract.ConfigKey = "ssh.listen_address"
+	// KeyRemoteAccess follows from the plan of the machine: "on" or "off".
+	KeyRemoteAccess contract.ConfigKey = "network.remote_access"
 )
 
-// Platform names and canonical default sshd paths.
-// On macOS, /etc is a symlink to /private/etc, which O_NOFOLLOW refuses;
-// use the canonical /private/etc path directly.
 const (
-	OSLinux = "linux"
-	OSMacOS = "macos"
+	kwAlgorithms     = "pubkeyacceptedalgorithms"
+	kwAllowUsers     = "allowusers"
+	kwAllowGroups    = "allowgroups"
+	kwAuthorizedKeys = "authorizedkeysfile"
+	kwDenyGroups     = "denygroups"
+	kwDenyUsers      = "denyusers"
+	kwInclude        = "include"
+	kwKbdInteractive = "kbdinteractiveauthentication"
+	kwListenAddress  = "listenaddress"
+	kwMatch          = "match"
+	kwMethods        = "authenticationmethods"
+	kwPort           = "port"
 
-	DefaultDropInPath          = "/etc/ssh/sshd_config.d/00-agent-workstation-kit.conf"
-	DefaultMacOSDropInPath     = "/private/etc/ssh/sshd_config.d/00-agent-workstation-kit.conf"
-	DefaultSSHDConfigPath      = "/etc/ssh/sshd_config"
-	DefaultMacOSSSHDConfigPath = "/private/etc/ssh/sshd_config"
-	DefaultPort                = 22
-
-	maxIncludeDepth = 8
-
-	kwPermitRootLogin       = "permitrootlogin"
-	kwPasswordAuth          = "passwordauthentication"
-	kwKbdInteractiveAuth    = "kbdinteractiveauthentication"
-	kwChallengeResponseAuth = "challengeresponseauthentication"
-	kwPermitEmptyPasswords  = "permitemptypasswords"
-	kwPubkeyAuth            = "pubkeyauthentication"
-	kwX11Forwarding         = "x11forwarding"
-	kwAllowUsers            = "allowusers"
-	kwMatch                 = "match"
-	kwInclude               = "include"
-	kwAddressFamily         = "addressfamily"
-	kwDenyUsers             = "denyusers"
-	valYes                  = "yes"
-	valNo                   = "no"
-	forbiddenRootUser       = "root"
+	defaultPort = 22
+	matchAll    = "all"
+	maxPort     = 65535
+	rootAccount = "root"
+	valAny      = "any"
+	valNo       = "no"
+	valNone     = "none"
+	valYes      = "yes"
 )
 
-var usernamePattern = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+// ErrInvalidConfig reports an option that the part does not accept.
+var ErrInvalidConfig = errors.New("invalid option")
 
-var sshdSensitiveKeywords = map[string]bool{
-	kwPermitRootLogin:       true,
-	kwPasswordAuth:          true,
-	kwKbdInteractiveAuth:    true,
-	kwChallengeResponseAuth: true,
-	kwPermitEmptyPasswords:  true,
-	kwPubkeyAuth:            true,
-	kwX11Forwarding:         true,
-	kwAllowUsers:            true,
+// accountName is as in the part accounts, because an account that is there already can
+// have such a name. It has no sign that means a pattern for sshd.
+var accountName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,31}$`)
+
+// config is the checked form of the options.
+type config struct {
+	users []string
+	// agent is the account of the agents, which never comes in. It is empty on a
+	// machine with one account for everything.
+	agent        string
+	port         int
+	address      string
+	remoteAccess bool
+	// mac says that launchd listens for the server, so its settings do not.
+	mac bool
 }
 
-// Config holds the validated ssh unit configuration.
-type Config struct {
-	AllowUsers    []string
-	Port          int
-	ListenAddress string
-	RemoteAccess  bool
+// RemoteAccess is the option KeyRemoteAccess for a machine.
+func RemoteAccess(on bool) map[contract.ConfigKey]string {
+	return map[contract.ConfigKey]string{KeyRemoteAccess: managed.Access(on)}
 }
 
-// ParseConfig validates ssh.allow_users, optional ssh.port, optional
-// ssh.listen_address, and network.remote_access ("on" default, or "off").
-func ParseConfig(osName string, cfg map[contract.ConfigKey]string) (Config, []contract.ConfigKey, error) {
-	if osName != OSLinux && osName != OSMacOS {
-		return Config{}, nil, &ValidationError{Field: ConfigKeyAllowUsers, Message: fmt.Sprintf("unsupported os %q", osName)}
+// CheckOptions returns ErrInvalidConfig when an option is missing or not valid.
+func CheckOptions(in contract.Inputs) error {
+	goos := in.Platform.OS
+	if goos == accounts.OSMacOS { // the plan of a machine calls it so
+		goos = platform.Darwin
 	}
-	rawUsers := strings.TrimSpace(cfg[ConfigKeyAllowUsers])
-	if rawUsers == "" {
-		return Config{}, nil, &ValidationError{Field: ConfigKeyAllowUsers, Message: "at least one allowed non-root username is required"}
-	}
-	seen := map[string]bool{}
-	var users []string
-	for _, part := range strings.Split(rawUsers, ",") {
-		u := strings.TrimSpace(part)
-		if !usernamePattern.MatchString(u) || u == forbiddenRootUser {
-			return Config{}, nil, &ValidationError{Field: ConfigKeyAllowUsers, Message: fmt.Sprintf("invalid or forbidden username %q", u)}
-		}
-		if !seen[u] {
-			seen[u] = true
-			users = append(users, u)
-		}
-	}
-	slices.Sort(users)
+	_, err := parseConfig(goos, in)
+	return err
+}
 
-	var nonDefaults []contract.ConfigKey
-	port := DefaultPort
-	if rawPort, ok := cfg[ConfigKeyPort]; ok {
-		trimmed := strings.TrimSpace(rawPort)
-		p, err := strconv.Atoi(trimmed)
-		if err != nil || p < 1 || p > 65535 {
-			return Config{}, nil, &ValidationError{Field: ConfigKeyPort, Message: fmt.Sprintf("invalid port %q (want 1..65535)", rawPort)}
-		}
-		port = p
-		if port != DefaultPort {
-			nonDefaults = append(nonDefaults, ConfigKeyPort)
-		}
+func parseConfig(goos string, inputs contract.Inputs) (config, error) {
+	bad := func(key contract.ConfigKey, why string) error {
+		return fmt.Errorf("%w: %s: %s", ErrInvalidConfig, key, why)
 	}
-
-	listenAddr := ""
-	if rawAddr, ok := cfg[ConfigKeyListenAddress]; ok {
-		trimmed := strings.TrimSpace(rawAddr)
-		if trimmed == "" {
-			return Config{}, nil, &ValidationError{Field: ConfigKeyListenAddress, Message: "must not be empty when set"}
+	in := inputs.Config
+	c := config{port: defaultPort, mac: goos == platform.Darwin}
+	if inputs.Topology == contract.TopologySeparate {
+		agent, err := accounts.ParseAgent(in)
+		if err != nil {
+			return config{}, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 		}
-		addr, err := netip.ParseAddr(trimmed)
-		// Reject IPv6 zone identifiers (addr.Zone() != "") because netip.ParseAddr
-		// permits arbitrary strings after '%', including embedded newlines/directives.
-		if err != nil || addr.IsUnspecified() || addr.Zone() != "" {
-			return Config{}, nil, &ValidationError{Field: ConfigKeyListenAddress, Message: fmt.Sprintf("invalid listen address %q", rawAddr)}
-		}
-		listenAddr = addr.String()
-		nonDefaults = append(nonDefaults, ConfigKeyListenAddress)
+		c.agent = agent
 	}
-
-	remoteAccess := true
-	if rawRemote, ok := cfg[ConfigKeyRemoteAccess]; ok {
-		switch strings.ToLower(strings.TrimSpace(rawRemote)) {
-		case "on", "true":
-			remoteAccess = true
-		case "off", "false":
-			remoteAccess = false
-			nonDefaults = append(nonDefaults, ConfigKeyRemoteAccess)
+	names, given := in[KeyAllowUsers]
+	if !given {
+		names = in[accounts.ConfigKeyAdmin] + "," + in[accounts.ConfigKeyPeople]
+	}
+	for name := range strings.SplitSeq(names, ",") {
+		name = strings.TrimSpace(name)
+		switch {
+		case name == "" || slices.Contains(c.users, name):
+		case name == c.agent:
+			return config{}, bad(KeyAllowUsers, name+" is the account of the agents, and that one never comes in over SSH")
+		case name == rootAccount:
+			return config{}, bad(KeyAllowUsers, "root cannot come in over SSH")
+		case !accountName.MatchString(name):
+			return config{}, bad(KeyAllowUsers, strconv.Quote(name)+" is not the name of an account")
 		default:
-			return Config{}, nil, &ValidationError{Field: ConfigKeyRemoteAccess, Message: fmt.Sprintf("invalid remote_access %q (want on or off)", rawRemote)}
+			c.users = append(c.users, name)
 		}
 	}
-
-	return Config{
-		AllowUsers:    users,
-		Port:          port,
-		ListenAddress: listenAddr,
-		RemoteAccess:  remoteAccess,
-	}, nonDefaults, nil
+	if len(c.users) == 0 {
+		return config{}, bad(KeyAllowUsers, "name at least one account that may come in")
+	}
+	slices.Sort(c.users)
+	if text := strings.TrimSpace(in[KeyPort]); text != "" {
+		port, err := strconv.Atoi(text)
+		if err != nil || port < 1 || port > maxPort {
+			return config{}, bad(KeyPort, strconv.Quote(text)+" is not a port")
+		}
+		c.port = port
+	}
+	if text := strings.TrimSpace(in[KeyListenAddress]); text != "" {
+		addr, err := netip.ParseAddr(text)
+		if err != nil || addr.IsUnspecified() || addr.Zone() != "" {
+			return config{}, bad(KeyListenAddress, "this is not one address of this machine")
+		}
+		c.address = addr.String()
+	}
+	// launchd opens the port on macOS, and sshd does not read these two there.
+	if goos == platform.Darwin {
+		if c.port != defaultPort {
+			return config{}, bad(KeyPort, "macOS always uses port "+strconv.Itoa(defaultPort))
+		}
+		if c.address != "" {
+			return config{}, bad(KeyListenAddress, "macOS always listens on all addresses. Use the firewall to keep others out")
+		}
+	}
+	var err error
+	if c.remoteAccess, err = managed.TakesAccess(in, KeyRemoteAccess); err != nil {
+		return config{}, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	return c, nil
 }
 
-// RenderSSHDConfig renders the deterministic hardened sshd_config.d drop-in.
-func RenderSSHDConfig(c Config) []byte {
-	var b strings.Builder
-	b.WriteString("# Managed by agent-workstation-kit (ssh unit, EPC-015).\n")
-	b.WriteString("Port " + strconv.Itoa(c.Port) + "\n")
-	if c.ListenAddress != "" {
-		b.WriteString("ListenAddress " + c.ListenAddress + "\n")
+// directives are the lines of the file, in order.
+func (c config) directives() []directive {
+	one := func(keyword string, args ...string) directive { return directive{keyword: keyword, args: args} }
+	lines := []directive{
+		one(kwPort, strconv.Itoa(c.port)),
+		one("permitrootlogin", valNo),
+		one("passwordauthentication", valNo),
+		one(kwKbdInteractive, valNo),
+		one("pubkeyauthentication", valYes),
+		// It also rules out the ways that have no line here, such as GSSAPI, Kerberos
+		// and the sign-in of a whole host.
+		one(kwMethods, "publickey"),
+		one("permitemptypasswords", valNo),
+		one("x11forwarding", valNo),
+		one(kwAllowUsers, c.users...),
 	}
-	b.WriteString("PermitRootLogin no\n")
-	b.WriteString("PasswordAuthentication no\n")
-	b.WriteString("KbdInteractiveAuthentication no\n")
-	b.WriteString("PubkeyAuthentication yes\n")
-	b.WriteString("PermitEmptyPasswords no\n")
-	b.WriteString("X11Forwarding no\n")
-	b.WriteString("AllowUsers " + strings.Join(c.AllowUsers, " ") + "\n")
+	if c.agent != "" {
+		// AllowUsers keeps the agents out already. This line still does when somebody
+		// adds the account in a file of their own.
+		lines = append(lines, one(kwDenyUsers, c.agent))
+	}
+	if c.address != "" {
+		lines = append(lines, one(kwListenAddress, c.address))
+	}
+	return lines
+}
+
+// written are the names of the keywords as the manual writes them.
+var written = map[string]string{
+	kwPort: "Port", "permitrootlogin": "PermitRootLogin", "passwordauthentication": "PasswordAuthentication",
+	kwKbdInteractive: "KbdInteractiveAuthentication", "pubkeyauthentication": "PubkeyAuthentication",
+	"permitemptypasswords": "PermitEmptyPasswords", "x11forwarding": "X11Forwarding",
+	kwAllowUsers: "AllowUsers", kwDenyUsers: "DenyUsers", kwListenAddress: "ListenAddress", kwMethods: "AuthenticationMethods",
+}
+
+func (c config) file() []byte {
+	var b strings.Builder
+	b.WriteString("# Written by the Agent Workstation Kit. To take it out, run: wskit ssh revert\n")
+	for _, d := range c.directives() {
+		b.WriteString(written[d.keyword] + " " + strings.Join(d.args, " ") + "\n")
+	}
 	return []byte(b.String())
 }
 
-// ParseSSHDEffectiveOutput parses `sshd -T` output into lowercase key -> values.
-func ParseSSHDEffectiveOutput(raw string) map[string][]string {
-	values := make(map[string][]string)
-	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		idx := strings.IndexAny(line, " \t")
-		if idx <= 0 {
-			continue
-		}
-		key := strings.ToLower(line[:idx])
-		val := strings.TrimSpace(line[idx+1:])
-		if val != "" {
-			values[key] = append(values[key], val)
+// wrongIn compares c with what sshd says about one connection of the account name
+// (sshd -T). It returns what is not as wanted, or empty text.
+func (c config) wrongIn(answer, name string, groups groupsOf) string {
+	got := map[string][]string{}
+	for line := range strings.Lines(answer) {
+		if keyword, value, ok := strings.Cut(strings.TrimSpace(line), " "); ok {
+			got[strings.ToLower(keyword)] = append(got[strings.ToLower(keyword)], strings.Fields(value)...)
 		}
 	}
-	return values
-}
-
-// CheckEffectivePolicy verifies that `sshd -T` effective output enforces all
-// hardened directives, the configured Port, AllowUsers (without root), and
-// optional ListenAddress.
-func CheckEffectivePolicy(raw string, cfg Config) error {
-	values := ParseSSHDEffectiveOutput(raw)
-	required := []struct {
-		key  string
-		want string
-	}{
-		{kwPermitRootLogin, "no"},
-		{kwPasswordAuth, "no"},
-		{kwKbdInteractiveAuth, "no"},
-		{kwPubkeyAuth, valYes},
-		{kwPermitEmptyPasswords, "no"},
-		{kwX11Forwarding, "no"},
-	}
-	for _, req := range required {
-		got := values[req.key]
-		if len(got) != 1 || strings.ToLower(got[0]) != req.want {
-			return fmt.Errorf("%w: %s=%v (want %s)", ErrPolicyViolation, req.key, got, req.want)
-		}
-	}
-	wantPort := strconv.Itoa(cfg.Port)
-	if !slices.Contains(values["port"], wantPort) {
-		return fmt.Errorf("%w: port=%v does not include %s", ErrPolicyViolation, values["port"], wantPort)
-	}
-	wantAllowed := make(map[string]bool, len(cfg.AllowUsers))
-	for _, u := range cfg.AllowUsers {
-		wantAllowed[u] = true
-	}
-	allowed := map[string]bool{}
-	for _, entry := range values[kwAllowUsers] {
-		for _, tok := range strings.Fields(entry) {
-			if tok == forbiddenRootUser {
-				return fmt.Errorf("%w: allowusers includes forbidden root", ErrPolicyViolation)
+	if !c.mac {
+		for _, port := range got[kwPort] {
+			if port != strconv.Itoa(c.port) {
+				return "it also listens on port " + port
 			}
-			if !wantAllowed[tok] {
-				return fmt.Errorf("%w: allowusers includes unexpected user %q (want %v)", ErrPolicyViolation, tok, cfg.AllowUsers)
+		}
+		if slices.ContainsFunc(got[kwListenAddress], c.listensElsewhere) {
+			return "it also listens on another address or port than " + string(KeyListenAddress) + " and " + string(KeyPort) + " say"
+		}
+	}
+	if name != c.agent {
+		for _, keyword := range []string{kwDenyUsers, kwDenyGroups, kwAllowGroups} {
+			if values := got[keyword]; len(values) > 0 && keepsOut(keyword, values, name, groups) {
+				return "it can keep " + name + " out: " + keyword + " " + directive{keyword: keyword, args: values}.shown()
 			}
-			allowed[tok] = true
+		}
+		if slices.Contains(got["refuseconnection"], valYes) {
+			return "it refuses every connection of " + name
 		}
 	}
-	for _, u := range cfg.AllowUsers {
-		if !allowed[u] {
-			return fmt.Errorf("%w: allowusers missing %q (got %v)", ErrPolicyViolation, u, values[kwAllowUsers])
-		}
-	}
-	if cfg.ListenAddress != "" {
-		if err := CheckEffectiveListener(raw, cfg.ListenAddress, cfg.Port); err != nil {
-			return fmt.Errorf("%w: %w", ErrPolicyViolation, err)
-		}
-	}
-	return nil
-}
-
-// CheckEffectiveListener verifies that `sshd -T` effective output listens on
-// addr:port (either explicitly or via wildcard 0.0.0.0 / :: on that port).
-func CheckEffectiveListener(raw, addr string, port int) error {
-	targetAddr, err := netip.ParseAddr(strings.TrimSpace(addr))
-	if err != nil {
-		return fmt.Errorf("invalid mesh listener address %q: %w", addr, err)
-	}
-	values := ParseSSHDEffectiveOutput(raw)
-	if len(values[kwAddressFamily]) > 0 {
-		switch strings.ToLower(values[kwAddressFamily][0]) {
-		case "any", "":
-		case "inet":
-			if !targetAddr.Is4() {
-				return fmt.Errorf("effective sshd addressfamily inet excludes IPv6 listener %s:%d", addr, port)
+	for _, d := range c.directives() {
+		have := got[d.keyword]
+		switch d.keyword {
+		case kwPort:
+			if !slices.Contains(have, d.args[0]) {
+				return "it does not listen on port " + d.args[0]
 			}
-		case "inet6":
-			if !targetAddr.Is6() {
-				return fmt.Errorf("effective sshd addressfamily inet6 excludes IPv4 listener %s:%d", addr, port)
+		case kwListenAddress:
+			if len(have) == 0 {
+				return "it does not listen on the address and port from " + string(KeyListenAddress) + " and " + string(KeyPort)
+			}
+		case kwDenyUsers:
+			if !slices.Contains(have, c.agent) {
+				return "it does not keep out " + c.agent + ", the account of the agents"
+			}
+		case kwAllowUsers:
+			slices.Sort(have)
+			have = slices.Compact(have) // a file of the person can name the same accounts
+			if !slices.Equal(have, d.args) {
+				return "it lets these accounts in: " + directive{keyword: d.keyword, args: have}.shown()
 			}
 		default:
-			return fmt.Errorf("unsupported effective sshd addressfamily %q", values[kwAddressFamily][0])
-		}
-	}
-	wantPort := strconv.Itoa(port)
-	if len(values["listenaddress"]) == 0 {
-		// sshd defaults to listening on all addresses when ListenAddress is unset.
-		if slices.Contains(values["port"], wantPort) {
-			return nil
-		}
-		return fmt.Errorf("port %d not active in effective sshd config", port)
-	}
-	for _, entry := range values["listenaddress"] {
-		hostStr, portStr, ok := splitListenAddress(entry)
-		if !ok {
-			continue
-		}
-		if portStr != "" && portStr != wantPort {
-			continue
-		}
-		if portStr == "" && !slices.Contains(values["port"], wantPort) {
-			continue
-		}
-		la, err := netip.ParseAddr(hostStr)
-		if err != nil {
-			continue
-		}
-		if la == targetAddr {
-			return nil
-		}
-		if la.IsUnspecified() && la.Is4() == targetAddr.Is4() {
-			return nil
-		}
-	}
-	return fmt.Errorf("effective sshd listenaddress %v does not cover %s:%d", values["listenaddress"], addr, port)
-}
-
-func splitListenAddress(entry string) (host, port string, ok bool) {
-	entry = strings.TrimSpace(entry)
-	if entry == "" {
-		return "", "", false
-	}
-	if strings.HasPrefix(entry, "[") {
-		end := strings.Index(entry, "]")
-		if end <= 1 {
-			return "", "", false
-		}
-		host = entry[1:end]
-		rest := entry[end+1:]
-		if rest == "" {
-			return host, "", true
-		}
-		if strings.HasPrefix(rest, ":") {
-			return host, rest[1:], true
-		}
-		return "", "", false
-	}
-	if strings.Count(entry, ":") == 1 {
-		h, p, _ := strings.Cut(entry, ":")
-		return h, p, true
-	}
-	return entry, "", true
-}
-
-// ScanSSHDMatchBlocks recursively scans configPath and any Include directives
-// (up to depth 8) and fails closed if any Match block sets a hardened keyword.
-// Caller Match state is restored after each included file, matching OpenSSH.
-func ScanSSHDMatchBlocks(configPath string) error {
-	baseDir := filepath.Dir(configPath)
-	return scanMatchFile(configPath, baseDir, 0, false)
-}
-
-func scanMatchFile(path, baseDir string, depth int, insideMatch bool) error {
-	if depth > maxIncludeDepth {
-		return fmt.Errorf("%w: sshd Include nesting exceeds %d", ErrPolicyViolation, maxIncludeDepth)
-	}
-	raw, err := os.ReadFile(path) //nolint:gosec // configured sshd_config scan path
-	if err != nil {
-		return fmt.Errorf("%w: cannot read sshd config %s: %w", ErrPolicyViolation, path, err)
-	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		fields, err := splitSSHDTokens(line)
-		if err != nil {
-			return fmt.Errorf("%w: parse %s: %w", ErrPolicyViolation, path, err)
-		}
-		if len(fields) == 0 {
-			continue
-		}
-		keyword := strings.ToLower(fields[0])
-		switch {
-		case keyword == kwMatch:
-			insideMatch = true
-		case keyword == kwInclude:
-			for _, pattern := range fields[1:] {
-				if !filepath.IsAbs(pattern) {
-					pattern = filepath.Join(baseDir, pattern)
-				}
-				matches, err := filepath.Glob(pattern)
-				if err != nil {
-					return fmt.Errorf("%w: invalid Include pattern %q: %w", ErrPolicyViolation, pattern, err)
-				}
-				slices.Sort(matches)
-				for _, inc := range matches {
-					// OpenSSH restores caller Match state after each included file.
-					if err := scanMatchFile(inc, baseDir, depth+1, insideMatch); err != nil {
-						return err
-					}
-				}
+			if !slices.Equal(have, d.args) {
+				return d.keyword + " is " + strings.Join(have, " ")
 			}
-		case insideMatch && sshdSensitiveKeywords[keyword]:
-			return fmt.Errorf("%w: Match block in %s sets hardened keyword %s", ErrPolicyViolation, path, keyword)
 		}
 	}
-	return nil
-}
-
-// splitSSHDTokens parses one sshd_config line into tokens, supporting double-
-// and single-quoted paths containing spaces, optional '=' separator after the
-// keyword, and '#' comments outside quotes.
-func splitSSHDTokens(line string) ([]string, error) {
-	var tokens []string
-	var cur strings.Builder
-	var quoteChar byte
-	hasToken := false
-	seenEq := false
-
-	flush := func() {
-		if hasToken {
-			tokens = append(tokens, cur.String())
-			cur.Reset()
-			hasToken = false
-		}
-	}
-
-	for i := 0; i < len(line); i++ {
-		ch := line[i]
-		if quoteChar != 0 {
-			if ch == quoteChar {
-				quoteChar = 0
-				continue
-			}
-			cur.WriteByte(ch)
-			hasToken = true
-			continue
-		}
-		switch ch {
-		case '#':
-			flush()
-			return tokens, nil
-		case '"', '\'':
-			quoteChar = ch
-			hasToken = true
-		case ' ', '\t', '\r':
-			flush()
-		case '=':
-			if !seenEq && (len(tokens) == 0 || (len(tokens) == 1 && !hasToken)) {
-				seenEq = true
-				flush()
-			} else {
-				cur.WriteByte(ch)
-				hasToken = true
-			}
-		default:
-			cur.WriteByte(ch)
-			hasToken = true
-		}
-	}
-	if quoteChar != 0 {
-		return nil, fmt.Errorf("unterminated quote in line %q", strings.TrimSpace(line))
-	}
-	flush()
-	return tokens, nil
-}
-
-func canonicalPath(p string) string {
-	cleaned := filepath.Clean(p)
-	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
-		return resolved
-	}
-	dir := filepath.Dir(cleaned)
-	if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
-		return filepath.Join(resolvedDir, filepath.Base(cleaned))
-	}
-	return cleaned
+	return ""
 }

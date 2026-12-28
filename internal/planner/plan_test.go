@@ -55,9 +55,10 @@ func TestPresetMatrix(t *testing.T) {
 										t.Errorf("%s skipped without reason: %+v", u.ID, u)
 									}
 									if tier == Full {
-										// Indexing is not wired in this version, so no plan selects it.
-										feasible := u.Stage != nil && u.ID != contract.UnitIndexing &&
-											(u.ID != contract.UnitBrowserTunnel || topology != contract.TopologySeparate)
+										// Power is only for a Mac that stands in one place.
+										feasible := u.Stage != nil &&
+											(u.ID != contract.UnitBrowserTunnel || topology != contract.TopologySeparate) &&
+											(u.ID != contract.UnitPower || factor == contract.FormFactorFixed)
 										if feasible != (u.Outcome == nil) {
 											t.Errorf("full feasibility for %s: selected=%t feasible=%t", u.ID, u.Outcome == nil, feasible)
 										}
@@ -73,6 +74,93 @@ func TestPresetMatrix(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestPowerUnitNeedsAFixedMacWithAlwaysOnServices(t *testing.T) {
+	t.Parallel()
+	off := false
+	on := true
+	mac := Selectors{Platform: "macos-26", FormFactor: contract.FormFactorFixed}
+	portable := Selectors{Platform: "macos-26", FormFactor: contract.FormFactorPortable}
+	for name, tc := range map[string]struct {
+		config    Config
+		selectors Selectors
+		reason    string
+	}{
+		"fixed agent host":     {Config{Purpose: AgentHost}, mac, ""},
+		"services off":         {Config{Purpose: AgentHost, AlwaysOnServices: &off}, mac, "always_on_services is off"},
+		"portable":             {Config{Purpose: AgentHost}, portable, "portable"},
+		"portable, forced on":  {Config{Purpose: AgentHost, AlwaysOnServices: &on}, portable, "portable"},
+		"linux":                {Config{Purpose: AgentHost}, Selectors{Platform: "ubuntu-24.04", FormFactor: contract.FormFactorFixed}, "Mac only"},
+		"fixed developer Mac":  {Config{Purpose: Developer}, mac, "Outside the selected preset"},
+		"removed by a person":  {Config{Purpose: AgentHost, Remove: []contract.UnitID{contract.UnitPower}}, mac, "Removed"},
+		"added on a portable":  {Config{Purpose: Developer, Add: []contract.UnitID{contract.UnitPower}}, portable, "portable"},
+		"added on a fixed Mac": {Config{Purpose: Developer, Add: []contract.UnitID{contract.UnitPower}}, mac, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := build(t, tc.config, tc.selectors)
+			u := findUnit(t, p, contract.UnitPower)
+			if (u.Outcome == nil) != (tc.reason == "") || !strings.Contains(u.Reason, tc.reason) {
+				t.Fatalf("power = %+v, want reason %q", u, tc.reason)
+			}
+			data, err := json.Marshal(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Decode(data); err != nil {
+				t.Fatalf("the exported plan does not decode: %v", err)
+			}
+		})
+	}
+}
+
+func TestColdStartDateIsCheckedAndNotInvented(t *testing.T) {
+	t.Parallel()
+	c, err := ReadConfig([]byte("[power]\ncold_start_confirmed = \"2026-12-01\"\n"))
+	if err != nil || c.Power.ColdStartConfirmed != "2026-12-01" {
+		t.Fatalf("ReadConfig = (%+v, %v)", c.Power, err)
+	}
+	c, err = ReadConfig(nil)
+	if err != nil || c.Power.ColdStartConfirmed != "" {
+		t.Fatalf("an empty configuration gives the date %q (%v)", c.Power.ColdStartConfirmed, err)
+	}
+	bad := Config{Power: PowerConfig{ColdStartConfirmed: "yesterday"}}
+	if _, err := Build(t.Context(), bad, Selectors{Platform: "macos-26"}); !errors.Is(err, ErrInput) {
+		t.Fatalf("Build with an invalid date = %v, want ErrInput", err)
+	}
+}
+
+func TestConfigNamesTheGitIdentity(t *testing.T) {
+	t.Parallel()
+	c, err := ReadConfig([]byte("[git]\nname = \"Lab Agent\"\nemail = \"agent@example.com\"\n"))
+	if want := (GitConfig{Name: "Lab Agent", Email: "agent@example.com"}); err != nil || c.Git != want {
+		t.Fatalf("ReadConfig = (%+v, %v), want %+v", c.Git, err, want)
+	}
+	if _, err := ReadConfig([]byte("[git]\nuser = \"Lab Agent\"\n")); !errors.Is(err, ErrInput) {
+		t.Fatalf("an unknown key under [git] = %v, want ErrInput", err)
+	}
+}
+
+// No list of folders is not the same as an empty one.
+func TestConfigNamesTheProjectFolders(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		text string
+		want []string
+	}{
+		{"[workspace]\nroot = \"~/work\"\n", nil},
+		{"[workspace]\nroot = \"~/work\"\nsubdirs = []\n", []string{}},
+		{"[workspace]\nroot = \"~/work\"\nsubdirs = [\"a\", \"b/c\"]\n", []string{"a", "b/c"}},
+	} {
+		c, err := ReadConfig([]byte(tc.text))
+		if err != nil || c.Workspace.Root != "~/work" || (c.Workspace.Subdirs == nil) != (tc.want == nil) || !slices.Equal(c.Workspace.Subdirs, tc.want) {
+			t.Errorf("%s: read %#v, %v, want %#v", tc.text, c.Workspace, err, tc.want)
+		}
+	}
+	if _, err := ReadConfig([]byte("[[workspace.repos]]\nname = \"lab\"\n")); !errors.Is(err, ErrInput) {
+		t.Errorf("repositories = %v, want ErrInput: no command clones them yet", err)
 	}
 }
 
@@ -353,6 +441,30 @@ func TestAgentPlacementGaps(t *testing.T) {
 	}
 }
 
+// No preset selects the orca unit; a configuration adds it on a Mac.
+func TestOrcaIsOptIn(t *testing.T) {
+	t.Parallel()
+	c, err := ReadConfig([]byte("add = ['orca']\n[orca]\nversion = '1.2.3'\nsha256 = 'abc'\nstart_at_login = false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Orca.Version != "1.2.3" || c.Orca.SHA256 != "abc" || c.Orca.StartAtLogin == nil || *c.Orca.StartAtLogin {
+		t.Fatalf("[orca] settings %+v", c.Orca)
+	}
+	mac := Selectors{Platform: "macos-26"}
+	for _, preset := range []Config{
+		{Purpose: Developer},
+		{Purpose: AgentHost, Accounts: AccountNames{Setup: "operator", Agent: "agent"}},
+	} {
+		if findUnit(t, build(t, preset, mac), contract.UnitOrca).Outcome == nil {
+			t.Errorf("the %s preset selects orca", preset.Purpose)
+		}
+	}
+	if findUnit(t, build(t, c, mac), contract.UnitOrca).Outcome != nil {
+		t.Error("add = ['orca'] does not select it")
+	}
+}
+
 func TestExportDigest(t *testing.T) {
 	t.Parallel()
 	a, err := ReadConfig([]byte("tier = 'minimal'\n"))
@@ -477,9 +589,8 @@ func TestIndexingLinuxReasonClaimsNoCheck(t *testing.T) {
 	}
 }
 
-// Until `wskit indexing plan` and `wskit indexing apply` are wired, no plan may
-// offer indexing: every tier shows it as skipped and names what works.
-func TestIndexingNotAvailableOnMacOSInThisVersion(t *testing.T) {
+// Every tier leaves the project folders out of the Mac search, and says who does it.
+func TestIndexingOnAMac(t *testing.T) {
 	t.Parallel()
 	s := Selectors{Platform: "macos-26"}
 	for _, purpose := range []Purpose{Developer, AgentHost} {
@@ -487,18 +598,14 @@ func TestIndexingNotAvailableOnMacOSInThisVersion(t *testing.T) {
 			t.Run(string(purpose)+"/"+string(tier), func(t *testing.T) {
 				p := build(t, Config{Purpose: purpose, Tier: tier}, s)
 				u := findUnit(t, p, contract.UnitIndexing)
-				if u.Outcome == nil || *u.Outcome != contract.OutcomeSkipped {
-					t.Fatalf("indexing is offered for %s/%s on macOS: %+v", purpose, tier, u)
+				if u.Outcome != nil {
+					t.Fatalf("indexing is skipped for %s/%s on macOS: %+v", purpose, tier, u)
 				}
-				for _, want := range []string{"Not available in this version", "explain", "verify", "status", "revert"} {
-					if !strings.Contains(u.Reason, want) {
-						t.Errorf("indexing Reason = %q, want %q", u.Reason, want)
-					}
+				if !strings.Contains(u.Reason, "A person adds them in System Settings") {
+					t.Errorf("indexing Reason = %q", u.Reason)
 				}
-				for _, phase := range p.Phases {
-					if slices.Contains(phase.Units, contract.UnitIndexing) {
-						t.Errorf("stage %v still runs indexing", *phase.Stage)
-					}
+				if !slices.ContainsFunc(p.Phases, func(phase Phase) bool { return slices.Contains(phase.Units, contract.UnitIndexing) }) {
+					t.Error("no stage runs indexing")
 				}
 				optedOut := build(t, Config{Purpose: purpose, Tier: tier, Remove: []contract.UnitID{contract.UnitIndexing}}, s)
 				ou := findUnit(t, optedOut, contract.UnitIndexing)

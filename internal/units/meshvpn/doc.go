@@ -1,8 +1,7 @@
-// Package meshvpn implements the mesh VPN setup unit (EPC-016,
-// contract.UnitMeshVPN, root scope on Linux and macOS).
+// Package meshvpn turns on the service of the private network, Tailscale, and says
+// how the network is. A person installs the program and signs in. The package never
+// signs in or out, and changes no account, device name or access rule.
 //
-// It manages the Tailscale daemon, writes the kit-owned mesh-vpn config
-// record, emits an explicit operator hand-over for interactive tailnet sign-in
-// (never storing or passing auth keys), and verifies connected tailnet, tags,
-// and mesh address state.
+// Nothing here returns or prints an address, a name or an ID of the network. What
+// the program says is read only for the fields in network.go.
 package meshvpn

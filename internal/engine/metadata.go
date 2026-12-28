@@ -57,6 +57,25 @@ type FileMetadata struct {
 	ACL           *FileACL
 }
 
+// LostByReplacing names what f has and a new file in its place would not have:
+// its extended attributes and its access list. What the system attaches by
+// itself is not named, except the access rights of single programs on a Mac. A
+// file with a protection of the system is ErrProtectedMetadata.
+func LostByReplacing(f *os.File) ([]string, error) {
+	m, err := readFileMetadata(f)
+	if err != nil {
+		return nil, err
+	}
+	names := slices.Clone(m.DroppedXattrs)
+	for _, x := range m.Xattrs {
+		names = append(names, string(x.Name))
+	}
+	if m.ACL != nil && len(m.ACL.Access)+len(m.ACL.Default) > 0 {
+		names = append(names, "an access list (ACL)")
+	}
+	return names, nil
+}
+
 // metadataOps abstracts reading and applying extended file metadata so
 // platform differences sit behind an interface and tests can simulate
 // filesystems without xattr or ACL support.

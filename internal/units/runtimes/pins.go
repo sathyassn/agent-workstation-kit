@@ -72,8 +72,8 @@ type PinSet struct {
 }
 
 // DefaultPinSet returns the kit's verified baseline runtime pin set.
-// Digests for Node.js v22.16.0 come verbatim from the official upstream
-// https://nodejs.org/dist/v22.16.0/SHASUMS256.txt; additional runtimes
+// Digests for Node.js v24.18.0 come verbatim from the official upstream
+// https://nodejs.org/dist/v24.18.0/SHASUMS256.txt; additional runtimes
 // (python, bun, pnpm) are supplied via runtimes.pins_json once their
 // per-platform upstream SHA-256 digests are pinned.
 func DefaultPinSet() PinSet {
@@ -83,27 +83,27 @@ func DefaultPinSet() PinSet {
 		Pins: []RuntimePin{
 			{
 				Name:    ToolNode,
-				Version: "22.16.0",
+				Version: "24.18.0",
 				Platforms: []PlatformArtifact{
 					{
 						Platform: PlatformLinuxARM64,
-						URL:      "https://nodejs.org/dist/v22.16.0/node-v22.16.0-linux-arm64.tar.gz",
-						SHA256:   "1725602e9fb150eb8b8220a899085190e1c04d1a5f3862b01c3dc1dfce0157f9",
+						URL:      "https://nodejs.org/dist/v24.18.0/node-v24.18.0-linux-arm64.tar.gz",
+						SHA256:   "6b4484c2190274175df9aa8f28e2d758a819cb1c1fe6ab481e2f95b463ab8508",
 					},
 					{
 						Platform: PlatformLinuxX64,
-						URL:      "https://nodejs.org/dist/v22.16.0/node-v22.16.0-linux-x64.tar.gz",
-						SHA256:   "fb870226119d47378fa9c92c4535389c72dae14fcc7b47e6fdcc82c43de5a547",
+						URL:      "https://nodejs.org/dist/v24.18.0/node-v24.18.0-linux-x64.tar.gz",
+						SHA256:   "783130984963db7ba9cbd01089eaf2c2efb055c7c1693c943174b967b3050cb8",
 					},
 					{
 						Platform: PlatformMacOSARM64,
-						URL:      "https://nodejs.org/dist/v22.16.0/node-v22.16.0-darwin-arm64.tar.gz",
-						SHA256:   "1d7f34ec4c03e12d8b33481e5c4560432d7dc31a0ef3ff5a4d9a8ada7cf6ecc9",
+						URL:      "https://nodejs.org/dist/v24.18.0/node-v24.18.0-darwin-arm64.tar.gz",
+						SHA256:   "e1a97e14c99c803e96c7339403282ea05a499c32f8d83defe9ef5ec66f979ed1",
 					},
 					{
 						Platform: PlatformMacOSX64,
-						URL:      "https://nodejs.org/dist/v22.16.0/node-v22.16.0-darwin-x64.tar.gz",
-						SHA256:   "838d400f7e66c804e5d11e2ecb61d6e9e878611146baff69d6a2def3cc23f4ac",
+						URL:      "https://nodejs.org/dist/v24.18.0/node-v24.18.0-darwin-x64.tar.gz",
+						SHA256:   "dfd0dbd3e721503434df7b7205e719f61b3a3a31b2bcf9729b8b91fea240f080",
 					},
 				},
 			},
@@ -161,7 +161,7 @@ func ValidatePinSet(ps PinSet) error {
 				return fmt.Errorf("%w: runtime %s (%s) sha256 must be 64 lowercase hex characters", ErrChecksumMismatch, p.Name, a.Platform)
 			}
 			u, err := url.Parse(a.URL)
-			if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+			if err != nil || u.Scheme != schemeHTTPS || u.Hostname() == "" || u.User != nil {
 				return &ValidationError{Field: ConfigKeyPinsJSON, Message: fmt.Sprintf("runtime %s (%s) url must be a valid https URL without userinfo", p.Name, a.Platform)}
 			}
 		}

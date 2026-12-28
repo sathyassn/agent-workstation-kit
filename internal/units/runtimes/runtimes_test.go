@@ -18,6 +18,7 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform/darwin/darwintest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/runtimes"
 )
@@ -157,7 +158,7 @@ func TestPinValidationAndMiseLockfileFormat(t *testing.T) {
 		}
 	}
 
-	// Verify Mise 2026.8.0 lockfile format and official Node v22.16.0 digests.
+	// Verify Mise 2026.8.0 lockfile format and official Node v24.18.0 digests.
 	lockBytes, err := runtimes.RenderMiseLockfile(runtimes.DefaultPinSet())
 	if err != nil {
 		t.Fatalf("RenderMiseLockfile: %v", err)
@@ -166,17 +167,17 @@ func TestPinValidationAndMiseLockfileFormat(t *testing.T) {
 	for _, want := range []string{
 		"lockfile_version = 1",
 		"[tools.node.platforms.linux-arm64]",
-		`url = "https://nodejs.org/dist/v22.16.0/node-v22.16.0-linux-arm64.tar.gz"`,
-		`checksum = "sha256:1725602e9fb150eb8b8220a899085190e1c04d1a5f3862b01c3dc1dfce0157f9"`,
+		`url = "https://nodejs.org/dist/v24.18.0/node-v24.18.0-linux-arm64.tar.gz"`,
+		`checksum = "sha256:6b4484c2190274175df9aa8f28e2d758a819cb1c1fe6ab481e2f95b463ab8508"`,
 		"[tools.node.platforms.linux-x64]",
-		`url = "https://nodejs.org/dist/v22.16.0/node-v22.16.0-linux-x64.tar.gz"`,
-		`checksum = "sha256:fb870226119d47378fa9c92c4535389c72dae14fcc7b47e6fdcc82c43de5a547"`,
+		`url = "https://nodejs.org/dist/v24.18.0/node-v24.18.0-linux-x64.tar.gz"`,
+		`checksum = "sha256:783130984963db7ba9cbd01089eaf2c2efb055c7c1693c943174b967b3050cb8"`,
 		"[tools.node.platforms.macos-arm64]",
-		`url = "https://nodejs.org/dist/v22.16.0/node-v22.16.0-darwin-arm64.tar.gz"`,
-		`checksum = "sha256:1d7f34ec4c03e12d8b33481e5c4560432d7dc31a0ef3ff5a4d9a8ada7cf6ecc9"`,
+		`url = "https://nodejs.org/dist/v24.18.0/node-v24.18.0-darwin-arm64.tar.gz"`,
+		`checksum = "sha256:e1a97e14c99c803e96c7339403282ea05a499c32f8d83defe9ef5ec66f979ed1"`,
 		"[tools.node.platforms.macos-x64]",
-		`url = "https://nodejs.org/dist/v22.16.0/node-v22.16.0-darwin-x64.tar.gz"`,
-		`checksum = "sha256:838d400f7e66c804e5d11e2ecb61d6e9e878611146baff69d6a2def3cc23f4ac"`,
+		`url = "https://nodejs.org/dist/v24.18.0/node-v24.18.0-darwin-x64.tar.gz"`,
+		`checksum = "sha256:dfd0dbd3e721503434df7b7205e719f61b3a3a31b2bcf9729b8b91fea240f080"`,
 	} {
 		if !strings.Contains(lockText, want) {
 			t.Fatalf("lockfile missing %q:\n%s", want, lockText)
@@ -311,11 +312,11 @@ func TestFreshHomeWithoutMiseDirAndPlanIDReflectsNeedsInstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Plan on fresh home: %v", err)
 	}
-	if len(planFresh.BlockedBy) == 0 || !strings.Contains(planFresh.BlockedBy[0], ".config/mise") {
-		t.Fatalf("expected missing ~/.config/mise prerequisite blocker on fresh home, got %v", planFresh.BlockedBy)
+	if len(planFresh.BlockedBy) != 0 || len(planFresh.CannotUndo) != 2 {
+		t.Fatalf("a fresh home is blocked by %v, and an undo leaves %v, want the two new folders", planFresh.BlockedBy, planFresh.CannotUndo)
 	}
 
-	// Satisfy the prerequisite directory, re-plan, and run through the real engine.
+	// The folder is made here for the empty lock file below.
 	if err := os.MkdirAll(filepath.Join(freshHome, ".config", "mise"), 0o700); err != nil {
 		t.Fatalf("mkdir ~/.config/mise: %v", err)
 	}
@@ -448,6 +449,7 @@ func TestApplyVerifyInterruptedRevertAndBackupDigestCheckThroughRealEngine(t *te
 	table := platformtest.NewProcessTable("boot-epc013")
 	cont := platformtest.NewContainment(table)
 	cont.SetRun(func(_ context.Context, spec platform.LaunchSpec) (contract.CommandResult, error) {
+		darwintest.CheckJobFile(t, spec)
 		ranArgv = append([]string(nil), spec.Argv...)
 		installedReady.Store(true)
 		return contract.CommandResult{ExitCode: 0}, nil
@@ -471,8 +473,10 @@ func TestApplyVerifyInterruptedRevertAndBackupDigestCheckThroughRealEngine(t *te
 	if err := eng.ApplyWithDrift(ctx, unit, plan, engine.DriftReapply); err != nil {
 		t.Fatalf("engine.ApplyWithDrift: %v", err)
 	}
-	if got := strings.Join(ranArgv, " "); got != miseStub+" install --locked" {
-		t.Fatalf("mise argv = %q, want %q", got, miseStub+" install --locked")
+	// Without the name of the file, the tools of the part tools would stop --locked.
+	wantArgv := "/usr/bin/env MISE_GLOBAL_CONFIG_FILE=" + filepath.Join(homeDir, runtimes.MiseConfigRelPath) + " " + miseStub + " install --locked"
+	if got := strings.Join(ranArgv, " "); got != wantArgv {
+		t.Fatalf("mise argv = %q, want %q", got, wantArgv)
 	}
 
 	// Load real engine receipt and durable backup bytes from disk.
@@ -595,7 +599,7 @@ func TestManualEditBeforePlanWithBothMiseFilesRefusesOverwrite(t *testing.T) {
 		}
 		var installed atomic.Bool
 		var currentVer atomic.Value
-		currentVer.Store("22.16.0")
+		currentVer.Store("24.18.0")
 		host := runtimes.NewOSHost(osName, homeDir,
 			runtimes.WithMiseBinary(miseStub),
 			runtimes.WithPinChecker(func(context.Context, runtimes.RuntimePin) error { return nil }),
@@ -792,7 +796,7 @@ func TestManualEditBeforePlanWithBothMiseFilesRefusesOverwrite(t *testing.T) {
 		}
 		var installedVer atomic.Value
 		installedVer.Store("")
-		nextVer := "22.16.0"
+		nextVer := "24.18.0"
 		host := runtimes.NewOSHost(osName, homeDir,
 			runtimes.WithMiseBinary(miseStub),
 			runtimes.WithPinChecker(func(context.Context, runtimes.RuntimePin) error { return nil }),
@@ -831,7 +835,7 @@ func TestManualEditBeforePlanWithBothMiseFilesRefusesOverwrite(t *testing.T) {
 		}
 
 		// Upgrade pins in a fresh unit instance while disk still matches the verified receipt.
-		nextVer = "22.17.0"
+		nextVer = "24.19.0"
 		upgraded := runtimes.DefaultPinSet()
 		upgraded.Pins[0].Version = nextVer
 		rawPins, err := json.Marshal(upgraded.Pins)
@@ -1337,10 +1341,11 @@ func TestJourneyApplyInstallsAndActivatesRepoPinnedGo(t *testing.T) {
 	table := platformtest.NewProcessTable("boot-tsk1052")
 	cont := platformtest.NewContainment(table)
 	cont.SetRun(func(_ context.Context, spec platform.LaunchSpec) (contract.CommandResult, error) {
+		darwintest.CheckJobFile(t, spec)
 		runs = append(runs, append([]string(nil), spec.Argv...))
 		runDirs = append(runDirs, spec.Dir)
 		switch {
-		case len(spec.Argv) == 3 && spec.Argv[2] == "--locked":
+		case spec.Argv[len(spec.Argv)-1] == "--locked":
 			lockedInstalled.Store(true)
 		case len(spec.Argv) == 3 && strings.HasPrefix(spec.Argv[2], "go@"):
 			// The simulated install records the version for `mise where`.

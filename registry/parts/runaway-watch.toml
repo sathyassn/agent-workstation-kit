@@ -1,0 +1,3 @@
+page = "docs/runaway-watch.md"
+ubuntu = "Not available."
+mac = "Installs a watch that stops a runaway build, test or tool program, warns when the disk gets full and lists what it stopped."

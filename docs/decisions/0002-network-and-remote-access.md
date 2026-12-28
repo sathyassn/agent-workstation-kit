@@ -4,7 +4,7 @@
 
 - **Status:** accepted
 - **Private network:** Tailscale with grants and tagged agent nodes. Runner-up: directly managed WireGuard.
-- **Desktop:** NoMachine Enterprise Desktop for one shared physical `agent-NN` desktop. Runner-up: self-hosted RustDesk Pro.
+- **Desktop:** NoMachine Enterprise Desktop for one shared physical `agent-NN` desktop. Runner-up: self-hosted RustDesk Pro. [Decision 0009](0009-a-person-installs-the-nomachine-server.md) changes this line: a person chooses the edition and installs it.
 - **Terminal:** OpenSSH over Tailscale.
 - **Recovery:** defer the remote KVM during the physically supervised pilot,
   then use the current choice in the [selected workstation stack](../00a-final-stack.md#remote-desktop-versus-remote-kvm).

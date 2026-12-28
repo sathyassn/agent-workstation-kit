@@ -3,207 +3,131 @@ package accounts
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 )
 
-// Configuration keys for the accounts unit.
+// Options of the part, in the table [accounts] of the file for --config. The first
+// three come from the plan of the machine, which every part shares.
 const (
-	ConfigKeyTopology contract.ConfigKey = "accounts.topology"
-	ConfigKeyWorking  contract.ConfigKey = "accounts.working"
-	ConfigKeyAdmin    contract.ConfigKey = "accounts.admin"
-	ConfigKeySignIn   contract.ConfigKey = "accounts.signin"
-	ConfigKeyGroups   contract.ConfigKey = "accounts.groups"
+	ConfigKeyAgent     contract.ConfigKey = "accounts.agent"
+	ConfigKeyAdmin     contract.ConfigKey = "accounts.admin"
+	ConfigKeyPeople    contract.ConfigKey = "accounts.people"
+	ConfigKeyOperators contract.ConfigKey = "accounts.operators"
+	ConfigKeyViewers   contract.ConfigKey = "accounts.viewers"
 )
 
-// Platform names, state paths, and manifest filenames.
+// Names of the systems as contract.PlatformFacts has them.
 const (
 	OSLinux = "linux"
 	OSMacOS = "macos"
-
-	DefaultStateDir   = "/var/lib/agent-workstation-kit"
-	DefaultArchiveDir = "/var/backups/agent-workstation-kit/homes"
-	ManifestFilename  = "accounts-state.json"
 )
 
-// Topology selects whether the workstation uses a separate working account
-// plus an admin account, or a single account (EPC-014 AC-6).
-type Topology string
-
-// Supported account topologies.
 const (
-	TopologySeparate Topology = "separate"
-	TopologySingle   Topology = "single"
-)
+	operatorsSuffix = "-operators"
+	viewersSuffix   = "-viewers"
 
-// Valid reports whether t is a supported Topology.
-func (t Topology) Valid() bool {
-	return t == TopologySeparate || t == TopologySingle
-}
+	rootName = "root"
+	// The groups of the administrators on a Mac and on Ubuntu.
+	macAdmins   = "admin"
+	linuxAdmins = "sudo"
+)
 
 var (
-	usernamePattern  = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
-	groupNamePattern = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	accountName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,31}$`)
+	// agentName leaves room for the names of the two groups.
+	agentName = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,21}$`)
 )
 
-const rootAccountName = "root"
-
-func isReservedUser(name string) bool {
-	switch name {
-	case rootAccountName, "daemon", "nobody", "bin", "sys":
-		return true
-	default:
-		return false
-	}
+// Keys are the options that only this part has.
+func Keys() []contract.ConfigKey {
+	return []contract.ConfigKey{ConfigKeyOperators, ConfigKeyViewers}
 }
 
-func isPrivilegedGroup(name string) bool {
-	switch name {
-	case rootAccountName, "sudo", "wheel", "admin", "docker", "lxd", "libvirt", "kvm", "disk", "shadow", "adm", "podman", "incus":
-		return true
-	default:
-		return false
-	}
-}
+// OperatorsGroup is the group whose members work as agent.
+func OperatorsGroup(agent string) string { return agent + operatorsSuffix }
 
-// Config holds the validated accounts unit configuration.
+// ViewersGroup is the group whose members only watch the sessions of agent.
+func ViewersGroup(agent string) string { return agent + viewersSuffix }
+
+// Config says who has an account.
 type Config struct {
-	Topology      Topology
-	WorkingUser   string
-	AdminUser     string
-	SignInAccount string
-	ExtraGroups   []string
+	// Agent is the account that the agents run in.
+	Agent string
+	// Admin is the administrator. This account is there already.
+	Admin string
+	// People are the named people without Admin.
+	People []string
+	// Operators may work as Agent, and Viewers only watch.
+	Operators, Viewers []string
 }
 
-// ParseConfig validates account topology, usernames, sign-in account, and groups.
-func ParseConfig(cfg map[contract.ConfigKey]string) (Config, []contract.ConfigKey, error) {
-	topo := TopologySeparate
-	var nonDefaults []contract.ConfigKey
-	if rawTopo, ok := cfg[ConfigKeyTopology]; ok {
-		trimmed := Topology(strings.TrimSpace(rawTopo))
-		if !trimmed.Valid() {
-			return Config{}, nil, &ValidationError{
-				Field:   ConfigKeyTopology,
-				Message: fmt.Sprintf("invalid topology %q (want %q or %q)", rawTopo, TopologySeparate, TopologySingle),
-			}
-		}
-		topo = trimmed
-		if topo != TopologySeparate {
-			nonDefaults = append(nonDefaults, ConfigKeyTopology)
-		}
+// CheckOptions reports an option that is missing or not valid.
+func CheckOptions(in contract.Inputs) error {
+	if in.Topology == contract.TopologySingle {
+		return nil // the part does nothing
 	}
-
-	working := strings.TrimSpace(cfg[ConfigKeyWorking])
-	if err := validateUsername(ConfigKeyWorking, working); err != nil {
-		return Config{}, nil, err
-	}
-
-	admin := strings.TrimSpace(cfg[ConfigKeyAdmin])
-	if topo == TopologySingle {
-		if admin == "" {
-			admin = working
-		}
-		if admin != working {
-			return Config{}, nil, &ValidationError{
-				Field:   ConfigKeyAdmin,
-				Message: fmt.Sprintf("single topology requires admin (%q) to equal working (%q)", admin, working),
-			}
-		}
-	} else {
-		if err := validateUsername(ConfigKeyAdmin, admin); err != nil {
-			return Config{}, nil, err
-		}
-		if admin == working {
-			return Config{}, nil, &ValidationError{
-				Field:   ConfigKeyAdmin,
-				Message: fmt.Sprintf("separate topology requires distinct working and admin accounts (both %q)", working),
-			}
-		}
-	}
-
-	signIn := strings.TrimSpace(cfg[ConfigKeySignIn])
-	if signIn == "" {
-		signIn = admin
-	} else if err := validateUsername(ConfigKeySignIn, signIn); err != nil {
-		return Config{}, nil, err
-	}
-
-	var groups []string
-	if rawGroups, ok := cfg[ConfigKeyGroups]; ok && strings.TrimSpace(rawGroups) != "" {
-		seen := map[string]bool{}
-		for _, part := range strings.Split(rawGroups, ",") {
-			g := strings.TrimSpace(part)
-			if !groupNamePattern.MatchString(g) {
-				return Config{}, nil, &ValidationError{Field: ConfigKeyGroups, Message: fmt.Sprintf("invalid group name %q", g)}
-			}
-			if topo == TopologySeparate && isPrivilegedGroup(g) {
-				return Config{}, nil, &ValidationError{
-					Field:   ConfigKeyGroups,
-					Message: fmt.Sprintf("privileged group %q is not allowed for the working account in separate topology", g),
-				}
-			}
-			if !seen[g] {
-				seen[g] = true
-				groups = append(groups, g)
-			}
-		}
-		nonDefaults = append(nonDefaults, ConfigKeyGroups)
-	}
-
-	return Config{
-		Topology:      topo,
-		WorkingUser:   working,
-		AdminUser:     admin,
-		SignInAccount: signIn,
-		ExtraGroups:   groups,
-	}, nonDefaults, nil
+	_, err := ParseConfig(in.Config)
+	return err
 }
 
-func validateUsername(field contract.ConfigKey, name string) error {
-	if !usernamePattern.MatchString(name) {
-		return &ValidationError{Field: field, Message: fmt.Sprintf("invalid POSIX username %q", name)}
-	}
-	if isReservedUser(name) {
-		return &ValidationError{Field: field, Message: fmt.Sprintf("reserved system account %q is not allowed", name)}
-	}
-	return nil
+func bad(key contract.ConfigKey, format string, values ...any) error {
+	return &ValidationError{Field: key, Message: fmt.Sprintf(format, values...)}
 }
 
-// AdminHandover returns the human hand-over command for running an admin step
-// on osName. On Linux, admin hand-overs use `su -P` (EPC-014 AC-3) so the
-// elevated shell runs in its own PTY without TIOCSTI injection into the caller.
-func AdminHandover(osName, adminAccount, command string) string {
-	if osName == OSLinux {
-		return fmt.Sprintf("su -P %s -c %q", adminAccount, command)
+// ParseAgent reads the name of the account that the agents run in.
+func ParseAgent(cfg map[contract.ConfigKey]string) (string, error) {
+	agent := strings.TrimSpace(cfg[ConfigKeyAgent])
+	switch {
+	case agent == "":
+		return "", bad(ConfigKeyAgent, "name the account that the agents run in, such as agent-01")
+	case !agentName.MatchString(agent) || agent == rootName:
+		return "", bad(ConfigKeyAgent, "%q is not usable: 1 to 22 small letters, digits, _ and -, and not root", agent)
 	}
-	return fmt.Sprintf("sudo -u %s -- %s", adminAccount, command)
+	return agent, nil
 }
 
-// PasswordChangeWarning returns the operator warning required when an admin
-// sets or resets a person's password (EPC-014 AC-8): the existing login keyring
-// (Linux) or login keychain (macOS) keeps its old password until updated.
-func PasswordChangeWarning(osName, account string) string {
-	if osName == OSMacOS {
-		return fmt.Sprintf(
-			"Warning (%s): setting the account password does not update the existing macOS login keychain; it keeps its old password until changed in Keychain Access or with `security set-keychain-password ~/Library/Keychains/login.keychain-db`.",
-			account,
-		)
+// ParseConfig reads the names for a machine with separate accounts.
+func ParseConfig(cfg map[contract.ConfigKey]string) (Config, error) {
+	agent, err := ParseAgent(cfg)
+	if err != nil {
+		return Config{}, err
 	}
-	return fmt.Sprintf(
-		"Warning (%s): setting the account password does not update the existing Linux login keyring; it keeps its old password until changed in Passwords and Keys (seahorse) or by resetting ~/.local/share/keyrings/login.keyring.",
-		account,
-	)
-}
-
-// PasswordSetHandover formats the operator hand-over for setting an account's
-// password, placing the keyring/keychain warning BEFORE the password command
-// so the operator sees it before acting (EPC-014 AC-3, AC-8).
-func PasswordSetHandover(osName, adminAccount, targetAccount string) string {
-	warn := PasswordChangeWarning(osName, targetAccount)
-	if osName == OSMacOS {
-		return warn + "\nCommand: sudo dscl . -passwd /Users/" + targetAccount
+	c := Config{Agent: agent, Admin: strings.TrimSpace(cfg[ConfigKeyAdmin])}
+	switch {
+	case c.Admin == "":
+		return Config{}, bad(ConfigKeyAdmin, "name the account of the administrator, which must be there already")
+	case !accountName.MatchString(c.Admin):
+		return Config{}, bad(ConfigKeyAdmin, "%q is not the name of one account", c.Admin)
 	}
-	cmd := AdminHandover(osName, adminAccount, "sudo passwd "+targetAccount)
-	return warn + "\nCommand: " + cmd
+	lists := map[contract.ConfigKey][]string{}
+	for _, key := range []contract.ConfigKey{ConfigKeyAdmin, ConfigKeyPeople, ConfigKeyOperators, ConfigKeyViewers} {
+		for name := range strings.SplitSeq(cfg[key], ",") {
+			name = strings.TrimSpace(name)
+			switch {
+			case name == "" || slices.Contains(lists[key], name):
+				continue
+			case !accountName.MatchString(name) || name == rootName:
+				return Config{}, bad(key, "%q is not a usable name of an account", name)
+			case name == c.Agent:
+				return Config{}, bad(key, "%s is the account of the agents, and that is an account of its own", name)
+			}
+			lists[key] = append(lists[key], name)
+		}
+	}
+	c.People = slices.DeleteFunc(slices.Clone(lists[ConfigKeyPeople]), func(name string) bool { return name == c.Admin })
+	c.Viewers = lists[ConfigKeyViewers]
+	c.Operators = lists[ConfigKeyOperators]
+	if _, given := cfg[ConfigKeyOperators]; !given {
+		// The people of the machine work with its agents.
+		c.Operators = slices.DeleteFunc(slices.Clone(lists[ConfigKeyPeople]), func(name string) bool { return slices.Contains(c.Viewers, name) })
+	}
+	for _, name := range c.Viewers {
+		if slices.Contains(c.Operators, name) {
+			return Config{}, bad(ConfigKeyViewers, "%s is in %s too; choose one", name, ConfigKeyOperators)
+		}
+	}
+	return c, nil
 }

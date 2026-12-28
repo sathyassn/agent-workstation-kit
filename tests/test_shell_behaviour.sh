@@ -317,17 +317,59 @@ fi
 
 # The optional-tool selection is part of the desired mise configuration and
 # must remain idempotent on a second apply.
-printf '%s\n' '#!/bin/sh' 'exit 0' >"$fixture_dir/mise"
+cp "$repo_dir/tests/fixtures/mise-stand-in" "$fixture_dir/mise"
 chmod 0755 "$fixture_dir/mise"
 tooling_home="$fixture_dir/tooling-home"
-mkdir -p "$tooling_home"
-HOME="$tooling_home" PATH="$fixture_dir:$PATH" \
-  "$repo_dir/scripts/install-user-tooling.sh" --agents --gws --apply >/dev/null
-cp "$tooling_home/.config/mise/config.toml" "$fixture_dir/first-mise-config.toml"
-HOME="$tooling_home" PATH="$fixture_dir:$PATH" \
-  "$repo_dir/scripts/install-user-tooling.sh" --agents --gws --apply >/dev/null
+# The account can name folders of its own for mise, and the script then writes there and
+# not into the home folder. So each call starts without these variables. The arguments
+# after the home folder are the variables that a call gets.
+account_folders="$fixture_dir/account-folders"
+folder_names=(XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME
+  MISE_CONFIG_DIR MISE_DATA_DIR MISE_CACHE_DIR MISE_STATE_DIR)
+without_folders=()
+for name in "${folder_names[@]}"; do
+  mkdir -p "$account_folders/$name"
+  without_folders+=(-u "$name")
+done
+apply_tooling() {
+  local home=$1
+  shift
+  mkdir -p "$home"
+  env "${without_folders[@]}" "$@" HOME="$home" PATH="$fixture_dir:$PATH" \
+    "$repo_dir/scripts/install-user-tooling.sh" --agents --gws --apply >/dev/null
+}
+(
+  for name in "${folder_names[@]}"; do export "$name=$account_folders/$name"; done
+  apply_tooling "$tooling_home"
+  cp "$tooling_home/.config/mise/config.toml" "$fixture_dir/first-mise-config.toml"
+  apply_tooling "$tooling_home"
+)
+for name in "${folder_names[@]}"; do
+  if [[ -n $(ls -A "$account_folders/$name") ]]; then
+    printf 'The tooling test wrote into the folder that %s of the account names.\n' "$name" >&2
+    exit 1
+  fi
+done
+# A call that keeps the variables does write there, so the check above can see the fault.
+for group in XDG MISE; do
+  kept=()
+  for name in "${folder_names[@]}"; do
+    if [[ $name == "$group"_* ]]; then kept+=("$name=$account_folders/$name"); fi
+  done
+  apply_tooling "$fixture_dir/tooling-home-$group" "${kept[@]}"
+done
+for name in "${folder_names[@]}"; do
+  # Neither the script nor its helper reads the two variables for settings.
+  if [[ $name != *_CONFIG_* && -z $(ls -A "$account_folders/$name") ]]; then
+    printf 'Expected a call with %s to write into that folder.\n' "$name" >&2
+    exit 1
+  fi
+done
 cmp -s "$fixture_dir/first-mise-config.toml" "$tooling_home/.config/mise/config.toml"
 grep -Fq '"npm:@googleworkspace/cli" = "latest"' "$tooling_home/.config/mise/config.toml"
+# The account gets the fixed versions of config/mise.toml, not a moving name.
+grep -Fq 'node = ["24.18.0", "26.4.0"]' "$tooling_home/.config/mise/config.toml"
+grep -Fxq 'gh = "2.103.3"' "$tooling_home/.config/mise/config.toml"
 
 # Hardware-specific driver automation must remain preview-only by default and
 # disclose its immutable source verification and Secure Boot boundary.

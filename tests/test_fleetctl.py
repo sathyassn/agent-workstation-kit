@@ -61,6 +61,32 @@ class FleetProfileTests(unittest.TestCase):
             profile["tooling"]["apt_packages"] = bad
             self.assertIn("tooling.apt_packages", {issue.path for issue in fleetctl.validate_profile(profile, ready=True)})
 
+    def test_repository_tests_name_plain_commands_and_limits(self) -> None:
+        profile = self.make_ready(self.load_work())
+        address = "github.com/acme/widgets"
+
+        def paths() -> set[str]:
+            return {issue.path for issue in fleetctl.validate_profile(profile, ready=True)}
+
+        for command in ("make test", "./scripts/test.sh --all", "env CI=1 make test"):
+            profile["tooling"]["repository_tests"] = {address: command}
+            self.assertEqual(set(), paths(), command)
+        for bad in (
+            "make test", {address: ["make", "test"]}, {address: ""}, {address: " make test"}, {address: "make  test"},
+            {address: "make test; make lint"}, {address: "echo 'a b'"}, {address: "$HOME/test"}, {address: "make test\n"},
+            {address: "tool --key sk-x"}, {"https://" + address: "make test"}, {address + ".git": "make test"},
+            {"widgets": "make test"},
+        ):
+            profile["tooling"]["repository_tests"] = bad
+            self.assertEqual({"tooling.repository_tests"}, paths(), bad)
+        del profile["tooling"]["repository_tests"]
+        for limit in ("45s", "90m", "2h"):
+            profile["tooling"]["repository_test_time_limits"] = {address: limit}
+            self.assertEqual(set(), paths(), limit)
+        for bad in ("90", "0m", "1.5h", "-5m", "1h30m", "9999999h", 90):
+            profile["tooling"]["repository_test_time_limits"] = {address: bad}
+            self.assertEqual({"tooling.repository_test_time_limits"}, paths(), bad)
+
     def test_mac_account_and_workload_phases_now_have_commands(self) -> None:
         profile = fleetctl.load_profile(ROOT / "config/profiles/macos-work.example.toml")
         profile["accounts"]["macos_provisioning"] = "local"
@@ -69,6 +95,7 @@ class FleetProfileTests(unittest.TestCase):
         self.assertIn("local", accounts.command)
         workload = fleetctl.phase_for(profile, "workloads", apply=False, recovery=False)
         self.assertEqual("check-project-workloads.sh", Path(workload.command[0]).name)
+        self.assertIn("--start-colima", workload.command)
         self.assertFalse(workload.privileged)
         profile["tooling"]["apt_packages"] = ["ripgrep"]
         self.assertIn("tooling.apt_packages", {issue.path for issue in fleetctl.validate_profile(profile, ready=False)})
@@ -813,6 +840,7 @@ class FleetProfileTests(unittest.TestCase):
         profile["resources"]["reserve_fixed_gib"] = 8.5
         profile["resources"]["reserve_cores"] = 0
         profile["resources"]["cpu_weight"] = 75
+        profile["resources"]["heavy_jobs"] = 2  # accepted, but no phase passes it on
         self.assertEqual([], fleetctl.validate_profile(profile, ready=True))
         override_phase = fleetctl.phase_for(profile, "resources", apply=False, recovery=False)
         assert override_phase.command
@@ -837,6 +865,7 @@ class FleetProfileTests(unittest.TestCase):
             ("reserve_fixed_gib", (0, -2, True, "8", float("inf"), float("nan"), 1_000_000, 18446744073709551666)),
             ("reserve_cores", (-1, 1.5, True, "2", 1025, 18446744073709551666)),
             ("cpu_weight", (0, 10001, -5, 50.5, False, "50")),
+            ("heavy_jobs", (0, 65, -1, 1.5, True, "2")),
         ):
             for bad in bad_values:
                 invalid = self.make_ready(self.load_work())

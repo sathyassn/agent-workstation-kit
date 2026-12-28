@@ -17,7 +17,7 @@
 
 Do not add the shared agent account to unrestricted `sudo` or the Docker group. Docker group membership is effectively root access. Prefer rootless containers for the shared account or a narrowly managed container service.
 
-On Ubuntu, `harden-remote-access-linux.sh` is the enforceable baseline: OpenSSH is limited to the profile's complete named-user allowlist, direct SSH to `agent-NN` is denied, root/password/keyboard-interactive SSH is disabled, UFW defaults to deny inbound, and SSH/NoMachine are allowed only on `tailscale0`. Apply it only after named-user keys, Tailscale, and console recovery have been tested. Apply also requires `local-console` or a peer address captured before `sudo` under `tailscale-ssh`; the latter is verified by `tailscale whois`. Existing broader firewall rules cause the script to stop for human review.
+On Ubuntu, `harden-remote-access-linux.sh` is the enforceable baseline: OpenSSH is limited to the profile's complete named-user allowlist, direct SSH to `agent-NN` is denied, root/password/keyboard-interactive SSH is disabled, UFW defaults to deny inbound, and its rules open SSH/NoMachine on `tailscale0` and on no other interface. These rules do not prove that other ports are closed on `tailscale0`: Tailscale can put rules of its own before those of UFW, and nobody has checked the order on a real machine yet. Limit what other devices of the private network can reach in the access rules of Tailscale. Apply it only after named-user keys, Tailscale, and console recovery have been tested. Apply also requires `local-console` or a peer address captured before `sudo` under `tailscale-ssh`; the latter is verified by `tailscale whois`. Existing broader firewall rules cause the script to stop for human review.
 
 For `local-console`, the privileged scripts also walk the process ancestry and
 stop on SSH, Tailscale SSH, or Mosh ancestors. They fail closed when ancestry
@@ -44,6 +44,10 @@ Use systemd/cgroup controls in this order:
 5. Disk free-space thresholds and bounded caches/logs.
 
 Do not statically reserve large amounts of RAM or cores for the OS. The balanced policy should keep the desktop, SSH, monitoring, and recovery responsive while leaving most resources available to agents.
+
+macOS has no memory limit for a group of programs. There, start full tests and
+other heavy jobs through the runner that waits when memory is short; see
+[heavy jobs on a Mac](units/heavy-jobs.md).
 
 ### Agent work ceiling on Linux
 

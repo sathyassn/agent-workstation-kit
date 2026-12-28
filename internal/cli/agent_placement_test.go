@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -75,6 +77,16 @@ func TestPlanRendersAgentPlacementSettings(t *testing.T) {
 			t.Errorf("explicit plan output missing %q:\n%s", want, explicit.stdout)
 		}
 	}
+}
+
+// shownValue is the approval value in the preview r.
+func shownValue(t *testing.T, r result) string {
+	t.Helper()
+	m := approvalValue.FindStringSubmatch(r.stdout)
+	if r.err != nil || m == nil {
+		t.Fatalf("the preview shows no approval value: %v\n%s", r.err, r.stdout)
+	}
+	return m[1]
 }
 
 func TestAgentPlacementCLILifecycleAndExplicitMove(t *testing.T) {
@@ -290,20 +302,20 @@ func TestAgentPlacementCLILifecycleAndExplicitMove(t *testing.T) {
 	// 9. No-op reapply followed by revert preview and revert --apply on the
 	// SAME home/stateDir (no fresh-home reset): receipt selection must skip
 	// both the mode-repair receipt and the no-op receipt, remove the wrapper
-	// and hooks, restore original .zshrc, and refuse a second revert.
+	// and hooks, restore original .zshrc, and leave a second revert nothing to do.
 	r = runCLI("agent-placement", "apply", "--topology", "separate", "--apply")
 	if r.err != nil {
 		t.Fatalf("no-op reapply: %v (stderr=%q)", r.err, r.stderr)
 	}
 	r = runCLI("agent-placement", "revert", "--topology", "separate")
-	if r.err != nil || !strings.Contains(r.stdout, apRevertPreview) || !strings.Contains(r.stdout, wrapper) {
+	if r.err != nil || !strings.Contains(r.stdout, "Nothing was changed yet") || !strings.Contains(r.stdout, "remove    "+wrapper) {
 		t.Fatalf("revert preview: err=%v out=%q", r.err, r.stdout)
 	}
 	if _, err := os.Stat(wrapper); err != nil {
 		t.Fatalf("revert preview removed wrapper: %v", err)
 	}
 
-	r = runCLI("agent-placement", "revert", "--topology", "separate", "--apply")
+	r = runCLI("agent-placement", "revert", "--topology", "separate", "--apply", "--approve-plan", shownValue(t, r))
 	if r.err != nil || !strings.Contains(r.stdout, "Reverted agent-placement") {
 		t.Fatalf("revert --apply: err=%v out=%q stderr=%q", r.err, r.stdout, r.stderr)
 	}
@@ -334,17 +346,17 @@ func TestAgentPlacementCLILifecycleAndExplicitMove(t *testing.T) {
 		t.Fatalf("post-revert status = %+v, want applied=false and nil last_receipt", postRevertStatus)
 	}
 
-	// Repeated revert must be refused (must not consume the revert receipt).
+	// A second revert has nothing to do (must not consume the revert receipt).
 	r = runCLI("agent-placement", "revert", "--topology", "separate", "--apply", "--json")
-	if ExitCodeFor(r.err) != contract.ExitRefused {
-		t.Fatalf("second revert exit = %d, want %d (out=%q err=%v)", ExitCodeFor(r.err), contract.ExitRefused, r.stdout, r.err)
+	if r.err != nil {
+		t.Fatalf("second revert: %v (out=%q)", r.err, r.stdout)
 	}
-	var repeatRefusal contract.CLIError
-	if err := json.Unmarshal([]byte(r.stdout), &repeatRefusal); err != nil {
-		t.Fatalf("decode second revert refusal: %v (%s)", err, r.stdout)
+	var nothing agentPlacementRevertDocument
+	if err := json.Unmarshal([]byte(r.stdout), &nothing); err != nil {
+		t.Fatalf("decode second revert: %v (%s)", err, r.stdout)
 	}
-	if repeatRefusal.Rule == nil || *repeatRefusal.Rule != apNoReceiptRule {
-		t.Fatalf("second revert refusal = %+v, want rule %q", repeatRefusal, apNoReceiptRule)
+	if nothing.Applied || nothing.ReceiptRunID != "" || len(nothing.Targets) != 0 {
+		t.Fatalf("second revert = %+v, want nothing to do", nothing)
 	}
 	if _, err := os.Stat(wrapper); !os.IsNotExist(err) {
 		t.Fatalf("second revert recreated wrapper: %v", err)
@@ -363,7 +375,7 @@ func TestAgentPlacementCLILifecycleAndExplicitMove(t *testing.T) {
 	if !applyDoc.Applied || applyDoc.Handover.Status != contract.HandoverOpen || !strings.Contains(applyDoc.Handover.Step, agentplacement.WrapperName) {
 		t.Fatalf("unexpected apply JSON: %+v", applyDoc)
 	}
-	r = runCLI("agent-placement", "revert", "--apply")
+	r = runCLI("agent-placement", "revert", "--apply", "--approve-plan", shownValue(t, runCLI("agent-placement", "revert")))
 	if r.err != nil || !strings.Contains(r.stdout, "Reverted agent-placement") {
 		t.Fatalf("revert after reinstall: err=%v out=%q stderr=%q", r.err, r.stdout, r.stderr)
 	}
@@ -622,6 +634,487 @@ func TestPlanExportReadAndSetupApplyEquivalence(t *testing.T) {
 	}
 }
 
+func TestPlacementPlanBindsAccountAndSystemHome(t *testing.T) {
+	t.Parallel()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceHome := filepath.Join(root, "alice-home")
+	agentHome := filepath.Join(root, "agent-home")
+	wrongHome := filepath.Join(root, "wrong-home")
+	for _, dir := range []string{aliceHome, agentHome, wrongHome} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := planner.Plan{
+		Topology: contract.TopologySeparate,
+		Accounts: planner.Accounts{Agent: "agent-01"},
+	}
+	lookupAgent := func(name string) (*user.User, error) {
+		if name == "agent-01" {
+			return &user.User{Username: "agent-01", Uid: "502", Gid: "502", HomeDir: agentHome}, nil
+		}
+		return nil, user.UnknownUserError(name)
+	}
+
+	// Preview as alice with HOME=aliceHome must show agent-01's system home, not HOME.
+	aliceUID := 501
+	previewOpts := Options{
+		Getenv: func(k string) string {
+			if k == "HOME" {
+				return aliceHome
+			}
+			return ""
+		},
+		AgentPlacement: &AgentPlacementHooks{UID: &aliceUID, LookupUser: lookupAgent},
+	}
+	gotPreviewHome, err := placementPlanHome(previewOpts, plan, false)
+	if err != nil || gotPreviewHome != agentHome {
+		t.Fatalf("preview home = (%q, %v), want %q", gotPreviewHome, err, agentHome)
+	}
+
+	// Preview when agent-01 does not exist yet must show /srv/accounts/agent-01, never caller's HOME.
+	missingOpts := previewOpts
+	missingOpts.AgentPlacement = &AgentPlacementHooks{
+		UID:        &aliceUID,
+		LookupUser: func(name string) (*user.User, error) { return nil, user.UnknownUserError(name) },
+	}
+	gotMissingHome, err := placementPlanHome(missingOpts, plan, false)
+	if err != nil || gotMissingHome != "/srv/accounts/agent-01" {
+		t.Fatalf("preview missing-account home = (%q, %v), want /srv/accounts/agent-01", gotMissingHome, err)
+	}
+
+	// Apply as alice (UID 501 != 502) must be refused with exit 2.
+	if _, err := placementPlanHome(previewOpts, plan, true); ExitCodeFor(err) != contract.ExitRefused {
+		t.Fatalf("other-account apply exit = %d (%v), want %d", ExitCodeFor(err), err, contract.ExitRefused)
+	}
+
+	// Apply as agent-01 (UID 502) with overridden HOME=wrongHome must bind to system agentHome.
+	agentUID := 502
+	overrideOpts := Options{
+		Getenv: func(k string) string {
+			if k == "HOME" {
+				return wrongHome
+			}
+			return ""
+		},
+		AgentPlacement: &AgentPlacementHooks{UID: &agentUID, LookupUser: lookupAgent},
+	}
+	gotApplyHome, err := placementPlanHome(overrideOpts, plan, true)
+	if err != nil || gotApplyHome != agentHome {
+		t.Fatalf("apply home with overridden HOME = (%q, %v), want %q", gotApplyHome, err, agentHome)
+	}
+	if gotPreview, err := previewAccountHome(plan, overrideOpts); err != nil || gotPreview != agentHome {
+		t.Fatalf("previewAccountHome = (%q, %v), want %q", gotPreview, err, agentHome)
+	}
+
+	// Default single-account export ("setup-user") and placementHome (used by
+	// revert/verify/status) must also use the current UID's system home, not HOME.
+	defaultPlan := planner.Plan{
+		Topology: contract.TopologySingle,
+		Accounts: planner.Accounts{Agent: "setup-user"},
+	}
+	overrideOpts.AgentPlacement.LookupUID = func(id string) (*user.User, error) {
+		if id == "502" {
+			return &user.User{Username: "agent-01", Uid: "502", Gid: "502", HomeDir: agentHome}, nil
+		}
+		return nil, user.UnknownUserIdError(502)
+	}
+	if got, err := placementHome(overrideOpts); err != nil || got != agentHome {
+		t.Fatalf("placementHome with overridden HOME = (%q, %v), want %q", got, err, agentHome)
+	}
+	if got, err := placementPlanHome(overrideOpts, defaultPlan, true); err != nil || got != agentHome {
+		t.Fatalf("default single apply home = (%q, %v), want %q", got, err, agentHome)
+	}
+	if got, err := placementPlanHome(overrideOpts, defaultPlan, false); err != nil || got != agentHome {
+		t.Fatalf("default single preview home = (%q, %v), want %q", got, err, agentHome)
+	}
+	if got, err := previewAccountHome(defaultPlan, overrideOpts); err != nil || got != agentHome {
+		t.Fatalf("default single previewAccountHome = (%q, %v), want %q", got, err, agentHome)
+	}
+
+	// If the system user database cannot resolve the current UID, never fall back
+	// to HOME: stop with a refusal error across placement, default export, and preview.
+	noSysOpts := Options{
+		Getenv: func(k string) string {
+			if k == "HOME" {
+				return wrongHome
+			}
+			return ""
+		},
+		AgentPlacement: &AgentPlacementHooks{
+			UID:        &agentUID,
+			LookupUser: func(name string) (*user.User, error) { return nil, user.UnknownUserError(name) },
+			LookupUID:  func(id string) (*user.User, error) { return nil, user.UnknownUserIdError(agentUID) },
+		},
+	}
+	if got, err := systemAccountHome(noSysOpts); ExitCodeFor(err) != contract.ExitRefused {
+		t.Fatalf("systemAccountHome without system entry = (%q, %v), want exit %d", got, err, contract.ExitRefused)
+	}
+	if got, err := placementPlanHome(noSysOpts, defaultPlan, true); ExitCodeFor(err) != contract.ExitRefused {
+		t.Fatalf("default export apply without system entry = (%q, %v), want exit %d", got, err, contract.ExitRefused)
+	}
+	if got, err := previewAccountHome(defaultPlan, noSysOpts); ExitCodeFor(err) != contract.ExitRefused {
+		t.Fatalf("default export preview without system entry = (%q, %v), want exit %d", got, err, contract.ExitRefused)
+	}
+}
+
+func TestPlacementPlanFileRefusesOtherAccount(t *testing.T) {
+	if runtime.GOOS != platform.Darwin && runtime.GOOS != platform.Linux {
+		t.Skip("agent-placement engine runs on Linux and macOS")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(root, "agents-only.toml")
+	if err := os.WriteFile(cfgPath, []byte("purpose = 'agent-host'\n[accounts]\nsetup = 'alice'\nagent = 'agent-01'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	planPath := filepath.Join(root, "plan.json")
+	exp := execute(t, "plan", "--config", cfgPath, "--export-plan", planPath)
+	if exp.err != nil {
+		t.Skipf("native host not in platform registry: %v", exp.err)
+	}
+	aliceHome := filepath.Join(root, "alice-home")
+	agentHome := filepath.Join(root, "agent-home")
+	wrongHome := filepath.Join(root, "wrong-home")
+	stateDir := filepath.Join(root, "alice-state")
+	for _, dir := range []string{aliceHome, agentHome, wrongHome} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const personZshrc = "# alice own zshrc\n"
+	if err := os.WriteFile(filepath.Join(aliceHome, ".zshrc"), []byte(personZshrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wrongHome, ".zshrc"), []byte(personZshrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	agentUID := os.Getuid()
+	if agentUID == 0 {
+		agentUID = 502
+	}
+	agentUIDStr := strconv.Itoa(agentUID)
+	agentGIDStr := strconv.Itoa(os.Getgid())
+	personUID := agentUID + 1
+	personUIDStr := strconv.Itoa(personUID)
+
+	lookupAgent := func(name string) (*user.User, error) {
+		if name == "agent-01" {
+			return &user.User{Username: "agent-01", Uid: agentUIDStr, Gid: agentGIDStr, HomeDir: agentHome}, nil
+		}
+		return nil, user.UnknownUserError(name)
+	}
+
+	// Preview as alice must show agent-01's system home, not alice's HOME.
+	lookupAliceUID := func(id string) (*user.User, error) {
+		if id == personUIDStr {
+			return &user.User{Username: "alice", Uid: personUIDStr, Gid: personUIDStr, HomeDir: aliceHome}, nil
+		}
+		return nil, user.UnknownUserIdError(personUID)
+	}
+	var prevOut, prevErr bytes.Buffer
+	if err := Execute(t.Context(), []string{
+		"setup", "--unit", "agent-placement", "--plan-file", planPath,
+	}, Options{
+		Stdin:  strings.NewReader(""),
+		Stdout: &prevOut,
+		Stderr: &prevErr,
+		Getenv: func(k string) string {
+			if k == "HOME" {
+				return aliceHome
+			}
+			return ""
+		},
+		Version: testVersion,
+		AgentPlacement: &AgentPlacementHooks{
+			UID:        &personUID,
+			LookupUser: lookupAgent,
+			LookupUID:  lookupAliceUID,
+			Processes:  func(context.Context) ([]agentplacement.Process, error) { return nil, nil },
+		},
+	}); err != nil {
+		t.Fatalf("preview error: %v (stderr=%q)", err, prevErr.String())
+	}
+	if !strings.Contains(prevOut.String(), agentHome) || strings.Contains(prevOut.String(), aliceHome) {
+		t.Fatalf("preview must show agent home %q and not caller home %q:\n%s", agentHome, aliceHome, prevOut.String())
+	}
+
+	// Apply as alice (UID 501) must be refused with exit 2 and write no files.
+	var out, errOut bytes.Buffer
+	applyErr := Execute(t.Context(), []string{
+		"setup", "--unit", "agent-placement", "--plan-file", planPath, "--apply",
+	}, Options{
+		Stdin:  strings.NewReader(""),
+		Stdout: &out,
+		Stderr: &errOut,
+		Getenv: func(k string) string {
+			if k == "HOME" {
+				return aliceHome
+			}
+			return ""
+		},
+		Version: testVersion,
+		AgentPlacement: &AgentPlacementHooks{
+			StateDir:   stateDir,
+			UID:        &personUID,
+			LookupUser: lookupAgent,
+			LookupUID:  lookupAliceUID,
+			Processes:  func(context.Context) ([]agentplacement.Process, error) { return nil, nil },
+		},
+	})
+	if got := ExitCodeFor(applyErr); got != contract.ExitRefused {
+		t.Fatalf("other-account apply exit = %d, want %d (err=%v, stdout=%q, stderr=%q)",
+			got, contract.ExitRefused, applyErr, out.String(), errOut.String())
+	}
+	if got, err := os.ReadFile(filepath.Join(aliceHome, ".zshrc")); err != nil || string(got) != personZshrc { //nolint:gosec // the test's own home
+		t.Fatalf(".zshrc was modified on refused apply: %q (%v)", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(aliceHome, ".local", "bin", agentplacement.WrapperName)); !os.IsNotExist(err) {
+		t.Fatalf("wrapper was created on refused apply: %v", err)
+	}
+	if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
+		t.Fatalf("state dir was created on refused apply: %v", err)
+	}
+
+	// Apply, revert --apply, and resume as agent-01 with overridden
+	// HOME=wrongHome must stop before reading or writing anything and tell the
+	// person to restart with HOME set to agentHome. Read-only previews go on and
+	// name the difference.
+	lookupUID := func(id string) (*user.User, error) {
+		if id == agentUIDStr {
+			return &user.User{Username: "agent-01", Uid: agentUIDStr, Gid: agentGIDStr, HomeDir: agentHome}, nil
+		}
+		return nil, user.UnknownUserIdError(agentUID)
+	}
+	enginetest.SeedAccountBaseline(t, filepath.Join(agentHome, ".local", "state", kitFolderName, apJournalDirName))
+	agentOptsWithHome := func(envHome string, stdout, stderr *bytes.Buffer) Options {
+		return Options{
+			Stdin:  strings.NewReader(""),
+			Stdout: stdout,
+			Stderr: stderr,
+			Getenv: func(k string) string {
+				if k == "HOME" {
+					return envHome
+				}
+				return ""
+			},
+			Version: testVersion,
+			AgentPlacement: &AgentPlacementHooks{
+				UID:        &agentUID,
+				LookupUser: lookupAgent,
+				LookupUID:  lookupUID,
+				Processes:  func(context.Context) ([]agentplacement.Process, error) { return nil, nil },
+			},
+		}
+	}
+	wantMismatch := "HOME points to " + wrongHome + ", but the home of this account is " + agentHome + ". Start the command again with HOME set to " + agentHome + "."
+	for _, args := range [][]string{
+		{"setup", "--unit", "agent-placement", "--plan-file", planPath, "--apply"},
+		{"agent-placement", "revert", "--apply"},
+		{"resume", "--restore-only"},
+	} {
+		out.Reset()
+		errOut.Reset()
+		err := Execute(t.Context(), args, agentOptsWithHome(wrongHome, &out, &errOut))
+		if ExitCodeFor(err) != contract.ExitRefused {
+			t.Fatalf("%v with mismatched HOME exit = %d (%v), want %d", args, ExitCodeFor(err), err, contract.ExitRefused)
+		}
+		if !strings.Contains(errOut.String(), wantMismatch) {
+			t.Fatalf("%v mismatch error = %q, want %q", args, errOut.String(), wantMismatch)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(agentHome, ".local", "bin", agentplacement.WrapperName)); !os.IsNotExist(err) {
+		t.Fatalf("refused apply wrote wrapper to agentHome: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(wrongHome, ".local", "bin", agentplacement.WrapperName)); !os.IsNotExist(err) {
+		t.Fatalf("refused apply wrote wrapper to wrongHome: %v", err)
+	}
+
+	// Read-only preview with mismatched HOME goes on and names the difference.
+	out.Reset()
+	errOut.Reset()
+	if err := Execute(t.Context(), []string{"setup", "--unit", "agent-placement", "--plan-file", planPath}, agentOptsWithHome(wrongHome, &out, &errOut)); err != nil {
+		t.Fatalf("preview with mismatched HOME failed: %v (stderr=%q)", err, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "HOME points to "+wrongHome+", but the home of this account is "+agentHome) {
+		t.Fatalf("preview did not name HOME mismatch on stderr:\n%s", errOut.String())
+	}
+
+	// Ordinary lifecycle with HOME == agentHome: preview -> apply -> verify -> undo.
+	out.Reset()
+	errOut.Reset()
+	if err := Execute(t.Context(), []string{"setup", "--unit", "agent-placement", "--plan-file", planPath, "--apply"}, agentOptsWithHome(agentHome, &out, &errOut)); err != nil {
+		t.Fatalf("agent apply failed: %v (stderr=%q)", err, errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(agentHome, ".local", "bin", agentplacement.WrapperName)); err != nil {
+		t.Fatalf("wrapper missing in real agent home: %v", err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if err := Execute(t.Context(), []string{"agent-placement", "verify"}, agentOptsWithHome(agentHome, &out, &errOut)); err != nil {
+		t.Fatalf("agent verify failed: %v (stderr=%q)", err, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if err := Execute(t.Context(), []string{"agent-placement", "revert", "--json"}, agentOptsWithHome(agentHome, &out, &errOut)); err != nil {
+		t.Fatalf("agent revert preview failed: %v (stderr=%q)", err, errOut.String())
+	}
+	var revDoc agentPlacementRevertDocument
+	if err := json.Unmarshal(out.Bytes(), &revDoc); err != nil {
+		t.Fatalf("decode revert preview: %v (%s)", err, out.String())
+	}
+	if len(revDoc.Targets) == 0 || revDoc.Digest == "" {
+		t.Fatalf("revert preview found nothing to undo: %+v", revDoc)
+	}
+	out.Reset()
+	errOut.Reset()
+	if err := Execute(t.Context(), []string{
+		"agent-placement", "revert", "--apply", "--approve-plan", engine.ApprovalPhrase(revDoc.Digest),
+	}, agentOptsWithHome(agentHome, &out, &errOut)); err != nil {
+		t.Fatalf("agent revert apply failed: %v (stderr=%q)", err, errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(agentHome, ".local", "bin", agentplacement.WrapperName)); !os.IsNotExist(err) {
+		t.Fatalf("wrapper still present after revert: %v", err)
+	}
+}
+
+// Revert names older placement journals with their place and says that this
+// version does not undo them and that the version that wrote them can — both
+// when there is nothing left in the real home and after it has undone the
+// journal of the real home.
+func TestAgentPlacementRevertNamesOlderJournalAlsoAfterRealUndo(t *testing.T) {
+	if runtime.GOOS != platform.Darwin && runtime.GOOS != platform.Linux {
+		t.Skip("agent-placement engine runs on Linux and macOS")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	realHome := filepath.Join(root, "real-home")
+	otherHome := filepath.Join(root, "other-home")
+	activeState := filepath.Join(root, "active-state")
+	for _, dir := range []string{realHome, otherHome, activeState} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(realHome, ".zshrc"), []byte("# keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	enginetest.SeedAccountBaseline(t, filepath.Join(activeState, kitFolderName, apJournalDirName))
+
+	olderDefaultJournal := filepath.Join(realHome, ".local", "state", kitFolderName, apJournalDirName)
+	olderOtherHomeJournal := filepath.Join(otherHome, ".local", "state", kitFolderName, apJournalDirName)
+	for _, dir := range []string{olderDefaultJournal, olderOtherHomeJournal} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	run := func(envHome string, args ...string) result {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		err := Execute(t.Context(), args, Options{
+			Stdin:       strings.NewReader(""),
+			Stdout:      &out,
+			Stderr:      &errOut,
+			Version:     testVersion,
+			accountHome: realHome,
+			Getenv: func(k string) string {
+				switch k {
+				case homeEnv:
+					return envHome
+				case xdgStateHomeEnv:
+					return activeState
+				}
+				return ""
+			},
+			AgentPlacement: &AgentPlacementHooks{
+				OS:        runtime.GOOS,
+				Processes: func(context.Context) ([]agentplacement.Process, error) { return nil, nil },
+			},
+		})
+		return result{err: err, stdout: out.String(), stderr: errOut.String()}
+	}
+
+	// Ordinary lifecycle: preview -> apply -> verify.
+	if r := run(realHome, "agent-placement", "plan", "--topology", "single"); r.err != nil {
+		t.Fatalf("plan: %v (stderr=%q)", r.err, r.stderr)
+	}
+	if r := run(realHome, "agent-placement", "apply", "--topology", "single", "--apply"); r.err != nil {
+		t.Fatalf("apply: %v (stderr=%q)", r.err, r.stderr)
+	}
+	if r := run(realHome, "agent-placement", "verify"); r.err != nil {
+		t.Fatalf("verify: %v (stderr=%q)", r.err, r.stderr)
+	}
+
+	// Preview with another HOME ignores XDG_STATE_HOME, reads the real home's
+	// default state folder (which has no recorded changes), refuses, and names
+	// the older journal under the other HOME without undoing it.
+	prevOther := run(otherHome, "agent-placement", "revert")
+	if ExitCodeFor(prevOther.err) != contract.ExitRefused {
+		t.Fatalf("revert preview with other HOME exit = %d (%v), want %d (stderr=%q)", ExitCodeFor(prevOther.err), prevOther.err, contract.ExitRefused, prevOther.stderr)
+	}
+	for _, want := range []string{
+		"Note: HOME points to " + otherHome + ", but the home of this account is " + realHome,
+		"no changes of agent-placement are recorded under " + realHome,
+		olderOtherHomeJournal,
+		"this version does not undo it; the version that wrote it can",
+	} {
+		if !strings.Contains(prevOther.stderr, want) {
+			t.Fatalf("revert preview with other HOME stderr missing %q:\n%s", want, prevOther.stderr)
+		}
+	}
+
+	// Preview and undo with real HOME use XDG_STATE_HOME for the active journal
+	// AND still name the older default journal with its place and say this
+	// version does not undo it.
+	prevReal := run(realHome, "agent-placement", "revert")
+	if prevReal.err != nil {
+		t.Fatalf("revert preview: %v (stderr=%q)", prevReal.err, prevReal.stderr)
+	}
+	for _, want := range []string{
+		olderDefaultJournal,
+		"this version does not undo it; the version that wrote it can",
+	} {
+		if !strings.Contains(prevReal.stdout, want) {
+			t.Fatalf("revert preview missing %q:\n%s", want, prevReal.stdout)
+		}
+	}
+	undone := run(realHome, "agent-placement", "revert", "--apply", "--approve-plan", shownValue(t, prevReal))
+	if undone.err != nil {
+		t.Fatalf("revert apply: %v (stderr=%q)", undone.err, undone.stderr)
+	}
+	for _, want := range []string{
+		"Reverted agent-placement:",
+		olderDefaultJournal,
+		"this version does not undo it; the version that wrote it can",
+	} {
+		if !strings.Contains(undone.stdout, want) {
+			t.Fatalf("revert apply output missing %q:\n%s", want, undone.stdout)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(realHome, ".local", "bin", agentplacement.WrapperName)); !os.IsNotExist(err) {
+		t.Fatalf("wrapper still exists after revert: %v", err)
+	}
+	// The older journal itself is untouched and still reported instead of "Nothing to undo".
+	after := run(realHome, "agent-placement", "revert")
+	if ExitCodeFor(after.err) != contract.ExitRefused {
+		t.Fatalf("second revert exit = %d (%v), want %d", ExitCodeFor(after.err), after.err, contract.ExitRefused)
+	}
+	if strings.Contains(after.stdout+after.stderr, "Nothing to undo") ||
+		!strings.Contains(after.stderr, olderDefaultJournal) ||
+		!strings.Contains(after.stderr, "this version does not undo it; the version that wrote it can") {
+		t.Fatalf("second revert did not report older journal:\nstdout=%s\nstderr=%s", after.stdout, after.stderr)
+	}
+}
+
 func TestAgentPlacementIncrementalApplyAndRevertLifecycle(t *testing.T) {
 	if runtime.GOOS != platform.Darwin && runtime.GOOS != platform.Linux {
 		t.Skip("agent-placement engine runs on Linux and macOS")
@@ -698,7 +1191,7 @@ func TestAgentPlacementIncrementalApplyAndRevertLifecycle(t *testing.T) {
 	}
 
 	// 3. Revert #1 must undo wrapper, hooks, AND launcher together.
-	if r := runCLI("agent-placement", "revert", "--apply"); r.err != nil {
+	if r := runCLI("agent-placement", "revert", "--apply", "--approve-plan", shownValue(t, runCLI("agent-placement", "revert"))); r.err != nil {
 		t.Fatalf("revert #1: %v (stderr=%q)", r.err, r.stderr)
 	}
 	for _, p := range []string{wrapper, launcherPath, filepath.Join(home, ".zprofile"), filepath.Join(home, ".profile"), filepath.Join(home, ".bashrc")} {
@@ -711,9 +1204,9 @@ func TestAgentPlacementIncrementalApplyAndRevertLifecycle(t *testing.T) {
 		t.Fatalf(".zshrc after revert #1 = %q (err=%v), want %q", string(gotZshrc), err, origZshrc)
 	}
 
-	// 4. Revert #2 must be refused and leave the filesystem untouched.
-	if r := runCLI("agent-placement", "revert", "--apply"); ExitCodeFor(r.err) != contract.ExitRefused {
-		t.Fatalf("revert #2 exit = %d, want %d (out=%q err=%v)", ExitCodeFor(r.err), contract.ExitRefused, r.stdout, r.err)
+	// 4. Revert #2 has nothing to do and leaves the filesystem untouched.
+	if r := runCLI("agent-placement", "revert", "--apply"); r.err != nil || !strings.Contains(r.stdout, "Nothing to undo") {
+		t.Fatalf("revert #2: %v (out=%q)", r.err, r.stdout)
 	}
 	if _, err := os.Stat(wrapper); !os.IsNotExist(err) {
 		t.Fatalf("revert #2 recreated wrapper: %v", err)
@@ -739,6 +1232,8 @@ func TestAgentPlacementReadOnlyCommandsLeaveFilesystemUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// HOME is the home of the account that the hooks name, as for a person in that
+	// account: an apply into another home is refused.
 	runWithHooks := func(hooks *AgentPlacementHooks, args ...string) result {
 		t.Helper()
 		var out, errOut bytes.Buffer
@@ -748,7 +1243,7 @@ func TestAgentPlacementReadOnlyCommandsLeaveFilesystemUnchanged(t *testing.T) {
 			Stderr: &errOut,
 			Getenv: func(k string) string {
 				if k == "HOME" {
-					return home
+					return hooks.Home
 				}
 				return ""
 			},
@@ -776,8 +1271,8 @@ func TestAgentPlacementReadOnlyCommandsLeaveFilesystemUnchanged(t *testing.T) {
 		{[]string{"agent-placement", "verify"}, contract.ExitDriftFound},
 		{[]string{"agent-placement", "explain"}, contract.ExitDone},
 		{[]string{"agent-placement", "apply"}, contract.ExitDone},
-		{[]string{"agent-placement", "revert"}, contract.ExitRefused},
-		{[]string{"agent-placement", "revert", "--apply"}, contract.ExitRefused},
+		{[]string{"agent-placement", "revert"}, contract.ExitDone},
+		{[]string{"agent-placement", "revert", "--apply"}, contract.ExitDone},
 	} {
 		r := runWithHooks(baseHooks, tc.args...)
 		if ExitCodeFor(r.err) != tc.wantCode {

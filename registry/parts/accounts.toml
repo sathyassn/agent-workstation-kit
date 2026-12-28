@@ -1,0 +1,7 @@
+page = "docs/accounts.md"
+ubuntu = "With separate accounts: checks that the account of the agents, those of the people and the two groups for the use of the agent account are there, that the groups hold exactly the named members, that only its owner can open each home folder, and that the rule for polkit is in place. It makes and changes none of them: an administrator sets them up by hand. Its apply writes only its own record."
+mac = "The same without the rule for polkit, and no access list of a home folder may let somebody else in."
+not_proven = [
+  "The check of accounts, groups and home folders on a real Ubuntu and a real Mac.",
+  "On a Mac: the access lists of home folders as the real `ls -led` shows them.",
+]

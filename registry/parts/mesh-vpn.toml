@@ -1,0 +1,4 @@
+page = "docs/mesh-vpn.md"
+ubuntu = "Turns on the service of Tailscale and says whether the private network is up. A person installs the program and signs in. The undo stops the service only after a person has ended the connection. It needs the baseline."
+mac = "The same for the service without the app. With the app of Tailscale it changes nothing and says so."
+not_proven = ["A real sign-in, and that `verify` then says that the network is up.", "Whether a UFW rule limits anything on the interface of Tailscale. By the source of Tailscale it does not.", "Whether Ubuntu offers Tailscale itself.", "The service on a real Mac."]

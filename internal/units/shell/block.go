@@ -65,15 +65,84 @@ func ParsePromptMode(cfg map[contract.ConfigKey]string) (PromptMode, bool, error
 	return m, m != PromptDefault, nil
 }
 
-// RenderBlockBody loads embedded dotfiles/zshrc.managed and applies the
-// selected interactive prompt option inside the CLAUDECODE/interactive guard.
+// The lines between these marks in dotfiles/zshrc.managed are about the history.
+// They go only into a ~/.zshrc that wskit makes, never into one of a person.
+const (
+	historyBegin = "  # wskit: history begin\n"
+	historyEnd   = "  # wskit: history end\n"
+)
+
+// earlierHistory is what the block of earlier versions set about the history, in
+// every ~/.zshrc: another history file, and an option that removes entries. An
+// update takes these lines out of the ~/.zshrc of a person. It never changes.
+const earlierHistory = `  setopt HIST_IGNORE_ALL_DUPS
+  setopt SHARE_HISTORY
+  # Separate brokered terminal histories by initiating operator. This is an
+  # operational aid, not a tamper-proof audit boundary; direct desktop terminals
+  # intentionally use the "desktop" bucket.
+  history_owner=${AGENT_OPERATOR:-desktop}
+  history_owner=${history_owner//[^a-zA-Z0-9_.-]/_}
+  HISTFILE="$HOME/.zsh_history.$history_owner"
+  HISTSIZE=50000
+  SAVEHIST=50000
+  unset history_owner
+`
+
+// The history lines that a body has.
+type historyLines int
+
+const (
+	historyNone    historyLines = iota // the block in the ~/.zshrc of a person
+	historyOwn                         // a ~/.zshrc that wskit makes
+	historyEarlier                     // the block of earlier versions
+)
+
+// RenderBlockBody is the block for the ~/.zshrc of a person: embedded
+// dotfiles/zshrc.managed without its history lines, with the selected interactive
+// prompt option inside the CLAUDECODE/interactive guard.
 func RenderBlockBody(mode PromptMode) (string, error) {
+	return renderBody(mode, historyNone)
+}
+
+// RenderTemplateBody is the block of a ~/.zshrc that wskit makes, with the history
+// lines.
+func RenderTemplateBody(mode PromptMode) (string, error) {
+	return renderBody(mode, historyOwn)
+}
+
+// KnownBodies are the bodies that wskit writes or wrote for mode.
+func KnownBodies(mode PromptMode) ([]string, error) {
+	var bodies []string
+	for _, h := range []historyLines{historyNone, historyOwn, historyEarlier} {
+		body, err := renderBody(mode, h)
+		if err != nil {
+			return nil, err
+		}
+		bodies = append(bodies, body)
+	}
+	return bodies, nil
+}
+
+func renderBody(mode PromptMode, history historyLines) (string, error) {
 	if !mode.Valid() {
 		return "", &ValidationError{Field: ConfigKeyPrompt, Message: fmt.Sprintf("invalid prompt mode %q", mode)}
 	}
 	raw, err := fs.ReadFile(wskit.DotfilesFS(), "dotfiles/zshrc.managed")
 	if err != nil {
 		return "", fmt.Errorf("read embedded dotfiles/zshrc.managed: %w", err)
+	}
+	head, rest, ok := strings.Cut(string(raw), historyBegin)
+	own, tail, ok2 := strings.Cut(rest, historyEnd)
+	if !ok || !ok2 {
+		return "", fmt.Errorf("%w: embedded dotfiles/zshrc.managed misses its history marks", ErrInvalidConfig)
+	}
+	switch history {
+	case historyNone:
+		raw = []byte(head + strings.TrimPrefix(tail, "\n"))
+	case historyOwn:
+		raw = []byte(head + own + tail)
+	case historyEarlier:
+		raw = []byte(head + earlierHistory + tail)
 	}
 	body := strings.TrimRight(string(raw), "\n")
 	if !strings.Contains(body, agentGuardCondition) {
@@ -92,9 +161,14 @@ func RenderBlockBody(mode PromptMode) (string, error) {
 	return body + "\n", nil
 }
 
-// ManagedBlock builds the contract.ManagedBlock for mode.
+// ManagedBlock builds the contract.ManagedBlock for mode, for the ~/.zshrc of a
+// person.
 func ManagedBlock(mode PromptMode) (contract.ManagedBlock, error) {
-	body, err := RenderBlockBody(mode)
+	return managedBlock(mode, historyNone)
+}
+
+func managedBlock(mode PromptMode, history historyLines) (contract.ManagedBlock, error) {
+	body, err := renderBody(mode, history)
 	if err != nil {
 		return contract.ManagedBlock{}, err
 	}
@@ -104,6 +178,67 @@ func ManagedBlock(mode PromptMode) (contract.ManagedBlock, error) {
 		End:   BlockEnd,
 		Body:  body,
 	}, nil
+}
+
+// onlyOurBlock reports whether content is nothing but the block of a ~/.zshrc that
+// wskit makes, or the block of earlier versions, in any prompt mode: a ~/.zshrc
+// that wskit made and nobody changed. A file with only the block for the ~/.zshrc
+// of a person was empty before, and keeps that block.
+func onlyOurBlock(content string) (bool, error) {
+	body, found, err := ExtractManagedBlock(content)
+	if err != nil || !found {
+		return false, nil //nolint:nilerr // marks that Plan refuses are no file of wskit
+	}
+	whole := BlockBegin + "\n" + body + BlockEnd
+	if content != whole && content != whole+"\n" {
+		return false, nil
+	}
+	for _, mode := range []PromptMode{PromptDefault, PromptStarship, PromptNone} {
+		for _, h := range []historyLines{historyOwn, historyEarlier} {
+			own, err := renderBody(mode, h)
+			if err != nil {
+				return false, err
+			}
+			if body == own {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// hasEarlierBlock reports whether content holds the block of earlier versions, which
+// kept the history in ~/.zsh_history.desktop or one file for each operator.
+func hasEarlierBlock(content string) (bool, error) {
+	body, found, err := ExtractManagedBlock(content)
+	if err != nil || !found {
+		return false, nil //nolint:nilerr // marks that Plan refuses are no block of wskit
+	}
+	for _, mode := range []PromptMode{PromptDefault, PromptStarship, PromptNone} {
+		earlier, err := renderBody(mode, historyEarlier)
+		if err != nil {
+			return false, err
+		}
+		if body == earlier {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// isKnownBody reports whether body is one that wskit writes or wrote, in any
+// prompt mode.
+func isKnownBody(body string) (bool, error) {
+	for _, mode := range []PromptMode{PromptDefault, PromptStarship, PromptNone} {
+		bodies, err := KnownBodies(mode)
+		if err != nil {
+			return false, err
+		}
+		if slices.Contains(bodies, body) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // LoadPluginsFile reads embedded dotfiles/zsh_plugins.txt.

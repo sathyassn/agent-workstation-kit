@@ -10,9 +10,40 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
 )
+
+// What a command keeps about its apply belongs to that apply: no other one can start
+// before it is kept, and the receipt is there.
+func TestAppliedRunsBeforeAnotherApplyCanStart(t *testing.T) {
+	w := newWorld(t)
+	var got []contract.RunID
+	e, _ := w.engine(t, func(o *engine.Options) {
+		o.Applied = func(run contract.RunID) {
+			got = append(got, run)
+			if _, err := os.Lstat(filepath.Join(w.journal, "receipts", string(run)+".json")); err != nil {
+				t.Errorf("the receipt is not there yet: %v", err)
+			}
+			lock, err := os.Open(w.hostLock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = lock.Close() }()
+			if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+				t.Errorf("another apply could take the lock: %v", err)
+			}
+		}
+	})
+	if err := e.Apply(t.Context(), &testUnit{root: w.root}, testPlan()); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Errorf("Applied ran for %v, want one run", got)
+	}
+}
 
 // overlapUnit counts how many applies are inside their step at once.
 type overlapUnit struct {
@@ -244,14 +275,16 @@ func TestApplyDuringRecoveryIsSerialized(t *testing.T) {
 }
 
 // resetUnit puts the original state back before applying, so an apply
-// queued behind a recovery starts from it.
+// queued behind a recovery starts from it. It does so in Status, which the
+// engine asks for under the host lock and before its backup: a file that
+// changes after the backup stops the apply.
 type resetUnit struct {
 	testUnit
 	w *world
 	t *testing.T
 }
 
-func (u *resetUnit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error {
+func (u *resetUnit) Status(ctx context.Context) (contract.Status, error) {
 	restoreOriginal(u.t, u.w)
-	return u.testUnit.Apply(ctx, tx, p)
+	return u.testUnit.Status(ctx)
 }

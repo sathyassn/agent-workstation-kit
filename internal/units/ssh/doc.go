@@ -1,6 +1,10 @@
-// Package ssh implements the "ssh" system-scope unit (EPC-015):
-// manages the hardened sshd_config.d drop-in, enforces the dead-man timer gate
-// (and explicit remote-access=off console path), validates sshd -t before
-// unmasking/reloading SSH in S5, emits the disarm hand-over, and provides
-// retry-safe backup-digest-verified revert.
+// Package ssh is the part "ssh" for administrators. It lets only named accounts
+// in, only with a key, and it turns the SSH server of the system on.
+//
+// The kit writes one file of its own. sshd takes the first value that it reads for
+// most settings, so the name of the file puts it before the others, and the preview
+// reads all files in the order of sshd and stops at one that counts instead.
+//
+// The change can shut a person out. With incoming access it runs under the safety
+// timer (package guard), and its undo too.
 package ssh

@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -15,6 +16,10 @@ import (
 var (
 	// ErrStateKeyNotFound reports a StateKey a provider does not own or know.
 	ErrStateKeyNotFound = errors.New("state key not found")
+	// ErrStateNotSet reports a key that the provider knows and that has no value
+	// now. An empty value is something else and is no error. The engine only asks
+	// whether there is a value, so for it this is an ErrStateKeyNotFound.
+	ErrStateNotSet = fmt.Errorf("the setting has no value: %w", ErrStateKeyNotFound)
 	// ErrInvalidStateValue reports a state value that violates the provider's
 	// syntax or safety rules.
 	ErrInvalidStateValue = errors.New("invalid state value")
@@ -33,6 +38,83 @@ var (
 	// duplicate Name.
 	ErrInvalidProvider = errors.New("invalid state provider")
 )
+
+// Unsetter is a provider whose keys can be without a value. Read then returns
+// ErrStateNotSet, and Unset takes a value away. Write with "" sets an empty value.
+type Unsetter interface {
+	Unset(ctx context.Context, key contract.StateKey) error
+}
+
+// Remover is an Unsetter that does not take away everything. Before an undo, CanGo
+// says of a key why it stays as it is (stays), or what a person must do first
+// (first). Both are whole sentences for that person, and empty when the key can
+// go. going are all keys that the same undo takes away.
+type Remover interface {
+	Unsetter
+	CanGo(ctx context.Context, key contract.StateKey, going []contract.StateKey) (stays, first string, err error)
+}
+
+// Keeper is a Remover for things that can hold the work of a person. A run that was cut
+// off is put back also when such a new thing cannot go: it stays, and the run is closed.
+// Otherwise it would keep every other change of an administrator part out for good.
+type Keeper interface {
+	Remover
+	// Keeps says that key, which the interrupted run made, stays. It is empty when the key
+	// can go, and also for every other obstacle: that one is an error of Unset, and the
+	// run stays open. refused is the error of an Unset before, or nil. An error of Keeps
+	// names what a person must do first.
+	Keeps(ctx context.Context, key contract.StateKey, refused error) (Kept, error)
+	// HalfMade reports a value that only a write of the kit leaves when it is cut off.
+	HalfMade(value string) bool
+}
+
+// LeftBy says what left a key for a person.
+type LeftBy string
+
+const (
+	// LeftByUndo is an undo of the part.
+	LeftByUndo LeftBy = "undo"
+	// LeftByRollback is the way back of an interrupted apply.
+	LeftByRollback LeftBy = "rollback"
+)
+
+// Noun begins a sentence about what left a key.
+func (b LeftBy) Noun() string {
+	if b == LeftByRollback {
+		return "An interrupted apply"
+	}
+	return "An undo"
+}
+
+// Releaser is a Remover that leaves some keys for a person and remembers them after the
+// undo or the rollback, when the record of the part can be gone.
+type Releaser interface {
+	// Released runs in the undo, before its record goes, and in the rollback, with the keys
+	// that stay. said are the sentences of an undo about everything that stays.
+	Released(ctx context.Context, by LeftBy, keys []contract.StateKey, said []string) error
+	// Remaining are whole sentences about what is still there of them, for the status.
+	Remaining(ctx context.Context) ([]string, error)
+	// LastUndo are the sentences said of the last undo, for an undo that goes on after its
+	// record went.
+	LastUndo(ctx context.Context) ([]string, error)
+}
+
+// Kept is something new that stays after its run is put back. Both texts are whole
+// sentences for a person.
+type Kept struct {
+	// Stays says what stays and why, and that the kit does not remove it later.
+	Stays string
+	// Instead is what a person can do before, so that the kit removes it.
+	Instead string
+}
+
+// KeptError reports that a run is put back except for the new things that stay.
+type KeptError struct {
+	// Kept are the texts Kept.Stays.
+	Kept []string
+}
+
+func (err *KeptError) Error() string { return strings.Join(err.Kept, " ") }
 
 // State keys for the hostname provider (contract.ProviderHostname).
 const (
@@ -61,6 +143,23 @@ const (
 
 	gsettingsBoolTrue  = "true"
 	gsettingsBoolFalse = "false"
+)
+
+// State keys for the macOS power provider (contract.ProviderPower). Both are
+// the settings that macOS uses while the Mac runs on wall power.
+const (
+	// PowerKeyACSleep is the number of minutes without use after which the
+	// Mac sleeps; 0 is never.
+	PowerKeyACSleep contract.StateKey = "power.ac.sleep"
+	// PowerKeyACAutoRestart is 1 when the Mac starts again by itself after a
+	// power failure.
+	PowerKeyACAutoRestart contract.StateKey = "power.ac.autorestart"
+)
+
+// The values the kit sets on a Mac that must always be on.
+const (
+	PowerValueNeverSleep        = "0"
+	PowerValueStartAfterFailure = "1"
 )
 
 const (

@@ -198,14 +198,19 @@ on `PATH`. Set `WSKIT_PLAIN=1`, so no command opens the terminal UI or asks.
 3. Act on the one JSON object it prints:
    - Exit 3 with a `handover`: print it as in section 6 and stop. With
      `root: true` the person runs it.
-   - `blocked_by` not empty: report each line and stop.
+   - `blocked_by` not empty: report each line and stop. A plan that was made with
+     `--config` needs the same file again: run `wskit next --json --config FILE`.
    - A `unit`: run `preview_argv` exactly, show the output and stop. Run
      `apply_argv` only after the person approves that preview.
    - `outcome` is `verified` and `unit` and `gate` are null: setup is done.
    - Exit 2 or 1: report the error's `message` and stop.
 4. Repeat from step 2. Planned: EPC-005 and EPC-023. Until then `next`
-   records no cleared gate or receipt and returns the same first action,
-   and `wskit setup` exits 2 (not implemented); report and stop there.
+   records no cleared gate or receipt and returns the same first action;
+   report and stop there.
+
+`wskit setup` ([guide](docs/setup.md)) shows every part in its order and changes
+nothing. A person runs `wskit setup --apply` and approves the parts of the
+machine. Never add `--done` yourself: it says that a person did a step.
 
 Never run a root step, type a secret or pass `--approve-plan` yourself.
 Stop on the second identical failure. Never edit receipts, journals or
@@ -213,6 +218,11 @@ exported plans, and never approve or revert. Each update says what was
 done, what is next and what the person must do.
 
 ### Run the doctor and act on its report
+
+On a machine that the Go program set up, run `wskit doctor`. It asks every part and
+changes nothing ([guide](docs/doctor.md)). Exit 3 means that a person must act, or
+that an administrator must check the rest. Exit 6 names a part that somebody
+changed. The steps below are for the scripts.
 
 1. Run the doctor. It changes nothing:
 
@@ -243,6 +253,24 @@ update checks are planned: EPC-027.
 
 For a read-only resource snapshot, run `scripts/resource-assessment.sh`. Add
 `--account NAME` to report process totals for one account on Linux or macOS.
+
+### Run a repository's own full test and keep the result
+
+1. Preview, then show the output and stop. `REPO` is the repository's folder:
+
+   ```bash
+   wskit repository-test run REPO --config machines/HOST.toml
+   ```
+
+2. After the person approves the command, repeat it with `--apply`. Look at
+   kept results with `wskit repository-test results --last 3`.
+
+- Success: `PASS`, exit 0: the test passed on a clean, unchanged commit.
+- Stop: exit 1 (report the label and each `does not count` line) or an exit 2
+  with `--apply`, for example because no test command is known. Never invent
+  the command; ask for it. See [the guide](docs/repository-test.md).
+- `STOPPED FOR LACK OF MEMORY` also ends with exit 1, but the test did not fail:
+  report it and run the test again when more memory is free.
 
 ### Add or remove an optional tool for one machine
 
@@ -374,21 +402,107 @@ For Go root steps, run only the staged `wskit` binary at
 `--approve-plan SHORT-DIGEST` with the first 12 characters of the staged
 preview's digest. Go exits 5 for an unstaged root invocation.
 
-For macOS development-volume indexing (`docs/units/indexing.md`):
+For the record of the machine before the first administrator change
+(`docs/units/baseline.md`), hand each command to the person:
 
-- `wskit explain indexing` (or `wskit indexing explain`) shows the default
-  policy, options, and primary sources.
-- `wskit indexing verify [--workspace DIR] [--control-dir DIR]` verifies live
-  indexing state from trusted root state or, when `--workspace` is passed,
-  probes Spotlight exclusion on that workspace without reading root-only state.
-- `wskit indexing status` checks APFS volume identity and drift across managed
-  settings.
-- `wskit indexing revert` previews undo by default; mutating undo requires
-  staged root approval (`sudo /opt/agent-workstation-kit/bin/wskit indexing
-  revert --apply --approve-plan SHORT-DIGEST`).
-- Durable indexing receipts and state live under
-  `/private/var/db/agent-workstation-kit/indexing/` (canonical `/private/var`
-  path, avoiding the `/var` symlink).
+- `sudo /opt/agent-workstation-kit/bin/wskit baseline apply` previews, saves the
+  plan and shows the approval value; add `--apply --approve-plan VALUE` to apply.
+- `sudo /opt/agent-workstation-kit/bin/wskit baseline revert` does the same for
+  the undo. It is refused while another administrator part is applied.
+
+The other parts for the whole machine work the same way: the person runs the
+preview and the apply of each. [Parts that `wskit` can apply](docs/parts.md) says
+what each one does on Ubuntu and on a Mac, for example `workloads`, which installs
+Podman on Ubuntu. A part that is not available on a system changes nothing there.
+
+- `ssh`, `firewall`, `remote-desktop` and, on Ubuntu, `vpn` can shut a person out.
+  Their apply and undo exit 3 and wait 10 minutes for the person, who confirms over
+  a new connection, for `vpn` at the machine itself, with `wskit disarm`
+  ([safety timer](docs/safety-timer.md)). Never confirm yourself. Until then every
+  other administrator change exits 4.
+- After an undo, a part above it can wait: its preview names the `verify` commands that
+  come first, and they are the person's ([after an undo](docs/setup.md#after-you-undo-a-part)).
+- `vpn` needs a sign-in that only the person writes ([VPN](docs/vpn.md)). Never ask
+  for it and never read its file.
+
+When every part answers, the person can mark the machine as `stable`
+([stable point](docs/stable-point.md)). The mark is the person's decision, as
+administrator with the staged binary: hand over
+`wskit restore-points mark-stable --config FILE`, and never run it yourself. It takes
+no approval value. Exit 2 names what is not in place; then nothing was marked. Check it
+with `wskit restore-points`. `wskit revert --to stable` lists the way back to the mark and
+changes nothing. It is the person's command too: exit 3 means that steps are on the list,
+and the person runs them. It does not cover the parts of the accounts.
+
+For the parts of one account, such as `shell`, `tools` or `workspace`, run
+`wskit shell apply`, show the preview, and add `--apply` after the person approves
+it. Their undo also needs `--approve-plan` with the value from its preview, except
+for `agent-settings`, `orca` and `runaway-watch`.
+
+`wskit audit-agent apply` checks an account in which agents work
+([Audit-agent](docs/audit-agent.md)). Run it as that account, after `shell`, `tools`,
+`agent-settings` and `mcp`.
+
+For a sign-in from another computer (`docs/browser-tunnel.md`): `wskit tunnel auth` and
+`wskit tunnel open` open the browser of a person. Only the person runs them, on their own
+machine. When a program on the workstation prints such a command, hand it over, and never
+fetch the address yourself.
+
+For the MCP servers of one account (`docs/mcp.md`): `wskit mcp add NAME` and
+`wskit mcp remove NAME` preview, and `--apply` makes the change after the person
+approves it. Hand over each sign-in that the apply prints. Never sign in yourself,
+and never write a token into a settings file.
+
+For project folders in the Mac search (`docs/units/indexing.md`):
+
+- `wskit indexing explain` needs no administrator. `wskit indexing plan`, `verify`,
+  `status`, `apply` and `revert` are the person's, with the staged binary, a preview
+  and `--approve-plan`, as for the baseline.
+- Exit 3 after an approved apply means: a person adds the named folders in System
+  Settings, Spotlight, Search Privacy. Verify it with `wskit indexing verify`.
+- `wskit indexing revert` names the folders that a person removes there first.
+
+For sleep and power failures on a fixed Mac (`docs/units/power.md`):
+
+- `wskit power plan`, `wskit power verify` and `wskit power status` change
+  nothing. `wskit power apply` and `wskit power revert` are the person's, with
+  the staged binary, a preview and `--approve-plan`, as for the baseline.
+- `wskit power comeback` checks whether the Mac comes back after a power cut.
+  Exit 1 means one answer is no; exit 3 means one is not known. Never write
+  `cold_start_confirmed` yourself: only a person confirms a cold start.
+
+For heavy jobs on a Mac, such as full tests (`docs/units/heavy-jobs.md`):
+
+- `wskit resource-limits run -- COMMAND` runs the job when memory allows it.
+  Exit 75 means that it never started, and exit 79 that it was stopped because
+  memory was critically short. Neither is a failure of the job; run it again.
+- `wskit resource-limits jobs` shows how many may run, why, and which run now.
+
+For the watch that stops a runaway program on a Mac (`docs/runaway-watch.md`),
+run as the agents' account, never as root:
+
+- `wskit runaway-watch plan` shows the limits, what the watch can stop and what
+  it leaves alone; `wskit runaway-watch apply --apply` installs it.
+- `wskit runaway-watch status` says whether it runs and what it stopped;
+  `wskit runaway-watch verify` exits 6 when it does not run now or will not run
+  after a sign-in.
+- `wskit runaway-watch revert --apply` removes it and keeps the log.
+- While the whole Mac is short of memory, it leaves jobs of
+  `wskit resource-limits run` alone for 60 seconds. After that, or when that
+  command no longer runs, it can stop them too.
+
+For Orca on a Mac (`docs/units/orca.md`), as the account that uses it and in
+an ordinary terminal: `wskit orca apply --config FILE` previews, `--apply`
+installs the version named under `[orca]`, and `wskit orca verify --config
+FILE` checks it. Exit 3 means that a person must do the printed steps. Never
+open Orca's data folder or handle a pairing link.
+
+For the question who uses a login (`docs/agent-settings.md`): only a person
+answers it. Never choose `agents-only` yourself, because agents then run
+commands there without a question first. Run `wskit agent-settings status`; while
+it names the open question, hand over `wskit agent-settings apply`. When the
+person gave the answer, preview `wskit agent-settings apply --login-used-by
+agents-only` or `--login-used-by person`, and add `--apply` after they approve.
 
 ## 6. Hand-over format for human-only steps
 
@@ -452,7 +566,8 @@ evidence that it is complete.
   overrides: `PUBLIC_SCAN_PERSON_NAME_MODE`, `PUBLIC_SCAN_PERSON_NAME_BUDGET`,
   `PUBLIC_SCAN_PERSON_NAME_PYTHON`, and `PUBLIC_SCAN_PR_BODY_FILE` for commit
   scans). See [the release checklist](docs/13-public-release-checklist.md).
-- Run `go generate ./internal/cli` after changing CLI help. See the
+- Run `make generate` after changing CLI help, the catalog or a file in
+  `registry/parts/`. It writes the manual, the tables and `docs/parts.md`. See the
   [wskit manual reference](docs/reference/README.md) for
   `make stage-wskit-release` and manual lookup.
 - Treat `config/profiles/*.example.toml` as templates. Use ignored

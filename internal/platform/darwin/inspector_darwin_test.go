@@ -33,6 +33,9 @@ func TestSignalFailsClosedOnChangedIdentity(t *testing.T) {
 	}
 	changed := id
 	changed.StartTime = "1.0"
+	if alive, err := p.Alive(context.Background(), changed); err != nil || alive {
+		t.Fatalf("a used number with another start time: alive = %t, %v", alive, err)
+	}
 	if err := p.Signal(context.Background(), changed, syscall.SIGKILL); !errors.Is(err, platform.ErrIdentityChanged) {
 		t.Fatalf("signal with a changed identity: err = %v, want ErrIdentityChanged", err)
 	}

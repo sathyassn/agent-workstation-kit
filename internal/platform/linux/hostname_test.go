@@ -109,6 +109,37 @@ func TestLinuxHostnameProviderFileBackedRoundTrip(t *testing.T) {
 	}
 }
 
+// Most machines have no pretty name.
+func TestLinuxHostnameWithoutPrettyName(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := &linux.HostnameProvider{Runner: platformtest.NewHostnameRunner(platformtest.HostnameState{Static: "lab-ws-01", Transient: "lab-ws-01"})}
+	notSet := func(when string) {
+		t.Helper()
+		if got, err := p.Read(ctx, platform.HostnameKeyPretty); !errors.Is(err, platform.ErrStateNotSet) {
+			t.Fatalf("pretty name %s = %+v, %v; want ErrStateNotSet", when, got, err)
+		}
+	}
+	notSet("at first")
+	snap, err := p.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for when, back := range map[string]func() error{
+		"after Restore": func() error { return p.Restore(ctx, snap) },
+		"after Unset":   func() error { return p.Unset(ctx, platform.HostnameKeyPretty) },
+	} {
+		if err := p.Write(ctx, platform.HostnameKeyPretty, contract.State{Value: "Lab 01"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := back(); err != nil {
+			t.Fatal(err)
+		}
+		notSet(when)
+	}
+}
+
 func TestLinuxHostnameSnapshotRejectsInvalidState(t *testing.T) {
 	t.Parallel()
 

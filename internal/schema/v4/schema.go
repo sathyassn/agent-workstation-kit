@@ -46,6 +46,7 @@ const (
 	KeyGitEmail          = "git.email"
 	KeyTools             = "tools.enabled"
 	KeyMCP               = "mcp.enabled"
+	KeyLoginUsedBy       = "agent_settings.login_used_by"
 )
 
 const (
@@ -63,6 +64,8 @@ const (
 	valRDScreenSharing  = "screen-sharing"
 	valBoolFalse        = "false"
 	valBoolTrue         = "true"
+	valLoginPerson      = "person"
+	valLoginAgentsOnly  = "agents-only"
 
 	typeString = "string"
 	typeBool   = "bool"
@@ -127,6 +130,7 @@ func Catalog() []FieldSpec {
 		{Key: KeyGitEmail, Type: typeString, RequiresPrompt: true, Why: "Commit author email; never guessed by the kit.", Risk: riskLow},
 		{Key: KeyTools, Type: typeList, Default: "", Why: "Optional agent CLI tools enabled for this machine.", Risk: riskLow},
 		{Key: KeyMCP, Type: typeList, Default: "", Why: "Optional MCP servers enabled for this machine.", Risk: riskMedium},
+		{Key: KeyLoginUsedBy, Type: typeString, Default: valLoginPerson, AllowedValues: []string{valLoginPerson, valLoginAgentsOnly}, Why: "Who uses the login: `person` or `agents-only`. Only with `agents-only` do the agent programs run commands without a question first. With `person`, their asking mode is stored.", Risk: riskHigh},
 	}
 }
 

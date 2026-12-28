@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/catalog"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/doctor"
 )
 
@@ -49,26 +50,54 @@ func TestBuiltBinaryReportsOnlyWhatItDoes(t *testing.T) {
 				t.Fatalf("cannot tell whether %s exists: %v", doctor.DefaultCrashDir, err)
 			}
 		}
+		// The exit code says how this machine is, so only the answer counts here.
+		answer := func(args ...string) string {
+			cmd := exec.CommandContext(t.Context(), binary, args...) //nolint:gosec // binary built above, fixed arguments
+			cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
+			out, err := cmd.Output()
+			if exit := new(exec.ExitError); err != nil && !errors.As(err, &exit) {
+				t.Fatalf("wskit %v: %v", args, err)
+			}
+			return string(out)
+		}
 		for _, args := range [][]string{{"doctor"}, {"doctor", "verify"}} {
-			if plain := wskit(t, args...); !strings.HasPrefix(plain, "SKIP doctor.var_crash:") {
-				t.Errorf("wskit %v = %q, want SKIP", args, plain)
+			if plain := answer(args...); !strings.Contains(plain, "NOT CHECKED  doctor.var_crash:") {
+				t.Errorf("wskit %v = %q, want the check as not checked", args, plain)
 			}
-			asJSON := wskit(t, append(args, "--json")...)
-			for _, want := range []string{`"schema_version":2`, `"status":"skipped"`, `"ok":null`} {
-				if !strings.Contains(asJSON, want) {
-					t.Errorf("wskit %v --json = %s, want %s", args, asJSON, want)
-				}
+			var doc doctor.Health
+			if err := json.Unmarshal([]byte(answer(append(args, "--json")...)), &doc); err != nil {
+				t.Fatal(err)
 			}
-			if strings.Contains(asJSON, `"ok":true`) {
-				t.Errorf("wskit %v --json reports a skipped check as healthy: %s", args, asJSON)
+			if doc.SchemaVersion != 3 || len(doc.Checks) != 2 || doc.Checks[1].State != doctor.CheckSkipped {
+				t.Errorf("wskit %v --json = %+v, want the check as skipped", args, doc)
+			}
+			if want := len(catalog.Entries()) - 1; len(doc.Parts) != want { // all but doctor
+				t.Errorf("wskit %v --json names %d parts, want %d", args, len(doc.Parts), want)
 			}
 		}
 	})
 
-	t.Run("macOS plan does not offer indexing", func(t *testing.T) {
+	// Inside another heavy job, and on Linux, the program becomes the job.
+	// The variable makes this the same on both systems and reads no pressure.
+	t.Run("a heavy job passes through", func(t *testing.T) {
 		t.Parallel()
-		if plain := wskit(t, "plan", "--platform", "macos-26"); !strings.Contains(plain, "indexing skipped. Not available in this version") {
-			t.Errorf("wskit plan does not show indexing as not available:\n%s", plain)
+		var stdout, stderr bytes.Buffer
+		cmd := exec.CommandContext(t.Context(), binary, "resource-limits", "run", "--", "/bin/sh", "-c", "cat; echo problem >&2; exit 7") //nolint:gosec // binary built above, fixed arguments
+		cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "WSKIT_HEAVY_JOB=1"}
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader("in\n"), &stdout, &stderr
+		var exit *exec.ExitError
+		if err := cmd.Run(); !errors.As(err, &exit) || exit.ExitCode() != 7 {
+			t.Errorf("exit = %v, want the job's own 7", err)
+		}
+		if stdout.String() != "in\n" || stderr.String() != "problem\n" {
+			t.Errorf("stdout %q, stderr %q; want only the job's own output", stdout.String(), stderr.String())
+		}
+	})
+
+	t.Run("macOS plan offers indexing", func(t *testing.T) {
+		t.Parallel()
+		if plain := wskit(t, "plan", "--platform", "macos-26"); strings.Contains(plain, "indexing skipped") {
+			t.Errorf("wskit plan shows indexing as not available:\n%s", plain)
 		}
 		var plan struct {
 			Units []struct {
@@ -88,17 +117,21 @@ func TestBuiltBinaryReportsOnlyWhatItDoes(t *testing.T) {
 				continue
 			}
 			found = true
-			if unit.Outcome == nil || *unit.Outcome != contract.OutcomeSkipped {
-				t.Errorf("JSON plan offers indexing: %+v", unit)
+			if unit.Outcome != nil {
+				t.Errorf("JSON plan does not offer indexing: %+v", unit)
 			}
 		}
 		if !found || len(plan.Phases) == 0 {
 			t.Fatalf("JSON plan has %d phases, indexing listed = %t", len(plan.Phases), found)
 		}
+		runs := 0
 		for _, phase := range plan.Phases {
 			if slices.Contains(phase.Units, contract.UnitIndexing) {
-				t.Errorf("a phase still runs indexing: %v", phase.Units)
+				runs++
 			}
+		}
+		if runs != 1 {
+			t.Errorf("%d phases run indexing, want 1", runs)
 		}
 	})
 }

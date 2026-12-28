@@ -76,6 +76,7 @@ policy = "measured-balanced"
 # reserve_fixed_gib = 8 # Optional. The Linux default fixed RAM reserve is 8 GiB desktop or 2 GiB headless, plus 2% of RAM; any other number is an override.
 # reserve_cores = 2 # Optional reserved CPU core override (Linux default: clamp(ceil(cores * 0.05), 2, 4)).
 # cpu_weight = 50 # Optional CPUWeight override for agent.slice, the parent of agent-work.slice (Linux default: 50; app.slice and session.slice keep 100).
+# heavy_jobs = 2 # Optional number of heavy jobs, such as full tests, that run at the same time (default: derived from memory and cores; "wskit resource-limits jobs" shows it with its reason).
 os_cpu_reserve_threads = 2
 
 [backup]

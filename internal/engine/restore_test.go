@@ -228,7 +228,7 @@ func TestRestoreValidatorsAndMismatchesFailClosed(t *testing.T) {
 			platform.HostnameKeyStatic: {Value: "lab-ws-orig"},
 			platform.HostnameKeyPretty: {Value: "Lab Orig"},
 		})
-		broken := &silentNoOpRestoreProvider{FakeStateProvider: inner}
+		broken := &silentNoOpRestoreProvider{FakeStateProvider: inner, saved: "lab-ws-orig"}
 		providers := map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: broken}
 		e, _ := w.engine(t, func(o *engine.Options) { o.Providers = providers })
 		u := &fileAndStateUnit{root: w.root, hostProv: broken, newHostname: "lab-ws-mutated", failAfter: errors.New("boom")}
@@ -281,12 +281,17 @@ func TestRestoreValidatorsAndMismatchesFailClosed(t *testing.T) {
 	})
 }
 
+// silentNoOpRestoreProvider reports success and does not take the saved value.
 type silentNoOpRestoreProvider struct {
 	*contracttest.FakeStateProvider
+	saved string
 }
 
-func (p *silentNoOpRestoreProvider) Restore(_ context.Context, _ contract.Snapshot) error {
-	return nil
+func (p *silentNoOpRestoreProvider) Write(ctx context.Context, key contract.StateKey, want contract.State) error {
+	if want.Value == p.saved {
+		return nil
+	}
+	return p.FakeStateProvider.Write(ctx, key, want)
 }
 
 type packageDBUnit struct {
@@ -441,7 +446,7 @@ func TestRecoveryNeverRestoresPackageDBFiles(t *testing.T) {
 	t.Run("package revert goes through package manager provider only", func(t *testing.T) {
 		w := newWorld(t)
 		pkgKey := contract.StateKey("package:zsh")
-		pkgProv := &recordingPackageProvider{
+		pkgProv := &countingStateProvider{
 			FakeStateProvider: contracttest.NewFakeStateProvider(contract.ProviderPackages, map[contract.StateKey]contract.State{
 				pkgKey: {Value: `{"name":"zsh","present":false}`},
 			}),
@@ -456,24 +461,14 @@ func TestRecoveryNeverRestoresPackageDBFiles(t *testing.T) {
 		if !errors.Is(err, engine.ErrApplyFailed) {
 			t.Fatalf("Apply err = %v, want ErrApplyFailed", err)
 		}
-		if pkgProv.restores != 1 {
-			t.Fatalf("package provider Restore calls = %d, want 1", pkgProv.restores)
+		if pkgProv.writes != 2 || pkgProv.restores != 0 {
+			t.Fatalf("package provider: %d writes and %d snapshots replayed, want the change and its reversal", pkgProv.writes, pkgProv.restores)
 		}
 		got, err := pkgProv.Read(ctx, pkgKey)
 		if err != nil || got.Value != `{"name":"zsh","present":false}` {
 			t.Fatalf("package state after restore = %+v, %v; want absent", got, err)
 		}
 	})
-}
-
-type recordingPackageProvider struct {
-	*contracttest.FakeStateProvider
-	restores int
-}
-
-func (p *recordingPackageProvider) Restore(ctx context.Context, s contract.Snapshot) error {
-	p.restores++
-	return p.FakeStateProvider.Restore(ctx, s)
 }
 
 type pkgUnit struct {
@@ -804,8 +799,8 @@ func TestRestoreValidatesWholeManifestBeforeReplayingState(t *testing.T) {
 }
 
 // TestSetStateFailsBeforeWriteOnReadError is L4: a non-not-found Read error
-// aborts SetState before Write is called, while ErrStateKeyNotFound proceeds
-// with an empty before digest.
+// aborts SetState before Write is called, and so does a key without a value,
+// because an account's run could not take its change back.
 func TestSetStateFailsBeforeWriteOnReadError(t *testing.T) {
 	ctx := context.Background()
 	readBoom := errors.New("injected read failure")
@@ -832,7 +827,7 @@ func TestSetStateFailsBeforeWriteOnReadError(t *testing.T) {
 		t.Fatalf("Write called %d times after Read failure; want 0", hostProv.writes)
 	}
 
-	t.Run("not-found Read proceeds with empty Before digest", func(t *testing.T) {
+	t.Run("a key without a value is refused", func(t *testing.T) {
 		w2 := newWorld(t)
 		p2 := &countingStateProvider{
 			FakeStateProvider: contracttest.NewFakeStateProvider(contract.ProviderHostname, map[contract.StateKey]contract.State{}),
@@ -847,13 +842,8 @@ func TestSetStateFailsBeforeWriteOnReadError(t *testing.T) {
 				return tx.SetState(ctx, p2, platform.HostnameKeyStatic, contract.State{Value: "lab-ws-new"})
 			},
 		}
-		if err := e2.Apply(ctx, u2, testPlan()); err != nil {
-			t.Fatalf("Apply with not-found Read: %v", err)
-		}
-		rec := w2.record(t)
-		rc := w2.receipt(t, rec.RunID)
-		if rc == nil || len(rc.Changes) != 1 || rc.Changes[0].Before != "" {
-			t.Fatalf("receipt = %+v, want 1 change with empty Before digest", rc)
+		if err := e2.Apply(ctx, u2, testPlan()); !errors.Is(err, platform.ErrStateKeyNotFound) || p2.writes != 0 {
+			t.Fatalf("Apply = %v after %d writes, want ErrStateKeyNotFound before the first", err, p2.writes)
 		}
 	})
 }
@@ -1054,17 +1044,12 @@ func TestSetStateRunsInsideRecordedContainment(t *testing.T) {
 		})
 		w.wireHostnameRunner(runner)
 		hostProv := newHostnameProvider(runner)
-		var order []string
-		countingProv := &orderedStateProvider{
-			StateProvider: hostProv,
-			onRestore:     func() { order = append(order, "restore") },
-		}
-		providers := map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: countingProv}
+		providers := map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: hostProv}
 
 		// Crash right after SetState's first hostname tool finishes (PointCommandDone),
 		// before the containment is emptied or marked finished, and leave the
 		// containment busy as a surviving child process would.
-		u := &fileAndStateUnit{root: w.root, hostProv: countingProv, newHostname: "lab-ws-mutated"}
+		u := &fileAndStateUnit{root: w.root, hostProv: hostProv, newHostname: "lab-ws-mutated"}
 		requireFaultInjection(t)
 		eCrash, self := w.engine(t, func(o *engine.Options) {
 			o.Providers = providers
@@ -1086,9 +1071,10 @@ func TestSetStateRunsInsideRecordedContainment(t *testing.T) {
 		// Simulate a surviving scutil/hostnamectl child in the recorded containment.
 		cmdName := rec.Command.Name
 		w.cont.SetBusy(cmdName, true)
+		drained := false
 		w.cont.OnEmpty(func(name string, _ platform.EmptyOptions) {
 			if name == cmdName {
-				order = append(order, "empty")
+				drained = *w.state(t)[pathA] == "mutated-a\n"
 			}
 		})
 
@@ -1096,19 +1082,13 @@ func TestSetStateRunsInsideRecordedContainment(t *testing.T) {
 		resolve := engine.Resolver(func(context.Context, contract.UnitID) (contract.Unit, contract.Plan, error) {
 			return u, statePlan(), nil
 		})
-		res, err := e.Resume(ctx, resolve, engine.ResumeOptions{RestoreOnly: true})
-		if err != nil || res.Action != engine.ResumeRestored {
-			t.Fatalf("Resume = %+v, %v; want ResumeRestored", res, err)
+		_, err := e.Resume(ctx, resolve, engine.ResumeOptions{RestoreOnly: true})
+		// The write was cut off, so nothing proves whose the value is.
+		assertLeft(t, w, err, string(contract.ProviderHostname)+":"+string(platform.HostnameKeyStatic))
+		if !w.cont.Killed(cmdName) || !drained {
+			t.Fatalf("Resume did not drain busy SetState containment %q before the first restore", cmdName)
 		}
-		if !w.cont.Killed(cmdName) {
-			t.Fatalf("Resume did not drain busy SetState containment %q", cmdName)
-		}
-		if len(order) < 2 || order[0] != "empty" || order[1] != "restore" {
-			t.Fatalf("recovery order = %v, want [empty restore ...]", order)
-		}
-		if got, err := hostProv.Read(ctx, platform.HostnameKeyStatic); err != nil || got.Value != "lab-ws-orig" {
-			t.Fatalf("hostname after Resume = %+v, %v; want lab-ws-orig", got, err)
-		}
+		w.assertState(t, originalState(), "after the recovery")
 	})
 
 	t.Run("unkillable SetState containment blocks restore with exit 4", func(t *testing.T) {
@@ -1118,13 +1098,8 @@ func TestSetStateRunsInsideRecordedContainment(t *testing.T) {
 		})
 		w.wireHostnameRunner(runner)
 		hostProv := newHostnameProvider(runner)
-		restores := 0
-		countingProv := &orderedStateProvider{
-			StateProvider: hostProv,
-			onRestore:     func() { restores++ },
-		}
-		providers := map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: countingProv}
-		u := &fileAndStateUnit{root: w.root, hostProv: countingProv, newHostname: "lab-ws-mutated"}
+		providers := map[contract.StateProviderName]contract.StateProvider{contract.ProviderHostname: hostProv}
+		u := &fileAndStateUnit{root: w.root, hostProv: hostProv, newHostname: "lab-ws-mutated"}
 		requireFaultInjection(t)
 		eCrash, self := w.engine(t, func(o *engine.Options) {
 			o.Providers = providers
@@ -1147,22 +1122,10 @@ func TestSetStateRunsInsideRecordedContainment(t *testing.T) {
 		if !errors.Is(err, engine.ErrEmptinessUnknown) || engine.ExitCode(err) != contract.ExitRecoveryBlocks {
 			t.Fatalf("Resume err = %v (exit %d), want ErrEmptinessUnknown (exit 4)", err, engine.ExitCode(err))
 		}
-		if restores != 0 {
-			t.Fatalf("state Restore called %d times over surviving containment; want 0", restores)
+		if got := *w.state(t)[pathA]; got != "mutated-a\n" {
+			t.Fatalf("the recovery wrote %q over a surviving containment", got)
 		}
 	})
-}
-
-type orderedStateProvider struct {
-	contract.StateProvider
-	onRestore func()
-}
-
-func (p *orderedStateProvider) Restore(ctx context.Context, s contract.Snapshot) error {
-	if p.onRestore != nil {
-		p.onRestore()
-	}
-	return p.StateProvider.Restore(ctx, s)
 }
 
 // TestRestorePreValidatesStaleTempDirectoryBeforeMutatingState is R1: if a
@@ -1189,7 +1152,7 @@ func TestRestorePreValidatesStaleTempDirectoryBeforeMutatingState(t *testing.T) 
 	w.table.Kill(self)
 
 	// Place a directory at a stale temp path for pathA.
-	staleTempDir := filepath.Join(w.root, filepath.Dir(pathA), "."+filepath.Base(pathA)+".wskit-tmp-deadbeef")
+	staleTempDir := filepath.Join(w.root, filepath.Dir(pathA), "."+filepath.Base(pathA)+".wskit-tmp-"+string(w.record(t).RunID)+"-0123456789abcdef")
 	if err := os.Mkdir(staleTempDir, 0o700); err != nil {
 		t.Fatal(err)
 	}

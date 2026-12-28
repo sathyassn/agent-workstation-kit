@@ -7,12 +7,12 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/darwin"
 )
 
-func newUserEngine(journalDir, hostLock, stateDir string) (*engine.Engine, error) {
+func userContainment(stateDir string) (engine.Containment, error) {
 	plistDir := filepath.Join(stateDir, "launchd")
 	if err := os.MkdirAll(plistDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create launchd staging folder: %w", err)
@@ -21,15 +21,15 @@ func newUserEngine(journalDir, hostLock, stateDir string) (*engine.Engine, error
 	if err != nil {
 		return nil, fmt.Errorf("prepare macOS containment: %w", err)
 	}
-	eng, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    hostLock,
-		Scope:       contract.ScopeUser,
-		Containment: cont,
-		Inspector:   darwin.NewProcessInspector(),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("open user engine: %w", err)
-	}
-	return eng, nil
+	return cont, nil
+}
+
+// programStarter only says whether a program of this account can start. It needs no
+// folder, so a preview changes nothing.
+func programStarter() engine.Containment {
+	return &darwin.Containment{Runner: platform.OSCommandRunner{}, UID: os.Getuid()}
+}
+
+func userProcessInspector() (engine.ProcessInspector, error) {
+	return darwin.NewProcessInspector(), nil
 }

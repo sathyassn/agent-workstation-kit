@@ -7,13 +7,11 @@
 package agentplacement
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -22,8 +20,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
@@ -285,10 +281,22 @@ type startupFile struct {
 }
 
 // startupFiles are the files read by login and interactive non-login zsh and
-// bash. Bash reads the first of .bash_profile, .bash_login and .profile that
-// exists, so the hook goes there; with none, .profile is created because it
-// does not hide another file.
+// bash. When the hook is on, bash reads the first of .bash_profile, .bash_login
+// and .profile that exists, so the hook goes there; with none, .profile is
+// created because it does not hide another file. When the hook is off, all
+// three bash login files are planned and verified so no earlier block stays
+// behind after another login file appeared.
 func (u *Unit) startupFiles() []startupFile {
+	if !u.hook {
+		return []startupFile{
+			{filepath.Join(u.home, ".zprofile"), shellZsh},
+			{filepath.Join(u.home, ".zshrc"), shellZsh},
+			{filepath.Join(u.home, bashLogins[0]), shellBash},
+			{filepath.Join(u.home, bashLogins[1]), shellBash},
+			{filepath.Join(u.home, bashLogins[2]), shellBash},
+			{filepath.Join(u.home, ".bashrc"), shellBash},
+		}
+	}
 	login := filepath.Join(u.home, bashLogins[2])
 	for _, name := range bashLogins[:2] {
 		p := filepath.Join(u.home, name)
@@ -632,16 +640,21 @@ func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
 	return s, nil
 }
 
-// StatusWithReceipt reports drift against what the last verified run left,
+// StatusWithJournal reports drift against what the last verified run left,
 // not against the request: a changed request, or a file that was never
 // managed, is not drift. A startup file belongs to the person, so only an
-// edited hook block counts there.
-func (u *Unit) StatusWithReceipt(ctx context.Context, last *contract.Receipt) (contract.Status, error) {
+// edited hook block counts there. What Foreign names counts too: the engine asks
+// under its lock, so a file that appeared since the preview is not replaced.
+func (u *Unit) StatusWithJournal(ctx context.Context, last *contract.Receipt, left []string) (contract.Status, error) {
 	s, err := u.Status(ctx)
 	if err != nil {
 		return s, err
 	}
-	s.Drift = []string{}
+	foreign, err := u.Foreign(ctx, last, left)
+	if err != nil {
+		return s, err
+	}
+	s.Drift = append([]string{}, foreign...)
 	if last == nil {
 		return s, nil
 	}
@@ -663,7 +676,7 @@ func (u *Unit) StatusWithReceipt(ctx context.Context, last *contract.Receipt) (c
 			if err != nil {
 				return s, err
 			}
-			if !r.present() || bytes.Equal(live[r.start:r.end], render(hookBody(kind, u.wrapper()), r.created)) {
+			if !r.present() || wroteBlock(live[r.start:r.end], kind, u.wrapper(), r.created) {
 				continue
 			}
 		}
@@ -690,38 +703,16 @@ func readFileStat(ctx context.Context, path string) ([]byte, fs.FileMode, error)
 	if err := contextError(ctx); err != nil {
 		return nil, 0, err
 	}
-	dir, err := platform.OpenDirNoFollow(filepath.Dir(path))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, 0, nil
+	data, mode, err := platform.ReadPlainFile(path)
+	switch {
+	case errors.Is(err, platform.ErrNotPlainFile):
+		return nil, 0, fmt.Errorf("%w: %w", ErrConfig, err)
+	case errors.Is(err, platform.ErrFileChanged):
+		return nil, 0, fmt.Errorf("%w: %w", ErrDrift, err)
+	case err != nil:
+		return nil, 0, fmt.Errorf("agent placement: %w", err)
 	}
-	if err != nil {
-		return nil, 0, fmt.Errorf("read %q: %w", path, err)
-	}
-	defer func() { _ = dir.Close() }()
-	fd, err := unix.Openat(int(dir.Fd()), filepath.Base(path), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, 0, nil
-	}
-	if err != nil {
-		return nil, 0, fmt.Errorf("read %q: %w", path, err)
-	}
-	f := os.NewFile(uintptr(fd), path)
-	defer func() { _ = f.Close() }()
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return nil, 0, fmt.Errorf("stat %q: %w", path, err)
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 {
-		return nil, 0, fmt.Errorf("%w: %q must be a regular file with one link", ErrConfig, path)
-	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return nil, 0, fmt.Errorf("read %q: %w", path, err)
-	}
-	if int64(len(data)) != st.Size {
-		return nil, 0, fmt.Errorf("%w: %q changed during the read", ErrDrift, path)
-	}
-	return data, fs.FileMode(st.Mode & 0o7777), nil
+	return data, mode, nil
 }
 
 func shellQuote(s string) string {

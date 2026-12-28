@@ -1,0 +1,8 @@
+page = "docs/vpn.md"
+ubuntu = "Connects to your office with strongSwan and sends only the traffic to the addresses of the hosts that you name through it. You write the gateway and your sign-in yourself. It goes back by itself unless you confirm it at the machine."
+mac = "You add the connection in System Settings. The kit keeps the names of your hosts and checks whether their routes go through a tunnel."
+not_proven = [
+  "A connection to a real gateway, with a real sign-in, for both kinds of connection.",
+  "That a host is reached through the VPN, and that nothing goes out unprotected over its routes while the VPN is down. After each start of an Ubuntu machine, traffic can go out without the VPN until the kit has set the routes.",
+  "On a Mac, a route through a connection from System Settings.",
+]

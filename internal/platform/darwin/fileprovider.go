@@ -552,7 +552,7 @@ func isKnownFileProviderMetadataLine(line string) bool {
 	switch strings.ToLower(strings.TrimSpace(key)) {
 	case "state", "status", "mode", "hidden", "replicated", "disconnected",
 		"display name", "displayname", "uservisible", "user visible",
-		"enabled", "version", "provider bundle", "working db path",
+		wordEnabled, "version", "provider bundle", "working db path",
 		"item count", "placements":
 		return true
 	default:

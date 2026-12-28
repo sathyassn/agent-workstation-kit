@@ -1,0 +1,7 @@
+page = "docs/audit-agent.md"
+ubuntu = "Checks an account in which agents work: asks the parts `shell`, `tools`, `agent-settings` and `mcp` whether they are still in place, and names what is wrong. When all are in place, it writes that into one file. It does not look at sign-ins."
+mac = "The same."
+not_proven = [
+  "The check with the real mise and the real agent programs. So far only a stand-in for mise has answered.",
+  "That the agents can sign in and work. The check does not look at sign-ins.",
+]

@@ -124,8 +124,11 @@ func startTime(pid int) (string, bool, error) {
 	if len(procs) == 0 {
 		return "", false, nil
 	}
-	tv := procs[0].Proc.P_starttime
-	return strconv.FormatInt(tv.Sec, 10) + "." + strconv.FormatInt(int64(tv.Usec), 10), true, nil
+	return startText(procs[0].Proc.P_starttime), true, nil
+}
+
+func startText(tv unix.Timeval) string {
+	return strconv.FormatInt(tv.Sec, 10) + "." + strconv.FormatInt(int64(tv.Usec), 10)
 }
 
 // NewContainment returns an adapter that runs the real launchctl, keeping

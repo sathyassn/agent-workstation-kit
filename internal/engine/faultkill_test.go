@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -54,7 +55,9 @@ func TestHelperFaultChild(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
-			select {}
+			for { // wait for the signal; an empty select can end as a "deadlock" first
+				time.Sleep(time.Second)
+			}
 		}
 	}
 	mode := os.Getenv(envChildMode)
@@ -149,15 +152,44 @@ func nextStart(t *testing.T, w *world) engine.ResumeAction {
 	u := &testUnit{root: w.root, hostProv: hostProv}
 	e, _ := w.engine(t, func(o *engine.Options) { o.Providers = providers })
 	res, err := e.Resume(context.Background(), resolverFor(u), engine.ResumeOptions{})
-	if err != nil {
+	left := errors.Is(err, engine.ErrFilesLeft) && !errors.Is(err, engine.ErrRestoreFailed)
+	if left {
+		w.runCommandBack(t, err, func() error {
+			return hostProv.Write(context.Background(), platform.HostnameKeyStatic, contract.State{Value: testOrigHostname})
+		})
+	} else if err != nil {
 		t.Fatalf("resume: %v", err)
 	}
-	if res.Action == engine.ResumeNothing && !finished(t, w) {
+	if left || res.Action == engine.ResumeNothing && !finished(t, w) {
 		if err := e.Apply(context.Background(), u, testPlan()); err != nil {
-			t.Fatalf("apply after a kill before intent: %v", err)
+			t.Fatalf("the next apply: %v", err)
 		}
 	}
 	return res.Action
+}
+
+// runCommandBack does what the message of a restore tells a person to do. A
+// kill leaves at most the one target that the run was working on. setting puts
+// back a setting whose provider knows no command.
+func (w *world) runCommandBack(t *testing.T, err error, setting func() error) {
+	t.Helper()
+	var left *engine.FilesLeftError
+	if !errors.As(err, &left) || len(left.Files) != 1 {
+		t.Fatalf("resume: %v, want one target left", err)
+	}
+	f := left.Files[0]
+	if !strings.HasPrefix(f.Path, "/") {
+		if err := setting(); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if f.ByHand == "" || f.Command != "" || !strings.Contains(err.Error(), f.ByHand) {
+		t.Fatalf("no words, or a command, for %s: %v", f.Path, err)
+	}
+	// The account of the test is below a root folder, which the kit does not
+	// name.
+	doByHand(t, f.ByHand, w.root)
 }
 
 // finished reports whether the last run closed with a verified receipt, as
@@ -206,8 +238,10 @@ func TestKillAtEveryApplyBoundaryRecovers(t *testing.T) {
 		switch {
 		case action == engine.ResumeNothing && seen[engine.PointIntent] && !done:
 			t.Fatalf("%s: a kill after the intent record found nothing to resume", what)
-		case beforeVerify && action != engine.ResumeNothing && action != engine.ResumeReapplied:
-			t.Fatalf("%s: action %s, want a restore then reapply", what, action)
+		case action == engine.ResumeRestored && (point == engine.PointMutation || point == engine.PointApplied || point == engine.PointVerified):
+			t.Fatalf("%s: a finished change was left", what)
+		case beforeVerify && action == engine.ResumeCompleted:
+			t.Fatalf("%s: action %s, want a restore", what, action)
 		}
 	}
 	for _, p := range []engine.Point{

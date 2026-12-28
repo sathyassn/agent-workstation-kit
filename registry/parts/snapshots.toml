@@ -1,0 +1,4 @@
+page = "docs/snapshots.md"
+ubuntu = "Takes a read-only snapshot of a file system with btrfs or ZFS, from which a person can copy files back. On another file system, such as ext4, it changes nothing and says so. It needs the baseline."
+mac = "Not available."
+not_proven = ["A snapshot on a real disk with btrfs or ZFS. The tests use a made-up Ubuntu."]

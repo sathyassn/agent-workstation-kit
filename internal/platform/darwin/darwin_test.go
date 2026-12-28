@@ -44,6 +44,24 @@ func TestParsePrint(t *testing.T) {
 		{"exited", "\tstate = not running\n\tlast exit code = 3\n", jobState{state: platform.StateGone, loaded: true, exited: true, exitCode: 3}, true},
 		{"never exited is pending", "\tstate = not running\n\tlast exit code = (never exited)\n", jobState{state: platform.StatePending, loaded: true}, true},
 		{"spawn scheduled is pending", "\tstate = spawn scheduled\n", jobState{state: platform.StatePending, loaded: true}, true},
+		// The lines of the next five are from launchctl of macOS 14 to 26.
+		{
+			"a status with its name", "\tstate = not running\n\tlast exit code = 78: EX_CONFIG\n",
+			jobState{state: platform.StateGone, loaded: true, exited: true, exitCode: 78}, true,
+		},
+		{
+			"killed", "\tstate = not running\n\truns = 1\n\tlast terminating signal = Killed: 9\n",
+			jobState{state: platform.StateGone, loaded: true, exited: true, exitCode: 137, signal: "Killed: 9"}, true,
+		},
+		{
+			"terminated", "\tstate = not running\n\tlast terminating signal = Terminated: 15\n",
+			jobState{state: platform.StateGone, loaded: true, exited: true, exitCode: 143, signal: "Terminated: 15"}, true,
+		},
+		{
+			"could not start", "\tstate = spawn failed\n\tlast exit code = 78: EX_CONFIG\n",
+			jobState{state: platform.StateGone, loaded: true, exited: true, exitCode: 78}, true,
+		},
+		{"just starting", "\tstate = xpcproxy\n", jobState{state: platform.StateActive, loaded: true}, true},
 		{"unknown state", "\tstate = exiting\n", jobState{}, false},
 		{"no state", "garbage", jobState{}, false},
 	}
@@ -68,6 +86,81 @@ func TestRenderPlistEscapes(t *testing.T) {
 	}
 	if _, err := RenderPlist(label, []string{"x"}, []string{"NOEQUALS"}, "", "", ""); !errors.Is(err, ErrInvalidEnv) {
 		t.Fatalf("env without = err = %v", err)
+	}
+}
+
+// launchd of macOS 26.5.2 cut an argument at a line break that was written as a number, and
+// took a line break as it is. So each text arrives whole, and no file has a number.
+func TestLaunchdReadsEachTextWhole(t *testing.T) {
+	t.Parallel()
+	for name, text := range map[string]string{
+		"several lines":               "one=$1\n[ -x \"$one\" ] || exit 0\nexec \"$one\"",
+		"an empty line":               "one\n\ntwo",
+		"line breaks at both ends":    "\none\n",
+		"blanks at both ends":         "  one\t",
+		"only a line break":           "\n",
+		"empty":                       "",
+		"a tab before a word":         "if a; then\n\tb\nfi",
+		"signs and quotes":            `a && b <in >out; printf '%s' "&lt; &#xA; ]]>"`,
+		"letters outside of ASCII":    "Größe \u2028 日本",
+		"a long text of many lines":   strings.Repeat("printf '%s' \"$1\" && b\n", 4000),
+		"a comment and the end marks": "<!-- a --> </string></array>",
+	} {
+		file, err := RenderPlist(label, []string{"/bin/sh", "-c", text, "last"}, []string{"A=" + text, "B=last"}, "", "", "")
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if got, want := platformtest.LaunchdReads(file, "ProgramArguments"), []string{"/bin/sh", "-c", text, "last"}; !slices.Equal(got, want) {
+			t.Errorf("%s: launchd reads %q, want %q", name, got, want)
+		}
+		if got, want := platformtest.LaunchdReads(file, "EnvironmentVariables"), []string{text, "last"}; !slices.Equal(got, want) {
+			t.Errorf("%s: launchd reads the variables %q, want %q", name, got, want)
+		}
+		if _, got, err := ParseUserAgent(file); err != nil || got[2] != text {
+			t.Errorf("%s: an XML reader gets %q, %v", name, got, err)
+		}
+	}
+}
+
+func TestNoFileForLaunchdHasANumberOrAControlCharacter(t *testing.T) {
+	t.Parallel()
+	const quotes = `printf '%s' "$a" && b`
+	good := map[string]func(text string) ([]byte, error){
+		"an argument": func(text string) ([]byte, error) {
+			return RenderPlist(label, []string{"/bin/sh", "-c", text}, nil, "", "", "")
+		},
+		"a variable": func(text string) ([]byte, error) {
+			return RenderPlist(label, []string{"/bin/sh"}, []string{"A=" + text}, "", "", "")
+		},
+		"the folder of a command": func(text string) ([]byte, error) {
+			return RenderPlist(label, []string{"/bin/sh"}, nil, "/x/"+text, "", "")
+		},
+		"the output of a command": func(text string) ([]byte, error) {
+			return RenderPlist(label, []string{"/bin/sh"}, nil, "", "/x/"+text, "")
+		},
+		"a label": func(text string) ([]byte, error) { return RenderPlist(text, []string{"/bin/sh"}, nil, "", "", "") },
+		"the start of an app at the agents' priority": func(text string) ([]byte, error) {
+			return RenderLaunchAgent(launcherPrefix+"lab", "/Applications/"+text+".app/Contents/MacOS/Lab")
+		},
+		"the start of an app": func(text string) ([]byte, error) {
+			return RenderAppStartEntry("", "wskit.lab", "/Applications/"+text+".app", "com.example.lab")
+		},
+	}
+	for name, render := range good {
+		out, err := render(quotes)
+		if err != nil || bytes.Contains(out, []byte("&#")) || !bytes.Contains(out, []byte(`printf '%s' "$a" &amp;&amp; b`)) {
+			t.Errorf("%s: %v\n%s", name, err, out)
+		}
+		// Only an argument and a variable can have several lines.
+		if _, err := render("one\n\ttwo"); (err == nil) != (name == "an argument" || name == "a variable") {
+			t.Errorf("%s with two lines: %v", name, err)
+		}
+		for _, text := range []string{"one\rtwo", "one\r\ntwo", "one\x00two", "one\x1btwo", "one\x7ftwo", "one\u0085two", "one\uffffwo", "one\xfftwo"} {
+			if _, err := render(text); !errors.Is(err, ErrPlistText) {
+				t.Errorf("%s with %q: %v, want ErrPlistText", name, text, err)
+			}
+		}
 	}
 }
 
@@ -188,6 +281,89 @@ func TestRunReadsExitCodeAfterJobEnds(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
 		t.Fatalf("job files left: %v", entries)
+	}
+}
+
+// A command that a signal ended is a failed command with its reason, and the job counts
+// as gone, so that the next step can start. A package transaction is never removed by
+// force, so it would otherwise stand in the way for ever.
+func TestRunNamesTheSignalThatEndedAJob(t *testing.T) {
+	loaded, prints := false, 0
+	r := platformtest.NewRunner(func(argv []string) (platform.ExecResult, error) {
+		switch argv[1] {
+		case "bootstrap":
+			loaded = true
+		case "bootout":
+			loaded = false
+		case "print":
+			if !loaded {
+				return platform.ExecResult{ExitCode: launchctlNotFound}, nil
+			}
+			if prints++; prints == 1 {
+				return platform.ExecResult{Stdout: "\tstate = running\n\tpid = 321\n"}, nil
+			}
+			return platform.ExecResult{Stdout: "\tstate = not running\n\truns = 1\n\tlast terminating signal = Killed: 9\n"}, nil
+		}
+		return platform.ExecResult{}, nil
+	})
+	c := &Containment{Runner: r, Inspector: fixedIdentity{}, PlistDir: privateDir(t), UID: 501, PollInterval: time.Millisecond}
+	res, err := c.Run(t.Context(), platform.LaunchSpec{Name: label, Scope: contract.ScopeUser, Argv: []string{"/usr/bin/true"}, PackageTransaction: true}, nil)
+	if !errors.Is(err, ErrCommandSignal) || !strings.Contains(err.Error(), "Killed: 9") || res.ExitCode != 137 {
+		t.Fatalf("Run = %+v, %v; want status 137 and the signal", res, err)
+	}
+	opts := platform.EmptyOptions{Scope: contract.ScopeUser, PackageTransaction: true, Grace: 2 * time.Millisecond, KillWait: 4 * time.Millisecond, PollInterval: time.Millisecond}
+	if err := c.Empty(t.Context(), label, opts); err != nil || loaded {
+		t.Fatalf("Empty = %v, loaded = %t; want the ended job unloaded", err, loaded)
+	}
+}
+
+// Without a session at the screen launchd has no place for a job of the account. The
+// answers are from macOS 26 (over SSH) and macOS 27.
+func TestAnAccountThatIsNotSignedIn(t *testing.T) {
+	const noSession, noDomain = "Could not print domain: 125: Domain does not support specified action", "Bad request.\nCould not find domain for user gui: 501"
+	for name, tc := range map[string]struct {
+		answer platform.ExecResult
+		in, ok bool
+	}{
+		"signed in":     {platform.ExecResult{Stdout: "gui/501 = {\n}\n"}, true, true},
+		"only over SSH": {platform.ExecResult{ExitCode: 125, Stderr: noSession}, false, true},
+		"never":         {platform.ExecResult{ExitCode: 112, Stderr: noDomain}, false, true},
+		"in a sandbox":  {platform.ExecResult{ExitCode: 1, Stderr: "Could not print domain: 1: Operation not permitted"}, false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := platformtest.NewRunner(func(argv []string) (platform.ExecResult, error) {
+				if argv[1] == "bootstrap" {
+					return platform.ExecResult{ExitCode: 125}, nil
+				}
+				return tc.answer, nil
+			})
+			c := &Containment{Runner: r, Inspector: fixedIdentity{}, PlistDir: privateDir(t), UID: 501}
+			in, err := c.SignedIn(t.Context())
+			if in != tc.in || (err == nil) != tc.ok {
+				t.Errorf("SignedIn = %t, %v; want %t, ok = %t", in, err, tc.in, tc.ok)
+			}
+			if !tc.ok && !strings.Contains(err.Error(), "Operation not permitted") {
+				t.Errorf("the error does not say what launchctl answered: %v", err)
+			}
+			missing := tc.ok && !tc.in
+			spec := platform.LaunchSpec{Name: label, Scope: contract.ScopeUser, Argv: []string{"/usr/bin/true"}}
+			_, err = c.Run(t.Context(), spec, nil)
+			if !errors.Is(err, platform.ErrLaunchNotAcknowledged) || errors.Is(err, ErrNoSession) != missing {
+				t.Errorf("Run = %v, want the reason = %t", err, missing)
+			}
+			// Without a clear answer the person gets what launchctl said.
+			if unclear := err != nil && strings.Contains(err.Error(), "could not find out whether this account is signed in"); unclear == tc.ok {
+				t.Errorf("Run = %v, want the answer of launchctl = %t", err, !tc.ok)
+			}
+			if !tc.ok && err != nil && !strings.Contains(err.Error(), "Operation not permitted") {
+				t.Errorf("Run = %v, without the words of launchctl", err)
+			}
+			if missing {
+				if _, err := c.State(t.Context(), label, platform.ScopeSelector{User: true}); !errors.Is(err, ErrNoSession) || !errors.Is(err, platform.ErrSupervisorState) {
+					t.Errorf("State = %v, want the reason", err)
+				}
+			}
+		})
 	}
 }
 

@@ -35,6 +35,11 @@ practice, relayed by the supervisor and approved as a process change.
   `faultinject` tag on Linux and macOS. `make go-check` runs the tagged race
   tests locally and needs a C compiler for `-race`. The full CodeFlow gate
   also runs tagged lint.
+- `make go-vet` compiles every package and its tests for macOS and Linux,
+  without a tag and with each test tag. Every CodeFlow test mode and
+  `make go-check` run it, because a plain build leaves tagged files out and
+  does not notice when one no longer compiles. Name a new test tag in
+  `GO_TEST_TAGS` in the `Makefile`; the target fails for a tag it does not know.
 - The full gate and Go CI run the race tests in four parts:
   `make go-test-core` (every package outside `./internal/units/...`),
   `make go-test-units` (`./internal/units/...`),
@@ -43,6 +48,19 @@ practice, relayed by the supervisor and approved as a process change.
   exactly. The last two split the tagged tests with one pattern, passed to
   `-run` for the three crash sweeps and to `-skip` for the rest, so each
   test runs in exactly one part; `make go-test-faultinject` runs both.
+- Two commands check `revert --to baseline` and what a person does after an
+  interrupted run (the steps by hand that `resume` names). `make go-check` runs
+  both. The full gate and Go CI do not run them yet, so run them by hand before a
+  release. The checks of the put-back after a crash stay in the tree. They run
+  when `PutBackOffered` in `internal/cli/recovery.go` is true:
+  - `make go-recovery-check` builds `wskit` and runs it in temporary homes,
+    killing it at named points. It needs the boot session number. Where a
+    sandbox hides that number it prints
+    `skipped: no boot session number here` and fails, because a check that did
+    not run is not a pass. `WSKIT_TEST_RECOVERY_REF=COMMIT` checks the program
+    built from another commit.
+  - `make go-test-faultinject-recovery` runs the same checks with stand-ins
+    for the process identity and the process list. It also runs in a sandbox.
 - Go CI and `make go-check` build their own binaries for the release targets
   Linux amd64, Linux arm64 and macOS arm64 with cgo disabled. The check, a Go
   test in `tests/release/` that runs only with `WSKIT_TEST_RELEASE_BINARIES=1`,

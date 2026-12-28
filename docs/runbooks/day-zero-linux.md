@@ -440,7 +440,8 @@ The final handoff happens only after:
   under `agent-NN`.
 - Approved work/provider identities are authenticated under `agent-NN`.
 - Audit, resource observation and a recovery path pass.
-- On Ubuntu Desktop hosts, non-root GNOME notification settings are previewed and applied for `agent-NN` (`wskit agent-settings plan`, then `wskit agent-settings apply --apply`), `apport` remains enabled with `wskit doctor` (and `scripts/setup-workstation.sh doctor`) showing `/var/crash` free of `*.crash` reports, and local gate/test runners follow the clean-exit rule in [Linux setup](../02-linux-setup.md#desktop-notifications-and-crash-reporting).
+- A person said who uses the login `agent-NN`, and `wskit agent-settings status` shows the answer ([how](../02-linux-setup.md#say-who-uses-the-login)).
+- On Ubuntu Desktop hosts, non-root GNOME notification settings are applied for `agent-NN` by the same command, `apport` remains enabled with `wskit doctor` (and `scripts/setup-workstation.sh doctor`) showing `/var/crash` free of `*.crash` reports, and local gate/test runners follow the clean-exit rule in [Linux setup](../02-linux-setup.md#desktop-notifications-and-crash-reporting).
 
 ```text
 bootstrap-admin/Codex             agent-NN/Codex-Claude-Grok

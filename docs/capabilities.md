@@ -37,6 +37,20 @@ adrs: []
 Every change is previewed, backed up and verified, and the machine can go
 back to its baseline or any stable point with `wskit revert --to`.
 
+In this version `wskit revert --to baseline` undoes the changes of one account
+that is not root, while every file is exactly as `wskit` left it. From a `.zshrc`
+or a `.gitconfig` that a person edited since, it takes only the unchanged block of
+the `shell` or the `git-identity` part out. A project folder that is not empty
+stays. It does not put files back after an interrupted run: `wskit resume` names
+the saved copies with their folder, and a person puts them back by hand. Stable
+points, undo beside a person's edits in any other file, putting back or continuing
+an interrupted run, `wskit revert --to` as root, `wskit adopt` and
+`wskit unmanage` are not available. As administrator, `wskit baseline` and
+`wskit power` have their own preview, apply and undo; see
+[baseline](units/baseline.md) and [power](units/power.md). Both need the program at
+a fixed path that only root can change; see
+[Install it for administrator steps](runbooks/bootstrap-wskit.md#install-it-for-administrator-steps).
+
 ## CAP-003: Standalone units
 
 ```yaml

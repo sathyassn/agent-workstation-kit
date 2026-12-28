@@ -256,6 +256,10 @@ const (
 	KeyToolingMiseVersion Key = "tooling.mise_version"
 	// KeyToolingMiseSHA256 is the "tooling.mise_sha256" configuration key.
 	KeyToolingMiseSHA256 Key = "tooling.mise_sha256"
+	// KeyToolingRepositoryTests is the "tooling.repository_tests" configuration key.
+	KeyToolingRepositoryTests Key = "tooling.repository_tests"
+	// KeyToolingRepositoryTestTimeLimits is the "tooling.repository_test_time_limits" configuration key.
+	KeyToolingRepositoryTestTimeLimits Key = "tooling.repository_test_time_limits"
 	// KeySourceControlGitLabHost is the "source_control.gitlab_host" configuration key.
 	KeySourceControlGitLabHost Key = "source_control.gitlab_host"
 	// KeySourceControlGitLabIdentity is the "source_control.gitlab_identity" configuration key.
@@ -304,6 +308,8 @@ const (
 	KeyResourcesReserveCores Key = "resources.reserve_cores"
 	// KeyResourcesCPUWeight is the "resources.cpu_weight" configuration key.
 	KeyResourcesCPUWeight Key = "resources.cpu_weight"
+	// KeyResourcesHeavyJobs is the "resources.heavy_jobs" configuration key.
+	KeyResourcesHeavyJobs Key = "resources.heavy_jobs"
 	// KeyBackupTarget is the "backup.target" configuration key.
 	KeyBackupTarget Key = "backup.target"
 	// KeyBackupRetentionDays is the "backup.retention_days" configuration key.
@@ -334,7 +340,7 @@ func (k Key) String() string { return string(k) }
 // Valid reports whether k is a known schema or safety-floor key.
 func (k Key) Valid() bool {
 	switch k {
-	case KeySchemaVersion, KeyProfile, KeyState, KeyDeploymentNamespace, KeyDeploymentContext, KeyDeploymentOwnership, KeyMachineHostname, KeyMachineDisplayName, KeyMachineUUID, KeyMachineAssetTag, KeyMachinePlatform, KeyMachineOSFamily, KeyMachineHardwareProfile, KeyMachineRole, KeyAccountsAgent, KeyAccountsHumans, KeyAccountsAdmins, KeyAccountsAdminAssignments, KeyAccountsServices, KeyAccountsOperators, KeyAccountsViewers, KeyAccountsSSHUsers, KeyAccountsMacOSProvisioning, KeyRemoteTailscaleTailnet, KeyRemoteTailscaleTags, KeyRemoteNomachinePort, KeyRemoteKVM, KeyRemotePreferredKVM, KeyRemoteFallbackKVM, KeyRemoteDesktopLockMode, KeyToolingInstallAgents, KeyToolingGWS, KeyToolingSecretsProvider, KeyToolingAntidoteRef, KeyToolingAptPackages, KeyToolingBrewFormulae, KeyToolingBrewCasks, KeyToolingMiseVersion, KeyToolingMiseSHA256, KeySourceControlGitLabHost, KeySourceControlGitLabIdentity, KeySourceControlGitLabPrincipal, KeySourceControlGitHubHost, KeySourceControlGitHubIdentity, KeySourceControlGitHubPrincipal, KeyCollaborationAtlassianSite, KeyCollaborationAtlassianIdentity, KeyCollaborationAtlassianPrincipal, KeyCollaborationAtlassianMCPAuth, KeyModelAuthCodex, KeyModelAuthClaude, KeyModelAuthGrok, KeySecurityDiskEncryptionRequired, KeySecuritySecureBootRequired, KeySecurityRemoteScope, KeySecurityEndpointManagement, KeyResourcesPolicy, KeyResourcesOSCPUReserveThreads, KeyResourcesOSMemoryReservePercent, KeyResourcesOSMemoryReserveGiB, KeyResourcesReserveFixedGiB, KeyResourcesReserveCores, KeyResourcesCPUWeight, KeyBackupTarget, KeyBackupRetentionDays, KeyMaintenanceTimezone, KeyMaintenanceUpdateWindow, KeyMaintenanceOwner, KeySafetyBackups, KeySafetyUndo, KeySafetyDeadManTimer, KeySafetySecretHandling, KeySafetyRootApprovalPhrase, KeySafetyStagedRootBinary:
+	case KeySchemaVersion, KeyProfile, KeyState, KeyDeploymentNamespace, KeyDeploymentContext, KeyDeploymentOwnership, KeyMachineHostname, KeyMachineDisplayName, KeyMachineUUID, KeyMachineAssetTag, KeyMachinePlatform, KeyMachineOSFamily, KeyMachineHardwareProfile, KeyMachineRole, KeyAccountsAgent, KeyAccountsHumans, KeyAccountsAdmins, KeyAccountsAdminAssignments, KeyAccountsServices, KeyAccountsOperators, KeyAccountsViewers, KeyAccountsSSHUsers, KeyAccountsMacOSProvisioning, KeyRemoteTailscaleTailnet, KeyRemoteTailscaleTags, KeyRemoteNomachinePort, KeyRemoteKVM, KeyRemotePreferredKVM, KeyRemoteFallbackKVM, KeyRemoteDesktopLockMode, KeyToolingInstallAgents, KeyToolingGWS, KeyToolingSecretsProvider, KeyToolingAntidoteRef, KeyToolingAptPackages, KeyToolingBrewFormulae, KeyToolingBrewCasks, KeyToolingMiseVersion, KeyToolingMiseSHA256, KeyToolingRepositoryTests, KeyToolingRepositoryTestTimeLimits, KeySourceControlGitLabHost, KeySourceControlGitLabIdentity, KeySourceControlGitLabPrincipal, KeySourceControlGitHubHost, KeySourceControlGitHubIdentity, KeySourceControlGitHubPrincipal, KeyCollaborationAtlassianSite, KeyCollaborationAtlassianIdentity, KeyCollaborationAtlassianPrincipal, KeyCollaborationAtlassianMCPAuth, KeyModelAuthCodex, KeyModelAuthClaude, KeyModelAuthGrok, KeySecurityDiskEncryptionRequired, KeySecuritySecureBootRequired, KeySecurityRemoteScope, KeySecurityEndpointManagement, KeyResourcesPolicy, KeyResourcesOSCPUReserveThreads, KeyResourcesOSMemoryReservePercent, KeyResourcesOSMemoryReserveGiB, KeyResourcesReserveFixedGiB, KeyResourcesReserveCores, KeyResourcesCPUWeight, KeyResourcesHeavyJobs, KeyBackupTarget, KeyBackupRetentionDays, KeyMaintenanceTimezone, KeyMaintenanceUpdateWindow, KeyMaintenanceOwner, KeySafetyBackups, KeySafetyUndo, KeySafetyDeadManTimer, KeySafetySecretHandling, KeySafetyRootApprovalPhrase, KeySafetyStagedRootBinary:
 		return true
 	default:
 		return false
@@ -405,6 +411,8 @@ func AllKeys() []Key {
 		KeyToolingBrewCasks,
 		KeyToolingMiseVersion,
 		KeyToolingMiseSHA256,
+		KeyToolingRepositoryTests,
+		KeyToolingRepositoryTestTimeLimits,
 		KeySourceControlGitLabHost,
 		KeySourceControlGitLabIdentity,
 		KeySourceControlGitLabPrincipal,
@@ -429,6 +437,7 @@ func AllKeys() []Key {
 		KeyResourcesReserveFixedGiB,
 		KeyResourcesReserveCores,
 		KeyResourcesCPUWeight,
+		KeyResourcesHeavyJobs,
 		KeyBackupTarget,
 		KeyBackupRetentionDays,
 		KeyMaintenanceTimezone,
@@ -485,6 +494,8 @@ func AllProfileKeys() []Key {
 		KeyToolingBrewCasks,
 		KeyToolingMiseVersion,
 		KeyToolingMiseSHA256,
+		KeyToolingRepositoryTests,
+		KeyToolingRepositoryTestTimeLimits,
 		KeySourceControlGitLabHost,
 		KeySourceControlGitLabIdentity,
 		KeySourceControlGitLabPrincipal,
@@ -509,6 +520,7 @@ func AllProfileKeys() []Key {
 		KeyResourcesReserveFixedGiB,
 		KeyResourcesReserveCores,
 		KeyResourcesCPUWeight,
+		KeyResourcesHeavyJobs,
 		KeyBackupTarget,
 		KeyBackupRetentionDays,
 		KeyMaintenanceTimezone,
@@ -2293,6 +2305,34 @@ func FieldSpecs() []FieldSpec {
 			ManualEquivalent: "sha256sum verification of the mise archive.",
 		},
 		{
+			Key:              KeyToolingRepositoryTests,
+			Section:          SectionTooling,
+			Name:             "repository_tests",
+			Type:             FieldStringMap,
+			Stage:            "agent",
+			What:             "The full test command of each repository, by the address of its origin remote.",
+			Why:              "The kit runs only a test command that somebody wrote down; it never guesses one.",
+			Options:          []string{"table of address = command, for example \"github.com/acme/widgets\" = \"make test\"", "the command is split at spaces and started without a shell, so quotes, variables, pipes and && are refused"},
+			Recommended:      "Omit it for a repository with a CodeFlow test configuration; put a longer command in a script or make target of the repository",
+			Risk:             "The command runs with every right of the account that starts it.",
+			Undo:             "Remove the entry from the profile.",
+			ManualEquivalent: "Run the test command in the repository folder and note the commit, the time and the exit code.",
+		},
+		{
+			Key:              KeyToolingRepositoryTestTimeLimits,
+			Section:          SectionTooling,
+			Name:             "repository_test_time_limits",
+			Type:             FieldStringMap,
+			Stage:            "agent",
+			What:             "The longest time a repository's full test may take, by the address of its origin remote.",
+			Why:              "Ends a test that hangs; without an entry there is no limit.",
+			Options:          []string{"table of address = limit, a whole number with s, m or h, for example \"github.com/acme/widgets\" = \"90m\""},
+			Recommended:      "Well above the longest run measured on this machine",
+			Risk:             "A limit that is too short stops a good test.",
+			Undo:             "Remove the entry from the profile.",
+			ManualEquivalent: "Stop the test by hand when it takes too long.",
+		},
+		{
 			Key:              KeySourceControlGitLabHost,
 			Section:          SectionSourceControl,
 			Name:             "gitlab_host",
@@ -2732,6 +2772,24 @@ func FieldSpecs() []FieldSpec {
 			ManualEquivalent: "CPUWeight= in /etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf.",
 		},
 		{
+			Key:              KeyResourcesHeavyJobs,
+			Section:          SectionResources,
+			Name:             "heavy_jobs",
+			Type:             FieldInt,
+			HasMin:           true,
+			Min:              1,
+			HasMax:           true,
+			Max:              64,
+			Stage:            "resources",
+			What:             "Optional number of heavy jobs, such as full tests, that run at the same time on a Mac.",
+			Why:              "macOS has no memory limit for a group of programs, so the kit limits how many heavy jobs start.",
+			Options:          []string{"integer from 1 through 64"},
+			Recommended:      "Omit to derive the number from memory and cores; wskit resource-limits jobs shows it with its reason",
+			Risk:             "Setting it too high lets several full tests fill the memory at once.",
+			Undo:             "Remove heavy_jobs from the profile; the next heavy job uses the derived number.",
+			ManualEquivalent: "Start heavy jobs one after another.",
+		},
+		{
 			Key:              KeyBackupTarget,
 			Section:          SectionBackup,
 			Name:             "target",
@@ -3014,15 +3072,17 @@ type RemoteConfig struct {
 
 // ToolingConfig holds the [tooling] table of a Schema 3 machine profile.
 type ToolingConfig struct {
-	InstallAgents   bool            `toml:"install_agents" json:"install_agents"`
-	GWS             GWSMode         `toml:"gws" json:"gws"`
-	SecretsProvider SecretsProvider `toml:"secrets_provider" json:"secrets_provider"`
-	AntidoteRef     string          `toml:"antidote_ref" json:"antidote_ref"`
-	AptPackages     []string        `toml:"apt_packages,omitempty" json:"apt_packages,omitempty"`
-	BrewFormulae    []string        `toml:"brew_formulae,omitempty" json:"brew_formulae,omitempty"`
-	BrewCasks       []string        `toml:"brew_casks,omitempty" json:"brew_casks,omitempty"`
-	MiseVersion     *string         `toml:"mise_version,omitempty" json:"mise_version,omitempty"`
-	MiseSHA256      *string         `toml:"mise_sha256,omitempty" json:"mise_sha256,omitempty"`
+	InstallAgents            bool              `toml:"install_agents" json:"install_agents"`
+	GWS                      GWSMode           `toml:"gws" json:"gws"`
+	SecretsProvider          SecretsProvider   `toml:"secrets_provider" json:"secrets_provider"`
+	AntidoteRef              string            `toml:"antidote_ref" json:"antidote_ref"`
+	AptPackages              []string          `toml:"apt_packages,omitempty" json:"apt_packages,omitempty"`
+	BrewFormulae             []string          `toml:"brew_formulae,omitempty" json:"brew_formulae,omitempty"`
+	BrewCasks                []string          `toml:"brew_casks,omitempty" json:"brew_casks,omitempty"`
+	MiseVersion              *string           `toml:"mise_version,omitempty" json:"mise_version,omitempty"`
+	MiseSHA256               *string           `toml:"mise_sha256,omitempty" json:"mise_sha256,omitempty"`
+	RepositoryTests          map[string]string `toml:"repository_tests,omitempty" json:"repository_tests,omitempty"`
+	RepositoryTestTimeLimits map[string]string `toml:"repository_test_time_limits,omitempty" json:"repository_test_time_limits,omitempty"`
 }
 
 // SourceControlConfig holds the [source_control] table of a Schema 3 machine profile.
@@ -3067,6 +3127,7 @@ type ResourcesConfig struct {
 	ReserveFixedGiB        *float64       `toml:"reserve_fixed_gib,omitempty" json:"reserve_fixed_gib,omitempty"`
 	ReserveCores           *int64         `toml:"reserve_cores,omitempty" json:"reserve_cores,omitempty"`
 	CPUWeight              *int64         `toml:"cpu_weight,omitempty" json:"cpu_weight,omitempty"`
+	HeavyJobs              *int64         `toml:"heavy_jobs,omitempty" json:"heavy_jobs,omitempty"`
 }
 
 // BackupConfig holds the [backup] table of a Schema 3 machine profile.

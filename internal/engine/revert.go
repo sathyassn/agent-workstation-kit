@@ -1497,7 +1497,7 @@ func (e *Engine) walkRevert(
 		}
 		marked, err := e.finishRevertStep(bk, l, rec, i, step)
 		if err != nil {
-			return sortedUnitSet(staleSet), sortedStringSet(keptSet), err
+			return sortedUnitSet(staleSet), sortedStringSet(keptSet), e.notRecorded(rec, err)
 		}
 		for _, m := range marked {
 			staleSet[m] = true
@@ -1558,6 +1558,7 @@ func (e *Engine) executeUndoStep(
 	var stepManifest *Manifest
 	if existing, merr := e.readManifest(step.Run); merr == nil && existing != nil {
 		left, rerr := e.restore(bk, l, rec, existing, nil, nil)
+		left.forScope(e.opts.Scope)
 		if rerr != nil {
 			return nil, rerr
 		}
@@ -1597,6 +1598,7 @@ func (e *Engine) executeUndoStep(
 	}
 
 	undoTx := newTx(e, l, rec, desc, stepManifest)
+	undoTx.staged = true
 	undoTx.protectedPaths = protectedPaths
 	undoTx.keptDriftPaths = keptDriftPaths
 	undoCtx := withProtectedAccess(ctx, closure)
@@ -1654,7 +1656,7 @@ func (e *Engine) executeUndoStep(
 		DowngradedDeb: downgradedDebs,
 	}
 	if err := e.writeJSON(e.undoReceiptPath(step.Run), ur); err != nil {
-		return nil, err
+		return nil, e.notRecorded(rec, err)
 	}
 	e.fault(PointRevertStepReceipt)
 	return ur, nil
@@ -1705,7 +1707,11 @@ func (e *Engine) replayManifestForRevert(
 		if err := ctx.Err(); err != nil {
 			return nil, nil, fmt.Errorf("revert state %s: %w", st.Provider, err)
 		}
-		if err := e.restoreState(ctx, l, rec, dir, st, nil, undo.watchTargets); err != nil {
+		kept, err := e.restoreState(ctx, l, rec, dir, st, nil, undo.watchTargets)
+		if err == nil && len(kept) > 0 {
+			err = fmt.Errorf("%w: %s", ErrRestoreMismatch, strings.Join(kept, " "))
+		}
+		if err != nil {
 			return nil, nil, fmt.Errorf("%w: %w", ErrRestoreFailed, err)
 		}
 		e.fault(PointRestoreEntry)
@@ -1800,7 +1806,7 @@ func (e *Engine) closeRevert(
 			Outcome:         outcome,
 		}
 		if err := e.writeJSON(e.revertReceiptPath(rec.RunID), rr); err != nil {
-			return err
+			return e.notRecorded(rec, err)
 		}
 		e.fault(PointRevertReceipt)
 	}
@@ -1816,7 +1822,7 @@ func (e *Engine) closeRevertRecord(ctx context.Context, l *locks, rec *Record, k
 	rec.Status = StatusIdle
 	rec.Claim = nil
 	if err := l.withJournal(ctx, func() error { return e.writeRecord(rec) }); err != nil {
-		return err
+		return e.notRecorded(rec, err)
 	}
 	e.fault(PointIdle)
 	return nil
@@ -1859,7 +1865,9 @@ func (e *Engine) resumeRevert(
 			step := rec.Revert.Steps[nextIdx]
 			if ur, uerr := e.readUndoReceipt(step.Run); uerr == nil && ur == nil {
 				if m, merr := e.readManifest(step.Run); merr == nil && m != nil {
-					if left, err = e.restore(bk, l, rec, m, nil, nil); err != nil {
+					left, err = e.restore(bk, l, rec, m, nil, nil)
+					left.forScope(e.opts.Scope)
+					if err != nil {
 						return res, err
 					}
 				}

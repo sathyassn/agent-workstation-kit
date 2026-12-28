@@ -1,0 +1,4 @@
+page = "docs/packages-user.md"
+ubuntu = "Changes nothing and says so. The programs come with the part `packages`."
+mac = "Installs the missing programs of `config/packages.toml` with Homebrew, in the versions that Homebrew offers on that day. An undo leaves them installed. It needs the baseline, and Homebrew must already be installed."
+not_proven = ["That the real Homebrew installs the whole list. The automated tests use a stand-in for `brew`."]

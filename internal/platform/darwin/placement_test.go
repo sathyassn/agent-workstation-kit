@@ -18,8 +18,12 @@ func TestParsePS(t *testing.T) {
 	out := "    1     0     0   0  31 /sbin/launchd\n" +
 		"  501   400   501   0  31 -zsh\n" +
 		"  502   501   501   5  31 /opt/tools/bin/claude\n" +
-		"  503   501   501   5  20 /bin/zsh -l\n" +
-		"  504   501   501   5   4 /opt/tools/bin/codex\n"
+		"  503   501   501   5  20 /bin/zsh\n" +
+		"  504   501   501   5   4 /opt/tools/bin/codex\n" +
+		// ps writes no arguments, but a path or a name can hold blanks.
+		"  505   501   501   0  31 /Library/Agent  Tools/bin/claude\n" +
+		"  506     1     0   0  31 /System/Library/CoreServices/Software Update.app/Contents/MacOS/Software Update\n" +
+		"  507     1     0   0  31 sshd-session: kit [priv]\n"
 	got, err := darwin.ParsePS(out)
 	if err != nil {
 		t.Fatal(err)
@@ -30,6 +34,9 @@ func TestParsePS(t *testing.T) {
 		{PID: 502, PPID: 501, UID: 501, Nice: 5, Priority: 31, Command: "claude"},
 		{PID: 503, PPID: 501, UID: 501, Nice: 5, Priority: 20, Command: "zsh"},
 		{PID: 504, PPID: 501, UID: 501, Nice: 5, Priority: 4, Command: "codex"},
+		{PID: 505, PPID: 501, UID: 501, Nice: 0, Priority: 31, Command: "claude"},
+		{PID: 506, PPID: 1, UID: 0, Nice: 0, Priority: 31, Command: "Software Update"},
+		{PID: 507, PPID: 1, UID: 0, Nice: 0, Priority: 31, Command: "sshd-session: kit [priv]"},
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %+v\nwant %+v", got, want)
@@ -213,6 +220,21 @@ func TestShellWrapperUnit(t *testing.T) {
 	if out, _ := run(); out != "taskpolicy -c utility "+filepath.Join(dir, "nice")+" -n 5 "+shell+" -l\n" {
 		t.Fatalf("default shell: %q", out)
 	}
+	// A terminal app that uses the wrapper as its shell passes options only.
+	// They go to the login shell, never to nice as a program name.
+	for _, opts := range [][]string{{"-l"}, {"-l", "-i"}, {"-lc", "echo hello"}} {
+		want := "taskpolicy -c utility " + filepath.Join(dir, "nice") + " -n 5 " + shell + " " + strings.Join(opts, " ") + "\n"
+		if out, _ := run(opts...); out != want {
+			t.Fatalf("options %q: %q, want %q", opts, out, want)
+		}
+	}
+	// SHELL can name the wrapper itself; it then starts zsh, not itself.
+	loginShell := shell
+	shell = wrapper
+	if out, _ := run("-l"); out != "taskpolicy -c utility "+filepath.Join(dir, "nice")+" -n 5 /bin/zsh -l\n" {
+		t.Fatalf("SHELL names the wrapper: %q", out)
+	}
+	shell = loginShell
 	// Utility QoS (pri 20) + nice 5 counts as inside.
 	writeFile(t, psOut, "  5  20\n")
 	if _, code := run("--inside"); code != 0 {
@@ -236,6 +258,13 @@ func TestShellWrapperUnit(t *testing.T) {
 	}
 	if out, _ := run(shell, "-i"); out != "taskpolicy -c utility "+filepath.Join(dir, "nice")+" -n 5 "+shell+" -i\n" {
 		t.Fatalf("fallback delta on unreadable ps: %q", out)
+	}
+	// Without taskpolicy the shell still starts, and the wrapper does not call it placed.
+	if err := os.Remove(filepath.Join(dir, "taskpolicy")); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := run(shell, "-i"); code != 0 || out != "shell -i placed=0\n" {
+		t.Fatalf("no taskpolicy: code=%d out=%q", code, out)
 	}
 }
 
