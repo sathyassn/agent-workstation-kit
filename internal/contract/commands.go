@@ -155,7 +155,7 @@ func CommandMatrix() []CommandSpec {
 			Verbs:   []Verb{VerbResume, VerbRevert},
 			Scope:   CommandScopePerJournal,
 			RunsAs:  RunsAsJournalAccount,
-			Modes:   []CommandMode{ModePreview, ModeApply},
+			Modes:   []CommandMode{ModePreview, ModeApplyWithApproval},
 		},
 		{
 			Command: "disarm",

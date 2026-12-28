@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ErrInvalidPlist reports malformed Apple XML plist output.
@@ -27,13 +30,45 @@ const (
 	plistTagFalse   = "false"
 )
 
+// ErrPlistText reports a text that wskit does not write into a file for launchd.
+var ErrPlistText = errors.New("a file for launchd cannot hold a text with invalid characters, or with a control character other than a line break or a tab")
+
+// PlistLine is PlistText for a path or a label, which never has several lines.
+func PlistLine(s string) (string, error) {
+	if strings.ContainsAny(s, "\n\t") {
+		return "", fmt.Errorf("%w: %q must be one line without a tab", ErrPlistText, s)
+	}
+	return PlistText(s)
+}
+
+// PlistText returns s for an argument or a variable in a file for launchd. Every such
+// file of the kit uses it or PlistLine.
+//
+// Do not use xml.EscapeText here. It writes a line break as &#xA;, and launchd of macOS
+// 26.5.2 then kept only the first line of the argument, and the job still ended with 0.
+// plutil read all lines of the same file, so neither plutil nor the status of the job
+// shows this fault. A line break that was written as it is, or as &#10;, arrived whole
+// (seen in a virtual Mac on 25 December 2026). So this function writes line breaks and tabs
+// as they are, and escapes only &, < and >, which have names. It refuses all other control
+// characters: XML forbids most of them, and turns a carriage return into a line break.
+func PlistText(s string) (string, error) {
+	if !utf8.ValidString(s) || strings.ContainsFunc(s, notInPlist) {
+		return "", ErrPlistText
+	}
+	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s), nil
+}
+
+func notInPlist(r rune) bool {
+	return unicode.IsControl(r) && r != '\n' && r != '\t' || r == '\uFFFE' || r == '\uFFFF'
+}
+
 func plistName(tag string) xml.Name {
 	return xml.Name{Local: tag}
 }
 
 // parsePlistXML decodes an Apple XML property list (<plist><dict>...</dict></plist>)
-// into Go maps, slices, strings, ints, floats and booleans without external
-// dependencies.
+// into Go maps, slices, strings, integers (see plistInteger), floats and booleans
+// without external dependencies.
 func parsePlistXML(data []byte) (map[string]any, error) {
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	for {
@@ -58,6 +93,10 @@ func parsePlistXML(data []byte) (map[string]any, error) {
 		dict, ok := val.(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("%w: top-level plist value is %T, want dict", ErrInvalidPlist, val)
+		}
+		// Without the end of the document it can be cut off.
+		if err := dec.Skip(); err != nil {
+			return nil, fmt.Errorf("%w: the end is missing: %w", ErrInvalidPlist, err)
 		}
 		return dict, nil
 	}
@@ -88,11 +127,7 @@ func decodePlistElement(dec *xml.Decoder, start xml.StartElement) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		n, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("%w: integer %q: %w", ErrInvalidPlist, text, err)
-		}
-		return n, nil
+		return plistInteger(text)
 	case plistName(plistTagReal):
 		text, err := decodePlistText(dec, start.Name)
 		if err != nil {
@@ -116,6 +151,26 @@ func decodePlistElement(dec *xml.Decoder, start xml.StartElement) (any, error) {
 	default:
 		return nil, fmt.Errorf("%w: unsupported element %v", ErrInvalidPlist, start.Name)
 	}
+}
+
+// plistInteger returns an int64, or a *big.Int for a number that does not fit in one:
+// macOS writes integers of up to 128 bits. Like macOS, it also reads the form 0x1F.
+func plistInteger(text string) (any, error) {
+	digits, base := strings.TrimSpace(text), 10
+	for _, mark := range []string{"0x", "0X"} {
+		if rest, ok := strings.CutPrefix(digits, mark); ok && !strings.HasPrefix(rest, "-") && !strings.HasPrefix(rest, "+") {
+			digits, base = rest, 16
+			break
+		}
+	}
+	n, ok := new(big.Int).SetString(digits, base)
+	if !ok {
+		return nil, fmt.Errorf("%w: integer %q", ErrInvalidPlist, text)
+	}
+	if n.IsInt64() {
+		return n.Int64(), nil
+	}
+	return n, nil
 }
 
 func decodePlistDict(dec *xml.Decoder) (map[string]any, error) {

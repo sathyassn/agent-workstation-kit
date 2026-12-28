@@ -1,10 +1,13 @@
 """Fixture tests for live postcondition parsing; no host state is read."""
 from __future__ import annotations
+import json
 import os
 import pwd
+import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -179,6 +182,27 @@ class VerifierWiringTests(unittest.TestCase):
                 mock.patch("sys.stdout"):
             self.assertFalse(pv.accounts_match(profile))
         sudo.assert_called_once_with(["agent-01", "svc"])
+
+    def test_user_tooling_compares_the_installed_versions_with_the_list(self):
+        plan = {"profile": {"machine": {"platform": "macos"}, "accounts": {"agent": "agent-01"}, "tooling": {"gws": "skip"}},
+                "phases": [{"name": "user-tooling", "command": ["KIT/scripts/install-user-tooling.sh"]}]}
+        entries = {name: value if isinstance(value, list) else [value] for name, value in tomllib.loads((ROOT / "config/mise.toml").read_text())["tools"].items()}
+        complete = {name: {item["version"] if isinstance(item, dict) else item: True for item in items} for name, items in entries.items()}
+        lacking = {**complete, "node": {"24.18.0": True}}
+        for installed, expected in ((complete, True), (lacking, False)):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory).resolve()
+                mise, config, state = home / ".local/bin/mise", home / ".config/mise/config.toml", home / ".local/share/mise/state.json"
+                for file in (mise, config, state):
+                    file.parent.mkdir(parents=True)
+                shutil.copyfile(ROOT / "tests/fixtures/mise-stand-in", mise)
+                mise.chmod(0o755)
+                shutil.copyfile(ROOT / "config/mise.toml", config)
+                state.write_text(json.dumps({"installed": installed, "steps": [], "calls": []}))
+                account = mock.Mock(pw_dir=str(home))
+                with mock.patch.object(pv.pwd, "getpwuid", return_value=account), mock.patch("sys.stdout"), \
+                        mock.patch.dict(os.environ, {"HOME": str(home), "PATH": os.environ["PATH"]}, clear=True):
+                    self.assertEqual(expected, pv.verify_phase(plan, "user-tooling", ROOT))
 
 
 UFW = ROOT / "tests/fixtures/ufw"

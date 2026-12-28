@@ -1,0 +1,9 @@
+#!/bin/sh
+# Stand-in for Python in a test home. The runtimes part asks the installer of mise
+# with it what it would do. The file "refuse" holds what stands in the way.
+[ "$#" = 3 ] && [ "$1" = -I ] && [ "$3" = --baseline ] || exit 64
+[ -s "$2" ] && [ -s "${2%/scripts/*}/config/mise-bootstrap.toml" ] || exit 65
+if [ -f "$HOME/refuse" ]; then
+  echo "ERROR mise: $(cat "$HOME/refuse")" >&2
+  exit 2
+fi

@@ -1,0 +1,4 @@
+page = "docs/machine-identity.md"
+ubuntu = "Sets the host name and the pretty name, and adds one marked block with the host name to `/etc/hosts`."
+mac = "Sets the host name, the computer name and the name in the local network."
+not_proven = ["The names after a restart, and a restart of an Ubuntu whose `/etc/hosts` cloud-init writes."]

@@ -83,22 +83,9 @@ type purposePreset struct {
 }
 
 type presetDefaults struct {
-	Resources  resourceDefaults              `toml:"resources"`
 	FormFactor map[string]formFactorDefaults `toml:"form_factor"`
 	Indexing   indexingDefaults              `toml:"indexing"`
 	Firewall   firewallDefaults              `toml:"firewall"`
-}
-
-type resourceDefaults struct {
-	MemoryHighPercent    int    `toml:"memory_high_percent"`
-	MemoryMaxPercent     int    `toml:"memory_max_percent"`
-	SwapMaxPercent       int    `toml:"swap_max_percent"`
-	MemoryReservePercent int    `toml:"memory_reserve_percent"`
-	OOMDPressurePercent  int    `toml:"oomd_pressure_percent"`
-	Swappiness           any    `toml:"swappiness"`
-	ZramPercent          int    `toml:"zram_percent"`
-	Tmp                  string `toml:"tmp"`
-	DiskFreeFloorPercent int    `toml:"disk_free_floor_percent"`
 }
 
 type formFactorDefaults struct {
@@ -463,6 +450,8 @@ type GeneratedFiles struct {
 	CatalogTable  []byte
 	SchemaTypes   []byte
 	DocsTable     string
+	// PartsPage is nil in a repository without PartsDir.
+	PartsPage []byte
 }
 
 // Generate validates cat and renders all generated Go source files and the
@@ -506,6 +495,9 @@ func loadAndGenerateRepo(repoRoot string) (GeneratedFiles, error) {
 	}
 	out, err := Generate(cat)
 	if err != nil {
+		return GeneratedFiles{}, err
+	}
+	if out.PartsPage, err = RenderPartsPage(repoRoot, cat); err != nil {
 		return GeneratedFiles{}, err
 	}
 	schemaPath := filepath.Join(repoRoot, "schema", "profile.toml")
@@ -759,6 +751,9 @@ func writeRepoWithOps(repoRoot string, ops fileOps) error {
 			data:  upd.updated,
 		})
 	}
+	if out.PartsPage != nil {
+		writes = append(writes, plannedWrite{label: PartsPage, path: filepath.Join(repoRoot, filepath.FromSlash(PartsPage)), data: out.PartsPage})
+	}
 	return commitWrites(writes, ops)
 }
 
@@ -787,6 +782,9 @@ func CheckRepo(repoRoot string) error {
 	checkFile("internal/contract/enums_gen.go", out.ContractEnums)
 	checkFile("internal/units/catalog/catalog_gen.go", out.CatalogTable)
 	checkFile("internal/schema/types_gen.go", out.SchemaTypes)
+	if out.PartsPage != nil {
+		checkFile(PartsPage, out.PartsPage)
+	}
 
 	docUpdates, err := planDocUpdates(repoRoot, out.DocsTable)
 	if err != nil {

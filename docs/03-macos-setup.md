@@ -108,8 +108,10 @@ AWK_PYTHON="$PYTHON_BIN" ./scripts/setup-workstation.sh run \
 The baseline installs missing selected packages and preserves installed versions.
 `tooling.brew_formulae` and `tooling.brew_casks` add approved selections.
 The baseline includes Git/LFS, `gh`, `glab`, `jq`, `mise`, Python, ShellCheck,
-tmux, Ghostty, Chrome, VS Code and OrbStack. It does not create accounts,
-authenticate services, grant privacy permissions or enable remote access.
+tmux, Ghostty, Chrome, VS Code, and Colima with the `docker` command. It does
+not create accounts, authenticate services, grant privacy permissions or enable
+remote access. OrbStack is not in the list, because it needs a paid licence for
+work. An OrbStack that is already installed stays.
 
 Run `brew doctor` and record package versions. Do not accept automatic changes
 to an organization-managed shell, endpoint agent or system extension.
@@ -195,6 +197,9 @@ Requirements:
   Token merely for convenience.
 - Do not run GUI applications as `agent-NN` with `sudo -u`. Log into the actual
   `agent-NN` graphical session.
+- With FileVault on, a person unlocks the disk and signs in after each power
+  cut. Test it once and follow [After a power cut](runbooks/after-power-cut.md).
+  The [power unit](units/power.md) covers sleep and starting again.
 
 ## Phase 5: network and remote access
 
@@ -233,6 +238,21 @@ credentials under `agent-NN` only after following the
 Do not copy `bootstrap-admin` caches, browser profiles, keychains, `.ssh` or
 model credentials into `agent-NN`.
 
+Then say who uses the login. Agent programs run commands without a question
+first only in a login that agents alone use. In the login of a person the kit
+stores the mode in which they ask. Run this as the account itself, after its
+agent programs are installed and before they start for the first time:
+
+```bash
+wskit agent-settings apply
+```
+
+It asks who uses the login and shows what would change, together with the command
+that makes the changes. No answer, or a run without a terminal, means a person.
+In a setup without a terminal, add `--login-used-by agents-only --apply` for an
+account that only agents use. [Agent settings](agent-settings.md) lists what each
+answer writes, how to change the answer and how to undo it.
+
 ## Phase 7: Apple and browser workloads
 
 As a named human, complete only the project-required items:
@@ -242,7 +262,7 @@ As a named human, complete only the project-required items:
 - Configure signing identities through the approved Keychain/CI process.
 - Grant Developer Tools, Screen Recording, Accessibility and Automation access
   only to reviewed tools that need them.
-- Validate OrbStack's Docker-compatible path; use Docker Desktop only for a
+- Validate Colima's Docker-compatible path; use Docker Desktop only for a
   documented compatibility requirement.
 - Install project-pinned Playwright packages and their matching browsers.
 
@@ -276,7 +296,9 @@ and checkpoint evidence to the target and exact plan before phase applies.
 
 For remote Mac mini/Studio hosts, follow the [remote Mac acceptance recipe](runbooks/remote-mac.md):
 verify listener and client TCP before Orca pairing, then authenticated reconnect
-and independently selected named-user Apple Screen Sharing.
+and independently selected named-user Apple Screen Sharing. The
+[Orca unit](units/orca.md) installs Orca, starts it at sign-in and prints the
+pairing steps.
 
 ## Architecture and installer qualification
 
@@ -298,5 +320,5 @@ Homebrew prefixes checked 2026-11-19: [Homebrew installation](https://docs.brew.
 
 The `workloads` phase now calls `check-project-workloads.sh` in the real agent
 account. Its project option installs locked Playwright browsers and runs a
-headless smoke test; its digest-pinned image option runs the OrbStack container
-smoke test. See the [automated setup scopes](runbooks/resumable-setup.md).
+headless smoke test; its digest-pinned image option runs the container
+smoke test in Colima. See the [automated setup scopes](runbooks/resumable-setup.md).

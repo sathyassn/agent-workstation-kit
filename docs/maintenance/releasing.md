@@ -59,13 +59,13 @@ first release. Follow the [repository owner setup checklist](../13-public-releas
 
 | Release | `VERSION` | Git tag |
 |---|---|---|
-| Go, P1 through P2 | `1.0.0-alpha.N` | `v1.0.0-alpha.N` |
-| Go, P3 composition | `1.0.0-beta.N` | `v1.0.0-beta.N` |
-| Go, P4 acceptance | `1.0.0-rc.N` | `v1.0.0-rc.N` |
+| Go, first previews from P1 and P2 | `1.0.0-alpha.N` | `v1.0.0-alpha.N` |
+| Go, the other parts of P2, P3 composition and P4 acceptance | `1.0.0-rc.N` | `v1.0.0-rc.N` |
 | Go, final | `1.0.0` | `v1.0.0` |
 | Frozen Python and shell, fixes only | `0.2.0-rc.N` | `v0.2.0-rc.N` |
 
-Use a positive integer `N` without leading zeroes.
+Use a positive integer `N` without leading zeroes. No beta is planned; the release
+workflow would still accept a tag for `1.0.0-beta.N`.
 
 - **The Python line is frozen.** `0.2.0-rc.7` is the last planned release of
   the Python and shell kit. It gets fixes only (`0.2.0-rc.8` and on) and is
@@ -101,7 +101,9 @@ hook refuses dots in a branch name.
      order, and leaves `## [Unreleased]` empty;
    - drops the "Planned as release" line and deletes the fragments.
 
-   Edit the wording of the new section afterwards if it needs it.
+   Edit the wording of the new section afterwards if it needs it. If
+   `docs/maintenance/release-text.md` exists, it holds the text for the top of the
+   section, and says what to do with it.
 
    A release section is always assembled from all of its sources, so the script
    refuses a version that `CHANGELOG.md` already has. To assemble it again, for
@@ -149,12 +151,15 @@ Never publish a rehearsal. Its `wskit` reports the same version as the real
 release, so delete `~/.local/bin/wskit` and `~/.local/bin/.wskit-bootstrap` on
 the test machine before you install the real one.
 
-The stand-in cannot show how the real GitHub behaves. Only a pushed tag does.
+Asked for the commit of the tag, the stand-in repeats answers that were recorded
+from GitHub. Otherwise it cannot show how the real GitHub behaves. Only a pushed
+tag does.
 
 ## Tag the release (owner)
 
-Before the final `1.0.0`, complete the [release checklist](../13-public-release-checklist.md)
-and meet the criteria below.
+Before the final `1.0.0`, meet the [criteria below](#criteria-for-100). They include
+the rows of the [release checklist](../13-public-release-checklist.md#100-go-kit) that
+must be true before the release.
 
 Use a clean checkout of the release pull request's merge commit. Replace
 `RELEASE_PR_NUMBER` with the merged pull request number. The commands check
@@ -186,7 +191,7 @@ It has two jobs:
 | Job | Rights | What it does |
 |---|---|---|
 | Build | Reads the repository | Stops unless the tag has the right form, fits `VERSION`, and points at a commit on `main`. Verifies the Go modules, runs the fault-injection check, builds the three programs and writes `SHA256SUMS`. |
-| Publish | Writes releases; runs no code from the repository | Checks the files, creates a draft, uploads the files, downloads them again and compares them. Only then it publishes the release. |
+| Publish | Writes releases; runs no code from the repository | Checks the files, creates a draft, uploads the files, downloads them again and compares them. Then it asks GitHub which commit the tag names. Only if that is the commit of the build, it publishes the release. |
 
 `-alpha.N`, `-beta.N` and `-rc.N` become GitHub pre-releases. `v1.0.0` becomes a
 normal release.
@@ -209,7 +214,7 @@ is:
 | What the releases page shows for the tag | What happened | What to do |
 |---|---|---|
 | Nothing | The run failed before it made the draft | Read the error, then choose **Re-run failed jobs** |
-| A draft | The run failed or stopped after it made the draft, or somebody made the draft by hand | Read the error and look at the draft. If the run left it, delete the draft but keep the tag, then choose **Re-run failed jobs** |
+| A draft | The run failed or stopped after it made the draft, or somebody made the draft by hand | Read the error and look at the draft. If the run left it, delete the draft but keep the tag, then choose **Re-run failed jobs**. If the error is about the tag, read [A complete draft](#a-complete-draft) first |
 | A public release | The run published it but got an error back, or it is older than the run | Do not run it again. Check its date, the commit in its notes, its four files and the tag |
 
 - **Re-run failed jobs** depends on what failed. If only the publish job failed,
@@ -222,6 +227,22 @@ is:
   nothing.
 - If the source is wrong, fix it in a new pull request and release the next
   version. Do not move a pushed tag.
+
+#### A complete draft
+
+The question about the tag comes last, so a run that stops there leaves a draft
+with all four files, already compared with the build. The draft is still not a
+release: nobody has confirmed that its tag names the commit it was built from.
+The error says which case it is:
+
+| Error | What to do |
+|---|---|
+| `GitHub gave no answer about the tag` | Read the message of `gh` above the error. If the tag is there and GitHub was only out of reach, delete the draft but keep the tag, then choose **Re-run failed jobs**. It takes the same build and repeats every check |
+| `The tag names another commit than this build` | Somebody moved the tag. Do not run it again. Find out who moved it and why, delete the draft, and release the next version |
+
+A repeated run uses the workflow file of the tagged commit. If that file itself
+is wrong, every repeat stops at the same place. Then delete the draft, keep the
+tag, fix the workflow in a new pull request and release the next version.
 
 A frozen Python fix has no build workflow and no Go assets. The owner tags its
 release pull request's merge commit as `v0.2.0-rc.N` with the tag step above.
@@ -253,20 +274,34 @@ The final `1.0.0` is cut only when all of these hold (EPC-030):
 
 - [ ] The epics for 1.0.0 in the roadmap are merged, each with its evidence.
       Checklist row: [criterion 1](../13-public-release-checklist.md#criterion-1-roadmap-epics-merged).
-- [ ] An agent conducts one clean setup on a supported Linux machine and one
-      on a supported macOS machine, from the interview to the stable point,
-      with one deliberate interrupt it diagnoses and resumes, covering both
-      account topologies and a `developer` run on a portable Mac.
+- [ ] An agent conducts two clean setups, the runs L1 and M1 of the
+      [run matrix](../13-public-release-checklist.md#run-matrix): L1 on Ubuntu
+      with separate accounts, and M1 on a virtual Mac with a single account. Each
+      goes from the interview to the stable point, with one deliberate interrupt
+      it diagnoses and resumes. Together they cover both account topologies. The
+      release text names what no real Mac has shown, and among it the run on a
+      portable Mac. If L1 is a virtual machine, it also names what no physical
+      Ubuntu machine has shown.
       Checklist row: [criterion 2](../13-public-release-checklist.md#criterion-2-one-clean-setup-on-each-supported-os).
-- [ ] `revert --to baseline` passes the match digest on each.
+- [ ] `revert --to baseline` passes the match digest on L1 and on M1. It runs on
+      M1 itself; no fixture takes its place.
       Checklist row: [criterion 3](../13-public-release-checklist.md#criterion-3-revert-to-baseline).
-- [ ] The doctor is green, and a docs-only walkthrough passes.
+- [ ] The doctor is green on L1 and on M1, and a docs-only walkthrough passes.
       Checklist row: [criterion 4](../13-public-release-checklist.md#criterion-4-doctor-green-and-a-docs-only-walkthrough).
-- [ ] The [release checklist](../13-public-release-checklist.md) is complete.
+- [ ] Every row of the [release checklist](../13-public-release-checklist.md#100-go-kit)
+      that must be true before the release is checked. The owner closes the rows
+      under [After publishing](../13-public-release-checklist.md#after-publishing)
+      later.
       Checklist row: [criterion 5](../13-public-release-checklist.md#criterion-5-release-checklist-complete).
+
+These criteria allow the release. The Kit counts as finished only after it has
+passed on the first real Mac, which comes
+[after the release](../13-public-release-checklist.md#real-macs-after-the-release).
 
 ## After the release
 
+- For `1.0.0`, the owner closes the checklist rows under
+  [After publishing](../13-public-release-checklist.md#after-publishing).
 - Private fleets change `kit.lock` to the new version in a reviewed pull
   request; `validate-fleet.py` checks it matches the kit checkout.
 - Record the release wherever the owner tracks releases.

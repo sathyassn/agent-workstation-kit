@@ -43,8 +43,12 @@ type afterFile struct {
 	Files   []struct {
 		Path   string                 `json:"path"`
 		States []engine.ManifestEntry `json:"states"`
+		Placed bool                   `json:"placed"`
 		Left   bool                   `json:"left"`
 	} `json:"files"`
+	Settings []struct {
+		Left bool `json:"left"`
+	} `json:"settings"`
 }
 
 func (w *world) afterPath(id contract.RunID) string {
@@ -110,14 +114,19 @@ func assertLeft(t *testing.T, w *world, err error, paths ...string) {
 			t.Errorf("%s is not named in %v", p, err)
 		}
 	}
-	marked := 0
-	for _, f := range w.after(t, rec.RunID).Files {
+	marked, after := 0, w.after(t, rec.RunID)
+	for _, f := range after.Files {
 		if f.Left {
 			marked++
 		}
 	}
+	for _, s := range after.Settings {
+		if s.Left {
+			marked++
+		}
+	}
 	if marked != len(paths) {
-		t.Errorf("after.json marks %d files as left, want %d", marked, len(paths))
+		t.Errorf("after.json marks %d targets as left, want %d", marked, len(paths))
 	}
 	w.assertNoTemps(t)
 }
@@ -237,8 +246,9 @@ func TestRollbackAfterRepeatedState(t *testing.T) {
 	}
 }
 
-// TestRollbackAfterUnfinishedWrite: when the last write did not end, the file
-// can be as after the write before it or as after this one. Both are the run's.
+// TestRollbackAfterUnfinishedWrite: when the last write did not end, nothing
+// proves whose the file is, whether the new content is in place or not. It
+// stays and is named.
 func TestRollbackAfterUnfinishedWrite(t *testing.T) {
 	requireFaultInjection(t)
 	for _, reached := range []bool{false, true} {
@@ -251,7 +261,9 @@ func TestRollbackAfterUnfinishedWrite(t *testing.T) {
 				if p != engine.PointAtomicTemp || len(temps) != 1 {
 					return
 				}
-				if writes++; writes != 2 {
+				// Each write is seen twice: at the note about its new state, and
+				// directly before its rename.
+				if writes++; writes != 4 {
 					return
 				}
 				// The rename of the second write finds no temporary file and
@@ -269,21 +281,26 @@ func TestRollbackAfterUnfinishedWrite(t *testing.T) {
 		})
 		u := &fileApplyUnit{apply: writeInTurn("first\n", "second\n")}
 		err := e.Apply(t.Context(), u, testPlan())
-		if !errors.Is(err, engine.ErrApplyFailed) || errors.Is(err, engine.ErrFilesLeft) || writes < 2 {
-			t.Fatalf("reached %v: err = %v after %d writes, want ErrApplyFailed and no file left", reached, err, writes)
+		if writes < 4 {
+			t.Fatalf("reached %v: only %d writes: %v", reached, writes, err)
 		}
-		w.assertState(t, originalState(), "after the rollback")
+		want := originalState()
+		want[pathA] = ptr("first\n")
+		if reached {
+			want[pathA] = ptr("second\n")
+		}
+		w.assertState(t, want, "after the rollback")
+		assertLeft(t, w, err, pathA)
 	}
 }
 
-// TestRecoveryAcceptsLastTwoStates: a crash does not tell whether the last
-// recorded change happened, so that state and the one before it are the run's.
-// An older one is not.
-func TestRecoveryAcceptsLastTwoStates(t *testing.T) {
+// TestRecoveryAcceptsOnlyTheLastState: a file in an earlier state of the run
+// was set back by somebody else.
+func TestRecoveryAcceptsOnlyTheLastState(t *testing.T) {
 	for _, tc := range []struct {
 		content string
 		left    bool
-	}{{"third\n", false}, {"second\n", false}, {"first\n", true}} {
+	}{{"third\n", false}, {"second\n", true}, {"first\n", true}} {
 		w := newWorld(t)
 		u := &fileApplyUnit{apply: writeInTurn("first\n", "second\n", "third\n")}
 		w.abandon(t, engine.PointApplied, u)
@@ -399,6 +416,46 @@ func TestRollbackAfterCommand(t *testing.T) {
 	}
 }
 
+// TestRollbackKeepsAnEditDuringACommand: nobody can tell an edit that a person
+// makes while a command runs from the command's own change. The rollback puts the
+// file back, and what was there is saved and named.
+func TestRollbackKeepsAnEditDuringACommand(t *testing.T) {
+	const newFile = "a file that a person made\n"
+	w := newWorld(t)
+	w.cont.SetRun(func(context.Context, platform.LaunchSpec) (contract.CommandResult, error) {
+		return contract.CommandResult{}, errors.Join(w.save(pathB, personEdit), w.save(pathD, newFile))
+	})
+	e, _ := w.engine(t)
+	u := &fileApplyUnit{apply: func(ctx context.Context, tx contract.FileTx) error {
+		if _, err := tx.(contract.Tx).Run(ctx, contract.Command{Argv: []string{"/usr/bin/true"}}); err != nil {
+			return err
+		}
+		return errNotRestored
+	}}
+	err := e.Apply(t.Context(), u, testPlan())
+	if !errors.Is(err, engine.ErrApplyFailed) || engine.ExitCode(err) != contract.ExitFailed {
+		t.Fatalf("err = %v (exit %d), want ErrApplyFailed and exit 1", err, engine.ExitCode(err))
+	}
+	w.assertState(t, originalState(), "after the rollback")
+	for path, want := range map[string]string{pathB: personEdit, pathD: newFile} {
+		named := false
+		for line := range strings.Lines(err.Error()) {
+			_, copied, ok := strings.Cut(strings.TrimSpace(line), "your edit is in ")
+			if !ok || !strings.HasPrefix(line, path+" ") {
+				continue
+			}
+			named = true
+			// #nosec G304 -- the copy is in the journal of the test.
+			if data, rerr := os.ReadFile(copied); rerr != nil || string(data) != want {
+				t.Errorf("the copy of %s holds %q, %v; want %q", path, data, rerr, want)
+			}
+		}
+		if !named {
+			t.Errorf("the message names no copy of %s:\n%v", path, err)
+		}
+	}
+}
+
 // TestLeftFileDoesNotBlockNextApply: after a rollback that left a file the
 // next apply starts, takes that file as its own "before", and its rollback
 // keeps it.
@@ -510,8 +567,8 @@ func TestRecoveryHonoursLeft(t *testing.T) {
 	}
 }
 
-// TestRecoveryWithoutUsableRecord: a missing, damaged or unknown after.json
-// means that nothing is known to be ours. Changed files stay and are named.
+// TestRecoveryWithoutUsableRecord: with a missing, damaged or unknown
+// after.json the recovery changes nothing and the run stays open.
 func TestRecoveryWithoutUsableRecord(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -533,7 +590,7 @@ func TestRecoveryWithoutUsableRecord(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			return os.WriteFile(p, []byte(strings.Replace(string(data), `"version": 1`, `"version": 99`, 1)), 0o600) //nolint:gosec // test temp journal
+			return os.WriteFile(p, []byte(strings.Replace(string(data), `"version": 2`, `"version": 99`, 1)), 0o600) //nolint:gosec // test temp journal
 		}},
 	}
 	for _, tc := range tests {
@@ -549,12 +606,9 @@ func TestRecoveryWithoutUsableRecord(t *testing.T) {
 			e, _ := w.engine(t)
 			_, err := e.Resume(t.Context(), resolverFor(u), engine.ResumeOptions{RestoreOnly: true})
 			w.assertState(t, appliedState(), "after the recovery")
-			var left *engine.FilesLeftError
-			if !errors.As(err, &left) || len(left.Files) != 4 || left.Unknown == "" {
-				t.Fatalf("err = %v, want all four files left and the reason", err)
-			}
-			if rec := w.record(t); rec.Status != engine.StatusIdle {
-				t.Fatalf("record = %+v, want idle", rec)
+			assertExit(t, "recovery", err, contract.ExitRecoveryBlocks)
+			if rec := w.record(t); rec.Status == engine.StatusIdle {
+				t.Fatalf("record = %+v, want an open run", rec)
 			}
 			if now, _ := os.ReadFile(path); string(now) != string(spoiled) { //nolint:gosec // test temp journal
 				t.Fatalf("the unusable record was replaced")
@@ -589,7 +643,7 @@ func TestCrashBetweenRecordAndChange(t *testing.T) {
 	w.table.Kill(self)
 	w.assertState(t, originalState(), "at the crash")
 	rec := w.after(t, w.record(t).RunID)
-	if rec.Version != 1 || rec.Unit != contract.UnitShell || len(rec.Files) != 1 || rec.Files[0].Path != pathA || len(rec.Files[0].States) != 1 {
+	if rec.Version != 2 || rec.Unit != contract.UnitShell || len(rec.Files) != 1 || rec.Files[0].Path != pathA || len(rec.Files[0].States) != 1 {
 		t.Fatalf("after.json = %+v, want the one state planned for pathA", rec)
 	}
 	next, _ := w.engine(t)

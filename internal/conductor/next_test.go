@@ -160,13 +160,38 @@ func TestNextGolden(t *testing.T) {
 			if err != nil || string(data) != string(want) {
 				t.Fatalf("fixture %s differs: %v\n%s", tc.name, err, data)
 			}
-			if len(got.ApplyArgv) > 0 && !slices.Contains(got.ApplyArgv, file) {
-				t.Errorf("apply split the path: %v", got.ApplyArgv)
+			if tc.name != "planner-user" && got.Unit != nil && !slices.Contains(got.PreviewArgv, file) {
+				t.Errorf("the preview split the path: %v", got.PreviewArgv)
 			}
 			if got.Root && (len(got.ApplyArgv) != 0 || got.Handover == nil) {
 				t.Errorf("root action must be a hand-over: %+v", got)
 			}
 		})
+	}
+}
+
+// A plan does not hold the options of the parts, so nothing is applied with others
+// than those that a person chose.
+func TestNextOfAPlanWithAConfiguration(t *testing.T) {
+	t.Parallel()
+	const file = "/tmp/plan (review).json"
+	for unit, want := range map[contract.UnitID][]string{
+		contract.UnitBrowserTunnel:  nil,
+		contract.UnitAgentPlacement: {program, "setup", optionUnit, "agent-placement", optionPlanFile, file, optionApply},
+	} {
+		p := buildPlan(t, planner.Config{}, planner.Selectors{Platform: "ubuntu-24.04", Units: []contract.UnitID{unit}})
+		p.PreviewOnly = false
+		p.InputDigests[planner.InputConfig] = p.Digest
+		progress := Progress{Units: map[contract.UnitID]contract.Outcome{}, Gates: map[planner.GateID]contract.Outcome{planner.GateRecovery: contract.OutcomeVerified}}
+		for _, u := range p.Units {
+			if u.ID != unit {
+				progress.Units[u.ID] = contract.OutcomeVerified
+			}
+		}
+		n := Next(p, progress, Source{PlanFile: file})
+		if n.Unit == nil || *n.Unit != unit || !slices.Equal(n.ApplyArgv, want) || (len(n.BlockedBy) == 0) != (want != nil) {
+			t.Errorf("%s: %+v", unit, n)
+		}
 	}
 }
 

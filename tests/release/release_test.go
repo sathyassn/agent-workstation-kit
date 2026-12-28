@@ -91,8 +91,8 @@ func checkBuildTags(info []byte, label string) error {
 			continue
 		}
 		for _, tag := range strings.Split(*setting.Value, ",") {
-			if tag == "faultinject" {
-				return fmt.Errorf("%w: %s was built with the faultinject tag", errFaultInjection, label)
+			if tag == "faultinject" || tag == "wskit_testhome" {
+				return fmt.Errorf("%w: %s was built with the %s tag", errFaultInjection, label, tag)
 			}
 		}
 	}

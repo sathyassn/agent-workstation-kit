@@ -5,25 +5,28 @@ package cli
 import (
 	"fmt"
 
-	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/linux"
 )
 
-func newUserEngine(journalDir, hostLock, _ string) (*engine.Engine, error) {
+func userContainment(string) (engine.Containment, error) {
 	cont, err := linux.NewContainment()
 	if err != nil {
 		return nil, fmt.Errorf("prepare Linux containment: %w", err)
 	}
-	eng, err := engine.New(engine.Options{
-		JournalDir:  journalDir,
-		HostLock:    hostLock,
-		Scope:       contract.ScopeUser,
-		Containment: cont,
-		Inspector:   linux.NewProcessInspector(),
-	})
+	return cont, nil
+}
+
+// programStarter only says whether a program of this account can start. It is nil when
+// something is wrong with systemd, because that is for the engine to say.
+func programStarter() engine.Containment {
+	cont, err := linux.NewContainment()
 	if err != nil {
-		return nil, fmt.Errorf("open user engine: %w", err)
+		return nil
 	}
-	return eng, nil
+	return cont
+}
+
+func userProcessInspector() (engine.ProcessInspector, error) {
+	return linux.NewProcessInspector(), nil
 }

@@ -37,7 +37,7 @@ const (
 	KeyDiskFreeFloorGiB     contract.ConfigKey = "resources.disk_free_floor_gib"
 )
 
-// Sizing constants matching ADR 0005 section 7a, registry/presets.toml and TSK-034.
+// Sizing constants matching ADR 0005 section 7a and TSK-034.
 const (
 	KiBPerGiB               uint64 = 1024 * 1024
 	BytesPerGiB             uint64 = 1024 * 1024 * 1024
@@ -135,7 +135,7 @@ const (
 const (
 	oomdFallbackUnavailable = "systemd-oomd is unavailable; MemoryHigh throttles agent work under pressure and MemoryMax runs the kernel OOM killer inside agent-work.slice only"
 	oomdFallbackOptOut      = "disabled by resources.oomd=off; MemoryHigh throttles agent work under pressure and MemoryMax runs the kernel OOM killer inside agent-work.slice only"
-	managedFileHeader       = "# Managed by agent-workstation-kit (resource-limits); undo with wskit revert."
+	managedFileHeader       = "# Managed by agent-workstation-kit (resource-limits); undo with wskit resource-limits revert."
 	unitSectionHeader       = "[Unit]"
 	sliceSectionHeader      = "[Slice]"
 	defaultFallbackCacheDir = "/var/tmp/agent-workstation-kit"
@@ -254,7 +254,6 @@ type Ceiling struct {
 	TmpCacheBaseDir string
 	TmpCacheTmpDir  string
 	TmpCacheXDGDir  string
-	TmpWarning      string
 
 	// Disk free-space floors (TSK-031).
 	DiskFloorEnabled    bool
@@ -819,6 +818,10 @@ func computeTmpPolicy(spec HostSpec, cfg Config, c *Ceiling, addNonDefault func(
 	if spec.Tmp.UnsafeLink && cfg.TmpMode != TmpModeKeep {
 		return fmt.Errorf("%w: %s is an unexpected symbolic link", ErrUnsafeTarget, linux.TmpMountMaskPath)
 	}
+	// After a restart /tmp is on the disk because of the mask. A plan without it
+	// would take the mask away again.
+	masked := spec.Tmp.Masked && !spec.Tmp.IsTmpfs
+	const tmpStaysOnDisk = "stays on the disk, because tmp.mount is masked"
 	baseDir := defaultFallbackCacheDir
 	if cfg.TmpCacheDir != "" {
 		if err := validateTmpCacheDir(cfg.TmpCacheDir); err != nil {
@@ -858,6 +861,9 @@ func computeTmpPolicy(spec HostSpec, cfg Config, c *Ceiling, addNonDefault func(
 		addNonDefault(KeyTmpMode)
 		c.TmpSource = SourceOverride
 		switch {
+		case masked:
+			c.TmpAction = TmpActionMaskTmpMount
+			c.TmpDerivation = tmpStaysOnDisk
 		case !spec.Tmp.IsTmpfs:
 			c.TmpAction = TmpActionUnchanged
 			c.TmpDerivation = "unchanged (/tmp is already disk-backed)"
@@ -871,6 +877,9 @@ func computeTmpPolicy(spec HostSpec, cfg Config, c *Ceiling, addNonDefault func(
 	default:
 		c.TmpSource = SourceDefault
 		switch {
+		case masked:
+			c.TmpAction = TmpActionMaskTmpMount
+			c.TmpDerivation = tmpStaysOnDisk
 		case !spec.Tmp.IsTmpfs:
 			c.TmpAction = TmpActionUnchanged
 			c.TmpDerivation = "unchanged (default: /tmp is already disk-backed)"
@@ -884,7 +893,6 @@ func computeTmpPolicy(spec HostSpec, cfg Config, c *Ceiling, addNonDefault func(
 			c.TmpAction = TmpActionRedirectCaches
 			c.TmpDerivation = fmt.Sprintf("/tmp is tmpfs from %s (mount left intact); redirect agent TMPDIR=%s and XDG_CACHE_HOME=%s off tmpfs (default: auto; takes effect in new sessions)",
 				spec.Tmp.Source, c.TmpCacheTmpDir, c.TmpCacheXDGDir)
-			c.TmpWarning = fmt.Sprintf("/tmp is tmpfs from %s; leaving mount intact and redirecting agent caches to %s", spec.Tmp.Source, c.TmpCacheBaseDir)
 		}
 	}
 	return nil
@@ -983,7 +991,7 @@ func EvaluateDiskFloors(usages []linux.DiskUsage, c Ceiling) []DiskFloorAlert {
 		if len(g.paths) > 1 {
 			pathDesc = fmt.Sprintf("%s (also %s)", g.paths[0], strings.Join(g.paths[1:], ", "))
 		}
-		msg := fmt.Sprintf("WARN: %s has %.1f%% (%s of %s) free, below %s; %s",
+		msg := fmt.Sprintf("Little free space: %s has %.1f%% (%s of %s) free, below %s; %s",
 			pathDesc, u.FreePercent, formatBytesGiB(u.AvailBytes), formatBytesGiB(u.TotalBytes), floorLabel, DiskCleanupGuidance)
 		alerts = append(alerts, DiskFloorAlert{
 			Path:        g.paths[0],
@@ -1133,49 +1141,6 @@ func formatBytesGiB(b uint64) string {
 	return fmt.Sprintf("%.1f GiB", float64(b)/float64(BytesPerGiB))
 }
 
-// FormatPlan renders a deterministic human-readable summary of the planned
-// ceiling, showing every derivation, explicit override label, and oomd status
-// or fallback.
-func (c Ceiling) FormatPlan(agentAccount string, vendorOverrideCount int) string {
-	return c.FormatPlanWithAlerts(agentAccount, vendorOverrideCount, nil)
-}
-
-// FormatPlanWithAlerts renders the deterministic human-readable plan summary
-// including swap, zram, /tmp, disk free-space floor settings and any low-space
-// alerts with cleanup guidance.
-func (c Ceiling) FormatPlanWithAlerts(agentAccount string, vendorOverrideCount int, alerts []DiskFloorAlert) string {
-	lines := []string{
-		fmt.Sprintf("Agent work ceiling for %s", agentAccount),
-		fmt.Sprintf("  Slice:              %s under %s", linux.AgentWorkSliceName, linux.AgentParentSliceName),
-		fmt.Sprintf("  Host memory:        %s", formatGiB(c.TotalRAMKiB)),
-		fmt.Sprintf("  Host CPUs:          %d", c.CPUCores),
-		fmt.Sprintf("  Host role:          %s (%s)", c.Role, c.RoleReason),
-		fmt.Sprintf("  Reserve:            %s [%s] = %s", formatGiB(c.ReserveKiB), c.ReserveSource, c.ReserveDerivation),
-		fmt.Sprintf("  MemoryMax:          %s [%s] = %s", formatGiB(c.MemoryMaxKiB), c.MemoryMaxSource, c.MemoryMaxDerivation),
-		fmt.Sprintf("  MemoryHigh:         %s [%s] = %s", formatGiB(c.MemoryHighKiB), c.MemoryHighSource, c.MemoryHighDerivation),
-		fmt.Sprintf("  MemorySwapMax:      %s [%s] = %s", formatGiB(c.SwapMaxKiB), c.SwapMaxSource, c.SwapMaxDerivation),
-		fmt.Sprintf("  Outside the slice:  %s (%s)", formatGiB(c.TotalRAMKiB-c.MemoryMaxKiB), c.ReserveNote),
-		fmt.Sprintf("  CPUWeight:          %d [%s] = %s", c.CPUWeight, c.CPUWeightSource, c.CPUWeightDerivation),
-		fmt.Sprintf("  CPUQuota:           %d%% [%s] = %s", c.CPUQuotaPercent, c.CPUQuotaSource, c.CPUQuotaDerivation),
-		fmt.Sprintf("  TasksMax:           %d (%s)", c.TasksMax, c.TasksMaxDerivation),
-	}
-	if c.OOMDEnabled {
-		lines = append(lines, fmt.Sprintf("  oomd:               %s; overrides %d vendor default drop-in(s)", c.OOMDDerivation, vendorOverrideCount))
-	} else {
-		lines = append(lines, fmt.Sprintf("  oomd:               fallback: %s", c.OOMDFallback))
-	}
-	lines = append(lines,
-		fmt.Sprintf("  vm.swappiness:      [%s] %s", c.SwappinessSource, c.SwappinessDerivation),
-		fmt.Sprintf("  zram:               [%s] %s", c.ZramSource, c.ZramDerivation),
-		fmt.Sprintf("  /tmp policy:        [%s] %s", c.TmpSource, c.TmpDerivation),
-		fmt.Sprintf("  Disk free floor:    [%s] %s", c.DiskFloorSource, c.DiskFloorDerivation),
-	)
-	for _, a := range alerts {
-		lines = append(lines, "  Disk space alert:   "+a.Message)
-	}
-	return strings.Join(lines, "\n") + "\n"
-}
-
 // RenderAgentWorkSlice renders /etc/systemd/user/agent-work.slice for the
 // target agent account and computed ceiling.
 func RenderAgentWorkSlice(agentAccount string, c Ceiling) []byte {
@@ -1240,8 +1205,9 @@ func RenderSwappinessSysctl(swappiness int) []byte {
 	return []byte(strings.Join(lines, "\n") + "\n")
 }
 
-// RenderZramGeneratorConf renders /etc/systemd/zram-generator.conf for a zram0
-// device sized to zramPercent% of RAM with zstd compression.
+// RenderZramGeneratorConf renders the kit's own file beside the main settings of
+// zram-generator: a zram0 device sized to zramPercent% of RAM with zstd
+// compression.
 func RenderZramGeneratorConf(zramPercent int) []byte {
 	lines := []string{
 		managedFileHeader,
@@ -1274,18 +1240,4 @@ func RenderTmpCacheProfile(agentAccount, tmpDir, xdgCacheDir string) ([]byte, er
 		"fi",
 	}
 	return []byte(strings.Join(lines, "\n") + "\n"), nil
-}
-
-// RenderResourceFloorsConf renders /etc/agent-workstation-kit/resource-floors.conf
-// recording the approved disk free-space floor for Verify and doctor.
-func RenderResourceFloorsConf(c Ceiling) []byte {
-	lines := []string{
-		managedFileHeader,
-	}
-	if c.DiskFloorBytes > 0 {
-		lines = append(lines, fmt.Sprintf("disk_free_floor_gib=%s", c.DiskFloorGiBText))
-	} else {
-		lines = append(lines, fmt.Sprintf("disk_free_floor_percent=%d", c.DiskFloorPercent))
-	}
-	return []byte(strings.Join(lines, "\n") + "\n")
 }

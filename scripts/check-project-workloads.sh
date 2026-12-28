@@ -7,7 +7,7 @@ source "$script_dir/lib/common.sh"
 agent_account=''
 project=''
 image=''
-start_orbstack=false
+start_colima=false
 check_only=false
 engine_timeout=60
 while (($#)); do
@@ -15,12 +15,12 @@ while (($#)); do
     --agent) agent_account=${2:?Missing agent}; shift 2 ;;
     --project) project=${2:?Missing project}; shift 2 ;;
     --container-image) image=${2:?Missing pinned image}; shift 2 ;;
-    --start-orbstack) start_orbstack=true; shift ;;
+    --start-colima) start_colima=true; shift ;;
     --apply) APPLY_CHANGES=true; shift ;;
     --check) check_only=true; shift ;;
     --engine-timeout) engine_timeout=${2:?Missing timeout}; shift 2 ;;
     --help|-h)
-      printf '%s\n' 'Usage: check-project-workloads.sh --agent USER [--project DIR] [--container-image NAME@sha256:DIGEST] [--start-orbstack] [--engine-timeout SECONDS] [--check|--apply]'
+      printf '%s\n' 'Usage: check-project-workloads.sh --agent USER [--project DIR] [--container-image NAME@sha256:DIGEST] [--start-colima] [--engine-timeout SECONDS] [--check|--apply]'
       exit 0 ;;
     *) die "Unknown option: $1" ;;
   esac
@@ -42,15 +42,20 @@ if [[ -n "$project" ]]; then
   project=$(cd "$project" && pwd)
 fi
 if [[ "$host_os" == Darwin ]]; then
-  [[ -d '/Applications/OrbStack.app' ]] || die 'Install the selected OrbStack cask through the packages scope first.'
-  command_exists docker || die 'Docker CLI is unavailable; finish the selected OrbStack setup as this user.'
-  engine=(docker --context orbstack)
-  if [[ "$start_orbstack" == true ]]; then
-    [[ $(stat -f %Su /dev/console) == "$agent_account" ]] || die 'Start OrbStack only inside the intended active graphical user session.'
-    run open -a OrbStack
+  # A new Mac agent shell may not yet have loaded Homebrew's environment.
+  if ! command_exists colima || ! command_exists docker; then PATH="/opt/homebrew/bin:$PATH"; export PATH; fi
+  command_exists colima || die 'Colima is missing; install the selected Homebrew packages through the packages scope first.'
+  command_exists docker || die 'The docker command is missing; install the selected Homebrew packages through the packages scope first.'
+  engine=(docker --context colima)
+  if [[ "$start_colima" == true ]]; then
+    [[ $(stat -f %Su /dev/console) == "$agent_account" ]] || die 'Start Colima only while this account is signed in at the screen.'
+    # Without this option Colima makes its own Docker context the active one.
+    started_at=$SECONDS
+    run colima start --activate=false
+    if [[ "$APPLY_CHANGES" == true ]]; then log "Colima started after $((SECONDS - started_at)) seconds."; fi
   fi
 else
-  [[ "$start_orbstack" != true ]] || die '--start-orbstack applies only to macOS.'
+  [[ "$start_colima" != true ]] || die '--start-colima applies only to macOS.'
   command_exists podman || die 'Rootless Podman is missing; complete the approved machine scope first.'
   engine=(podman --remote=false)
 fi
@@ -59,14 +64,39 @@ if [[ "$check_only" == true || "$APPLY_CHANGES" == true ]]; then
     rootless=$("${engine[@]}" info --format '{{.Host.Security.Rootless}}') || die 'Cannot inspect Podman; verify the agent account and subordinate ID ranges.'
     [[ "$rootless" == true ]] || die 'Container smoke requires rootless Podman; never use sudo or the Docker group.'
   else
+    # A question to docker can hang. Each one ends after 10 seconds, or earlier when less
+    # of the wait is left. macOS has no timeout command.
+    engine_answers() {
+      local limit=$1 question
+      "${engine[@]}" info >/dev/null 2>&1 &
+      question=$!
+      limit=$((SECONDS + limit))
+      while kill -0 "$question" 2>/dev/null; do
+        if ((SECONDS >= limit)); then
+          kill -KILL "$question" 2>/dev/null || true
+          wait "$question" 2>/dev/null || true
+          return 1
+        fi
+        sleep 0.1
+      done
+      wait "$question"
+    }
+    asked_at=$SECONDS
+    answer_limit=10
     deadline=$SECONDS
-    if [[ "$start_orbstack" == true ]]; then deadline=$((SECONDS + engine_timeout)); fi
+    if [[ "$start_colima" == true ]]; then
+      deadline=$((SECONDS + engine_timeout))
+      if ((engine_timeout < answer_limit)); then answer_limit=$((engine_timeout > 0 ? engine_timeout : 1)); fi
+    fi
     waiting=false
-    until "${engine[@]}" info >/dev/null 2>&1; do
-      ((SECONDS < deadline)) || die 'OrbStack engine is not ready. Complete its license/privacy prompts in this session, then resume. Use --start-orbstack only in the actual graphical owner session.'
-      if [[ "$waiting" != true ]]; then log 'Waiting for OrbStack; finish any native license/privacy prompts in the active agent session.'; waiting=true; fi
+    until engine_answers "$answer_limit"; do
+      ((SECONDS < deadline)) || die 'Colima does not answer. Look at "colima status" in this account, or run this script again with --start-colima.'
+      if [[ "$waiting" != true ]]; then log 'Waiting until docker answers.'; waiting=true; fi
       sleep 1
+      remaining=$((deadline - SECONDS))
+      if ((remaining < answer_limit)); then answer_limit=$((remaining > 0 ? remaining : 1)); fi
     done
+    if [[ "$start_colima" == true ]]; then log "docker answered $((SECONDS - asked_at)) seconds after that."; fi
   fi
 else
   log 'PREVIEW verify the account-owned container engine after apply; global Docker context is preserved.'

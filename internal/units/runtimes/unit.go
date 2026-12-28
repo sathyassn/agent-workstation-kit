@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,10 +37,10 @@ const RepoInstallTargetPrefix = "mise:install:"
 const (
 	filePerm              fs.FileMode = 0o600
 	dirPerm               fs.FileMode = 0o700
-	installTimeout                    = 5 * time.Minute
 	maxCachedPlans                    = 32
 	envKeyHome                        = "HOME"
 	envKeyPath                        = "PATH"
+	envProgram                        = "/usr/bin/env"
 	driftMissingSuffix                = " missing"
 	driftNonRegularSuffix             = " is not a regular file"
 	driftVerifiedSuffix               = " differs from verified state"
@@ -75,6 +76,9 @@ type Host interface {
 	ReadFile(ctx context.Context, path string) (FileState, error)
 	EnsureDir(ctx context.Context, path string, perm fs.FileMode) error
 	MiseBinary(ctx context.Context) (string, error)
+	// PlanMise says how an account without mise gets it, and InstallMise does it.
+	PlanMise(ctx context.Context) (MiseInstall, error)
+	InstallMise(ctx context.Context, tx contract.Tx) error
 	VerifyPinAvailability(ctx context.Context, pin RuntimePin) error
 	InstalledVersion(ctx context.Context, name string) (string, error)
 	// VerifyToolVersion checks that the upstream source serves tool at the
@@ -109,6 +113,7 @@ type OSHost struct {
 	osName        string
 	homeDir       string
 	miseOverride  string
+	mise          MiseSource
 	pinChecker    PinChecker
 	versionProbe  VersionProbe
 	toolChecker   ToolVersionChecker
@@ -209,8 +214,10 @@ func checkToolSpec(tool, version string) error {
 	return nil
 }
 
-// miseQuery runs one read-only mise query in dir with only HOME and PATH in
-// its environment, and returns its standard output, bounded in size and time.
+// miseQuery runs one read-only mise query in dir and returns its standard output,
+// bounded in size and time. Its environment has only HOME, PATH, the variables of
+// QuestionEnv (no automatic install, a private cache and a private state) and, for
+// every query but ls-remote, MISE_OFFLINE=true.
 func (h *OSHost) miseQuery(ctx context.Context, dir string, args ...string) (string, error) {
 	bin, err := h.MiseBinary(ctx)
 	if err != nil {
@@ -219,17 +226,29 @@ func (h *OSHost) miseQuery(ctx context.Context, dir string, args ...string) (str
 	if bin == "" {
 		return "", ErrMiseMissing
 	}
-	qctx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(qctx, bin, args...) //nolint:gosec // bin is the located mise binary; args are a fixed subcommand and validated tool and version tokens
-	cmd.Dir = dir
-	cmd.Env = []string{envKeyHome + "=" + h.homeDir, envKeyPath + "=" + os.Getenv(envKeyPath)}
+	private, err := os.MkdirTemp("", "wskit-mise-")
+	if err != nil {
+		return "", fmt.Errorf("make a private folder for mise: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(private) }() // a leftover in the temporary folder harms nobody
+	quiet, err := QuestionEnv(MiseFoldersOf(h.miseOS(), h.homeDir), private)
+	if err != nil {
+		return "", err
+	}
+	if args[0] != miseLsRemote { // the only question that needs the network
+		quiet = append(quiet, "MISE_OFFLINE=true")
+	}
 	stdout := &cappedBuffer{limit: maxProbeOutput}
 	stderr := &cappedBuffer{limit: maxProbeStderr}
-	cmd.Stdout, cmd.Stderr = stdout, stderr
 	query := "mise " + strings.Join(args, " ")
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("%s: %w (%s)", query, err, strings.TrimSpace(stderr.buf.String()))
+	if err := Ask(ctx, probeTimeout, query, func(ctx context.Context) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // bin is the located mise binary; args are a fixed subcommand and validated tool and version tokens
+		cmd.Dir = dir
+		cmd.Env = append([]string{envKeyHome + "=" + h.homeDir, envKeyPath + "=" + os.Getenv(envKeyPath)}, quiet...)
+		cmd.Stdout, cmd.Stderr = stdout, stderr
+		return cmd
+	}); err != nil {
+		return "", fmt.Errorf("%w (%s)", err, strings.TrimSpace(stderr.buf.String()))
 	}
 	if stdout.overflow {
 		return "", fmt.Errorf("%s: %w: output is larger than %d bytes", query, ErrFileTooLarge, maxProbeOutput)
@@ -416,10 +435,7 @@ func (h *OSHost) MiseBinary(ctx context.Context) (string, error) {
 	if info, err := os.Stat(local); err == nil && !info.IsDir() {
 		return local, nil
 	}
-	if found, err := exec.LookPath("mise"); err == nil {
-		return found, nil
-	}
-	return "", nil
+	return h.systemMise(), nil
 }
 
 // VerifyPinAvailability verifies that pin is available at its pinned version
@@ -448,6 +464,7 @@ func (h *OSHost) InstalledVersion(ctx context.Context, name string) (string, err
 type planBundle struct {
 	pins         PinSet
 	miseBin      string
+	miseInstall  string // the version that the apply installs first, or ""
 	configPath   string
 	lockfilePath string
 	configData   []byte
@@ -463,6 +480,8 @@ type planBundle struct {
 // Unit implements contract.Unit for contract.UnitRuntimes (EPC-013).
 type Unit struct {
 	host           Host
+	watch          Watch
+	stopper        Stopper
 	mu             sync.Mutex
 	plans          map[contract.PlanID]planBundle
 	order          []contract.PlanID
@@ -635,6 +654,25 @@ func appendVerifiedFileDrift(drift []string, path string, st FileState, want con
 	}
 }
 
+// missingFolders are the folders up to dir that an apply has to make, the outer one
+// first. What is there must be a folder and no link, because the engine writes
+// through no link.
+func (u *Unit) missingFolders(ctx context.Context, dir string) ([]string, error) {
+	var missing []string
+	for home := u.host.HomeDir(); dir != home && dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		state, err := u.host.ReadFile(ctx, dir)
+		switch {
+		case err != nil:
+			return nil, fmt.Errorf("look at %s: %w", dir, err)
+		case !state.Exists:
+			missing = slices.Insert(missing, 0, dir)
+		case state.Symlink || state.Regular:
+			return nil, fmt.Errorf("%w: %s is not a directory", ErrInvalidConfig, dir)
+		}
+	}
+	return missing, nil
+}
+
 // Plan validates every runtime pin, checks mise availability and upstream pin
 // availability (failing closed if a source drops a pin), and computes the plan.
 func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, error) {
@@ -678,22 +716,28 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 	if err != nil {
 		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
 	}
-	blockers := []string{}
+	blockers, stays := []string{}, []string{}
+	var program MiseInstall
 	if miseBin == "" {
-		blockers = append(blockers, "mise binary not found in ~/.local/bin/mise or PATH")
+		if program, err = u.host.PlanMise(ctx); err != nil {
+			return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
+		}
+		if program.Blocked != "" {
+			blockers = append(blockers, program.Blocked)
+		} else {
+			stays = append(stays, "mise itself, in ~/.local/bin/mise")
+		}
 	}
 
 	cfgPath := u.configPath()
 	lockPath := u.lockfilePath()
 	miseDir := filepath.Dir(cfgPath)
-	miseDirState, err := u.host.ReadFile(ctx, miseDir)
+	newFolders, err := u.missingFolders(ctx, miseDir)
 	if err != nil {
 		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
 	}
-	if !miseDirState.Exists {
-		blockers = append(blockers, miseDir+" directory does not exist (create with mode 0700 before apply)")
-	} else if miseDirState.Symlink || miseDirState.Regular {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a directory", u.ID(), ErrInvalidConfig, miseDir)
+	for _, dir := range newFolders {
+		stays = append(stays, "the folder "+dir+", which this part makes")
 	}
 	cfgState, err := u.host.ReadFile(ctx, cfgPath)
 	if err != nil {
@@ -744,8 +788,14 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
 	}
 	changes = append(changes, repoChanges...)
+	if program.Version != "" {
+		changes = slices.Insert(changes, 0, contract.Change{
+			Target: "mise:program " + miseName + "@" + program.Version, Action: contract.ActionSet, Risk: contract.RiskMedium,
+		})
+	}
 
 	b := planBundle{
+		miseInstall:  program.Version,
 		repos:        repos,
 		repoPins:     repoPins,
 		repoInstalls: repoInstalls,
@@ -769,7 +819,7 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 		Changes:     changes,
 		NonDefaults: []contract.ConfigKey{},
 		BlockedBy:   blockers,
-		CannotUndo:  []string{},
+		CannotUndo:  stays,
 	}, nil
 }
 
@@ -777,6 +827,10 @@ func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, err
 // ~/.config/mise/config.toml and ~/.config/mise/mise.lock through tx, and runs
 // locked `mise install --locked` when needed.
 func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error {
+	return u.stopper.Apply(ctx, func(ctx context.Context) error { return u.apply(ctx, tx, p) })
+}
+
+func (u *Unit) apply(ctx context.Context, tx contract.Tx, p contract.Plan) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
@@ -784,7 +838,7 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	if err != nil {
 		return fmt.Errorf("apply %s: %w", u.ID(), err)
 	}
-	if b.miseBin == "" {
+	if b.miseBin == "" && b.miseInstall == "" {
 		return fmt.Errorf("apply %s: %w", u.ID(), ErrMiseMissing)
 	}
 
@@ -821,6 +875,18 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 		return fmt.Errorf("apply %s: read owner: %w", u.ID(), err)
 	}
 
+	if b.miseInstall != "" {
+		if err := u.host.InstallMise(ctx, tx); err != nil {
+			return fmt.Errorf("apply %s: %w", u.ID(), err)
+		}
+		if b.miseBin, err = u.host.MiseBinary(ctx); err == nil && b.miseBin == "" {
+			err = ErrMiseMissing
+		}
+		if err != nil {
+			return fmt.Errorf("apply %s: %w", u.ID(), err)
+		}
+	}
+
 	// Ensure ~/.config/mise exists on fresh homes before engine.Tx.WriteFile.
 	if err := u.host.EnsureDir(ctx, filepath.Dir(b.configPath), dirPerm); err != nil {
 		return fmt.Errorf("apply %s: %w", u.ID(), err)
@@ -847,18 +913,8 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	}
 
 	if b.needsInstall {
-		res, err := tx.Run(ctx, contract.Command{
-			Argv:               []string{b.miseBin, miseInstall, "--locked"},
-			EnvKeys:            []string{envKeyHome, envKeyPath},
-			Dir:                filepath.Dir(b.configPath),
-			Timeout:            installTimeout,
-			PackageTransaction: true,
-		})
-		if err != nil {
-			return fmt.Errorf("apply %s: mise install: %w", u.ID(), err)
-		}
-		if res.ExitCode != 0 {
-			return fmt.Errorf("apply %s: %w: mise install --locked exited %d", u.ID(), ErrInstallFailed, res.ExitCode)
+		if err := u.install(ctx, tx, b, flagLocked); err != nil {
+			return fmt.Errorf("apply %s: %w", u.ID(), err)
 		}
 	}
 
@@ -868,23 +924,16 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	// installing. mise keeps its own checksum verification and the
 	// minimum_release_age policy; the unit passes no flag that relaxes them.
 	for _, ti := range b.repoInstalls {
-		res, err := tx.Run(ctx, contract.Command{
-			Argv:               []string{b.miseBin, miseInstall, ti.Spec()},
-			EnvKeys:            []string{envKeyHome, envKeyPath},
-			Dir:                filepath.Dir(b.configPath),
-			Timeout:            installTimeout,
-			PackageTransaction: true,
-		})
-		if err != nil {
-			return fmt.Errorf("apply %s: mise install %s: %w", u.ID(), ti.Spec(), err)
-		}
-		if res.ExitCode != 0 {
+		err := u.install(ctx, tx, b, ti.Spec())
+		if errors.Is(err, ErrInstallFailed) {
 			p := firstPinFor(b.repoPins, ti)
-			return fmt.Errorf("apply %s: %w", u.ID(), &RepoPinError{
+			err = &RepoPinError{
 				Repo: p.Repo, File: strings.Join(p.Files, ", "), Tool: ti.Tool, Version: ti.Version,
-				Reason: fmt.Sprintf("mise install %s exited %d", ti.Spec(), res.ExitCode),
-				Err:    ErrInstallFailed,
-			})
+				Reason: "mise cannot install it", Err: err,
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("apply %s: %w", u.ID(), err)
 		}
 	}
 	return nil
@@ -936,7 +985,15 @@ func planRepoInstalls(ctx context.Context, host Host, pins []RepoPin) ([]ToolIns
 }
 
 // Verify checks config.toml, mise.lock, and every pinned runtime version.
-func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, error) {
+func (u *Unit) Verify(ctx context.Context, p contract.Plan) (res contract.Result, err error) {
+	err = u.stopper.Verify(ctx, func(ctx context.Context) error {
+		res, err = u.verify(ctx, p)
+		return err
+	})
+	return res, err
+}
+
+func (u *Unit) verify(ctx context.Context, p contract.Plan) (contract.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
 	}
@@ -1183,7 +1240,7 @@ func verifyPreApplyState(ctx context.Context, host Host, path string, planned Fi
 
 func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
 	h := sha256.New()
-	_, _ = h.Write([]byte(b.configPath + "\x00" + b.lockfilePath + "\x00" + b.miseBin + "\x00"))
+	_, _ = h.Write([]byte(b.configPath + "\x00" + b.lockfilePath + "\x00" + b.miseBin + "\x00" + b.miseInstall + "\x00"))
 	_, _ = h.Write(b.configData)
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write(b.lockfileData)

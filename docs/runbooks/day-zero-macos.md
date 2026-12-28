@@ -84,6 +84,7 @@ Then verify:
   `agent-NN` does not need preboot unlock merely to run workloads after a human
   has started the Mac.
 - Sleep and restart-after-power-loss choices match the site's recovery plan.
+  For a Mac that is always on, see [After a power cut](after-power-cut.md).
 - MDM/EDR enrollment is healthy where required.
 
 Do not enable broad Screen Sharing, Remote Login or public port forwarding yet.

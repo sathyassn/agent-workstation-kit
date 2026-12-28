@@ -18,7 +18,7 @@ and organization policy at purchase time.
 | Shell | Zsh + Antidote | Oh My Zsh | Antidote is a small plugin manager; OMZ is a larger framework/theme bundle. |
 | Terminal/editor | Ghostty + VS Code | platform terminal; Zed optional | Same core editor on Linux/macOS; no need to mandate Zed. |
 | Runtime versions | mise | asdf | Fast multi-runtime manager with project config/lock support. |
-| Containers | rootless Podman on Linux; OrbStack on macOS | Docker Engine/Desktop | Avoids Docker-group root equivalence on Linux; OrbStack gives lightweight Docker compatibility on Mac. |
+| Containers | rootless Podman on Linux; Colima on macOS | Docker Engine/Desktop | Avoids Docker-group root equivalence on Linux; Colima runs the `docker` command on a Mac and is free for work. |
 | Secrets | organization vault / 1Password | Bitwarden | Credential ceremony remains human-controlled. |
 
 ## NoMachine edition decision

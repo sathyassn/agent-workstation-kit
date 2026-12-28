@@ -343,6 +343,46 @@ func TestZshSubshellSkipsInteractiveExtrasWhenCLAUDECODESet(t *testing.T) {
 	}
 }
 
+// The engine asks for the status under its lock before it writes. Without a
+// finished run, only a block with other contents than the kit's stops it.
+func TestStatusWithoutAReceiptNamesAnotherBlock(t *testing.T) {
+	t.Parallel()
+	block := func(body string) string { return shell.BlockBegin + "\n" + body + shell.BlockEnd + "\n" }
+	body, err := shell.RenderBlockBody(shell.PromptDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	starship, err := shell.RenderBlockBody(shell.PromptStarship)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		text  string
+		stops bool
+	}{
+		"no block":                      {"alias a=b\n", false},
+		"the block of the kit":          {block(body), false},
+		"the block with another choice": {block(starship), false},
+		"a person's line":               {block("export MINE=1\n"), true},
+		"a line added":                  {block(body + "export MINE=1\n"), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			home := t.TempDir()
+			if err := os.WriteFile(filepath.Join(home, shell.ZshrcFilename), []byte(tc.text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			st, err := shell.New(shell.NewOSHost("linux", home)).StatusWithReceipt(t.Context(), nil)
+			if err != nil || (len(st.Drift) > 0) != tc.stops {
+				t.Fatalf("status = %+v, %v, want a difference: %t", st, err, tc.stops)
+			}
+			if strings.Contains(strings.Join(st.Drift, "\n"), "MINE") {
+				t.Errorf("the status shows a line of the person: %q", st.Drift)
+			}
+		})
+	}
+}
+
 func TestPromptModesAndValidation(t *testing.T) {
 	t.Parallel()
 	mode, nonDef, err := shell.ParsePromptMode(nil)

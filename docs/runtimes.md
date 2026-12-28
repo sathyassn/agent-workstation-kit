@@ -6,6 +6,73 @@ The `runtimes` unit (`EPC-013`, agent scope, depends on `shell`) manages
 pinned language runtimes through `mise`. Developer CLIs (`gh`, `glab`, `codex`,
 `claude-code`, `herdr`) remain in the registry-driven `tools` unit (`EPC-011`).
 
+## Commands
+
+Run them as the account that gets the runtimes, not as root:
+
+| Command | What it does |
+|---|---|
+| `wskit runtimes plan` | Shows the changes. It changes nothing. |
+| `wskit runtimes apply` | Shows the same. With `--apply` it writes the two files, lets mise install Node.js and checks the result. |
+| `wskit runtimes verify` | Checks the files and the installed version. |
+| `wskit runtimes status` | Says whether the two files are in place and whether an undo is possible. It does not look at the installed version. |
+| `wskit runtimes revert` | Shows the undo. With `--apply` and `--approve-plan` it does it. |
+| `wskit runtimes explain` | Says what the part is for. |
+
+Before the first apply:
+
+- **mise:** `wskit` uses the one in `~/.local/bin/mise` or on `PATH`.
+  - **On Ubuntu,** `apply` installs a missing mise first, into `~/.local/bin/mise`. The
+    preview shows it as `mise:program` with the version. It is the version in
+    `config/mise-bootstrap.toml`, and its SHA-256 is checked before it starts. If
+    something stands in the way, such as a folder that other accounts may write into, the
+    preview names it and the command that solves it. An undo leaves mise installed. By
+    hand, in the folder of the kit: `python3 scripts/install-mise.py --baseline --apply`.
+  - **On a Mac,** mise comes from Homebrew, with the part
+    [`packages-user`](packages-user.md) or with `brew install mise`. Homebrew installs its
+    newest version. `wskit` finds it also when Homebrew is not in the `PATH` of the account.
+- **The folder:** `apply` makes `~/.config/mise` if it is missing, for this account alone
+  (0700). An undo leaves the folder, and the preview says so. If `~/.config` or
+  `~/.config/mise` is a link, the part stops and changes nothing.
+- **Your own files:** If `config.toml` or `mise.lock` in that folder exists with
+  other content and `wskit` did not write it, `apply` changes nothing and exits
+  with status 2. Move the file away first.
+- **On Ubuntu, sign in as the account:** `wskit` starts mise under the service manager of
+  the account, and that runs only while the account is signed in, with ssh or at the
+  machine. In a shell from `sudo -u` or `su`, the preview says that the apply is blocked,
+  and `apply` changes nothing and exits with status 2.
+- **On a Mac, sign in at the screen,** or through Screen Sharing: macOS starts the
+  programs of an account only there. While the account is signed in, you can also run the
+  command over SSH. Over SSH alone an apply that starts mise is blocked in the same way.
+- **An apply that starts no program** needs no sign-in on either system, for example when
+  everything is in place already.
+- **The network:** `plan`, `apply` and `verify` read the checksum list of the
+  pinned release from `https://nodejs.org/dist/`. Without it, or if it names
+  another checksum, they stop and change nothing.
+
+Only `apply --apply` lets mise install something. While mise answers a question of
+`wskit`, its automatic install is off, and it writes into a private folder that `wskit`
+deletes afterwards.
+
+If the install fails, `apply` puts both files back as they were. Do not edit them
+while it runs: `wskit` cannot tell your edit from a change by mise, so it puts the
+file back all the same. It first saves what the file held when mise ended, and the
+message and `wskit runtimes status` name the copy after `your edit is in`.
+
+While mise works:
+
+- **No progress for 10 seconds:** `wskit` says in one line that it sees none. It looks at
+  the size of what mise downloads and installs, so mise can still be at work. mise goes
+  on. If the install then fails, the message names the network when it can be the cause.
+- **You stop it:** Ctrl-C, a closed terminal and a shutdown of the machine all end the
+  install. `wskit` then puts both files back and exits with status 130. If you stop it
+  earlier, it changes nothing and the status is the same.
+
+In this version the commands take no options: `--config` is refused, so
+`runtimes.pins_json` and `runtimes.repos` below have no effect yet. A shell finds
+the installed Node.js only if it activates mise. The [shell part](shell.md) does
+that for zsh.
+
 ## What `runtimes` manages
 
 - **`~/.config/mise/config.toml`:** Sets `min_version`, `lockfile = true`,
@@ -13,13 +80,13 @@ pinned language runtimes through `mise`. Developer CLIs (`gh`, `glab`, `codex`,
 - **`~/.config/mise/mise.lock`:** Written in Mise 2026.8.0 lockfile format
   (`lockfile_version = 1` with `[tools.<name>.platforms.<os-arch>]` entries
   pinning each artifact `url` and `checksum = "sha256:..."`). The built-in
-  baseline pins Node.js `22.16.0` with digests from upstream `SHASUMS256.txt`;
+  baseline pins Node.js `24.18.0` with digests from upstream `SHASUMS256.txt`;
   additional runtimes (`python`, `bun`, `pnpm`) are added via
   `runtimes.pins_json` with verified per-platform digests.
-- **Fresh homes:** `Plan` checks that `~/.config/mise` exists as a real
-  directory (required by the transaction engine's pre-apply backup walk) and
-  surfaces a blocker if it is absent; create it with `mkdir -p -m 0700 ~/.config/mise`
-  before applying.
+- **Beside [`tools`](tools.md):** For its install, this part shows mise only its own
+  `config.toml`. The file of `tools` in `conf.d` names tools that `mise.lock` does not
+  have, and `--locked` would stop at them. `config.toml` wins over `conf.d`, so the
+  Node.js of this part stays the default.
 - **Locked install:** Runs `mise install --locked` inside the engine's
   transaction containment when config, lockfile, or installed runtime versions
   differ from the approved plan (surfaced explicitly as `mise:install` in the
@@ -61,8 +128,17 @@ install itself relies on mise's checksum checks.
 `Verify` adds the `runtimes.repo_pins` check: the version mise activates in
 each repository must equal the pin. The unit reads it with `mise current
 <tool>` inside the repository, and counts it only when `mise where
-<tool>@<version>` confirms it is installed. These queries change nothing and
-run with only `HOME` and `PATH` set.
+<tool>@<version>` confirms it is installed. These queries change nothing. Only
+these variables are set for them:
+
+- `HOME` and `PATH`;
+- `MISE_AUTO_INSTALL=false`, so mise installs nothing;
+- `MISE_CACHE_DIR` and `MISE_STATE_DIR`, two folders in a private temporary
+  folder that the unit removes afterwards;
+- `MISE_OFFLINE=true`, so mise does not use the network.
+
+`mise ls-remote` runs with the same variables except `MISE_OFFLINE`, because it
+needs the network.
 
 The unit refuses, before any change, and names the repository, pin file and
 version when:
@@ -95,14 +171,19 @@ writing files or invoking `mise`.
 
 ## How to verify and undo
 
-- **Verify:** Once live CLI wiring lands under `EPC-003`, run
-  `wskit verify runtimes` to check `~/.config/mise/config.toml`,
-  `~/.config/mise/mise.lock`, and every pinned runtime version.
-- **Undo:** Once live CLI wiring lands under `EPC-003`, run
-  `wskit revert runtimes`. Revert verifies each backup's SHA-256 against the
-  receipt's `Before` digest before mutating any file, restores any pre-existing
-  `~/.config/mise/config.toml` or `~/.config/mise/mise.lock` byte-for-byte, and
-  removes any file that `apply` newly created. Revert is retry-safe if
-  interrupted mid-way. Downloaded runtime binaries under
-  `~/.local/share/mise/installs` remain on disk until you prune them manually
-  (for example with `mise prune`).
+- **Verify:** `wskit runtimes verify` checks both files, and that mise starts
+  the pinned version in the home folder. It reads the checksum list of Node.js
+  too, so it needs the network.
+- **Undo:** `wskit runtimes revert` shows what it would do and a `VALUE`.
+  `wskit runtimes revert --apply --approve-plan VALUE` removes the two files
+  that `apply` created. `wskit revert --to baseline` undoes this part too. mise, the
+  versions of Node.js that it installed, and the folder `~/.config/mise` stay, and the
+  preview says so.
+- **After an edit:** If one of the two files is not exactly as `wskit` left it,
+  `apply` and `revert` change nothing, name the file and exit with status 6. The
+  preview of `apply` says "blocked" and names the file too. Take your change out first.
+- **After an interruption:** Until the interrupted run is settled, `apply`,
+  `revert` and `status` change nothing and exit with status 4. `wskit resume` names
+  the files that the run left and the steps to go on by hand.
+- **What stays:** The runtimes that mise downloaded stay in
+  `~/.local/share/mise/installs`. `mise prune` removes those that nothing uses.

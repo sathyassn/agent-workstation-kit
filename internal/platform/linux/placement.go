@@ -92,6 +92,13 @@ func (r ProcReader) Processes(ctx context.Context) ([]CgroupProcess, error) {
 	return out, nil
 }
 
+// Lines of /proc/PID/status.
+const (
+	statusName   = "Name"
+	statusParent = "PPid"
+	statusUID    = "Uid"
+)
+
 func readProcess(dir string, pid int) (CgroupProcess, bool) {
 	status, err := os.ReadFile(filepath.Join(dir, "status")) //nolint:gosec // a /proc entry
 	if err != nil {
@@ -109,13 +116,13 @@ func readProcess(dir string, pid int) (CgroupProcess, bool) {
 		}
 		fields := strings.Fields(value)
 		switch key {
-		case "Name":
+		case statusName:
 			p.Command = strings.TrimSpace(value)
-		case "PPid":
+		case statusParent:
 			if len(fields) > 0 {
 				p.PPID, _ = strconv.Atoi(fields[0])
 			}
-		case "Uid":
+		case statusUID:
 			if len(fields) > 0 {
 				p.UID, _ = strconv.Atoi(fields[0])
 			}
@@ -213,6 +220,10 @@ func DefaultWrapperPaths() WrapperPaths {
 	return WrapperPaths{SystemdRun: DefaultBinaries().SystemdRun, CgroupFile: "/proc/self/cgroup"}
 }
 
+// InsideOnlyVar set to 1 makes agent-work-shell end with status 1 where it would
+// start its command outside the ceiling. agentctl sets it; a login does not.
+const InsideOnlyVar = "WSKIT_AGENT_INSIDE_ONLY"
+
 // RenderShellWrapper renders agent-work-shell: a POSIX sh script that runs
 // its arguments (by default the account's login shell) in a new scope in the
 // agent-work slice. With --inside it only reports whether the caller is
@@ -235,7 +246,36 @@ func RenderShellWrapper(p WrapperPaths) []byte {
 	b.WriteString("  return 1\n")
 	b.WriteString("} 2>/dev/null\n")
 	b.WriteString("if [ \"${1:-}\" = --inside ]; then inside; exit; fi\n")
-	b.WriteString("if [ \"$#\" -eq 0 ]; then set -- \"${SHELL:-/bin/sh}\" -l; fi\n")
+	// InsideOnlyVar makes the wrapper end with an error where it would start the
+	// shell outside. It holds for this start only, not for what the shell starts.
+	b.WriteString("inside_only=${" + InsideOnlyVar + ":-}; unset " + InsideOnlyVar + "\n")
+	// A caller that sets this wrapper as its terminal shell passes options
+	// only, such as -l; they belong to the login shell. That shell comes from
+	// the account database, never from SHELL, which can name the wrapper
+	// itself. A login shell that is missing, not a program or the wrapper
+	// itself gives way to bash or sh, and the wrapper says so. A login shell that
+	// is nologin or false ends the wrapper with an error.
+	b.WriteString("if [ \"$#\" -eq 0 ]; then set -- -l; fi\n")
+	b.WriteString("case $1 in\n")
+	b.WriteString("  -*)\n")
+	b.WriteString("    shell=$(getent passwd \"$(id -u)\" 2>/dev/null | cut -d: -f7)\n")
+	b.WriteString("    case $shell in /*) ;; *) shell= ;; esac\n")
+	// An account whose login is switched off gets no shell: that is a refusal, not a
+	// missing entry.
+	b.WriteString("    case $shell in */nologin|*/false)\n")
+	b.WriteString("      echo \"agent-work-shell: this account has no login shell ($shell), so nothing starts.\" >&2\n")
+	b.WriteString("      exit 1 ;;\n")
+	b.WriteString("    esac\n")
+	b.WriteString("    if [ -n \"$shell\" ] && { [ ! -x \"$shell\" ] || [ -d \"$shell\" ] || [ \"$shell\" -ef \"$0\" ]; }; then shell=; fi\n")
+	b.WriteString("    if [ -z \"$shell\" ]; then\n")
+	b.WriteString("      shell=/bin/sh\n")
+	b.WriteString("      if [ -x /bin/bash ]; then shell=/bin/bash; fi\n")
+	b.WriteString("      echo \"agent-work-shell: the account database names no login shell that can start here, so $shell starts.\" >&2\n")
+	b.WriteString("    fi\n")
+	b.WriteString("    SHELL=$shell; export SHELL\n")
+	b.WriteString("    set -- \"$shell\" \"$@\"\n")
+	b.WriteString("    ;;\n")
+	b.WriteString("esac\n")
 	b.WriteString("WSKIT_AGENT_PLACED=1; export WSKIT_AGENT_PLACED\n")
 	b.WriteString("if inside; then exec \"$@\"; fi\n")
 	b.WriteString(": \"${XDG_RUNTIME_DIR:=/run/user/$(id -u)}\"; export XDG_RUNTIME_DIR\n")
@@ -255,7 +295,12 @@ func RenderShellWrapper(p WrapperPaths) []byte {
 	b.WriteString("    rmdir -- \"$_wskit_mark\" 2>/dev/null || :\n")
 	b.WriteString("  fi\n")
 	b.WriteString("fi\n")
+	b.WriteString("if [ \"$inside_only\" = 1 ]; then\n")
+	b.WriteString("  echo 'agent-work-shell: the user service manager is not reachable or refused scope placement, so nothing starts outside the agent-work ceiling.' >&2\n")
+	b.WriteString("  exit 1\n")
+	b.WriteString("fi\n")
 	b.WriteString("echo 'agent-work-shell: the user service manager is not reachable or refused scope placement, so this shell runs outside the agent-work ceiling.' >&2\n")
+	b.WriteString("WSKIT_AGENT_PLACED=0\n") // exported above; 1 would say that the shell is inside
 	b.WriteString("exec \"$@\"\n")
 	return []byte(b.String())
 }
@@ -288,6 +333,9 @@ func RenderDesktopOverride(src []byte, systemdRun string) ([]byte, error) {
 	for _, raw := range lines {
 		line := strings.TrimRight(raw, "\r\n")
 		ending := raw[len(line):]
+		key, val, hasEq := strings.Cut(line, "=")
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
 		switch {
 		case line == desktopGroup && !sawGroup:
 			sawGroup = true
@@ -296,18 +344,17 @@ func RenderDesktopOverride(src []byte, systemdRun string) ([]byte, error) {
 				b.WriteString(DesktopMarker + "\n")
 			}
 			continue
-		case strings.HasPrefix(line, execKey):
-			value := strings.TrimPrefix(line, execKey)
-			if strings.TrimSpace(value) == "" {
+		case hasEq && key == "Exec":
+			if val == "" {
 				return nil, fmt.Errorf("%w: the desktop file has an empty Exec line", ErrPlacement)
 			}
 			sawExec = true
-			if !strings.HasPrefix(value, prefix) {
-				value = prefix + value
+			if !strings.HasPrefix(val, prefix) {
+				val = prefix + val
 			}
-			b.WriteString(execKey + value + ending)
+			b.WriteString(execKey + val + ending)
 			continue
-		case line == "DBusActivatable=true":
+		case hasEq && key == "DBusActivatable" && strings.EqualFold(val, "true"):
 			b.WriteString("DBusActivatable=false" + ending)
 			continue
 		}

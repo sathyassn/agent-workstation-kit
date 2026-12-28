@@ -109,7 +109,9 @@ if [[ "$host_os" == Linux ]]; then
       if unsafe_ufw_rule=$(sed -n '/^ufw /p' <<<"$ufw_added" | first_unsafe_ufw_rule "$nomachine_port"); then
         fail "UFW has an unapproved inbound/forward accept rule: $unsafe_ufw_rule"
       elif [[ "$ufw_inspected" == true ]]; then
-        pass 'UFW persisted inbound/forward accept rules are restricted to tailscale0'
+        # Tailscale can put rules of its own before those of UFW, so this says nothing
+        # about what they let in on tailscale0.
+        pass 'UFW rules open only the expected ports, and only on tailscale0 (not checked: rules that Tailscale puts before UFW)'
       fi
       if [[ -r /etc/default/ufw ]] && ufw_default_policies_are_safe "$(< /etc/default/ufw)"; then
         pass 'UFW default incoming and routed policies are DROP'

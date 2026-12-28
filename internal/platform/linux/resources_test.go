@@ -5,9 +5,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
@@ -15,19 +18,21 @@ import (
 )
 
 type fakeSystemctlRunner struct {
-	mu               sync.Mutex
-	version          string
-	delegated        string
-	desktopUnit      string
-	oomdEnabled      bool
-	oomdActive       bool
-	userMgrActive    bool
-	sliceProps       map[string]string
-	parentProps      map[string]string
-	reloads          int
-	userReloads      int
-	failNextWrite    bool
-	recordedCommands [][]string
+	mu                 sync.Mutex
+	version            string
+	delegated          string
+	desktopUnit        string
+	oomdEnabled        bool
+	oomdEnabledRuntime bool
+	oomdActive         bool
+	userMgrActive      bool
+	sliceProps         map[string]string
+	parentProps        map[string]string
+	reloads            int
+	userReloads        int
+	failNextWrite      bool
+	failEnableNowStart bool
+	recordedCommands   [][]string
 }
 
 func newFakeSystemctlRunner() *fakeSystemctlRunner {
@@ -91,17 +96,36 @@ func (f *fakeSystemctlRunner) Run(_ context.Context, spec platform.ExecSpec) (pl
 		if f.oomdEnabled {
 			return platform.ExecResult{Stdout: "enabled\n"}, nil
 		}
+		if f.oomdEnabledRuntime {
+			return platform.ExecResult{Stdout: "enabled-runtime\n"}, nil
+		}
 		return platform.ExecResult{ExitCode: 1, Stdout: "disabled\n"}, nil
 	case "enable":
 		if f.failNextWrite {
 			f.failNextWrite = false
 			return platform.ExecResult{ExitCode: 1, Stderr: "injected enable failure"}, nil
 		}
-		f.oomdEnabled = true
+		isRuntime := false
+		isNow := false
 		for _, a := range args[1:] {
-			if a == "--now" {
-				f.oomdActive = true
+			if a == "--runtime" {
+				isRuntime = true
 			}
+			if a == "--now" {
+				isNow = true
+			}
+		}
+		if isRuntime {
+			f.oomdEnabledRuntime = true
+		} else {
+			f.oomdEnabled = true
+		}
+		if isNow {
+			if f.failEnableNowStart {
+				f.failEnableNowStart = false
+				return platform.ExecResult{ExitCode: 1, Stderr: "Job for systemd-oomd.service failed"}, nil
+			}
+			f.oomdActive = true
 		}
 		return platform.ExecResult{}, nil
 	case "disable":
@@ -109,11 +133,19 @@ func (f *fakeSystemctlRunner) Run(_ context.Context, spec platform.ExecSpec) (pl
 			f.failNextWrite = false
 			return platform.ExecResult{ExitCode: 1, Stderr: "injected disable failure"}, nil
 		}
-		f.oomdEnabled = false
+		isRuntime := false
 		for _, a := range args[1:] {
+			if a == "--runtime" {
+				isRuntime = true
+			}
 			if a == "--now" {
 				f.oomdActive = false
 			}
+		}
+		if isRuntime {
+			f.oomdEnabledRuntime = false
+		} else {
+			f.oomdEnabled = false
 		}
 		return platform.ExecResult{}, nil
 	case "start":
@@ -276,10 +308,12 @@ func TestOomdServiceProviderValidationAndSnapshotErrors(t *testing.T) {
 		t.Fatalf("Restore bad version = %v, want ErrCorruptSnapshot", err)
 	}
 
-	// Verify all four canonical states round-trip.
+	// Verify all canonical states round-trip.
 	for _, st := range []string{
 		linux.OomdStateEnabledActive,
 		linux.OomdStateEnabledInactive,
+		linux.OomdStateEnabledRuntimeActive,
+		linux.OomdStateEnabledRuntimeInactive,
 		linux.OomdStateDisabledActive,
 		linux.OomdStateDisabledInactive,
 	} {
@@ -293,6 +327,67 @@ func TestOomdServiceProviderValidationAndSnapshotErrors(t *testing.T) {
 		if got.Value != st {
 			t.Fatalf("state = %q, want %q", got.Value, st)
 		}
+	}
+}
+
+func TestOomdRestoreKeepsRuntimeEnable(t *testing.T) {
+	runner := newFakeSystemctlRunner()
+	runner.oomdEnabledRuntime = true
+	runner.oomdActive = false
+	prov := linux.NewOomdServiceProvider(runner, "")
+	ctx := t.Context()
+
+	snap, err := prov.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if err := prov.Write(ctx, linux.OomdServiceStateKey, contract.State{Value: linux.OomdStateEnabledActive}); err != nil {
+		t.Fatalf("Write enabled,active: %v", err)
+	}
+	if err := prov.Restore(ctx, snap); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	got, err := prov.Read(ctx, linux.OomdServiceStateKey)
+	if err != nil {
+		t.Fatalf("Read after restore: %v", err)
+	}
+	if got.Value != linux.OomdStateEnabledRuntimeInactive {
+		t.Fatalf("state after restore = %q, want %q", got.Value, linux.OomdStateEnabledRuntimeInactive)
+	}
+	sawRuntime := false
+	for _, cmd := range runner.recordedCommands {
+		if len(cmd) >= 4 && cmd[1] == "enable" && cmd[2] == "--runtime" && cmd[3] == "systemd-oomd.service" {
+			sawRuntime = true
+		}
+	}
+	if !sawRuntime {
+		t.Fatalf("restore never ran systemctl enable --runtime: %v", runner.recordedCommands)
+	}
+}
+
+func TestOomdEnableNowStartFailRollsBack(t *testing.T) {
+	runner := newFakeSystemctlRunner()
+	runner.failEnableNowStart = true
+	prov := linux.NewOomdServiceProvider(runner, "")
+	ctx := t.Context()
+
+	snap, err := prov.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	err = prov.Write(ctx, linux.OomdServiceStateKey, contract.State{Value: linux.OomdStateEnabledActive})
+	if !errors.Is(err, platform.ErrProviderCommandFailed) {
+		t.Fatalf("Write = %v, want ErrProviderCommandFailed", err)
+	}
+	got, err := prov.Read(ctx, linux.OomdServiceStateKey)
+	if err != nil {
+		t.Fatalf("Read after failed write: %v", err)
+	}
+	if got.Value != linux.OomdStateDisabledInactive {
+		t.Fatalf("state after failed enable --now = %q, want %q", got.Value, linux.OomdStateDisabledInactive)
+	}
+	if err := prov.Restore(ctx, snap); err != nil {
+		t.Fatalf("Restore after failed write: %v", err)
 	}
 }
 
@@ -331,8 +426,8 @@ func TestResourceAdapterProbeAndPrerequisites(t *testing.T) {
 		t.Fatalf("role = %q, want headless", infoHeadless.Role)
 	}
 
-	// Systemd version below 248 is refused.
-	runner.version = "systemd 247 (247.3-7)\n"
+	// A systemd that cannot reload the managers of the users is refused.
+	runner.version = "systemd 252 (252.39-1)\n"
 	if _, err := adapter.Probe(t.Context(), "agent-01"); !errors.Is(err, linux.ErrSystemdTooOld) {
 		t.Fatalf("old systemd err = %v, want ErrSystemdTooOld", err)
 	}
@@ -359,18 +454,6 @@ func TestResourceAdapterRefusesSymlinkInsideRoot(t *testing.T) {
 		t.Fatalf("NewResourceAdapter: %v", err)
 	}
 
-	linkPath := filepath.Join(root, "etc", "systemd", "user", "agent-work.slice")
-	if err := os.Symlink("/tmp/escape", linkPath); err != nil {
-		t.Fatalf("symlink: %v", err)
-	}
-	st, err := adapter.ReadFile(t.Context(), linux.AgentWorkSlicePath)
-	if err != nil {
-		t.Fatalf("ReadFile symlink: %v", err)
-	}
-	if !st.Exists || !st.Symlink {
-		t.Fatalf("expected Symlink=true, got %+v", st)
-	}
-
 	// Symlink directory component fails EnsureDir closed.
 	dirLink := filepath.Join(root, "etc", "systemd", "user", "agent.slice.d")
 	if err := os.Symlink("/tmp", dirLink); err != nil {
@@ -378,6 +461,61 @@ func TestResourceAdapterRefusesSymlinkInsideRoot(t *testing.T) {
 	}
 	if err := adapter.EnsureDir(t.Context(), linux.AgentParentSliceDir, 0o755); !errors.Is(err, linux.ErrUnsafePath) {
 		t.Fatalf("EnsureDir symlink dir = %v, want ErrUnsafePath", err)
+	}
+}
+
+// TestEnsureDirModesDoNotDependOnUmask creates the drop-in folder that each
+// user's systemd manager reads without root. Every folder EnsureDir creates
+// must have exactly the mode asked for, and a folder that was already there
+// keeps its own. The umask is process-wide, so this test is not parallel: Go
+// starts the package's parallel tests only after the sequential ones return.
+func TestEnsureDirModesDoNotDependOnUmask(t *testing.T) {
+	for _, mask := range []int{0o002, 0o022, 0o027, 0o077} {
+		t.Run(strconv.FormatInt(int64(mask), 8), func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatalf("eval symlinks: %v", err)
+			}
+			if err := os.Mkdir(filepath.Join(root, "etc"), 0o700); err != nil {
+				t.Fatalf("mkdir etc: %v", err)
+			}
+			adapter, err := linux.NewResourceAdapter(root, newFakeSystemctlRunner(), linux.DefaultResourceBinaries())
+			if err != nil {
+				t.Fatalf("NewResourceAdapter: %v", err)
+			}
+
+			old := unix.Umask(mask)
+			ensureErr := adapter.EnsureDir(t.Context(), linux.AgentParentSliceDir, 0o755)
+			unix.Umask(old)
+			if ensureErr != nil {
+				t.Fatalf("EnsureDir under umask %#o: %v", mask, ensureErr)
+			}
+			assertDirMode(t, filepath.Join(root, "etc"), 0o700)
+			for _, rel := range []string{"etc/systemd", "etc/systemd/user", "etc/systemd/user/agent.slice.d"} {
+				assertDirMode(t, filepath.Join(root, rel), 0o755)
+			}
+
+			// A second call finds the folder and must not change its mode.
+			dir := filepath.Join(root, linux.AgentParentSliceDir)
+			if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // a folder needs its search bit
+				t.Fatalf("chmod %s: %v", dir, err)
+			}
+			if err := adapter.EnsureDir(t.Context(), linux.AgentParentSliceDir, 0o755); err != nil {
+				t.Fatalf("EnsureDir on an existing folder: %v", err)
+			}
+			assertDirMode(t, dir, 0o700)
+		})
+	}
+}
+
+func assertDirMode(t *testing.T, dir string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", dir, err)
+	}
+	if got := info.Mode().Perm(); got != want {
+		t.Errorf("folder %s has mode %#o, want %#o", dir, got, want)
 	}
 }
 

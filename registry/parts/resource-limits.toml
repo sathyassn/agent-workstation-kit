@@ -1,0 +1,4 @@
+page = "docs/units/resource-limits.md"
+ubuntu = "Puts one limit around all agent work of one account: memory, processor, tasks and swap. The system and the desktop keep a reserve. It also moves `/tmp` to the disk and warns when a disk is almost full. It needs the baseline."
+mac = "Not available, because macOS has no memory limit for a group of programs."
+not_proven = ["The limits on a real machine: the reload of an open session, agent work that asks for more memory than there is, and the state after a restart. The tests use a made-up Ubuntu."]

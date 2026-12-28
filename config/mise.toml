@@ -1,16 +1,23 @@
-min_version = "2026.8.0"
+# Before this version, a list in allow_builds also let packages on mise's own list run
+# their install steps.
+min_version = "2026.10.17"
 
 [settings]
 lockfile = true
 minimum_release_age = "7d"
 
+# Approved versions of 23 December 2026. Give every tool an exact version, so
+# that two machines get the same programs. minimum_release_age does not hold
+# back a version that is named exactly here.
 [tools]
-node = "lts"
-python = "3.13"
-bun = "latest"
-pnpm = "latest"
-gh = "latest"
-glab = "latest"
+# 24.18.0 comes first, so it is the default; CodeFlow needs 26.4.0 beside it for its
+# documentation portal and its review pages.
+node = ["24.18.0", "26.4.0"]
+python = "3.13.18"
+bun = "1.4.4"
+pnpm = "12.19.0"
+gh = "2.103.3"
+glab = "1.130.0"
 # Reviewed stable release. Herdr entered the mise registry after older mise
 # releases; an unknown key is a user-tooling error and must be resolved by
 # updating mise through the documented install path.
@@ -18,7 +25,9 @@ herdr = "0.8.2"
 
 # Provider-supported npm distributions. Grok Build uses xAI's separate
 # reviewed installer and is intentionally not represented as an npm package.
-"npm:@openai/codex" = "latest"
-"npm:@anthropic-ai/claude-code" = "latest"
+"npm:@openai/codex" = "0.179.0"
+# The install step of this one package, in this version, puts its program in place.
+# mise runs no such step without permission. Give it to no other package.
+"npm:@anthropic-ai/claude-code" = { version = "2.1.355", allow_builds = ["@anthropic-ai/claude-code"] }
 
 # Optional tools such as gws are added only after profile approval.

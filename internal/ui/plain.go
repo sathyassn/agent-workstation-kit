@@ -252,9 +252,10 @@ func (f *PlainFrontend) RenderFailure(fl contract.Failure) error {
 	return f.writeStderr(b.Bytes())
 }
 
-// RenderError writes one plain error line to stderr.
+// RenderError writes a plain error to stderr. It keeps line breaks, because an
+// error can list files, saved copies and commands.
 func (f *PlainFrontend) RenderError(e contract.CLIError) error {
-	msg := sanitizePlain(e.Message)
+	msg := sanitizeLines(e.Message)
 	if msg == "" {
 		msg = sanitizePlain(e.Class)
 	}

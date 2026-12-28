@@ -675,6 +675,11 @@ func (p *StateProvider) Write(ctx context.Context, key contract.StateKey, desire
 	return nil
 }
 
+// RestoresOnlyItsOwnWork tells the engine to roll the layout back as a whole
+// with Restore. The value that Write takes is an instruction and never the
+// value that Read returns.
+func (p *StateProvider) RestoresOnlyItsOwnWork() {}
+
 // Restore removes only repositories and empty directories that did not exist in
 // snap. Dirty repositories fail closed with ErrRepoDirty before deletion.
 func (p *StateProvider) Restore(ctx context.Context, s contract.Snapshot) error {

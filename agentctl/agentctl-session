@@ -16,6 +16,10 @@ source "$policy"
 operator=${SUDO_USER:-unknown}
 action=${1:-help}
 
+# The original sudo keeps these three. An agent must not reach the desktop or the
+# Kerberos sign-in of the person who started it. sudo-rs drops them already.
+unset DISPLAY XAUTHORITY KRB5CCNAME
+
 die() {
   printf 'agentctl: %s\n' "$*" >&2
   exit 1
@@ -45,6 +49,8 @@ log_action() {
   logger -t agentctl "operator=$operator account=$AGENTCTL_ACCOUNT action=$action detail=${1:-none}"
 }
 
+no_user_manager="the user manager of $AGENTCTL_ACCOUNT is not running. An administrator runs: sudo loginctl enable-linger $AGENTCTL_ACCOUNT"
+
 # sudo resets the environment, so a delegated process cannot find the agent's
 # user manager (systemd --user, D-Bus, the keyring) on its own. Point it at the
 # agent's lingering manager. Returns non-zero when that manager is not running.
@@ -62,7 +68,7 @@ slice_launcher() {
   launcher=()
   if [[ -f /etc/systemd/user/agent-work.slice ]]; then
     use_agent_user_manager ||
-      die 'the agent user manager is not running; apply the resources phase, which enables lingering.'
+      die "$no_user_manager"
     launcher=(systemd-run --user --scope --quiet --collect --slice=agent-work.slice --)
   else
     use_agent_user_manager || true
@@ -120,7 +126,7 @@ EOF
     require_operator
     log_action keyring-unlock
     use_agent_user_manager ||
-      die 'the agent user manager is not running; apply the resources phase, which enables lingering.'
+      die "$no_user_manager"
     command -v gnome-keyring-daemon >/dev/null || die 'gnome-keyring is not installed for the agent.'
     [[ -t 0 ]] || die 'keyring-unlock reads the password from a terminal only.'
     systemctl --user start gnome-keyring-daemon.socket ||
@@ -163,18 +169,35 @@ EOF
     tool=${4:-}
     valid_session "$session" || die 'invalid or missing session name.'
     tmux has-session -t "=$session" 2>/dev/null && die "session already exists: $session"
+    # The work shell of Linux needs the agent's user manager, so it comes first.
+    slice_launcher
     case "$tool" in
       shell) command=(/bin/zsh -l) ;;
       codex|claude|grok)
         # Use the target account's interactive shell so user-scoped mise shims
         # and vendor-local install paths are available despite sudo secure_path.
-        /bin/zsh -ic "command -v $tool >/dev/null" || die "command is not installed: $tool"
-        command=(/bin/zsh -ic "exec $tool")
+        # The startup block of agent-placement leaves a shell with a command
+        # alone, so the work shell itself starts that shell inside the limits,
+        # for the check and for the start alike: both see the same PATH. With
+        # WSKIT_AGENT_INSIDE_ONLY=1 the work shell ends with an error where it
+        # would start the shell outside, so nothing of the tool runs there.
+        work_shell="$agent_home/.local/bin/agent-work-shell"
+        [[ -f "$work_shell" && -x "$work_shell" ]] ||
+          die "the work shell $work_shell is missing or cannot run, so $tool does not start. An operator of the account runs: wskit agent-placement apply --apply"
+        shell=(env WSKIT_AGENT_INSIDE_ONLY=1 "$work_shell" /bin/zsh -ic)
+        found=0
+        # shellcheck disable=SC2016 # the work shell's zsh -c expands $1, which is $tool
+        "${shell[@]}" 'command -v "$1" >/dev/null || exit 91' agentctl "$tool" || found=$?
+        case $found in
+          0) ;;
+          91) die "command is not installed: $tool" ;;
+          *) die "the work shell $work_shell cannot start $tool inside the limits, so it does not start." ;;
+        esac
+        command=("${shell[@]}" "exec $tool")
         ;;
       *) die 'tool must be shell, codex, claude, or grok.' ;;
     esac
     # The tmux server runs every session, so it must itself run in the slice.
-    slice_launcher
     if ((${#launcher[@]})); then
       if server_pid=$(tmux list-sessions -F '#{pid}' 2>/dev/null | sed -n 1p) && [[ -n "$server_pid" ]]; then
         grep -Fq '/agent-work.slice/' "/proc/$server_pid/cgroup" ||
@@ -183,9 +206,31 @@ EOF
     fi
     log_action "$session:$tool"
     export AGENT_OPERATOR="$operator"
-    "${launcher[@]}" tmux new-session -d -c "$agent_home" -e "AGENT_OPERATOR=$operator" -s "$session" "${command[@]}"
+    made=$("${launcher[@]}" tmux new-session -d -P -F '#{pane_id}' -c "$agent_home" -e "AGENT_OPERATOR=$operator" -s "$session" "${command[@]}") ||
+      die "tmux did not start session $session."
+    # A hook of tmux can print more lines; the pane id is the first line of the
+    # form % and digits.
+    pane=
+    while IFS= read -r line; do
+      if [[ "$line" =~ ^%[0-9]+$ ]]; then
+        pane=$line
+        break
+      fi
+    done <<<"$made"
+    [[ -n "$pane" ]] || die "tmux did not name the pane of $tool in session $session, so agentctl cannot see whether it runs."
+    # Only the pane made for the tool counts, and only while it runs. With
+    # remain-on-exit the session stays when its program ends, and a hook of tmux
+    # can add other panes, so this one pane is asked.
+    sleep 1
+    dead=$(tmux display-message -p -t "$pane" '#{pane_dead}' 2>/dev/null) || dead=1
+    [[ "$dead" == 0 ]] || die "$tool ended at once in session $session."
     printf 'Started %s in session %s. Attach with: agentctl attach %s %s\n' \
       "$tool" "$session" "$AGENTCTL_TARGET" "$session"
+    # With the resource limits the session runs in agent-work.slice anyway: the
+    # tmux server was checked above.
+    if [[ "$tool" == shell && ! -x "$agent_home/.local/bin/agent-work-shell" ]] && ((${#launcher[@]} == 0)); then
+      printf 'This shell runs without the agent-work limits, because agent-placement is not applied for %s.\n' "$AGENTCTL_ACCOUNT"
+    fi
     ;;
   stop)
     require_operator

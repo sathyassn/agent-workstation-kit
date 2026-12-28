@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 )
 
@@ -36,35 +37,37 @@ func CheckPrivateDir(path string) error {
 // It is a sentinel for errors.Is and is never reassigned.
 var ErrUntrustedBinary = errors.New("binary is not trusted")
 
-// CheckTrustedBinary checks that path is absolute and that the file it
-// resolves to, and every folder above it, is owned by root and not writable
-// by group or others, so nobody but root can replace what runs.
+// CheckTrustedBinary checks that path is absolute and that every component
+// along the full symlink path, up to and including the resolved executable
+// file, is owned by root and not writable by group or others, so nobody but
+// root can replace what runs.
 func CheckTrustedBinary(path string) error {
-	if !filepath.IsAbs(path) {
-		return fmt.Errorf("%w: %q is not absolute", ErrUntrustedBinary, path)
-	}
-	real, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return fmt.Errorf("%w: %q: %w", ErrUntrustedBinary, path, err)
-	}
-	info, err := os.Lstat(real)
-	if err != nil {
-		return fmt.Errorf("%w: %q: %w", ErrUntrustedBinary, real, err)
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
-		return fmt.Errorf("%w: %q is not an executable file", ErrUntrustedBinary, real)
-	}
-	for p := real; ; p = filepath.Dir(p) {
-		info, err := os.Lstat(p)
-		if err != nil {
-			return fmt.Errorf("%w: %q: %w", ErrUntrustedBinary, p, err)
+	return (HostReader{}).CheckTrustedBinary(path)
+}
+
+// LooseFolder is a folder of this account that others can write in.
+type LooseFolder struct {
+	Path string
+	// Everybody is false when only the group of the folder can write in it.
+	Everybody bool
+}
+
+// LooseFolders lists the folders at and above dir that belong to this account and
+// that others can write in, the highest first. Ubuntu makes every folder of plain
+// mkdir writable for the group. The account can close them itself. Folders that
+// are missing are left out.
+func LooseFolders(dir string) []LooseFolder {
+	var loose []LooseFolder
+	for p := filepath.Clean(dir); ; p = filepath.Dir(p) {
+		if info, err := os.Lstat(p); err == nil && info.IsDir() && info.Mode().Perm()&0o022 != 0 {
+			st, ok := info.Sys().(*syscall.Stat_t)
+			shared := ok && st.Uid == 0 && info.Mode()&os.ModeSticky != 0 // such as /tmp, which CheckTrustedAncestors accepts
+			if ok && int(st.Uid) == os.Geteuid() && !shared {
+				loose = slices.Insert(loose, 0, LooseFolder{Path: p, Everybody: info.Mode().Perm()&0o002 != 0})
+			}
 		}
-		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || st.Uid != 0 || info.Mode().Perm()&0o022 != 0 {
-			return fmt.Errorf("%w: %q must be owned by root and not writable by group or others", ErrUntrustedBinary, p)
-		}
-		if p == "/" {
-			return nil
+		if p == "/" || p == "." {
+			return loose
 		}
 	}
 }

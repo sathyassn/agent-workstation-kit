@@ -81,8 +81,15 @@ func (s *HandleStore) ensureDir() error {
 	return nil
 }
 
-// SweepExpired removes expired handle files, expired .used tombstones, and
-// orphaned .claimed / .tmp artefacts in the run directory.
+// oldFile reports whether a file is older than any address may be kept. A damaged
+// file names no time of its own, and it can still hold an address.
+func oldFile(path string, now time.Time) bool {
+	info, err := os.Lstat(path)
+	return err == nil && now.Sub(info.ModTime()) > MaxTimeoutSeconds*time.Second
+}
+
+// SweepExpired removes expired handle files, expired .used tombstones, damaged
+// files of both kinds, and orphaned .claimed / .tmp artefacts in the run directory.
 func (s *HandleStore) SweepExpired(now time.Time) error {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
@@ -101,7 +108,7 @@ func (s *HandleStore) SweepExpired(now time.Time) error {
 				continue
 			}
 			var rec storedHandle
-			if json.Unmarshal(raw, &rec) == nil && !rec.ExpiresAt.After(now) {
+			if expired := json.Unmarshal(raw, &rec) == nil && !rec.ExpiresAt.After(now); expired || oldFile(p, now) {
 				_ = os.Remove(p)
 			}
 		case strings.HasSuffix(name, usedSuffix):
@@ -110,7 +117,7 @@ func (s *HandleStore) SweepExpired(now time.Time) error {
 				continue
 			}
 			var tomb usedTombstone
-			if json.Unmarshal(raw, &tomb) == nil && !tomb.ExpiresAt.After(now) {
+			if expired := json.Unmarshal(raw, &tomb) == nil && !tomb.ExpiresAt.After(now); expired || oldFile(p, now) {
 				_ = os.Remove(p)
 			}
 		case strings.HasSuffix(name, claimedSuffix) || strings.HasSuffix(name, ".tmp"):

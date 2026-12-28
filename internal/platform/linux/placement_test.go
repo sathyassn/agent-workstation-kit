@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -209,13 +210,20 @@ func TestShellWrapper(t *testing.T) {
 	writeExec(t, shell, "#!/bin/sh\n"+
 		"printf 'shell %s placed=%s\\n' \"$*\" \"$WSKIT_AGENT_PLACED\" >>"+log+"\n"+
 		"exit \"${FAKE_SHELL_EXIT:-0}\"\n")
+	// The account database names the login shell: the fake shell, or FAKE_LOGIN_SHELL.
+	// SHELL names another program, which the wrapper must not start.
+	tools := filepath.Join(dir, "tools")
+	if err := os.Mkdir(tools, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeExec(t, filepath.Join(tools, "getent"), "#!/bin/sh\nprintf 'agent:x:%s:1::/home/agent:%s\\n' \"$2\" \"${FAKE_LOGIN_SHELL-"+shell+"}\"\n")
 
 	run := func(extraEnv []string, args ...string) (string, string, int) {
 		t.Helper()
 		_ = os.Remove(log)
 		_ = os.Remove(callsFile)
 		cmd := exec.CommandContext(t.Context(), wrapper, args...) // #nosec G204 -- test-owned script
-		cmd.Env = append([]string{"PATH=/usr/bin:/bin", "XDG_RUNTIME_DIR=" + runtimeDir, "SHELL=" + shell}, extraEnv...)
+		cmd.Env = append([]string{"PATH=" + tools + ":/usr/bin:/bin", "XDG_RUNTIME_DIR=" + runtimeDir, "SHELL=/bin/false"}, extraEnv...)
 		var stderr strings.Builder
 		cmd.Stderr = &stderr
 		err := cmd.Run()
@@ -234,9 +242,27 @@ func TestShellWrapper(t *testing.T) {
 	if _, _, code := run(nil, "--inside"); code == 0 {
 		t.Fatal("--inside reported a session scope as inside")
 	}
-	// Without a user bus the wrapper must still start the shell.
-	if out, stderr, code := run(nil, shell, "-il"); code != 0 || out != "shell -il placed=1\n" || !strings.Contains(stderr, "outside the agent-work ceiling") {
+	// Without a user bus the wrapper must still start the shell, and not call it placed.
+	if out, stderr, code := run(nil, shell, "-il"); code != 0 || out != "shell -il placed=0\n" || !strings.Contains(stderr, "outside the agent-work ceiling") {
 		t.Fatalf("no bus: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	// Options only: the login shell comes from the account database, never from SHELL.
+	if out, _, code := run(nil, "-l"); code != 0 || out != "shell -l placed=0\n" {
+		t.Fatalf("login shell from the account database: code=%d out=%q", code, out)
+	}
+	// A login that is switched off is a refusal; a missing entry gives way to bash or sh.
+	for _, off := range []string{"/usr/sbin/nologin", "/bin/false"} {
+		if out, stderr, code := run([]string{"FAKE_LOGIN_SHELL=" + off}, "-l"); code != 1 || out != "" || !strings.Contains(stderr, "has no login shell ("+off+")") {
+			t.Fatalf("login shell %s: code=%d out=%q stderr=%q", off, code, out, stderr)
+		}
+	}
+	if _, stderr, _ := run([]string{"FAKE_LOGIN_SHELL="}, "-c", "exit 0"); !strings.Contains(stderr, "names no login shell that can start here") {
+		t.Fatalf("no login shell: stderr=%q", stderr)
+	}
+	// agentctl asks for no start outside: then the wrapper ends with an error.
+	insideOnly := []string{linux.InsideOnlyVar + "=1"}
+	if out, stderr, code := run(insideOnly, shell, "-il"); code != 1 || out != "" || !strings.Contains(stderr, "nothing starts outside the agent-work ceiling") {
+		t.Fatalf("no bus, inside only: code=%d out=%q stderr=%q", code, out, stderr)
 	}
 	writeFile(t, cgroup, "0::/user.slice/user-1001.slice/user@1001.service/agent.slice/agent-work.slice/run-u9.scope\n")
 	if _, _, code := run(nil, "--inside"); code != 0 {
@@ -244,6 +270,10 @@ func TestShellWrapper(t *testing.T) {
 	}
 	if out, _, code := run(nil, shell, "-i"); code != 0 || out != "shell -i placed=1\n" {
 		t.Fatalf("already inside: code=%d out=%q", code, out)
+	}
+	// Inside, the variable does not reach the shell, so what it starts may fall back.
+	if out, _, code := run(insideOnly, "/bin/sh", "-c", `printf 'only=%s\n' "${`+linux.InsideOnlyVar+`:-}" >>`+log); code != 0 || out != "only=\n" {
+		t.Fatalf("inside only, already inside: code=%d out=%q", code, out)
 	}
 	writeFile(t, cgroup, "0::/user.slice/user-1001.slice/session-3.scope\n")
 	// The sandbox used for local runs refuses unix sockets; CI creates one.
@@ -276,7 +306,7 @@ func TestShellWrapper(t *testing.T) {
 	// shell, the wrapper must fall back to a usable shell and clean up its marker.
 	out, stderr, code = run([]string{"FAKE_SYSTEMD_FAIL=1"}, shell, "-il")
 	if code != 0 || !strings.Contains(stderr, "outside the agent-work ceiling") ||
-		strings.Count(out, "shell -il placed=1\n") != 1 {
+		strings.Count(out, "shell -il placed=0\n") != 1 {
 		t.Fatalf("failed systemd-run fallback: code=%d out=%q stderr=%q", code, out, stderr)
 	}
 	// Ensure no marker directory leaked in runtimeDir.
@@ -304,7 +334,7 @@ func TestShellWrapper(t *testing.T) {
 	}
 	out, stderr, code = run([]string{"TMPDIR=" + tmpFallback, "FAKE_SYSTEMD_FAIL=1"}, shell, "-il")
 	if code != 0 || !strings.Contains(stderr, "outside the agent-work ceiling") ||
-		strings.Count(out, "shell -il placed=1\n") != 1 {
+		strings.Count(out, "shell -il placed=0\n") != 1 {
 		t.Fatalf("read-only runtimeDir fallback: code=%d out=%q stderr=%q", code, out, stderr)
 	}
 	// Ensure no marker leaked in TMPDIR either.
@@ -337,8 +367,107 @@ func TestShellWrapper(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(tmpReadOnly, 0o700) }) // #nosec G302 -- restore test directory permissions
 	out, stderr, code = run([]string{"TMPDIR=" + tmpReadOnly, "FAKE_SYSTEMD_FAIL_AFTER=1"}, shell, "-il")
 	if code != 0 || !strings.Contains(stderr, "outside the agent-work ceiling") ||
-		strings.Count(out, "systemd-run ") != 0 || strings.Count(out, "shell -il placed=1\n") != 1 {
+		strings.Count(out, "systemd-run ") != 0 || strings.Count(out, "shell -il placed=0\n") != 1 {
 		t.Fatalf("two-call all-markers-unwritable fallback: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+}
+
+// An agent manager that has the wrapper as its terminal shell can give it options only,
+// such as -l. They belong to the login shell of the account database, as on a Mac; SHELL
+// does not count. The written script runs in the real /bin/sh, inside the ceiling and
+// outside of it. The programs log the number of their arguments and each one on its own
+// line, so that a test sees where an argument ends.
+func TestShellWrapperGivesOptionsToTheLoginShell(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("needs /bin/sh")
+	}
+	dir := t.TempDir()
+	log, cgroup, account := filepath.Join(dir, "log"), filepath.Join(dir, "cgroup"), filepath.Join(dir, "account")
+	wrapper := filepath.Join(dir, "agent-work-shell")
+	writeExec(t, wrapper, string(linux.RenderShellWrapper(linux.WrapperPaths{SystemdRun: filepath.Join(dir, "no-systemd-run"), CgroupFile: cgroup})))
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// getent gives the line of the account with the login shell in the file account.
+	writeExec(t, filepath.Join(bin, "getent"), "#!/bin/sh\n[ \"$1 $2\" = \"passwd $(id -u)\" ] || exit 2\nprintf 'agent:x:%s:1::/home/agent:%s\\n' \"$2\" \"$(cat '"+account+"')\"\n")
+	shell, program := filepath.Join(dir, "login-shell"), filepath.Join(dir, "a program")
+	for path, name := range map[string]string{shell: "shell", program: "program"} {
+		writeExec(t, path, "#!/bin/sh\n{ printf '"+name+" %s SHELL=%s\\n' \"$#\" \"$SHELL\"; for a in \"$@\"; do printf '[%s]\\n' \"$a\"; done; } >>'"+log+"'\n")
+	}
+	run := func(env []string, args ...string) (string, string, int) {
+		t.Helper()
+		_ = os.Remove(log)
+		cmd := exec.CommandContext(t.Context(), wrapper, args...) // #nosec G204 -- test-owned script
+		cmd.Env = append([]string{"PATH=" + bin + ":/usr/bin:/bin", "XDG_RUNTIME_DIR=" + dir}, env...)
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		code := 0
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			code = exit.ExitCode()
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := os.ReadFile(log) //nolint:gosec // test file
+		return string(data), stderr.String(), code
+	}
+	logged := func(name string, args ...string) string {
+		out := name + " " + strconv.Itoa(len(args)) + " SHELL=" + shell + "\n"
+		for _, a := range args {
+			out += "[" + a + "]\n"
+		}
+		return out
+	}
+	for _, cgroupLine := range []string{
+		"0::/user.slice/user-1001.slice/session-3.scope\n", // outside, and no user bus
+		"0::/user.slice/user-1001.slice/user@1001.service/agent.slice/agent-work.slice/run-u9.scope\n",
+	} {
+		writeFile(t, cgroup, cgroupLine)
+		writeFile(t, account, shell)
+		where := strings.TrimSpace(cgroupLine)
+		for _, tc := range []struct {
+			args []string
+			want string
+		}{
+			{nil, logged("shell", "-l")},
+			{[]string{"-l"}, logged("shell", "-l")},
+			{[]string{"-i"}, logged("shell", "-i")},
+			{[]string{"-lc", "true"}, logged("shell", "-lc", "true")},
+			{[]string{"-c", "true"}, logged("shell", "-c", "true")},
+			{[]string{"-c", `echo "it's" 'a b'`, "", "two words"}, logged("shell", "-c", `echo "it's" 'a b'`, "", "two words")},
+			{[]string{shell, "-il", "", "two words"}, logged("shell", "-il", "", "two words")},
+			{[]string{program, "-l", `"quoted"`}, logged("program", "-l", `"quoted"`)},
+		} {
+			// SHELL does not count: unset, the wrapper by its path, or by its name alone.
+			for _, env := range [][]string{nil, {"SHELL=" + wrapper}, {"SHELL=agent-work-shell"}} {
+				got, stderr, code := run(env, tc.args...)
+				want := tc.want
+				if tc.args != nil && !strings.HasPrefix(tc.args[0], "-") {
+					// A program that the caller names keeps the SHELL of the caller, which
+					// sh can fill in, so only its arguments count.
+					_, got, _ = strings.Cut(got, "\n")
+					_, want, _ = strings.Cut(want, "\n")
+				}
+				if code != 0 || got != want || strings.Contains(stderr, "account database") {
+					t.Errorf("%s, %q: agent-work-shell %q = %d, %q, %q, want %q", where, env, tc.args, code, got, stderr, want)
+				}
+			}
+		}
+		// A login shell that is the wrapper itself, or none, gives way to bash or sh, which
+		// gets the options, and the wrapper says so.
+		fallback := "/bin/sh"
+		if _, err := os.Stat("/bin/bash"); err == nil {
+			fallback = "/bin/bash"
+		}
+		for _, entry := range []string{wrapper, "", "agent-work-shell"} {
+			writeFile(t, account, entry)
+			got, stderr, code := run(nil, "-c", `printf '%s\n' "$SHELL" >>'`+log+`'`)
+			if code != 0 || got != fallback+"\n" || !strings.Contains(stderr, "the account database names no login shell that can start here, so "+fallback+" starts") {
+				t.Errorf("%s, login shell %q: %d, %q, %q", where, entry, code, got, stderr)
+			}
+		}
 	}
 }
 
@@ -353,5 +482,31 @@ func writeExec(t *testing.T, path, data string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(data), 0o700); err != nil { // #nosec G306 -- test script
 		t.Fatal(err)
+	}
+}
+
+func TestRenderDesktopOverrideSpacedDBus(t *testing.T) {
+	t.Parallel()
+	src := "[Desktop Entry]\nName=App\nExec = /usr/bin/app %U\nDBusActivatable = true \n# DBusActivatable = true\n"
+	got, err := linux.RenderDesktopOverride([]byte(src), "/usr/bin/systemd-run")
+	if err != nil {
+		t.Fatalf("RenderDesktopOverride: %v", err)
+	}
+	text := string(got)
+	if !strings.Contains(text, "\nDBusActivatable=false\n") {
+		t.Fatalf("expected DBusActivatable=false in:\n%s", text)
+	}
+	if strings.Contains(text, "\nDBusActivatable = true") {
+		t.Fatalf("spaced DBusActivatable=true remained:\n%s", text)
+	}
+	if !strings.Contains(text, "\nExec=/usr/bin/systemd-run --user --scope --quiet --slice=agent-work.slice -- /usr/bin/app %U\n") {
+		t.Fatalf("spaced Exec line was not wrapped:\n%s", text)
+	}
+	if !strings.Contains(text, "\n# DBusActivatable = true\n") {
+		t.Fatalf("comment line was modified:\n%s", text)
+	}
+	again, err := linux.RenderDesktopOverride(got, "/usr/bin/systemd-run")
+	if err != nil || string(again) != text {
+		t.Fatalf("re-render not idempotent: err=%v\n%s", err, again)
 	}
 }

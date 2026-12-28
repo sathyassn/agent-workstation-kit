@@ -5,22 +5,10 @@
   <key>Label</key>
   <string>__LAUNCHD_LABEL__</string>
 
+  <!-- wskit runaway-watch writes one string for each argument. -->
   <key>ProgramArguments</key>
   <array>
-    <string>__PYTHON_BIN__</string>
-    <string>-I</string>
-    <string>__WATCHDOG_SCRIPT__</string>
-    <string>--platform</string>
-    <string>darwin</string>
-    <string>--role</string>
-    <string>__WATCHDOG_ROLE__</string>
-    <string>--uid</string>
-    <string>__TARGET_UID__</string>
-    <string>--enforce</string>
-    <string>--interval</string>
-    <string>3</string>
-    <string>--log-file</string>
-    <string>__LOG_DIR__/kills.jsonl</string>
+    <string>__PROGRAM_ARGUMENTS__</string>
   </array>
 
   <key>RunAtLoad</key>
@@ -30,7 +18,7 @@
   <true/>
 
   <key>ThrottleInterval</key>
-  <integer>5</integer>
+  <integer>30</integer>
 
   <key>ProcessType</key>
   <string>Standard</string>
@@ -42,10 +30,10 @@
   <true/>
 
   <key>StandardOutPath</key>
-  <string>__LOG_DIR__/agent-runaway-watchdog.stdout.log</string>
+  <string>/dev/null</string>
 
   <key>StandardErrorPath</key>
-  <string>__LOG_DIR__/agent-runaway-watchdog.stderr.log</string>
+  <string>__ERROR_LOG__</string>
 
   <key>SoftResourceLimits</key>
   <dict>

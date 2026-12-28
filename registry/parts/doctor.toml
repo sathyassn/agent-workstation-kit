@@ -1,0 +1,3 @@
+page = "docs/doctor.md"
+ubuntu = "Asks every part how it is, warns before the support of the system ends, and names crash reports. It changes nothing. It also runs without an administrator, and then names the parts that it cannot check."
+mac = "The same, without the crash reports."

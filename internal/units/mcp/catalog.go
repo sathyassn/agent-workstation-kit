@@ -13,24 +13,10 @@ import (
 	"github.com/BurntSushi/toml"
 
 	wskit "github.com/sathyassn/agent-workstation-kit"
-	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 )
 
-// Configuration keys and managed block markers for the mcp unit.
+// Server kinds and transports.
 const (
-	ConfigKeyEnabled             contract.ConfigKey = "mcp.enabled"
-	ConfigKeyAdd                 contract.ConfigKey = "mcp.add"
-	ConfigKeyRemove              contract.ConfigKey = "mcp.remove"
-	ConfigKeyAllowChatConnectors contract.ConfigKey = "mcp.allow_chat_connectors"
-
-	BlockID contract.BlockID = "wskit-mcp"
-)
-
-// Server kinds, transports, and managed block markers.
-const (
-	BlockBegin = "# BEGIN wskit-mcp"
-	BlockEnd   = "# END wskit-mcp"
-
 	KindCoding        = "coding"
 	KindChatConnector = "chat-connector"
 
@@ -38,30 +24,94 @@ const (
 	TransportHTTP  = "http"
 
 	defaultCatalogFile = "registry/mcp.toml"
-	msgEmptyServerID   = "server id must not be empty"
+
+	// The two names of the option with which npx loads a package.
+	npxPackage      = "--package"
+	npxPackageShort = "-p"
 )
 
 var (
 	serverIDPattern     = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 	exactSemverRegex    = regexp.MustCompile(`^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$`)
 	npmPackageNameRegex = regexp.MustCompile(`^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$`)
+	programNamePattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 	floatingTagTokens   = []string{"@latest", "@next", "@canary", "@beta", "@alpha"}
 )
 
 // Server describes one reviewed MCP server entry in registry/mcp.toml.
 type Server struct {
-	ID             string   `toml:"id"`
-	Kind           string   `toml:"kind"`
-	Transport      string   `toml:"transport"`
-	Command        string   `toml:"command"`
-	Args           []string `toml:"args"`
-	URL            string   `toml:"url"`
-	Version        string   `toml:"version"`
-	DefaultEnabled bool     `toml:"default_enabled"`
-	RequiresSignIn bool     `toml:"requires_signin"`
-	SignInNote     string   `toml:"signin_note"`
-	Source         string   `toml:"source"`
-	Purpose        string   `toml:"purpose"`
+	ID        string   `toml:"id"`
+	Kind      string   `toml:"kind"`
+	Transport string   `toml:"transport"`
+	Command   string   `toml:"command"`
+	Args      []string `toml:"args"`
+	URL       string   `toml:"url"`
+	Version   string   `toml:"version"`
+	// EarlierVersions are the versions that an earlier wskit wrote. An entry with
+	// one of them is still known as an entry of the kit.
+	EarlierVersions []string `toml:"earlier_versions"`
+	DefaultEnabled  bool     `toml:"default_enabled"`
+	RequiresSignIn  bool     `toml:"requires_signin"`
+	SignInNote      string   `toml:"signin_note"`
+	Source          string   `toml:"source"`
+	Purpose         string   `toml:"purpose"`
+}
+
+// entry is what the kit writes about a server, whatever the program calls it.
+type entry struct {
+	Command string   `json:"command,omitempty"`
+	Args    []string `json:"args,omitempty"`
+	URL     string   `json:"url,omitempty"`
+}
+
+// value is the entry as one text, for the journal.
+func (e entry) value() string { return string(encodeJSON(e)) }
+
+// encodeJSON is the JSON of texts and of maps and lists of them. Nothing in them
+// can fail to encode.
+func encodeJSON(v any) []byte {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+	return bytes.TrimSpace(b.Bytes())
+}
+
+// entry is the entry with the version of the catalog.
+func (s Server) entry() entry { return s.entryAt(s.Version) }
+
+func (s Server) entryAt(version string) entry {
+	if s.Transport == TransportHTTP {
+		return entry{URL: s.URL}
+	}
+	e := entry{Command: s.Command}
+	for _, arg := range s.Args {
+		if name, ok := strings.CutSuffix(arg, "@"+s.Version); ok {
+			arg = name + "@" + version
+		}
+		e.Args = append(e.Args, arg)
+	}
+	return e
+}
+
+// entries are the entry that the kit writes now, and then those of earlier versions.
+func (s Server) entries() []entry {
+	out := []entry{s.entry()}
+	for _, version := range s.EarlierVersions {
+		out = append(out, s.entryAt(version))
+	}
+	return out
+}
+
+// known returns the entry with this value, if the kit writes it now or did so in
+// an earlier version.
+func (s Server) known(value string) (entry, bool) {
+	for _, e := range s.entries() {
+		if e.value() == value {
+			return e, true
+		}
+	}
+	return entry{}, false
 }
 
 // Catalog holds the validated MCP server catalog keyed by server ID.
@@ -78,6 +128,16 @@ func (c *Catalog) Lookup(id string) (Server, bool) {
 	}
 	s, ok := c.byID[id]
 	return s, ok
+}
+
+// Names returns the names of all servers, sorted.
+func (c *Catalog) Names() []string {
+	names := make([]string, 0, len(c.Servers))
+	for _, s := range c.Servers {
+		names = append(names, s.ID)
+	}
+	slices.Sort(names)
+	return names
 }
 
 type rawCatalog struct {
@@ -117,30 +177,21 @@ func ParseCatalog(raw []byte) (*Catalog, error) {
 		}
 		switch s.Transport {
 		case TransportStdio:
-			if strings.TrimSpace(s.Command) == "" {
-				return nil, fmt.Errorf("%w: stdio server %q missing command", ErrInvalidConfig, s.ID)
-			}
-			if !exactSemverRegex.MatchString(s.Version) {
-				return nil, fmt.Errorf("%w: stdio server %q version %q is not exact SemVer", ErrUnpinnedVersion, s.ID, s.Version)
-			}
-			if err := validateStdioPinArgs(s); err != nil {
+			if err := validateStdio(s); err != nil {
 				return nil, err
 			}
 		case TransportHTTP:
+			// Nothing in an address may be a secret, because the kit writes it down.
 			u, err := url.Parse(strings.TrimSpace(s.URL))
-			if err != nil || u.Scheme != "https" || u.Hostname() == "" {
-				return nil, fmt.Errorf("%w: http server %q requires valid https URL", ErrInvalidConfig, s.ID)
+			if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+				return nil, fmt.Errorf("%w: http server %q requires a plain https URL", ErrInvalidConfig, s.ID)
 			}
 		default:
 			return nil, fmt.Errorf("%w: server %q has unsupported transport %q", ErrInvalidConfig, s.ID, s.Transport)
 		}
 		byID[s.ID] = s
 	}
-	return &Catalog{
-		SchemaVersion: rc.SchemaVersion,
-		Servers:       rc.Servers,
-		byID:          byID,
-	}, nil
+	return &Catalog{SchemaVersion: rc.SchemaVersion, Servers: rc.Servers, byID: byID}, nil
 }
 
 // LoadDefaultCatalog loads the embedded registry/mcp.toml.
@@ -152,363 +203,16 @@ func LoadDefaultCatalog() (*Catalog, error) {
 	return ParseCatalog(raw)
 }
 
-// Manifest is the persisted machine MCP selection file (~/.config/wskit/mcp.toml),
-// recording both enabled servers and per-home kit-owned server IDs so a newly
-// added home with a user-defined server of the same ID still collides and refuses.
-type Manifest struct {
-	SchemaVersion int                 `toml:"schema_version"`
-	Enabled       []string            `toml:"enabled"`
-	OwnedByHome   map[string][]string `toml:"owned_by_home,omitempty"`
-}
-
-// ParseManifestState decodes an existing ~/.config/wskit/mcp.toml file.
-func ParseManifestState(raw []byte) (Manifest, error) {
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		return Manifest{SchemaVersion: 1, OwnedByHome: map[string][]string{}}, nil
+func validateStdio(s Server) error {
+	if strings.TrimSpace(s.Command) == "" {
+		return fmt.Errorf("%w: stdio server %q missing command", ErrInvalidConfig, s.ID)
 	}
-	var m Manifest
-	if _, err := toml.Decode(string(raw), &m); err != nil {
-		return Manifest{}, fmt.Errorf("%w: decode mcp manifest: %w", ErrInvalidConfig, err)
-	}
-	seen := map[string]bool{}
-	out := make([]string, 0, len(m.Enabled))
-	for _, id := range m.Enabled {
-		id = strings.TrimSpace(id)
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		out = append(out, id)
-	}
-	slices.Sort(out)
-	m.Enabled = out
-	if m.OwnedByHome == nil {
-		m.OwnedByHome = map[string][]string{}
-	}
-	return m, nil
-}
-
-// ParseManifest decodes the enabled server list from ~/.config/wskit/mcp.toml.
-func ParseManifest(raw []byte) ([]string, error) {
-	m, err := ParseManifestState(raw)
-	if err != nil {
-		return nil, err
-	}
-	return m.Enabled, nil
-}
-
-// Config holds the resolved MCP server selection and policy flags.
-type Config struct {
-	Enabled             []string
-	AllowChatConnectors bool
-}
-
-// ParseConfig resolves the target enabled MCP server list from existingManifest
-// plus mcp.enabled, mcp.add, mcp.remove, and mcp.allow_chat_connectors.
-// AC-2: chat-account connectors are off by default unless explicitly enabled.
-func ParseConfig(cat *Catalog, existingManifest []string, cfg map[contract.ConfigKey]string) (Config, []contract.ConfigKey, error) {
-	if cat == nil {
-		return Config{}, nil, fmt.Errorf("%w: mcp catalog is nil", ErrInvalidConfig)
-	}
-	var nonDefaults []contract.ConfigKey
-
-	allowChat := false
-	if rawChat, ok := cfg[ConfigKeyAllowChatConnectors]; ok {
-		switch strings.ToLower(strings.TrimSpace(rawChat)) {
-		case "on", "true":
-			allowChat = true
-			nonDefaults = append(nonDefaults, ConfigKeyAllowChatConnectors)
-		case "off", "false":
-			allowChat = false
-		default:
-			return Config{}, nil, &ValidationError{Field: ConfigKeyAllowChatConnectors, Message: fmt.Sprintf("invalid allow_chat_connectors %q (want on or off)", rawChat)}
+	for _, version := range append([]string{s.Version}, s.EarlierVersions...) {
+		if !exactSemverRegex.MatchString(version) {
+			return fmt.Errorf("%w: stdio server %q version %q is not exact SemVer", ErrUnpinnedVersion, s.ID, version)
 		}
 	}
-
-	selected := map[string]bool{}
-	if rawEnabled, hasEnabled := cfg[ConfigKeyEnabled]; hasEnabled {
-		for _, part := range strings.Split(rawEnabled, ",") {
-			id := strings.TrimSpace(part)
-			if id == "" {
-				continue
-			}
-			if _, ok := cat.Lookup(id); !ok {
-				return Config{}, nil, fmt.Errorf("%w: %q", ErrUnknownServer, id)
-			}
-			selected[id] = true
-		}
-		nonDefaults = append(nonDefaults, ConfigKeyEnabled)
-	} else {
-		for _, id := range existingManifest {
-			selected[id] = true
-		}
-	}
-
-	if rawAdd, hasAdd := cfg[ConfigKeyAdd]; hasAdd {
-		id := strings.TrimSpace(rawAdd)
-		if id == "" {
-			return Config{}, nil, &ValidationError{Field: ConfigKeyAdd, Message: msgEmptyServerID}
-		}
-		if _, ok := cat.Lookup(id); !ok {
-			return Config{}, nil, fmt.Errorf("%w: %q", ErrUnknownServer, id)
-		}
-		selected[id] = true
-		nonDefaults = append(nonDefaults, ConfigKeyAdd)
-	}
-
-	if rawRemove, hasRemove := cfg[ConfigKeyRemove]; hasRemove {
-		id := strings.TrimSpace(rawRemove)
-		if id == "" {
-			return Config{}, nil, &ValidationError{Field: ConfigKeyRemove, Message: msgEmptyServerID}
-		}
-		if _, ok := cat.Lookup(id); !ok {
-			return Config{}, nil, fmt.Errorf("%w: %q", ErrUnknownServer, id)
-		}
-		delete(selected, id)
-		nonDefaults = append(nonDefaults, ConfigKeyRemove)
-	}
-
-	enabled := make([]string, 0, len(selected))
-	for id := range selected {
-		enabled = append(enabled, id)
-	}
-	slices.Sort(enabled)
-
-	for _, id := range enabled {
-		srv, ok := cat.Lookup(id)
-		if !ok {
-			return Config{}, nil, fmt.Errorf("%w: %q", ErrUnknownServer, id)
-		}
-		if srv.Kind == KindChatConnector && !allowChat {
-			return Config{}, nil, fmt.Errorf("%w: %q requires %s=on", ErrChatConnectorDisabled, id, ConfigKeyAllowChatConnectors)
-		}
-	}
-
-	return Config{Enabled: enabled, AllowChatConnectors: allowChat}, nonDefaults, nil
-}
-
-// RenderManifestState renders the deterministic ~/.config/wskit/mcp.toml file
-// including per-home kit-owned server IDs.
-func RenderManifestState(enabled []string, ownedByHome map[string][]string) []byte {
-	sorted := slices.Clone(enabled)
-	slices.Sort(sorted)
-	var b strings.Builder
-	b.WriteString("# Managed by agent-workstation-kit (mcp unit, EPC-012).\n")
-	b.WriteString("schema_version = 1\n")
-	if len(sorted) == 0 {
-		b.WriteString("enabled = []\n")
-	} else {
-		b.WriteString("enabled = [\n")
-		for _, id := range sorted {
-			b.WriteString("  " + fmt.Sprintf("%q", id) + ",\n")
-		}
-		b.WriteString("]\n")
-	}
-	if len(ownedByHome) > 0 {
-		homes := make([]string, 0, len(ownedByHome))
-		for h := range ownedByHome {
-			homes = append(homes, h)
-		}
-		slices.Sort(homes)
-		b.WriteString("\n[owned_by_home]\n")
-		for _, h := range homes {
-			ids := slices.Clone(ownedByHome[h])
-			slices.Sort(ids)
-			quoted := make([]string, len(ids))
-			for i, id := range ids {
-				quoted[i] = fmt.Sprintf("%q", id)
-			}
-			b.WriteString(fmt.Sprintf("%q", h) + " = [" + strings.Join(quoted, ", ") + "]\n")
-		}
-	}
-	return []byte(b.String())
-}
-
-// RenderManifest renders ~/.config/wskit/mcp.toml without per-home ownership entries.
-func RenderManifest(enabled []string) []byte {
-	return RenderManifestState(enabled, nil)
-}
-
-// MergeClaudeJSON merges the managed MCP servers into Claude's ~/.claude.json,
-// refuses ID collisions with user-defined servers not previously owned in this
-// specific home, handles top-level null and {"mcpServers": null} safely, and
-// preserves unrelated JSON keys and exact numbers via json.RawMessage.
-func MergeClaudeJSON(existing []byte, servers []Server, previouslyOwnedInHome, removedIDs []string) ([]byte, error) {
-	root := map[string]json.RawMessage{}
-	if len(bytes.TrimSpace(existing)) > 0 {
-		if err := json.Unmarshal(existing, &root); err != nil {
-			return nil, fmt.Errorf("%w: parse claude json: %w", ErrInvalidConfig, err)
-		}
-		if root == nil {
-			return nil, fmt.Errorf("%w: claude json root must be an object, not null", ErrInvalidConfig)
-		}
-	}
-
-	mcpMap := map[string]json.RawMessage{}
-	if rawMCP, ok := root["mcpServers"]; ok && len(bytes.TrimSpace(rawMCP)) > 0 {
-		if err := json.Unmarshal(rawMCP, &mcpMap); err != nil {
-			return nil, fmt.Errorf("%w: parse claude mcpServers: %w", ErrInvalidConfig, err)
-		}
-		if mcpMap == nil {
-			mcpMap = map[string]json.RawMessage{}
-		}
-	}
-
-	prevSet := make(map[string]bool, len(previouslyOwnedInHome))
-	for _, id := range previouslyOwnedInHome {
-		prevSet[id] = true
-	}
-	for _, id := range removedIDs {
-		if prevSet[id] {
-			delete(mcpMap, id)
-		}
-	}
-	for _, s := range servers {
-		if _, exists := mcpMap[s.ID]; exists && !prevSet[s.ID] {
-			return nil, fmt.Errorf("%w: claude mcpServers already defines user server %q", ErrServerCollision, s.ID)
-		}
-		var entry map[string]any
-		if s.Transport == TransportStdio {
-			entry = map[string]any{
-				"command": s.Command,
-				"args":    s.Args,
-			}
-		} else {
-			entry = map[string]any{
-				"type": "http",
-				"url":  s.URL,
-			}
-		}
-		encoded, err := json.Marshal(entry)
-		if err != nil {
-			return nil, fmt.Errorf("marshal claude mcp entry %s: %w", s.ID, err)
-		}
-		mcpMap[s.ID] = encoded
-	}
-
-	mcpRaw, err := json.Marshal(mcpMap)
-	if err != nil {
-		return nil, fmt.Errorf("marshal claude mcpServers: %w", err)
-	}
-	root["mcpServers"] = mcpRaw
-
-	out, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("marshal claude json: %w", err)
-	}
-	out = append(out, '\n')
-	if err := ValidateClaudeJSON(out); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-// ValidateClaudeJSON verifies that complete rendered Claude JSON parses cleanly.
-func ValidateClaudeJSON(data []byte) error {
-	var root map[string]json.RawMessage
-	if err := json.Unmarshal(data, &root); err != nil || root == nil {
-		return fmt.Errorf("%w: invalid rendered claude json: %w", ErrInvalidConfig, err)
-	}
-	return nil
-}
-
-// MergeClaudeSettingsJSON merges disableClaudeAiConnectors (!allowChatConnectors,
-// AC-2) into Claude Code's settings.json while preserving all unrelated keys
-// and exact JSON numbers via json.RawMessage.
-func MergeClaudeSettingsJSON(existing []byte, allowChatConnectors bool) ([]byte, error) {
-	root := map[string]json.RawMessage{}
-	if len(bytes.TrimSpace(existing)) > 0 {
-		if err := json.Unmarshal(existing, &root); err != nil {
-			return nil, fmt.Errorf("%w: parse claude settings.json: %w", ErrInvalidConfig, err)
-		}
-		if root == nil {
-			return nil, fmt.Errorf("%w: claude settings.json root must be an object, not null", ErrInvalidConfig)
-		}
-	}
-	flagBytes, err := json.Marshal(!allowChatConnectors)
-	if err != nil {
-		return nil, fmt.Errorf("marshal disableClaudeAiConnectors: %w", err)
-	}
-	root["disableClaudeAiConnectors"] = flagBytes
-	out, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("marshal claude settings.json: %w", err)
-	}
-	out = append(out, '\n')
-	if err := ValidateClaudeSettingsJSON(out, !allowChatConnectors); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-// ValidateClaudeSettingsJSON parses complete Claude settings.json and verifies
-// disableClaudeAiConnectors equals wantDisabled (AC-2).
-func ValidateClaudeSettingsJSON(data []byte, wantDisabled bool) error {
-	var root map[string]json.RawMessage
-	if err := json.Unmarshal(data, &root); err != nil || root == nil {
-		return fmt.Errorf("%w: invalid rendered claude settings.json: %w", ErrInvalidConfig, err)
-	}
-	rawFlag, ok := root["disableClaudeAiConnectors"]
-	if !ok {
-		return fmt.Errorf("%w: claude settings.json missing disableClaudeAiConnectors", ErrInvalidConfig)
-	}
-	var got bool
-	if err := json.Unmarshal(rawFlag, &got); err != nil {
-		return fmt.Errorf("%w: invalid disableClaudeAiConnectors: %w", ErrInvalidConfig, err)
-	}
-	if got != wantDisabled {
-		return fmt.Errorf("%w: disableClaudeAiConnectors=%v, want %v", ErrInvalidConfig, got, wantDisabled)
-	}
-	return nil
-}
-
-// CheckCodexCollisions parses existing Codex TOML outside the kit-managed block
-// and refuses any server ID that collides with a user-defined [mcp_servers.<id>].
-func CheckCodexCollisions(existing string, servers []Server) error {
-	stripped, err := stripManagedBlock(existing)
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(stripped) == "" {
-		return nil
-	}
-	var parsed struct {
-		MCPServers map[string]any `toml:"mcp_servers"`
-	}
-	if _, err := toml.Decode(stripped, &parsed); err != nil {
-		return fmt.Errorf("%w: parse existing codex toml: %w", ErrInvalidConfig, err)
-	}
-	for _, s := range servers {
-		if _, exists := parsed.MCPServers[s.ID]; exists {
-			return fmt.Errorf("%w: codex config already defines user [mcp_servers.%s]", ErrServerCollision, s.ID)
-		}
-	}
-	return nil
-}
-
-// ValidateCodexTOML verifies that the complete rendered Codex TOML parses cleanly.
-func ValidateCodexTOML(data []byte) error {
-	var parsed map[string]any
-	if _, err := toml.Decode(string(data), &parsed); err != nil {
-		return fmt.Errorf("%w: invalid rendered codex toml: %w", ErrInvalidConfig, err)
-	}
-	return nil
-}
-
-func stripManagedBlock(content string) (string, error) {
-	lines := strings.SplitAfter(content, "\n")
-	idx := findMarkerLines(lines, BlockID)
-	switch len(idx) {
-	case 0:
-		return content, nil
-	case 2:
-		if strings.TrimRight(lines[idx[0]], "\r\n") != BlockBegin || strings.TrimRight(lines[idx[1]], "\r\n") != BlockEnd {
-			return "", fmt.Errorf("%w: unexpected marker text", ErrInvalidMarkers)
-		}
-		return strings.Join(lines[:idx[0]], "") + strings.Join(lines[idx[1]+1:], ""), nil
-	default:
-		return "", fmt.Errorf("%w: found %d marker lines for %s", ErrInvalidMarkers, len(idx), BlockID)
-	}
+	return validateStdioPinArgs(s)
 }
 
 func validateStdioPinArgs(s Server) error {
@@ -532,7 +236,7 @@ func validateStdioPinArgs(s Server) error {
 			switch {
 			case arg == "-y" || arg == "--yes" || arg == "-q" || arg == "--quiet" || arg == "--no-install":
 				continue
-			case arg == "-p" || arg == "--package":
+			case arg == npxPackageShort || arg == npxPackage:
 				hasExplicitPkgFlag = true
 				if i+1 >= len(s.Args) {
 					return fmt.Errorf("%w: npx %s missing package specifier for %q", ErrUnpinnedVersion, arg, s.ID)
@@ -545,16 +249,19 @@ func validateStdioPinArgs(s Server) error {
 			case strings.HasPrefix(arg, "--package="):
 				hasExplicitPkgFlag = true
 				pkgSpecs = append(pkgSpecs, strings.TrimPrefix(arg, "--package="))
-			case arg == "--":
-				if !hasExplicitPkgFlag && i+1 < len(s.Args) {
-					pkgSpecs = append(pkgSpecs, s.Args[i+1])
-				}
-				i = len(s.Args)
+			case arg == "--" && i+1 < len(s.Args) && !strings.HasPrefix(s.Args[i+1], "-"):
+				// The next argument is the package or the program.
 			case strings.HasPrefix(arg, "-"):
 				return fmt.Errorf("%w: unsupported npx flag %q for %q", ErrUnpinnedVersion, arg, s.ID)
 			default:
-				if !hasExplicitPkgFlag {
+				switch {
+				case !hasExplicitPkgFlag:
 					pkgSpecs = append(pkgSpecs, arg)
+				case !programNamePattern.MatchString(arg):
+					return fmt.Errorf("%w: %q for %q is not the name of a program in its packages", ErrUnpinnedVersion, arg, s.ID)
+				}
+				if err := checkLaterArgs(s.ID, s.Args[i+1:]); err != nil {
+					return err
 				}
 				i = len(s.Args)
 			}
@@ -564,17 +271,9 @@ func validateStdioPinArgs(s Server) error {
 		}
 		matchedPrimary := false
 		for _, spec := range pkgSpecs {
-			lastAt := strings.LastIndex(spec, "@")
-			if lastAt <= 0 || lastAt == len(spec)-1 {
-				return fmt.Errorf("%w: npx package specifier %q for %q must carry an exact @version pin", ErrUnpinnedVersion, spec, s.ID)
-			}
-			pkgName := spec[:lastAt]
-			if !npmPackageNameRegex.MatchString(pkgName) || strings.Contains(pkgName, "..") {
-				return fmt.Errorf("%w: npx package name %q for %q must be a strict npm registry package name", ErrUnpinnedVersion, pkgName, s.ID)
-			}
-			ver := spec[lastAt+1:]
-			if !exactSemverRegex.MatchString(ver) {
-				return fmt.Errorf("%w: npx package specifier %q for %q has non-exact version %q", ErrUnpinnedVersion, spec, s.ID, ver)
+			ver, err := pinnedVersion(s.ID, spec)
+			if err != nil {
+				return err
 			}
 			if ver == s.Version {
 				matchedPrimary = true
@@ -588,86 +287,40 @@ func validateStdioPinArgs(s Server) error {
 	return fmt.Errorf("%w: stdio server %q uses unsupported runner command %q (expected npx)", ErrUnpinnedVersion, s.ID, s.Command)
 }
 
-// RenderCodexManagedBlock builds the managed TOML block for ~/.codex/config.toml.
-func RenderCodexManagedBlock(servers []Server) contract.ManagedBlock {
-	var b strings.Builder
-	for _, s := range servers {
-		b.WriteString("[mcp_servers." + s.ID + "]\n")
-		if s.Transport == TransportStdio {
-			b.WriteString("command = " + fmt.Sprintf("%q", s.Command) + "\n")
-			quotedArgs := make([]string, len(s.Args))
-			for i, a := range s.Args {
-				quotedArgs[i] = fmt.Sprintf("%q", a)
+// checkLaterArgs checks what follows the package. A server can load more packages
+// from there, so each argument is a package with an exact version, or an option
+// that names none. The value of an option stands behind "=", because a single word
+// can be the name of a package.
+func checkLaterArgs(id string, args []string) error {
+	for _, arg := range args {
+		spec := arg
+		if strings.HasPrefix(arg, "-") {
+			name, value, _ := strings.Cut(arg, "=")
+			if name != npxPackageShort && name != npxPackage && !strings.ContainsAny(value, "@/:") {
+				continue
 			}
-			b.WriteString("args = [" + strings.Join(quotedArgs, ", ") + "]\n")
-		} else {
-			b.WriteString("url = " + fmt.Sprintf("%q", s.URL) + "\n")
+			spec = value
+		}
+		if _, err := pinnedVersion(id, spec); err != nil {
+			return err
 		}
 	}
-	return contract.ManagedBlock{
-		ID:    BlockID,
-		Begin: BlockBegin,
-		End:   BlockEnd,
-		Body:  b.String(),
-	}
+	return nil
 }
 
-// ApplyManagedBlock computes the exact resulting file bytes when b is ensured
-// in existing (matching internal/engine/block.go:67-70 semantics).
-func ApplyManagedBlock(existing string, b contract.ManagedBlock) (string, error) {
-	body := b.Body
-	if body != "" && !strings.HasSuffix(body, "\n") {
-		body += "\n"
+// pinnedVersion returns the version of a package of the npm registry. It must be an
+// exact one.
+func pinnedVersion(id, spec string) (string, error) {
+	lastAt := strings.LastIndex(spec, "@")
+	if lastAt <= 0 || lastAt == len(spec)-1 {
+		return "", fmt.Errorf("%w: npx package specifier %q for %q must carry an exact @version pin", ErrUnpinnedVersion, spec, id)
 	}
-	block := b.Begin + "\n" + body + b.End + "\n"
-	lines := strings.SplitAfter(existing, "\n")
-	if existing == "" {
-		lines = nil
+	name, version := spec[:lastAt], spec[lastAt+1:]
+	if !npmPackageNameRegex.MatchString(name) || strings.Contains(name, "..") {
+		return "", fmt.Errorf("%w: npx package name %q for %q must be a strict npm registry package name", ErrUnpinnedVersion, name, id)
 	}
-	idx := findMarkerLines(lines, b.ID)
-	switch len(idx) {
-	case 0:
-		if len(existing) > 0 && !strings.HasSuffix(existing, "\n") {
-			return existing + "\n" + block, nil
-		}
-		return existing + block, nil
-	case 2:
-		if strings.TrimRight(lines[idx[0]], "\r\n") != b.Begin || strings.TrimRight(lines[idx[1]], "\r\n") != b.End {
-			return "", fmt.Errorf("%w: unexpected marker text", ErrInvalidMarkers)
-		}
-		if !strings.HasSuffix(lines[idx[1]], "\n") {
-			block = strings.TrimSuffix(block, "\n")
-		}
-		return strings.Join(lines[:idx[0]], "") + block + strings.Join(lines[idx[1]+1:], ""), nil
-	default:
-		return "", fmt.Errorf("%w: found %d marker lines for %s", ErrInvalidMarkers, len(idx), b.ID)
+	if !exactSemverRegex.MatchString(version) {
+		return "", fmt.Errorf("%w: npx package specifier %q for %q has non-exact version %q", ErrUnpinnedVersion, spec, id, version)
 	}
-}
-
-// ExtractManagedBlock returns the body between BlockBegin and BlockEnd.
-func ExtractManagedBlock(content string) (body string, found bool, err error) {
-	lines := strings.SplitAfter(content, "\n")
-	idx := findMarkerLines(lines, BlockID)
-	switch len(idx) {
-	case 0:
-		return "", false, nil
-	case 2:
-		if strings.TrimRight(lines[idx[0]], "\r\n") != BlockBegin || strings.TrimRight(lines[idx[1]], "\r\n") != BlockEnd {
-			return "", false, fmt.Errorf("%w: unexpected marker text", ErrInvalidMarkers)
-		}
-		return strings.Join(lines[idx[0]+1:idx[1]], ""), true, nil
-	default:
-		return "", false, fmt.Errorf("%w: found %d marker lines for %s", ErrInvalidMarkers, len(idx), BlockID)
-	}
-}
-
-func findMarkerLines(lines []string, id contract.BlockID) []int {
-	var idx []int
-	word := string(id)
-	for i, l := range lines {
-		if slices.Contains(strings.Fields(l), word) {
-			idx = append(idx, i)
-		}
-	}
-	return idx
+	return version, nil
 }

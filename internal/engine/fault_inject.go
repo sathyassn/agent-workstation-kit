@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 )
 
 // EnvFaultKillAt selects the kill point in a faultinject build: "N" kills at
@@ -44,7 +45,9 @@ func defaultFault() FaultFunc {
 		}
 		if hit {
 			_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
-			select {} // wait for the signal
+			for { // Wait for the signal. An empty select can end as a "deadlock" first.
+				time.Sleep(time.Second)
+			}
 		}
 	}
 }

@@ -55,7 +55,9 @@ type AppliedUnitState struct {
 	Stale     *StaleMark        `json:"stale,omitempty"`
 }
 
-// ReverifyResult reports the outcome of re-verifying one stale unit.
+// ReverifyResult reports the outcome of re-verifying one stale unit. Verified says that
+// its mark is gone. The mark stays without a whole and good look, and while a unit that it
+// depends on still has one.
 type ReverifyResult struct {
 	Unit      contract.UnitID `json:"unit"`
 	Verified  bool            `json:"verified"`
@@ -270,9 +272,8 @@ func (idx *unitIndex) addReceipt(id contract.UnitID, stage contract.Stage, deps 
 	if !slices.Contains(en.Receipts, run) {
 		en.Receipts = append(en.Receipts, run)
 	}
-	// A freshly verified apply clears any prior stale mark on this unit.
+	// A stale mark stays: only a check that saw everything takes it away.
 	// Active membership for an unmanaged unit is restored only via Adopt.
-	en.Stale = nil
 }
 
 func (idx *unitIndex) addAdoptedReceipt(id contract.UnitID, stage contract.Stage, deps []contract.UnitID, run contract.RunID) {
@@ -477,6 +478,9 @@ func dependencyOrder(idx *unitIndex, ids []contract.UnitID, catalog map[contract
 
 func (e *Engine) catalogGraph(osName string) map[contract.UnitID]catalogUnitMeta {
 	if osName == "" {
+		osName = e.opts.CatalogOS
+	}
+	if osName == "" {
 		osName = runtime.GOOS
 	}
 	return loadCatalogGraph(osName)
@@ -498,33 +502,36 @@ func (e *Engine) recordAppliedUnitLocked(desc contract.Description, runID contra
 	return e.writeUnitIndex(idx)
 }
 
-func (e *Engine) markDependantsStaleLocked(cause contract.UnitID, causeRun contract.RunID, reason string) ([]contract.UnitID, error) {
+func (e *Engine) markDependantsStaleLocked(cause contract.UnitID, causeRun contract.RunID, reason string) error {
 	idx, err := e.readUnitIndex()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	marked := idx.markStale(cause, causeRun, reason, e.opts.Now(), e.catalogGraph(""))
-	if len(marked) == 0 {
-		return nil, nil
+	if len(idx.markStale(cause, causeRun, reason, e.opts.Now(), e.catalogGraph(""))) == 0 {
+		return nil
 	}
-	if err := e.writeUnitIndex(idx); err != nil {
-		return nil, err
-	}
-	return marked, nil
+	return e.writeUnitIndex(idx)
 }
 
+// checkStaleBlockersLocked refuses an apply of unit while a unit that it depends on has a
+// stale mark. The mark of unit itself keeps no apply out, because nobody could repair a
+// unit whose check found a difference otherwise. It stays until checkOwnMark or CheckStale
+// sees everything in order.
 func (e *Engine) checkStaleBlockersLocked(unit contract.UnitID, descDeps []contract.UnitID) error {
 	idx, err := e.readUnitIndex()
 	if err != nil {
 		return err
 	}
-	blockers := idx.staleBlockers(unit, descDeps, e.catalogGraph(""))
-	if len(blockers) == 0 {
+	blockers, err := e.staleInOrder(idx, unit, descDeps)
+	if err != nil {
+		return err
+	}
+	if len(blockers) == 0 || (len(blockers) == 1 && blockers[0].Unit == unit) {
 		return nil
 	}
 	names := make([]string, len(blockers))
-	for i, id := range blockers {
-		names[i] = string(id)
+	for i, s := range blockers {
+		names[i] = string(s.Unit)
 	}
 	return fmt.Errorf("%w: %s blocked by stale unit(s): %s", ErrStaleDependant, unit, strings.Join(names, ", "))
 }
@@ -596,8 +603,9 @@ func (e *Engine) AppliedUnits(ctx context.Context) ([]AppliedUnitState, error) {
 
 // ReverifyStale walks every stale unit in topological dependency order
 // (dependencies before dependants), re-verifies each via resolve, clears its
-// stale mark when Verify passes, and reapplies the unit through the engine
-// when Verify does not pass (ADR 0005 section 5).
+// stale mark when Verify and the whole look of CheckAfterApply are good, and
+// reapplies the unit through the engine when Verify does not pass (ADR 0005
+// section 5). Without that look every mark stays.
 func (e *Engine) ReverifyStale(ctx context.Context, resolve Resolver) ([]ReverifyResult, error) {
 	if resolve == nil {
 		return nil, fmt.Errorf("%w: resolver is required to re-verify stale units", ErrInvalidOptions)
@@ -670,21 +678,26 @@ func (e *Engine) reverifyUnitsLocked(
 		if u.ID() != id || desc.Unit != id || p.Unit != id {
 			return results, fmt.Errorf("%w: resolver returned %q for %q", ErrUnitMismatch, u.ID(), id)
 		}
+		waiting, err := e.staleBefore(ctx, l, desc)
+		if err != nil {
+			return results, err
+		}
+		if len(waiting) == 0 {
+			continue // it does not wait any more
+		}
+		if len(waiting) > 1 { // a unit that comes first still waits, so this check would not count
+			results = append(results, ReverifyResult{Unit: id})
+			continue
+		}
 		res, verifyErr := u.Verify(ctx, p)
 		if verifyErr == nil && res.Outcome == contract.OutcomeVerified {
-			if err := l.withJournal(ctx, func() error {
-				cur, err := e.readUnitIndex()
-				if err != nil {
-					return err
+			cleared := false
+			if e.wholeLook(ctx, waiting[0], isPartial(res)) {
+				if cleared, err = e.clearMark(ctx, l, waiting[0]); err != nil {
+					return results, err
 				}
-				if en := cur.find(id); en != nil {
-					en.Stale = nil
-				}
-				return e.writeUnitIndex(cur)
-			}); err != nil {
-				return results, err
 			}
-			results = append(results, ReverifyResult{Unit: id, Verified: true, Reapplied: false})
+			results = append(results, ReverifyResult{Unit: id, Verified: cleared})
 			continue
 		}
 		// Verify failed or reported non-verified: reapply through the engine.
@@ -702,7 +715,11 @@ func (e *Engine) reverifyUnitsLocked(
 		if err := e.runApply(ctx, l, self, u, desc, p, nil); err != nil {
 			return results, fmt.Errorf("reapply stale unit %s: %w", id, err)
 		}
-		results = append(results, ReverifyResult{Unit: id, Verified: true, Reapplied: true})
+		// The apply takes the mark away itself when the whole look at its end is good.
+		if waiting, err = e.staleBefore(ctx, l, desc); err != nil {
+			return results, err
+		}
+		results = append(results, ReverifyResult{Unit: id, Verified: len(waiting) == 0, Reapplied: true})
 	}
 	return results, nil
 }

@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/registry"
 )
 
@@ -28,6 +29,10 @@ const (
 	BinaryRelPath   = "bin/wskit"
 	stagingLockName = ".staging.lock"
 )
+
+// stagedDirMode is the mode of every folder staging creates, so that accounts
+// other than root can reach the staged files.
+const stagedDirMode fs.FileMode = 0o755
 
 var (
 	sha256HexPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -195,7 +200,7 @@ func Stage(ctx context.Context, baseDir string, bundle Bundle, owner OwnerPolicy
 	}
 
 	// 2. Validate existing ancestors of baseDir (no symlinks, valid ownership)
-	// BEFORE calling MkdirAll or writing anything.
+	// BEFORE creating folders or writing anything.
 	if err := verifyExistingAncestors(ctx, baseDir, owner); err != nil {
 		return "", err
 	}
@@ -261,7 +266,7 @@ func stageNewReleaseDir(ctx context.Context, releasesDir, releaseDir, version st
 		return err
 	}
 	tmpDir := filepath.Join(releasesDir, "."+version+".tmp-"+nonce)
-	if err := os.Mkdir(tmpDir, 0o755); err != nil { //nolint:gosec // 0755 staged release dir
+	if err := os.Mkdir(tmpDir, stagedDirMode); err != nil {
 		return fmt.Errorf("mkdir temp release dir: %w", err)
 	}
 	cleanup := true
@@ -270,11 +275,16 @@ func stageNewReleaseDir(ctx context.Context, releasesDir, releaseDir, version st
 			_ = os.RemoveAll(tmpDir)
 		}
 	}()
+	// Mkdir applies the process umask. The folder still has its temporary name
+	// here, so an interruption cannot leave the wrong mode on a release.
+	if err := os.Chmod(tmpDir, stagedDirMode); err != nil {
+		return fmt.Errorf("chmod temp release dir: %w", err)
+	}
 
 	for _, vf := range verified {
 		dst := filepath.Join(tmpDir, vf.rel)
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil { //nolint:gosec // 0755 subdir inside staged release
-			return fmt.Errorf("mkdir parent for %s: %w", vf.rel, err)
+		if err := makeMissingStagedDirs(filepath.Dir(dst)); err != nil {
+			return fmt.Errorf("create parent for %s: %w", vf.rel, err)
 		}
 		// O_CREATE|O_EXCL rejects case-insensitive destination collisions on APFS/HFS+.
 		if err := writeFileExclusiveSynced(dst, vf.data, vf.mode); err != nil {
@@ -454,7 +464,7 @@ func acquireStagingLock(baseDir string) (func(), error) {
 }
 
 // validateBaseDir rejects empty paths and any raw ".." path segment so
-// ancestor checks and MkdirAll always operate on the exact same path without
+// ancestor checks and folder creation always operate on the exact same path without
 // symlink/parent-traversal divergence.
 func validateBaseDir(raw string) (string, error) {
 	if strings.TrimSpace(raw) == "" {
@@ -469,7 +479,7 @@ func validateBaseDir(raw string) (string, error) {
 
 // verifyExistingAncestors walks up from target to the deepest existing
 // ancestor, refusing any symlink along the existing ancestor chain and
-// verifying ownership via owner.VerifyChain BEFORE any MkdirAll occurs.
+// verifying ownership via owner.VerifyChain BEFORE any folder is created.
 func verifyExistingAncestors(ctx context.Context, target string, owner OwnerPolicy) error {
 	clean, err := validateBaseDir(target)
 	if err != nil {
@@ -521,8 +531,28 @@ func ensureRealDirOrCreate(dir string) error {
 	if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("lstat %s: %w", dir, err)
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // 0755 staged tree dir
-		return fmt.Errorf("mkdir %s: %w", dir, err)
+	return makeMissingStagedDirs(dir)
+}
+
+// makeMissingStagedDirs creates dir and its missing parents with
+// stagedDirMode. A folder that already exists keeps its mode: an operator may
+// have narrowed it on purpose. Stage's OwnerPolicy checks still refuse an
+// existing folder that group or others can write to.
+func makeMissingStagedDirs(dir string) error {
+	parentPath := filepath.Dir(dir)
+	parent, err := platform.OpenDirNoFollow(parentPath)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := makeMissingStagedDirs(parentPath); err != nil {
+			return err
+		}
+		parent, err = platform.OpenDirNoFollow(parentPath)
+	}
+	if err != nil {
+		return fmt.Errorf("open parent of %s: %w", dir, err)
+	}
+	defer func() { _ = parent.Close() }()
+	if err := platform.CreateDir(parent, filepath.Base(dir), stagedDirMode); err != nil {
+		return fmt.Errorf("create %s: %w", dir, err)
 	}
 	return nil
 }

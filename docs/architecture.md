@@ -39,9 +39,10 @@ each phase has one owner at a time.
 | Path | What it holds |
 |---|---|
 | `cmd/wskit/` | `main` only |
-| `cmd/agentctl/` | The narrow helper that the agent account's sudoers rule names |
+| `cmd/agentctl/` | A place for root actions of the agent account. It has none yet, and no sudoers rule names it |
 | `internal/cli/` | The command tree, shared verbs and flags, exit codes |
 | `internal/engine/` | The transaction layer: preview, backup, intent, apply, verify, receipt, revert, restore points |
+| `internal/safetytimer/` | Takes a change back when nobody confirms in time that they still get in; it uses the undo of the engine. The units `ssh`, `firewall`, `remote-desktop` and, on Ubuntu, `vpn` run under it |
 | `internal/planner/` | Dependencies, owned paths and conflicts |
 | `internal/schema/` | Validation, layered config, generated types, the interview |
 | `internal/registry/` | Tool pins, checksums and the bump flow |
@@ -53,10 +54,11 @@ each phase has one owner at a time.
 | `internal/redact/` | The one redactor for logs and output |
 | `schema/`, `registry/` | TOML, the single sources |
 | `dotfiles/`, `templates/` | Embedded with `go:embed` |
+| `agentctl/` | The command `agentctl` for people, in shell, embedded with `go:embed` |
 | `scripts/bootstrap.sh` | The day-zero one-liner, the only shell left at the end |
 | `testdata/`, `e2e/` | Fixtures, and container and VM runs |
 | `docs/` | Generated reference and hand-written guides |
-| `scripts/`, `agentctl/`, `tests/` (Python and shell) | Frozen until each piece is deleted at parity |
+| `scripts/`, `tests/` (Python and shell) | Frozen until each piece is deleted at parity |
 
 There is no `pkg/`, because nothing here is a public Go API.
 

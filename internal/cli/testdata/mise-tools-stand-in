@@ -1,0 +1,57 @@
+#!/bin/sh
+# Stand-in for mise in a test home, for the part tools. In the folder of mise,
+# "installed" has one line TOOL@VERSION for each version that is there, "mise-version"
+# is its answer to --version, and "claude-says" that of Claude Code.
+# As mise 2026.12.7 does, every command writes into the folders for state and cache,
+# exec first installs what is missing (here gh) unless MISE_AUTO_INSTALL is false, and an
+# install with a file "incomplete" in the state does not count.
+state=${MISE_STATE_DIR:-$HOME/.local/state/mise}
+cache=${MISE_CACHE_DIR:-$HOME/.cache/mise}
+mkdir -p "$state/tracked-configs" "$cache"
+echo "$1" >> "$state/tracked-configs/made-up"
+echo "$1" >> "$cache/latest-version"
+case "$1" in
+--version)
+  cat "$MISE_DATA_DIR/mise-version"
+  ;;
+ls)
+  printf '{'
+  before=''
+  if [ -f "$MISE_DATA_DIR/installed" ]; then
+    # Only node has two versions, on two lines one after the other.
+    last=''
+    while read -r line; do
+      name=${line%@*}
+      version=${line##*@}
+      there=true
+      if [ -f "$state/incomplete-installs/$name/$version/incomplete" ]; then there=false; fi
+      row="{\"version\":\"$version\",\"installed\":$there,\"install_path\":\"$MISE_DATA_DIR/$name\"}"
+      if [ "$name" = "$last" ]; then
+        printf ',%s' "$row"
+      else
+        printf '%s"%s":[%s' "$before" "$name" "$row"
+        before='],'
+      fi
+      last=$name
+    done < "$MISE_DATA_DIR/installed"
+    printf ']'
+  fi
+  printf '}\n'
+  ;;
+which)
+  echo "$MISE_DATA_DIR/npm:@anthropic-ai/claude-code/bin/$2"
+  ;;
+exec)
+  if [ "$MISE_AUTO_INSTALL" != false ] && ! grep -q '^gh@' "$MISE_DATA_DIR/installed"; then
+    echo 'gh@installed-by-exec' >> "$MISE_DATA_DIR/installed"
+  fi
+  if [ ! -f "$MISE_DATA_DIR/claude-says" ]; then
+    echo 'claude native binary not installed' >&2
+    exit 126
+  fi
+  cat "$MISE_DATA_DIR/claude-says"
+  ;;
+*)
+  exit 64
+  ;;
+esac

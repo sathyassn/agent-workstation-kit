@@ -103,8 +103,12 @@ Install it on another machine (no network needed):
 
 1. Copy this whole folder there, for example as a tar archive.
 2. Preview:  sh install.sh
+   It shows the text of the real installer. Here nothing is downloaded.
+   Its last line names bootstrap.sh. Here, do step 3 instead.
 3. Install:  sh install.sh --apply
-   The last line must be @TAG@.
+   The line below "Verified ..." must be @TAG@.
+   If this terminal does not find the new wskit, a hint with an "export PATH" line
+   follows. This is not an error. Run that line to use wskit in this terminal.
 
 The program is then at ~/.local/bin/wskit. It reports the same version as the
 real release. Before you install the real one, delete ~/.local/bin/wskit and
@@ -112,8 +116,32 @@ real release. Before you install the real one, delete ~/.local/bin/wskit and
 older than itself.
 """
 
+# What GitHub really answers about the commit of a tag, recorded with gh on
+# 2026-12-23: the exit code, the body, and the error text of gh. Only the long
+# form of the address, with refs/, finds the tag.
+NO_TAG_ANSWER = "GitHub gave no answer about the tag"
+RECORDED_TAG = "v1.0.0-alpha.1"
+RECORDED_COMMIT = "b041d9d52c6082b834bb4a5faf4c9e68c93fa83c"
+TAG_ANSWERS = {
+    f"repos/{REPOSITORY}/commits/tags/v1.0.0-alpha.1": (
+        1,
+        '{"message":"No commit found for SHA: tags/v1.0.0-alpha.1",'
+        '"documentation_url":"https://docs.github.com/rest/commits/commits#get-a-commit","status":"422"}',
+        "gh: No commit found for SHA: tags/v1.0.0-alpha.1 (HTTP 422)",
+    ),
+    f"repos/{REPOSITORY}/commits/refs/tags/v1.0.0-alpha.1": (
+        0,
+        '{"html_url":"https://github.com/sathyassn/agent-workstation-kit/commit/b041d9d52c6082b834bb4a5faf4c9e68c93fa83c",'
+        '"sha":"b041d9d52c6082b834bb4a5faf4c9e68c93fa83c",'
+        '"url":"https://api.github.com/repos/' + REPOSITORY + '/commits/b041d9d52c6082b834bb4a5faf4c9e68c93fa83c"}',
+        "",
+    ),
+}
+
 # Stands in for gh in the publish job. It keeps one release store in a folder
-# and refuses every call it does not know. Each of these names call numbers:
+# and refuses every call it does not know. Asked for the commit of the tag, it
+# gives the recorded answer, with the rehearsed tag and commit in place of the
+# recorded ones. Each of these names call numbers:
 # FAIL_AT: the call fails and changes nothing. REPORT_AT: the call does its work
 # and then reports an error. STOP_AT: the runner stops after the call.
 GH = """#!@PYTHON@
@@ -123,6 +151,7 @@ from pathlib import Path
 store = Path(os.environ["GH_STORE"])
 state, log, assets = store / "state.json", store / "calls", store / "assets"
 args = sys.argv[1:]
+tag, tag_answers = os.environ["GITHUB_REF_NAME"], @TAG_ANSWERS@
 with log.open("a") as file:
     file.write(json.dumps(args) + "\\n")
 releases = json.loads(state.read_text()) if state.exists() else {}
@@ -141,8 +170,13 @@ if call == "run download" and option("--name") == "@BUILD_NAME@":
     shutil.copytree(os.environ["GH_ARTIFACT"], option("--dir"))
 elif args[0] == "api" and args[-1] == ".[].tag_name":
     print("\\n".join(releases))
-elif args[0] == "api" and "/commits/tags/" in args[1]:
-    print(os.environ["TAG_COMMIT"])
+elif args[0] == "api" and args[1].replace(tag, "@RECORDED_TAG@") in tag_answers and args[2:] == ["--jq", ".sha"]:
+    code, body, error = tag_answers[args[1].replace(tag, "@RECORDED_TAG@")]
+    if code:
+        # gh prints the body of a refusal as it is; --jq does not apply to it.
+        print(body.replace("@RECORDED_TAG@", tag))
+        sys.exit(error.replace("@RECORDED_TAG@", tag))
+    print(json.loads(body.replace("@RECORDED_COMMIT@", os.environ["TAG_COMMIT"]))["sha"])
 elif call == "release create" and "--draft" in args and "--verify-tag" in args:
     releases[args[2]] = {"draft": True, "prerelease": "--prerelease" in args, "title": option("--title")}
     assets.mkdir()
@@ -280,21 +314,26 @@ class Rehearsal:
         cwd: Path | None = None,
         env: dict[str, str] | None = None,
         check: bool = True,
+        split: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        """Run one command and return its result with the output joined."""
+        """Run one command and return its result.
+
+        Standard output also holds standard error, as in a terminal. With split,
+        the two stay apart.
+        """
         done = subprocess.run(
             [str(arg) for arg in args],
             cwd=cwd or self.work,
             env=self.env | (env or {}),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE if split else subprocess.STDOUT,
             check=False,
         )
-        text = done.stdout.decode("utf-8", "replace")
+        text, errors = (part.decode("utf-8", "replace") for part in (done.stdout, done.stderr or b""))
         if check and done.returncode != 0:
-            raise RehearsalError(f"{args[0]} exited {done.returncode}: {' '.join(map(str, args))}\n{text}")
-        return subprocess.CompletedProcess(done.args, done.returncode, text)
+            raise RehearsalError(f"{args[0]} exited {done.returncode}: {' '.join(map(str, args))}\n{text}{errors}")
+        return subprocess.CompletedProcess(done.args, done.returncode, text, errors)
 
     def git(self, folder: Path, *args: str, env: dict[str, str] | None = None) -> str:
         return self.run("git", *args, cwd=folder, env=env).stdout.strip()
@@ -424,6 +463,8 @@ class Rehearsal:
         store.mkdir(parents=True)
         (folder / "bin").mkdir()
         stand_in = GH.replace("@PYTHON@", sys.executable).replace("@BUILD_NAME@", BUILD_NAME)
+        stand_in = stand_in.replace("@TAG_ANSWERS@", repr(TAG_ANSWERS))
+        stand_in = stand_in.replace("@RECORDED_TAG@", RECORDED_TAG).replace("@RECORDED_COMMIT@", RECORDED_COMMIT)
         (folder / "bin/gh").write_text(stand_in, encoding="utf-8")
         (folder / "bin/gh").chmod(0o755)
         if before is not None:
@@ -449,6 +490,9 @@ class Rehearsal:
         store = self.work / "publish/store"
         calls = [json.loads(line)[:2] for line in (store / "calls").read_text(encoding="utf-8").splitlines()]
         create, last = calls.index(["release", "create"]) + 1, len(calls)
+        asks_tag = next((number for number, call in enumerate(calls, 1) if "/commits/" in call[1]), 0)
+        if not create < asks_tag < last:
+            raise RehearsalError("the publish job must ask GitHub for the commit of the tag before it publishes the draft")
         shutil.copytree(store / "assets", self.out / "release")
         print(f"PASS publish: public after {last} calls, pre-release: {public['prerelease']}")
 
@@ -478,7 +522,9 @@ class Rehearsal:
         ]
         cases += [
             ("a file arrives damaged", self.publish(step, built, DAMAGE="1"), draft, "wskit-uploaded/"),
-            ("the tag moved meanwhile", self.publish(step, built, TAG_COMMIT=self.commit), draft, "tag moved"),
+            ("the tag names another commit", self.publish(step, built, TAG_COMMIT=self.commit), draft, "The tag names another commit"),
+            ("the question about the tag fails", self.publish(step, built, FAIL_AT=str(asks_tag)), draft, NO_TAG_ANSWER),
+            ("the answer about the tag names no commit", self.publish(step, built, TAG_COMMIT=""), draft, NO_TAG_ANSWER),
             ("a program does not fit SHA256SUMS", self.publish(step, changed(lambda f: (f / "wskit-linux-arm64").write_bytes(b"x"))), None, "FAILED"),
             ("the build holds another file", self.publish(step, changed(lambda f: (f / "extra").write_bytes(b""))), None, "exactly the three"),
             ("SHA256SUMS is empty", self.publish(step, rows(lambda r: [])), None, one_row),
@@ -544,20 +590,28 @@ class Rehearsal:
             (self.out / path).chmod(0o755)
 
     def install(self, folder: Path, home: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        """Run install.sh with a test home folder and keep its two outputs apart."""
         home.mkdir(parents=True, exist_ok=True)
-        return self.run("/bin/sh", folder / "install.sh", *args, env={"HOME": str(home)}, check=False)
+        return self.run("/bin/sh", folder / "install.sh", *args, env={"HOME": str(home)}, check=False, split=True)
 
     def check_install(self, asset: str) -> None:
         """Preview, install, and install again from the folder a user gets."""
         home = self.work / "home"
         preview = self.install(self.out, home)
         if preview.returncode != 0 or any(home.iterdir()):
-            raise RehearsalError(f"the preview failed or changed the home folder:\n{preview.stdout}")
+            raise RehearsalError(f"the preview failed or changed the home folder:\n{both_outputs(preview)}")
         print("PASS preview: it changes nothing")
+        # No terminal finds a program in the test home, so the installer always
+        # shows how to find it. It does so after the version, on standard error.
+        hint = f'  export PATH="{home}/.local/bin:$PATH"'
         for attempt in ("install", "second install"):
             done = self.install(self.out, home, "--apply")
             if done.returncode != 0 or done.stdout.splitlines()[-1:] != [self.tag]:
-                raise RehearsalError(f"{attempt} exited {done.returncode}:\n{done.stdout}")
+                raise RehearsalError(
+                    f"{attempt} exited {done.returncode}, expected {self.tag} as the last line of standard output:\n{both_outputs(done)}"
+                )
+            if hint not in done.stderr.splitlines():
+                raise RehearsalError(f"{attempt} gave no hint on standard error that names {home}/.local/bin:\n{both_outputs(done)}")
             if digest(home / ".local/bin/wskit") != digest(self.out / "release" / asset):
                 raise RehearsalError(f"{attempt} installed another file than {asset}")
             if left := list((home / ".local/bin").glob(".wskit.*")):
@@ -612,8 +666,8 @@ class Rehearsal:
             before = digest(target) if target.exists() else ""
             done = self.install(folder, folder / "home", "--apply")
             after = digest(target) if target.exists() else ""
-            if done.returncode == 0 or reason not in done.stdout or before != after:
-                raise RehearsalError(f"{name}: exit {done.returncode}, expected a refusal with {reason!r}:\n{done.stdout}")
+            if done.returncode == 0 or reason not in done.stderr or before != after:
+                raise RehearsalError(f"{name}: exit {done.returncode}, expected a refusal with {reason!r}:\n{both_outputs(done)}")
             print(f"PASS refused by the installer: {name}")
             shutil.rmtree(folder)
         return len(cases)
@@ -636,6 +690,11 @@ class Rehearsal:
         self.check_install(asset)
         refused = self.check_refusals(asset)
         print(f"READY: test release {self.tag} in {self.out}; {faults} faults in the publication handled, {refused} bad releases refused")
+
+
+def both_outputs(done: subprocess.CompletedProcess[str]) -> str:
+    """Both outputs of a split run, for an error text."""
+    return f"standard output:\n{done.stdout}standard error:\n{done.stderr}"
 
 
 def digest(path: Path) -> str:

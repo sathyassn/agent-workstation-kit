@@ -293,14 +293,20 @@ func TestValidateRunID(t *testing.T) {
 func contractRunID(s string) contract.RunID { return contract.RunID(s) }
 
 func TestCheckTrustedBinary(t *testing.T) {
-	own := filepath.Join(t.TempDir(), "tool")
+	dir := t.TempDir()
+	own := filepath.Join(dir, "tool")
 	if err := os.WriteFile(own, []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // test executable
+		t.Fatal(err)
+	}
+	// Symlink inside a non-root directory pointing to a root-owned binary must be refused.
+	symlinkToRootBin := filepath.Join(dir, "sh-link")
+	if err := os.Symlink("/bin/sh", symlinkToRootBin); err != nil {
 		t.Fatal(err)
 	}
 	tests := []struct {
 		path string
 		ok   bool
-	}{{"/bin/sh", true}, {"sh", false}, {own, false}, {"/bin/no-such-tool", false}}
+	}{{"/bin/sh", true}, {"sh", false}, {own, false}, {symlinkToRootBin, false}, {"/bin/no-such-tool", false}}
 	for _, tc := range tests {
 		if err := platform.CheckTrustedBinary(tc.path); (err == nil) != tc.ok || (err != nil && !errors.Is(err, platform.ErrUntrustedBinary)) {
 			t.Errorf("CheckTrustedBinary(%q) = %v, want ok=%v", tc.path, err, tc.ok)

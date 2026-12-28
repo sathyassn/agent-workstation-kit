@@ -64,10 +64,13 @@ func startClient(t *testing.T, w *world, restoreOnly, replay bool) {
 		}
 	}
 	res, err := e.Resume(t.Context(), resolve, engine.ResumeOptions{RestoreOnly: restoreOnly})
-	if err != nil {
+	left := errors.Is(err, engine.ErrFilesLeft) && !errors.Is(err, engine.ErrRestoreFailed)
+	if left {
+		w.runCommandBack(t, err, nil)
+	} else if err != nil {
 		t.Fatal(err)
 	}
-	if res.Action == engine.ResumeNothing && replay && !finished(t, w) {
+	if (left || res.Action == engine.ResumeNothing) && replay && !finished(t, w) {
 		if err := e.Apply(t.Context(), u, contract.Plan{}); err != nil {
 			t.Fatal(err)
 		}

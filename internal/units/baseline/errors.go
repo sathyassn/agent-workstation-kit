@@ -10,9 +10,17 @@ var (
 	// ErrBaselineExists reports that a baseline already exists and cannot be
 	// overwritten (ADR 0005 section 5).
 	ErrBaselineExists = errors.New("baseline: record already exists and cannot be overwritten")
-	// ErrBaselineImmutable reports an attempt to revert or remove the baseline
-	// through unit revert rather than the documented uninstall.
-	ErrBaselineImmutable = errors.New("baseline: record is immutable; remove kit state only via the documented uninstall")
+	// ErrBaselineImmutable reports an attempt to remove the baseline without an
+	// undo that the engine admitted, or to undo the baseline of an account.
+	ErrBaselineImmutable = errors.New("baseline: the record stays; only an approved undo of the administrator baseline removes it")
+	// ErrNothingToUndo reports that this machine has no baseline record.
+	ErrNothingToUndo = errors.New("baseline: there is no record to undo")
+	// ErrReceiptWithoutRecord reports a public receipt whose record is gone.
+	// Apply would replace it, and undo could then not put it back.
+	ErrReceiptWithoutRecord = errors.New("baseline: there is a public receipt but no baseline record")
+	// ErrRecordWithoutReceipt reports a baseline record whose public receipt is
+	// gone. The journal refuses to write the receipt again.
+	ErrRecordWithoutReceipt = errors.New("baseline: there is a baseline record but no public receipt")
 	// ErrCorruptBaseline reports an unreadable, undecodable or digest-mismatched
 	// baseline or public receipt record.
 	ErrCorruptBaseline = errors.New("baseline: record is corrupt")

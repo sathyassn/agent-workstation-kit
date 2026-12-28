@@ -1,6 +1,7 @@
 package conductor
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -15,6 +16,7 @@ const (
 	targetMachine     = "target workstation"
 	sudo              = "sudo"
 	optionPlanFile    = "--plan-file"
+	optionConfig      = "--config"
 	optionUnit        = "--unit"
 	optionApply       = "--apply"
 )
@@ -32,6 +34,8 @@ type Source struct {
 	PlanFile    string
 	ConfigFile  string
 	PreviewOnly bool
+	// fromConfig says that the plan was made with a configuration file.
+	fromConfig bool
 }
 
 // Next returns the first unfinished action, or a terminal outcome once all
@@ -66,6 +70,7 @@ func Next(p planner.Plan, progress Progress, source Source) contract.Next {
 				continue
 			}
 			source.PreviewOnly = source.PreviewOnly || p.PreviewOnly
+			_, source.fromConfig = p.InputDigests[planner.InputConfig]
 			n = unitAction(n, p.Accounts, u, source)
 			if outcome.Valid() {
 				n.Outcome = &outcome
@@ -115,40 +120,69 @@ func unitAction(n contract.Next, accounts planner.Accounts, u planner.Unit, sour
 	owner := accounts.Owner(*u.Privilege)
 	n.Stage, n.Unit, n.Owner = u.Stage, &u.ID, &owner
 	n.Root = *u.Privilege == contract.PrivilegeRoot
-	preview := []string{program, contract.VerbPlan.String(), optionUnit, u.ID.String()}
-	apply := []string{program, contract.CmdSetup.String(), optionUnit, u.ID.String()}
+	readOnly := u.ID == contract.UnitDoctor
+	ownPlan := u.ID == contract.UnitAgentPlacement
 	switch {
-	case source.PlanFile != "":
-		preview = []string{program, contract.VerbPlan.String(), optionPlanFile, source.PlanFile}
-		apply = append(apply, optionPlanFile, source.PlanFile)
-	case source.ConfigFile != "":
-		preview = append(preview, "--config", source.ConfigFile)
-		apply = append(apply, "--config", source.ConfigFile)
-	}
-	n.PreviewArgv = preview
-	if source.PreviewOnly {
+	case source.PreviewOnly:
 		n.BlockedBy = []string{"Build a plan on the target before applying."}
+	case source.PlanFile != "" && source.fromConfig && !readOnly && !ownPlan:
+		// The plan does not hold the options, and the part would take its defaults.
+		n.BlockedBy = []string{"This plan was made with a configuration file, and the plan does not hold the options of the parts. Run next with --config and that file."}
 	}
+	n.PreviewArgv = planCommand(u.ID, source)
 	if n.Root {
-		message := "Stage a root-owned copy of the approved plan before applying."
-		if source.PreviewOnly {
-			message = n.BlockedBy[0]
-		} else {
-			staged := []string{sudo, stagedBinary, contract.CmdSetup.String(), optionUnit,
-				u.ID.String(), optionPlanFile, "STAGED_PLAN_FILE", optionApply, "--approve-plan", "SHORT-DIGEST"}
-			message += " " + display(staged)
-		}
 		n.Handover = &contract.Handover{
 			SchemaVersion: nextSchemaVersion, Machine: targetMachine, Account: accounts.Admin,
-			Step:    "Review the " + u.ID.String() + " preview.",
-			Command: contract.HandoverCommand{Argv: []string{}, Display: message},
+			Step:    "Read the preview of " + u.ID.String() + ". Then apply it with the approval value that it shows.",
+			Command: contract.HandoverCommand{Argv: []string{}},
 			Why:     "This unit requires the staged root executor and the operator's approval.",
 			Verify:  contract.HandoverVerify{Argv: []string{}}, Status: contract.HandoverOpen,
 		}
-	} else if !source.PreviewOnly {
-		n.ApplyArgv = append(apply, optionApply)
+		if readOnly {
+			n.Handover.Step = "Run the health check. It changes nothing."
+			n.Handover.Why = "Only an administrator can check every part."
+		}
+		if len(n.BlockedBy) > 0 {
+			n.Handover.Command.Display = n.BlockedBy[0]
+			return n
+		}
+		argv := append([]string{sudo, stagedBinary}, unitCommand(u.ID, source)...)
+		n.Handover.Command = contract.HandoverCommand{Argv: argv, Display: display(argv)}
+		return n
+	}
+	if len(n.BlockedBy) == 0 {
+		n.PreviewArgv = append([]string{program}, unitCommand(u.ID, source)...)
+		n.ApplyArgv = append(slices.Clone(n.PreviewArgv), optionApply)
 	}
 	return n
+}
+
+// planCommand shows the plan. It works for every account and every machine.
+func planCommand(id contract.UnitID, source Source) []string {
+	if source.PlanFile != "" {
+		return []string{program, contract.VerbPlan.String(), optionPlanFile, source.PlanFile}
+	}
+	argv := []string{program, contract.VerbPlan.String(), optionUnit, id.String()}
+	if source.ConfigFile != "" {
+		argv = append(argv, optionConfig, source.ConfigFile)
+	}
+	return argv
+}
+
+// unitCommand shows what one part would change, without the name of the program.
+// Setup takes these options for each part.
+func unitCommand(id contract.UnitID, source Source) []string {
+	if id == contract.UnitDoctor { // it changes nothing, so setup does not take it
+		return []string{id.String()}
+	}
+	argv := []string{contract.CmdSetup.String(), optionUnit, id.String()}
+	switch {
+	case source.ConfigFile != "":
+		argv = append(argv, optionConfig, source.ConfigFile)
+	case source.PlanFile != "" && id == contract.UnitAgentPlacement: // the only one that reads a plan
+		argv = append(argv, optionPlanFile, source.PlanFile)
+	}
+	return argv
 }
 
 func display(argv []string) string {

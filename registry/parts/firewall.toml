@@ -1,0 +1,4 @@
+page = "docs/firewall.md"
+ubuntu = "Turns on UFW. It opens SSH on the private network, and the connection that you use now stays open. Your own rules stay. It stops Avahi, or lets it answer only on the network cards that you name. It needs the baseline and runs under the safety timer."
+mac = "Turns on the application firewall and its stealth mode. This firewall knows no networks, so SSH stays reachable from every network. It needs the baseline and runs under the safety timer."
+not_proven = ["UFW and Avahi on a real Ubuntu, and the version of UFW in Ubuntu 26.04.", "Whether a UFW rule limits anything on the interface of Tailscale. By the source of Tailscale it may not.", "The application firewall on a real Mac, and the words of `socketfilterfw` before macOS 27."]

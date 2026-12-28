@@ -58,5 +58,7 @@ Manual checkpoints after this script:
    It provisions the declared accounts, hardening, agentctl and workload packages.
 4. Run the agent scope in the actual agent-NN account for user-space tooling.
 5. Keep tested recovery open for the privileged hardening step. It enables
-   key-only SSH and permits SSH/NoMachine only on tailscale0.
+   key-only SSH, and its UFW rules open SSH/NoMachine only on tailscale0. They
+   may not limit other ports there, because Tailscale can put rules of its own
+   before those of UFW. Set these limits in the access rules of Tailscale.
 EOF

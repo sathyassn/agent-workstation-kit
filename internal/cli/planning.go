@@ -14,9 +14,12 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/planner"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/ui"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/orca"
 )
 
 const (
+	ruleSupportedPlatform = "supported-platform"
+
 	flagPurpose    = "purpose"
 	flagTier       = "tier"
 	flagTopology   = "topology"
@@ -102,8 +105,12 @@ func newPlanCommand(opts Options, f *sharedFlags) *cobra.Command {
 			return err
 		}
 		if export != "" {
-			if err := exportPlan(opts, export, p); err != nil {
+			note, err := exportPlan(opts, export, p)
+			if err != nil {
 				return err
+			}
+			if note != "" {
+				cmd.PrintErrln(note)
 			}
 		}
 		return printPlan(configRenderer(cmd, f.json), p, opts)
@@ -156,7 +163,13 @@ func newNextCommand(opts Options, f *sharedFlags) *cobra.Command {
 		if err != nil {
 			return planningError(err)
 		}
-		source := conductor.Source{PlanFile: path, ConfigFile: f.config}
+		config := f.config
+		if config != "" { // a person may type the command in another folder
+			if config, err = filepath.Abs(config); err != nil {
+				return fmt.Errorf("find the configuration: %w", err)
+			}
+		}
+		source := conductor.Source{PlanFile: path, ConfigFile: config}
 		if path != "" && !p.PreviewOnly {
 			if err := p.CheckHost(cmd.Context()); err != nil {
 				if !errors.Is(err, platform.ErrUnsupported) {
@@ -181,7 +194,7 @@ func newNextCommand(opts Options, f *sharedFlags) *cobra.Command {
 func planningError(err error) error {
 	switch {
 	case errors.Is(err, platform.ErrUnsupported):
-		return NewRefusal("supported-platform", err)
+		return NewRefusal(ruleSupportedPlatform, err)
 	case errors.Is(err, planner.ErrInput):
 		return NewError(ClassUsage, err)
 	default:
@@ -197,8 +210,14 @@ func readPlanningConfig(path string) (planner.Config, error) {
 	if err != nil {
 		return planner.Config{}, fmt.Errorf("read planning config: %w", err)
 	}
-	c, err := planner.ReadConfig(data)
-	return c, planningError(err)
+	c, err := planner.ReadConfigWith(data, partKeys())
+	if err != nil {
+		return c, planningError(err)
+	}
+	if err := orca.CheckPin(c.Orca.Version, c.Orca.SHA256); err != nil {
+		return planner.Config{}, NewError(ClassUsage, err)
+	}
+	return c, nil
 }
 
 func readPlan(path string) (planner.Plan, error) {

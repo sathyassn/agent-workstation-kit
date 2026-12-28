@@ -2,7 +2,10 @@ package agentplacement
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
@@ -17,8 +20,6 @@ const (
 	blockBegin   = "# BEGIN wskit agent-placement"
 	blockEnd     = "# END wskit agent-placement"
 	createdBlock = " (created file)"
-	// guardVar keeps a placed shell from placing itself again.
-	guardVar = "WSKIT_AGENT_PLACED"
 )
 
 type shellKind int
@@ -28,11 +29,25 @@ const (
 	shellBash
 )
 
-// hookBody is the block body for one shell. Both run only in an interactive
-// shell, never when the guard is set, and skip the re-exec when the shell is
-// already inside the ceiling. Login shells re-exec as login shells. The bash
-// body stays POSIX so .profile still parses under sh, which skips it.
-func hookBody(kind shellKind, wrapper string) string {
+// hookBodies are all bodies that a version of the kit wrote, the present one
+// first. An undo and an update take back or replace each of them.
+func hookBodies(kind shellKind, wrapper string) []string {
+	return []string{hookBody(kind, wrapper), firstHookBody(kind, wrapper), secondHookBody(kind, wrapper), thirdHookBody(kind, wrapper),
+		fourthHookBody(kind, wrapper)}
+}
+
+// wroteBlock reports whether a version of the kit wrote block. The line break at
+// the end does not count: the last line of a file can be without it.
+func wroteBlock(block []byte, kind shellKind, wrapper string, created bool) bool {
+	end := []byte("\n")
+	return slices.ContainsFunc(hookBodies(kind, wrapper), func(body string) bool {
+		return bytes.Equal(bytes.TrimSuffix(block, end), bytes.TrimSuffix(render(body, created), end))
+	})
+}
+
+// firstHookBody is what versions up to 1.0.0-alpha.1 wrote. It did not try the
+// wrapper. It never changes.
+func firstHookBody(kind shellKind, wrapper string) string {
 	w := shellQuote(wrapper)
 	head := "# Starts interactive shells inside the agent-work ceiling.\n" +
 		"# Revert the agent-placement unit to remove this block.\n"
@@ -51,9 +66,6 @@ func hookBody(kind shellKind, wrapper string) string {
 			"  fi\n" +
 			"fi\n"
 	}
-	// GNU bash invoked as sh (such as macOS /bin/sh) sets BASH_VERSION and
-	// does not enter POSIX mode until after reading .profile, so skip when
-	// invoked as sh or already in POSIX mode.
 	return head +
 		"if [ -n \"${BASH_VERSION:-}\" ] && [ -z \"${POSIXLY_CORRECT+x}\" ] && [ -z \"${" + guardVar + ":-}\" ] && [ -x " + w + " ]; then\n" +
 		"  case ${0#-} in\n" +
@@ -65,8 +77,6 @@ func hookBody(kind shellKind, wrapper string) string {
 		"            if " + w + " --inside; then\n" +
 		"              " + guardVar + "=1; export " + guardVar + "\n" +
 		"            else\n" +
-		// $BASH names the passwd shell for a login shell started as -bash,
-		// so the running shell is found from $0.
 		"              _wskit_bash=${0#-}\n" +
 		"              case $_wskit_bash in\n" +
 		"                /*) ;;\n" +
@@ -124,6 +134,20 @@ func findBlock(data []byte) (region, error) {
 	return r, nil
 }
 
+// HookInPlace reports whether a startup file of the account holds a hook block.
+func HookInPlace(ctx context.Context, home string) bool {
+	for _, name := range append([]string{".zprofile", ".zshrc", ".bashrc"}, bashLogins[:]...) {
+		data, err := readFile(ctx, filepath.Join(home, name))
+		if err != nil {
+			continue
+		}
+		if r, err := findBlock(data); err == nil && r.present() {
+			return true
+		}
+	}
+	return false
+}
+
 func splice(data []byte, r region, block []byte) []byte {
 	out := make([]byte, 0, len(data)-(r.end-r.start)+len(block))
 	out = append(out, data[:r.start]...)
@@ -163,9 +187,15 @@ func editBlock(data []byte, body string, enable bool) ([]byte, error) {
 }
 
 // revertBlock restores the block as it was in backup while keeping edits made
-// outside it after apply. The live block must still be the one apply wrote.
-func revertBlock(cur, backup []byte, body string, applied contract.Digest) ([]byte, error) {
-	if digest(cur) == applied {
+// outside it after apply. The live block must still be the one apply wrote: the
+// backup with one of bodies in it has the digest applied. whole says that every run
+// found the file as the run before it had left it; only then, and only when the file
+// is still as the last run left it, is backup the whole answer. Otherwise somebody
+// wrote lines between two runs, and only the block goes: then the live block must be
+// exactly one that the kit writes, a missing block stays missing, and a block of an
+// earlier installation in backup does not come back.
+func revertBlock(cur, backup []byte, bodies []string, applied contract.Digest, whole bool) ([]byte, error) {
+	if whole && digest(cur) == applied {
 		return backup, nil
 	}
 	prior, err := findBlock(backup)
@@ -176,20 +206,36 @@ func revertBlock(cur, backup []byte, body string, applied contract.Digest) ([]by
 	if err != nil {
 		return nil, err
 	}
-	expected, err := editBlock(backup, body, live.present())
-	if err != nil {
-		return nil, err
+	if !live.present() && (!prior.present() || !whole) {
+		return cur, nil // somebody took the block out already
 	}
-	want, err := findBlock(expected)
-	if err != nil {
-		return nil, err
+	asApplied := false
+	for _, body := range bodies {
+		if !whole && bytes.Equal(render(body, live.created), cur[live.start:live.end]) {
+			asApplied = true
+			break
+		}
+		expected, err := editBlock(backup, body, live.present())
+		if err != nil {
+			return nil, err
+		}
+		want, err := findBlock(expected)
+		if err != nil {
+			return nil, err
+		}
+		if digest(expected) == applied && bytes.Equal(expected[want.start:want.end], cur[live.start:live.end]) {
+			asApplied = true
+			break
+		}
 	}
-	if digest(expected) != applied || !bytes.Equal(expected[want.start:want.end], cur[live.start:live.end]) {
+	if !asApplied {
 		return nil, fmt.Errorf("%w: the agent-placement block differs from the receipt", ErrDrift)
 	}
 	saved := backup[prior.start:prior.end]
 	switch {
-	case live.present() && prior.present():
+	// In a broken chain only the block that is there now goes out; an earlier
+	// block from before the first run does not come back.
+	case live.present() && prior.present() && whole:
 		return splice(cur, live, saved), nil
 	case live.present():
 		out := splice(cur, live, nil)
@@ -197,9 +243,7 @@ func revertBlock(cur, backup []byte, body string, applied contract.Digest) ([]by
 			return nil, nil
 		}
 		return out, nil
-	case prior.present():
-		return append(bytes.Clone(saved), cur...), nil
 	default:
-		return cur, nil
+		return append(bytes.Clone(saved), cur...), nil
 	}
 }

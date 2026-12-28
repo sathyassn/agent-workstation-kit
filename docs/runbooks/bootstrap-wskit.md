@@ -22,7 +22,20 @@ After approving the preview, download, check, install and run the pinned release
 By default it runs `wskit --help` after the installation. To run another
 command, add its arguments after `--apply`.
 
-The script pins `v1.0.0-alpha.1`. GitHub builds the programs of that release
+The terminal you have open may not find `wskit` yet, because
+`$HOME/.local/bin` is not in its `PATH`. Then the script says so at the end and
+shows the command for that terminal, with the full path of your home folder:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+On Ubuntu the standard `~/.profile` adds the folder at the next login, because it
+exists then. If a new terminal does not find `wskit` either, add the line to
+`~/.profile` (bash) or `~/.zprofile` (zsh). The exit status of the script is the
+one of the `wskit` command that it ran.
+
+The script pins `v1.0.0-rc.1`. GitHub builds the programs of that release
 from its tag and publishes them with their checksums in `SHA256SUMS`. The script:
 
 1. downloads `SHA256SUMS` and the program for this system over https;
@@ -82,6 +95,114 @@ says that it did not install `wskit`, move `wskit` away and run it once more.
 
 To remove `wskit`, delete `wskit` and `.wskit-bootstrap` from
 `$HOME/.local/bin`. This does not undo changes that `wskit` made.
+
+## Install it for administrator steps
+
+The [parts for the whole machine](../parts.md), such as
+[`baseline`](../units/baseline.md), run as root. As root, `wskit` runs only from
+`/opt/agent-workstation-kit/bin/wskit`. Neither `wskit` nor `bootstrap.sh` puts
+the program there, replaces it or removes it. An administrator does that with the
+system commands below. It needs a version newer than `1.0.0-alpha.1`, which does not
+have these parts.
+
+| Path | Owner | Mode |
+|---|---|---|
+| `/opt/agent-workstation-kit` and its folder `bin` | root | `0755` |
+| `/opt/agent-workstation-kit/bin/wskit` | root | `0755` |
+
+`wskit` checks this each time it runs as root, also for `/` and `/opt`. Each of
+them must belong to root and must not be writable by group or others. None may be a
+link, and on a Mac none may have an access control list (ACL).
+
+**If this machine also gets the setup scripts in `/opt/agent-workstation-kit`,**
+stage those first ([Ubuntu](day-zero-linux.md), [macOS](stage-approved-macos-snapshots.md)).
+Those steps stop if the folder already exists.
+
+### Put it in place
+
+1. Install the program for the setup user, as described above. In the commands
+   below, replace `SOURCE` with its full path. It ends in `/.local/bin/wskit`.
+2. Show the checksums of the release. Replace `TAG` with the tag that
+   `./scripts/bootstrap.sh` shows in its preview, from your trusted checkout:
+
+   ```sh
+   curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+     https://github.com/sathyassn/agent-workstation-kit/releases/download/TAG/SHA256SUMS
+   ```
+
+   `SHA256` below is the value in the row of your system: `wskit-linux-amd64`,
+   `wskit-linux-arm64` or `wskit-darwin-arm64`. Take it from this list and not
+   from a file of the setup user, because that account can change its own files.
+3. Copy the program under a temporary name, and compare the copy.
+
+   On Ubuntu:
+
+   ```sh
+   sudo install -d -o root -g root -m 0755 /opt/agent-workstation-kit /opt/agent-workstation-kit/bin
+   sudo install -o root -g root -m 0755 SOURCE /opt/agent-workstation-kit/bin/wskit.new
+   printf '%s  %s\n' SHA256 /opt/agent-workstation-kit/bin/wskit.new | sha256sum --check --strict -
+   ```
+
+   On a Mac:
+
+   ```sh
+   sudo install -d -o root -g wheel -m 0755 /opt/agent-workstation-kit /opt/agent-workstation-kit/bin
+   sudo install -o root -g wheel -m 0755 SOURCE /opt/agent-workstation-kit/bin/wskit.new
+   printf '%s  %s\n' SHA256 /opt/agent-workstation-kit/bin/wskit.new | shasum -a 256 --check --strict -
+   ```
+
+   Go on only if the last command prints `OK`. Otherwise delete the copy with
+   `sudo rm /opt/agent-workstation-kit/bin/wskit.new` and stop.
+4. Give the copy its final name:
+
+   ```sh
+   sudo mv -f /opt/agent-workstation-kit/bin/wskit.new /opt/agent-workstation-kit/bin/wskit
+   ```
+
+### Check the result
+
+```sh
+ls -ld / /opt /opt/agent-workstation-kit /opt/agent-workstation-kit/bin /opt/agent-workstation-kit/bin/wskit
+sudo /opt/agent-workstation-kit/bin/wskit version
+```
+
+- The first command must show `root` as the owner of every line, and a `w` only
+  for the owner. On a Mac, use `ls -lde`: it also shows access control lists, and
+  there must be none.
+- The second command must print the tag. `wskit` checks the owner and the mode
+  before it does anything as root. If they are wrong, it changes nothing, names
+  the path and exits with status 5.
+
+### Replace it or take it away
+
+- **At an update:** install the newer version for the setup user, then do steps 2
+  to 4 and the check again. The last step replaces the old program at once. These
+  commands do not compare versions, so check the tag. Changes that `wskit` made,
+  and its record of them, are in other folders and stay.
+- **To take it away:** undo [`power`](../units/power.md#undo) first and then
+  [`baseline`](../units/baseline.md#commands), if you want their changes gone. The
+  undo needs this program. Then run:
+
+  ```sh
+  sudo rm /opt/agent-workstation-kit/bin/wskit
+  sudo rmdir /opt/agent-workstation-kit/bin
+  ```
+
+  Leave `/opt/agent-workstation-kit` if the setup scripts are in it. If it is
+  empty, remove it with `sudo rmdir /opt/agent-workstation-kit`.
+
+### If it is missing
+
+| What you run | What happens |
+|---|---|
+| `sudo /opt/agent-workstation-kit/bin/wskit ...` | `wskit` does not start. The error comes from `sudo`, which does not find the program. |
+| `wskit baseline apply`, `wskit power apply` or their `revert`, without `sudo` | Exit status 3. It changes nothing and prints the command with the path above. It does not check whether the program is there. |
+| `sudo` with `wskit` in another folder | Exit status 5, for every command. It changes nothing, and names the path above and the one that ran. |
+
+`wskit baseline plan` and `wskit baseline verify` need the program there too.
+`wskit power plan` and `wskit power verify` work without it. `wskit baseline status`
+does too until a first `baseline apply` has made the folders of the kit. After that,
+only an administrator can see both files.
 
 ## Next step
 

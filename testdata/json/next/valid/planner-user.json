@@ -8,17 +8,15 @@
   "gate": null,
   "preview_argv": [
     "wskit",
-    "plan",
-    "--plan-file",
-    "/tmp/plan (review).json"
+    "setup",
+    "--unit",
+    "browser-tunnel"
   ],
   "apply_argv": [
     "wskit",
     "setup",
     "--unit",
     "browser-tunnel",
-    "--plan-file",
-    "/tmp/plan (review).json",
     "--apply"
   ],
   "handover": null,

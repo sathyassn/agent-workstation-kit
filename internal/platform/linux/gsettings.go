@@ -43,6 +43,10 @@ const (
 	// GSettingsKeyEnable is the per-application notification enable key.
 	GSettingsKeyEnable = "enable"
 
+	// gsettingsNoSchemas is what gsettings answers to every command, with status 1, on
+	// a machine without any schema. The image of Ubuntu without a desktop is one.
+	gsettingsNoSchemas = "No schemas installed"
+
 	gsettingsSnapshotVer            = 1
 	gsettingsCmdGet                 = "get"
 	gsettingsCmdSet                 = "set"
@@ -427,6 +431,9 @@ func (p *GSettingsProvider) hasSchema(ctx context.Context, listCmd, want string)
 	if err != nil {
 		return false, fmt.Errorf("gsettings %s: %w", listCmd, err)
 	}
+	if res.ExitCode == 1 && strings.TrimSpace(res.Stderr) == gsettingsNoSchemas {
+		return false, nil
+	}
 	if res.ExitCode != 0 {
 		return false, fmt.Errorf("%w: gsettings %s exited %d: %s",
 			platform.ErrProviderCommandFailed, listCmd, res.ExitCode, strings.TrimSpace(res.Stderr))
@@ -509,6 +516,21 @@ func (p *GSettingsProvider) Writable(ctx context.Context, key contract.StateKey)
 		return false, fmt.Errorf("check writable %s: %w", key, err)
 	}
 	return val == "true", nil
+}
+
+// SetCommand is the shell command with which a person sets key to want, or
+// empty for a key or value that Write refuses.
+func (p *GSettingsProvider) SetCommand(key contract.StateKey, want contract.State) string {
+	schemaSpec, gsKey, err := gsettingsTarget(key)
+	if err != nil || platform.ValidateGSettingsBool(want.Value) != nil {
+		return ""
+	}
+	return strings.Join([]string{"gsettings", gsettingsCmdSet, schemaSpec, gsKey, want.Value}, " ")
+}
+
+// SavedValues reads the values that a snapshot of this provider holds.
+func (*GSettingsProvider) SavedValues(snapshot []byte) (map[contract.StateKey]string, error) {
+	return DecodeGSettingsSnapshot(snapshot)
 }
 
 // Write sets a managed GNOME notification key to "true" or "false" through

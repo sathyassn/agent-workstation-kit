@@ -1,0 +1,3 @@
+page = "docs/agent-settings.md"
+ubuntu = "Asks once who uses the login, and sets up Claude Code, Codex, Grok and `agy` for it. They run commands without a question first only in a login that agents alone use. In a GNOME desktop session it also turns off notifications on the lock screen and those of the GNOME settings daemon."
+mac = "Asks the same question and sets up the same four programs."

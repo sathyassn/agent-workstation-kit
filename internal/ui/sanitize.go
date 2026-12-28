@@ -88,3 +88,22 @@ func SingleLine(s string) string {
 func sanitizePlain(s string) string {
 	return SingleLine(StripANSI(s))
 }
+
+// sanitizeLines is sanitizePlain for a text whose line breaks matter, such as a
+// list of commands to copy. Each line after the first is indented, so that no
+// text can look like a message of its own.
+func sanitizeLines(s string) string {
+	const indent = "  "
+	var lines []string
+	for line := range strings.Lines(StripANSI(s)) {
+		line = SingleLine(line)
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if len(lines) > 0 && !strings.HasPrefix(line, indent) {
+			line = indent + line
+		}
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n")
+}

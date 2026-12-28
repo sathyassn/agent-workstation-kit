@@ -155,9 +155,13 @@ sudo -K
 
 The remote form verifies the supplied peer with `tailscale whois`; a missing
 context fails closed even when `sudo` strips SSH environment variables. The
-phase enforces key-only SSH, denies direct SSH for `agent-NN`, restricts SSH
-and NoMachine to `tailscale0`, and starts SSH only after the firewall is
-active. The local-console form independently checks process ancestry and fails
+phase enforces key-only SSH, denies direct SSH for `agent-NN`, and starts SSH
+only after the firewall is active. Its UFW rules open SSH and NoMachine on
+`tailscale0` and on no other interface. They do not prove that other ports are
+closed on `tailscale0`: Tailscale can put rules of its own before those of UFW,
+and nobody has checked the order on a real machine yet. Limit what other devices
+of the private network can reach in the access rules of Tailscale. The
+local-console form independently checks process ancestry and fails
 closed if it cannot prove the absence of a remote-login ancestor. Keep recovery
 open until a second named-user SSH session succeeds.
 
@@ -188,6 +192,29 @@ Apply the balanced resource policy only after measuring the node. Run browser, c
 
 Use the [resumable setup plan](runbooks/resumable-setup.md) to bind approvals
 and checkpoint evidence to the target and exact plan before phase applies.
+
+## Say who uses the login
+
+Agent programs run commands without a question first only in a login that agents
+alone use. In the login of a person the kit stores the mode in which they ask. It
+asks once, for each login. Run this as the account itself, after its agent
+programs are installed and before they start for the first time:
+
+```bash
+wskit agent-settings apply
+```
+
+It asks who uses the login and shows what would change, together with the command
+that makes the changes. For an account that only agents use, such as `agent-NN`
+when no person signs in to it, answer "Agents only". No answer, or a run without
+a terminal, means a person. In a setup without a terminal, name the answer:
+
+```bash
+wskit agent-settings apply --login-used-by agents-only --apply
+```
+
+[Agent settings](agent-settings.md) lists what each answer writes, how to change
+the answer and how to undo it.
 
 ## Desktop notifications and crash reporting
 
@@ -237,7 +264,8 @@ Installer reference checked 2026-11-19: [Canonical autoinstall reference](https:
 Base and account tooling are now driven through the
 [automated setup scopes](runbooks/resumable-setup.md). Optional
 `tooling.apt_packages` adds packages to the public baseline; installed selections
-are preserved. A new account can bootstrap mise from the signature-reviewed
-Linux binary catalog automatically before installing its runtimes/agent CLIs.
+are preserved. A new account without mise gets the version in
+`config/mise-bootstrap.toml` before its runtimes/agent CLIs. The download is compared
+with the SHA-256 in that file; no signature is checked.
 Fresh OpenSSH installation stays guarded until remote hardening validates the
 policy and firewall; existing service overrides are preserved.

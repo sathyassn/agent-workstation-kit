@@ -25,7 +25,8 @@ type InterviewQuestion struct {
 }
 
 // InterviewQuestions returns the ordered questions for mode: purpose, then
-// tier, then topology, optional custom fields, then plan preview (AC-3).
+// tier, then topology, then who uses the login, optional custom fields, then
+// plan preview (AC-3).
 func InterviewQuestions(mode InterviewMode) ([]InterviewQuestion, error) {
 	if mode != ModeQuick && mode != ModeCustom {
 		return nil, fmt.Errorf("%w: %q", ErrUnsupportedMode, mode)
@@ -34,6 +35,7 @@ func InterviewQuestions(mode InterviewMode) ([]InterviewQuestion, error) {
 		{ID: "purpose", Key: KeyPurpose, Prompt: "Choose workstation purpose", Options: []string{valPurposeDeveloper, valPurposeAgentHost}},
 		{ID: "tier", Key: KeyTier, Prompt: "Choose preset tier", Options: []string{valTierMinimal, valTierStandard, valTierFull}},
 		{ID: "topology", Key: KeyTopology, Prompt: "Choose account topology (blank for purpose default)", Options: []string{valTopologySingle, valTopologySeparate}},
+		{ID: "login_used_by", Key: KeyLoginUsedBy, Prompt: "Who uses this login? No answer means a person", Options: []string{valLoginPerson, valLoginAgentsOnly}},
 	}
 	if mode == ModeCustom {
 		qs = append(qs,

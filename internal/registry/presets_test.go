@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
@@ -41,7 +42,9 @@ func TestIndexingSourcesRegistered(t *testing.T) {
 		t.Fatalf("LoadEmbeddedSources: %v", err)
 	}
 	got := SourcesForUnit(s, contract.UnitIndexing)
-	if len(got) < 4 {
-		t.Fatalf("SourcesForUnit(indexing) returned %d sources, want at least 4 Apple references", len(got))
+	// The other Apple references are about a separate volume, which the part no
+	// longer makes.
+	if len(got) != 1 || !strings.Contains(got[0].URL, "prevent-spotlight-searches-in-files") {
+		t.Fatalf("SourcesForUnit(indexing) = %+v, want the guide to the list Search Privacy", got)
 	}
 }

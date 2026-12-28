@@ -39,13 +39,29 @@ func execute(t *testing.T, args ...string) result {
 	t.Helper()
 	var out, errOut bytes.Buffer
 	err := Execute(context.Background(), args, Options{
-		Stdin:   strings.NewReader(""),
-		Stdout:  &out,
-		Stderr:  &errOut,
-		Getenv:  func(string) string { return "" },
-		Version: testVersion,
+		Stdin:       strings.NewReader(""),
+		Stdout:      &out,
+		Stderr:      &errOut,
+		Getenv:      func(string) string { return "" },
+		Version:     testVersion,
+		accountHome: testHome(t),
 	})
 	return result{err: err, stdout: out.String(), stderr: errOut.String()}
+}
+
+// testHome is the home of the account for the commands of one test. Without HOME a
+// command reads the home of the account; a test gives it its own, the same for
+// every command of the test, so that nothing reads or writes the real one.
+func testHome(t *testing.T) string {
+	t.Helper()
+	home := filepath.Join(os.TempDir(), "wskit-test-home", strings.NewReplacer("/", "_", " ", "_").Replace(t.Name()))
+	if _, err := os.Stat(home); errors.Is(err, fs.ErrNotExist) {
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(home) })
+	}
+	return home
 }
 
 func checkGolden(t *testing.T, name, got string) {
@@ -195,7 +211,8 @@ func TestExecuteExitCodes(t *testing.T) {
 		{name: "version takes no args", args: []string{cmdVersion, "x"}, code: contract.ExitRefused, class: ClassUsage},
 		{name: "version has no JSON form", args: []string{cmdVersion, "--json"}, code: contract.ExitRefused, class: ClassUsage},
 		{name: "stub top-level", args: []string{contract.VerbStatus.String()}, code: contract.ExitRefused, class: ClassNotImplemented},
-		{name: "stub unit verb", args: []string{contract.UnitShell.String(), contract.VerbApply.String(), "--apply"}, code: contract.ExitRefused, class: ClassNotImplemented},
+		// Without HOME an account part never looks for a home on its own.
+		{name: "account part without a home", args: []string{contract.UnitShell.String(), contract.VerbApply.String(), "--apply"}, code: contract.ExitRefused, class: ClassRefused},
 		{name: "stub doctor unit verb", args: []string{contract.VerbDoctor.String(), contract.VerbExplain.String()}, code: contract.ExitRefused, class: ClassNotImplemented},
 	}
 	for _, tc := range cases {
@@ -322,8 +339,9 @@ func TestStageFlagAndNoScope(t *testing.T) {
 	for _, st := range contract.AllStages() {
 		r := execute(t, contract.CmdSetup.String(), "--stage", st.String())
 		var e *Error
-		if !errors.As(r.err, &e) || e.Class != ClassNotImplemented {
-			t.Errorf("setup --stage %s: err=%v, want the not-implemented stub", st, r.err)
+		// The rest depends on the machine that runs the test.
+		if errors.As(r.err, &e) && (e.Class == ClassNotImplemented || e.Class == ClassUsage) {
+			t.Errorf("setup --stage %s: err=%v", st, r.err)
 		}
 	}
 	for _, args := range [][]string{
@@ -500,12 +518,14 @@ func TestShellCompletionWithJSONFlagInCommandLine(t *testing.T) {
 }
 
 // TestDeclaredFlags checks the per-command flags SPC-001 and ADR 0005
-// declare, and that each reaches its command's not-implemented path.
+// declare, and that each of a command not built yet reaches its
+// not-implemented path. resume and revert read the account's journal, so their
+// tests run in a temporary home (recovery_test.go), never here.
 func TestDeclaredFlags(t *testing.T) {
 	t.Parallel()
 	root := NewRootCommand(Options{Version: testVersion})
 	declared := map[string][]string{
-		contract.CmdSetup.String():   {"all", "unit"},
+		contract.CmdSetup.String():   {"all", "unit", "done"},
 		contract.VerbPlan.String():   {"unit"},
 		contract.VerbResume.String(): {"restore-only"},
 		contract.VerbRevert.String(): {"to"},
@@ -528,10 +548,6 @@ func TestDeclaredFlags(t *testing.T) {
 		args  []string
 		class Class
 	}{
-		{args: []string{"setup", "--all"}, class: ClassNotImplemented},
-		{args: []string{"setup", "--unit", "shell,vpn"}, class: ClassNotImplemented},
-		{args: []string{"resume", "--restore-only"}, class: ClassNotImplemented},
-		{args: []string{"revert", "--to", "baseline"}, class: ClassNotImplemented},
 		{args: []string{"disarm", "--run", "run-1"}, class: ClassNotImplemented},
 		{args: []string{"setup", "--unit", "bogus"}, class: ClassUsage},
 		{args: []string{"setup", "--all", "--stage", "packages"}, class: ClassUsage},

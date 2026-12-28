@@ -1,0 +1,4 @@
+page = "docs/runtimes.md"
+ubuntu = "Writes two files of mise and lets mise install the pinned Node.js. Installs mise first if the account has none. An undo leaves mise installed."
+mac = "The same, but mise must already be installed. It comes from Homebrew, with the part `packages-user`."
+not_proven = ["On Ubuntu: that the real installer of mise runs through this part on a new account. The automated tests use a stand-in for it."]

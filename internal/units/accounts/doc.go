@@ -1,7 +1,6 @@
-// Package accounts implements the "accounts" system-scope unit (EPC-014):
-// supports both separate (working + admin) and single-account topologies,
-// creates macOS accounts with disabled passwords, emits Linux `su -P` admin
-// hand-overs and login keyring/keychain password warnings, ships a home-directory
-// archiver, and refuses account removal on revert until the archive exists or
-// if the target is the sign-in account.
+// Package accounts is the administrator part "accounts". It checks the account of the
+// agents and those of the people, the two groups that may use the agent account with exactly
+// their members, the home folders, and on Ubuntu the rule for polkit. It makes and changes
+// none of them: an administrator sets them up by hand, and its provider refuses every write.
+// It gives nobody administrator rights and sets no password.
 package accounts

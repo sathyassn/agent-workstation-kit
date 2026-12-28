@@ -16,11 +16,15 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform/linux"
+	"github.com/sathyassn/agent-workstation-kit/internal/safetytimer"
+	"github.com/sathyassn/agent-workstation-kit/internal/schema"
 	"github.com/sathyassn/agent-workstation-kit/internal/ui"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/agentsettings"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/catalog"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/doctor"
-	"github.com/sathyassn/agent-workstation-kit/internal/units/indexing"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/runtimes"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/tools"
 	"github.com/sathyassn/agent-workstation-kit/internal/version"
 )
 
@@ -28,6 +32,7 @@ import (
 // commands come from contract; these are the CLI's own words.
 const (
 	programName = "wskit"
+	helpCommand = "help"
 
 	flagJSON        = "json"
 	flagPlain       = "plain"
@@ -84,25 +89,27 @@ type Options struct {
 	// ResolveRestorePoints loads restore points for `wskit restore-points`.
 	// When nil, the command reads directly from --journal or the default state folder.
 	ResolveRestorePoints func(ctx context.Context, journalDir string) (engine.RestorePointsExport, error)
-	// ResolveRevert loads the engine, resolver and options for `wskit revert --to`.
-	ResolveRevert func(context.Context, RevertSelection) (*RevertTarget, error)
-	// ResolveResume loads the engine, resolver and options for `wskit resume`.
-	ResolveResume func(context.Context, ResumeSelection) (*ResumeTarget, error)
-	// ResolveUnmanage loads the engine, resolver and options for `wskit unmanage UNIT`.
-	ResolveUnmanage func(context.Context, UnmanageSelection) (*UnmanageTarget, error)
-	// ResolveAdopt loads the engine, resolver and options for `wskit adopt UNIT`.
-	ResolveAdopt func(context.Context, AdoptSelection) (*AdoptTarget, error)
 	// ResolveRootRevertStep loads the staged revert preview and unit for an
 	// approved root revert (SPC-001 lines 177-198, 326-340, 520).
 	ResolveRootRevertStep func(context.Context, RootSelection) (*RootRevertStep, error)
-	// OpenRootEngine opens the root-scope engine used to stage and execute
-	// approved root indexing reverts from the CLI (H15).
-	OpenRootEngine func(context.Context, *indexing.Unit) (*engine.Engine, error)
-	// IndexingOptions configures the indexing unit used by `wskit indexing` commands.
-	IndexingOptions indexing.Options
+	// PublicDir is the folder in which an administrator's wskit leaves what every
+	// account may read, such as the receipt of the baseline. Without it the parts
+	// that need the baseline are refused.
+	PublicDir string
 	// CrashCheck configures the Linux /var/crash doctor check. Zero values
 	// inspect /var/crash on runtime.GOOS.
 	CrashCheck doctor.CrashCheckOptions
+	// SystemSupport configures the doctor check of the end of support. The zero
+	// value reads this machine.
+	SystemSupport doctor.SupportOptions
+	// MachineParts are the connected administrator parts, which doctor asks.
+	MachineParts map[contract.UnitID]RootPart
+	// StablePoint connects `wskit restore-points mark-stable` to this machine. nil is
+	// a machine without it.
+	StablePoint *StablePointHost
+	// StaleWait says for doctor why an administrator part waits for a check after an
+	// undo of another part, as RootParts.StaleWait. Nil is a machine without one.
+	StaleWait func(context.Context, contract.UnitID) (string, error)
 	// AgentSettingsProvider overrides the GNOME notification provider used by
 	// wskit agent-settings. Nil uses linux.NewGSettingsProvider wired to Getenv.
 	AgentSettingsProvider agentsettings.NotificationProvider
@@ -117,8 +124,62 @@ type Options struct {
 	AgentSettingsEngine func(agentsettings.NotificationProvider) (*engine.Engine, error)
 	// AgentPlacement overrides runtime hooks for the agent-placement unit in
 	// tests. Nil uses real OS defaults.
-	AgentPlacement  *AgentPlacementHooks
+	AgentPlacement *AgentPlacementHooks
+	// Power overrides the host hooks of the power commands in tests. Nil reads
+	// the real Mac.
+	Power *PowerHooks
+	// RepositoryTest overrides what wskit repository-test reads from the
+	// machine. Nil uses the real machine.
+	RepositoryTest *RepositoryTestHooks
+	// HeavyJob overrides the host-bound parts of the heavy-job commands in
+	// tests. Nil uses the real host.
+	HeavyJob *HeavyJobHooks
+	// RunawayWatch overrides runtime hooks for the runaway-watch unit in
+	// tests. Nil uses real OS defaults.
+	RunawayWatch *RunawayWatchHooks
+	// Orca overrides host access of the orca unit in tests. Nil uses the
+	// real account and the macOS tools.
+	Orca *OrcaHooks
+	// OpenSafetyTimer opens the safety timer of this machine, for an
+	// administrator. nil is a machine without it.
+	OpenSafetyTimer func(context.Context) (*safetytimer.Timer, error)
+	// ReadSafetyTimer is OpenSafetyTimer for doctor. It creates nothing, and returns nil
+	// when the timer has never run here.
+	ReadSafetyTimer func(context.Context) (*safetytimer.Timer, error)
+	// OpenRootRun is RootParts.OpenRun, for a part that has a status and a verify of
+	// its own. nil is a machine without administrator parts.
+	OpenRootRun     func(context.Context, engine.RootUnit) string
 	checkExecutable func() error
+	// typedAtTerminal is set only by tests in this package. nil looks at the
+	// streams of this process.
+	typedAtTerminal func() bool
+	// The next fields are set only by tests in this package. The shipped program
+	// cannot populate them from flags or environment: zero values use the real host.
+	accountHome   string
+	userEngine    *userEngineParts
+	geteuid       func() int
+	pinChecker    runtimes.PinChecker
+	runtimesWatch *runtimes.Watch
+	setup         *setupHooks
+	// stopping is set only for the commands of runtimes, where they are made.
+	stopping *stopping
+	// askLogin, set only by tests in this package, answers the question of
+	// agent-settings in place of a person at a terminal.
+	askLogin func(schema.QuestionSet) (map[string]string, error)
+	// changePart is set only by tests too: it changes a part for the preview of
+	// its undo. Nil leaves every part as it is.
+	changePart func(accountPart) accountPart
+	// miseSource says in a test where mise comes from. Empty is this machine.
+	miseSource runtimes.MiseSource
+	// homebrew is a made-up Homebrew for a test. nil is the one of this Mac.
+	homebrew *homebrewHost
+	// git gives the programs of Git in a test. nil looks for them on this machine.
+	git func() tools.Git
+	// tunnel is a made-up machine for the browser tunnel. nil is this one.
+	tunnel *tunnelHost
+	// gsettings changes in a test the desktop settings that agent-settings opens
+	// itself, such as the place of the program. nil leaves them as they are.
+	gsettings func(*linux.GSettingsProvider)
 }
 
 func (o Options) withDefaults() Options {
@@ -266,7 +327,7 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 			helpErr = noJSONForm("help for " + cmd.CommandPath())
 		})
 		root.SetHelpCommand(&cobra.Command{
-			Use: "help",
+			Use: helpCommand,
 			RunE: func(cmd *cobra.Command, _ []string) error {
 				return noJSONForm(cmd.CommandPath())
 			},
@@ -296,7 +357,7 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 }
 
 // writeError reports err through internal/ui: versioned JSON on standard
-// output in JSON mode, or one plain line on standard error otherwise.
+// output in JSON mode, or plain text on standard error otherwise.
 func writeError(profile ui.Profile, opts Options, err error) error {
 	feOpts := ui.Options{
 		Profile:     profile,
@@ -343,7 +404,10 @@ func NewRootCommand(opts Options) *cobra.Command {
 
 	addSharedFlags(root, flags)
 	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
-		return checkPreviewSelectors(root, cmd, flags)
+		if err := checkPreviewSelectors(root, cmd, flags); err != nil {
+			return err
+		}
+		return checkAccountHome(cmd, opts, flags)
 	}
 	root.AddGroup(
 		&cobra.Group{ID: groupWorkflow, Title: "Commands:"},
@@ -392,23 +456,39 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 	all := setup.Flags().Bool(flagAll, false, "run every stage in order")
 	units := addUnitFlag(setup)
 	planFile := setup.Flags().String(flagPlanFile, "", "use an exported setup plan")
-	setupStub := setup.RunE
-	setup.RunE = runE(func(cmd *cobra.Command, args []string) error {
+	done := addSetupFlags(setup)
+	setup.RunE = runE(func(cmd *cobra.Command, _ []string) error {
+		alone := !*all && flags.stage.stage == "" && len(units.units) == 1 &&
+			(units.units[0] == contract.UnitAgentPlacement || units.units[0] == contract.UnitAgentSettings)
+		if alone && *planFile == "" { // a part that the file removes is refused before it changes anything
+			if _, err := setupPlan(cmd, opts, flags, units.units); err != nil {
+				return err
+			}
+		}
 		if !*all && flags.stage.stage == "" && len(units.units) == 1 && units.units[0] == contract.UnitAgentPlacement {
 			return runAgentPlacementApply(cmd, opts, flags, "", *planFile)
 		}
-		return setupStub(cmd, args)
+		if !*all && flags.stage.stage == "" && len(units.units) == 1 && units.units[0] == contract.UnitAgentSettings && *planFile == "" {
+			return runAgentSettingsApply(cmd, opts, flags, "") // it can ask who uses the login
+		}
+		return runSetup(cmd, opts, flags, units.units, *planFile, *done)
 	})
 	wireRootApply(setup, opts, flags, func() RootSelection {
 		return RootSelection{Stage: flags.stage.stage, Units: units.units, All: *all, Config: flags.config}
+	})
+	runSelected := setup.RunE
+	setup.RunE = runE(func(cmd *cobra.Command, args []string) error {
+		if len(units.units) == 1 {
+			if err := noticeOfOnePart(cmd, opts, flags); err != nil {
+				return err
+			}
+		}
+		return runSelected(cmd, args)
 	})
 
 	resume := newResumeCommand(opts, flags)
 	restorePoints := newRestorePointsCommand(opts, flags)
 	revert := newRevertCommand(opts, flags)
-
-	disarm := newStubCommand(contract.VerbDisarm.String(), "Disarm an armed dead-man timer")
-	disarm.Flags().String(flagRun, "", "the run ID whose timer to disarm")
 
 	config := newConfigCommand(opts, flags)
 	interview := newStubCommand(contract.CmdInterview.String(), "Answer questions to write a configuration")
@@ -426,9 +506,11 @@ func matrixCommands(opts Options, flags *sharedFlags) []*cobra.Command {
 		restorePoints,
 		resume,
 		revert,
-		disarm,
-		newAdoptCommand(opts, flags),
-		newUnmanageCommand(opts, flags),
+		newDisarmCommand(opts, flags),
+		newAdoptCommand(),
+		newUnmanageCommand(),
+		newRepositoryTestCommand(opts, flags),
+		newTunnelCommand(opts, flags),
 		config,
 		interview,
 		migrate,
@@ -460,16 +542,37 @@ func addUnitCommands(root *cobra.Command, opts Options, flags *sharedFlags) {
 		}
 		if entry.ID == contract.UnitAgentPlacement {
 			wireAgentPlacementUnit(unit, opts, flags)
+			openRunFirst(unit, opts, flags, entry.ID)
+			continue
+		}
+		if entry.ID == contract.UnitPower {
+			wirePowerUnit(unit, opts, flags)
+			continue
+		}
+		if part, ok := findAccountPart(entry.ID); ok && (entry.ID != contract.UnitWorkloads || workloadsOfAccount(opts)) {
+			partOpts := opts
+			if entry.ID == contract.UnitRuntimes {
+				partOpts.stopping = &stopping{}
+			}
+			wireAccountPart(unit, partOpts, flags, part)
+			openRunFirst(unit, partOpts, flags, entry.ID)
+			if entry.ID == contract.UnitMCP {
+				wireMCPChoice(unit, partOpts, flags, part)
+			}
+			continue
+		}
+		if entry.ID == contract.UnitRunawayWatch {
+			wireRunawayWatchUnit(unit, opts, flags)
+			continue
+		}
+		if entry.ID == contract.UnitOrca {
+			wireOrcaUnit(unit, opts, flags)
 			continue
 		}
 		for _, v := range unitVerbs() {
 			cmd := newStubCommand(v.String(), fmt.Sprintf("%s the %s unit", v, name))
-			if entry.ID == contract.UnitDoctor && v == contract.VerbVerify {
-				cmd.Short = "Check for " + doctorScope
-				cmd.Args = cobra.NoArgs
-				cmd.RunE = runE(func(cmd *cobra.Command, _ []string) error {
-					return runDoctorCheck(cmd, opts, flags)
-				})
+			if entry.ID == contract.UnitDoctor {
+				wireDoctorVerb(cmd, v, opts, flags)
 			}
 			if v == contract.VerbApply {
 				wireRootApply(cmd, opts, flags, func() RootSelection {
@@ -481,10 +584,17 @@ func addUnitCommands(root *cobra.Command, opts Options, flags *sharedFlags) {
 					return RootSelection{Units: []contract.UnitID{entry.ID}, Config: flags.config, ApprovePlan: flags.approvePlan}
 				})
 			}
+			if entry.ID == contract.UnitIndexing && v == contract.VerbExplain {
+				cmd.Args = cobra.NoArgs
+				cmd.RunE = runE(func(cmd *cobra.Command, _ []string) error {
+					return explainIndexing(cmd, flags, contract.UnitIndexing.String())
+				})
+			}
+			wireRootRead(cmd, v, entry.ID, opts, flags)
 			unit.AddCommand(cmd)
 		}
-		if entry.ID == contract.UnitIndexing {
-			wireIndexingUnitCommands(unit, opts, flags)
+		if entry.ID == contract.UnitResourceLimits {
+			wireHeavyJobCommands(unit, opts, flags)
 		}
 	}
 }

@@ -172,7 +172,7 @@ func (f *Systemd) Run(ctx context.Context, spec platform.ExecSpec) (platform.Exe
 		f.mu.Lock()
 		after := f.afterShow
 		f.mu.Unlock()
-		if after != nil && slices.Contains(spec.Argv, "show") {
+		if after != nil && slices.Contains(spec.Argv, verbShow) {
 			after(spec.Argv[len(spec.Argv)-1])
 		}
 		return res, err
@@ -247,7 +247,7 @@ func (f *Systemd) systemctl(args []string) (platform.ExecResult, error) {
 	defer f.mu.Unlock()
 	u, loaded := f.units[name]
 	switch args[0] {
-	case "show":
+	case verbShow:
 		if !loaded {
 			return platform.ExecResult{Stdout: "LoadState=not-found\nActiveState=inactive\n"}, nil
 		}

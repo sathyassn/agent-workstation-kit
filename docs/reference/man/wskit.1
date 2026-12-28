@@ -60,7 +60,7 @@ wskit plans, applies, verifies and reverts the setup of Ubuntu and macOS worksta
 .nh
 
 .SH COMMANDS
-The options above apply to all commands, except that \fBversion\fP and the \fBcompletion\fP commands refuse the JSON option with exit status 2, because their output has no JSON form yet.
+The options above apply to all commands, except that \fBversion\fP, \fBresource-limits run\fP and the \fBcompletion\fP commands refuse the JSON option with exit status 2, because their output has no JSON form yet.
 
 .SS wskit accounts
 \fBwskit accounts\fR
@@ -105,22 +105,13 @@ status the accounts unit
 verify the accounts unit
 
 .SS wskit adopt
-\fBwskit adopt UNIT [flags]\fR
+\fBwskit adopt\fR
 
 .PP
-Adopt existing machine state into a unit
+Not available in this version
 
 .PP
-\fB--fleet-config string\fR
-
-.PP
-fleet configuration file (triggers draft-and-stop)
-
-.PP
-\fB--journal string\fR
-
-.PP
-use this journal directory
+adopt is not available in this version. It changes nothing and exits with status 2. To put a unit's settings back in place, run its apply command again.
 
 .SS wskit agent-placement
 \fBwskit agent-placement\fR
@@ -183,10 +174,16 @@ move listed running agent processes into the agent-work ceiling
 The agent-settings unit (agent)
 
 .SS wskit agent-settings apply
-\fBwskit agent-settings apply\fR
+\fBwskit agent-settings apply [flags]\fR
 
 .PP
 apply the agent-settings unit
+
+.PP
+\fB--login-used-by string\fR
+
+.PP
+say who uses this login: agents-only or person
 
 .SS wskit agent-settings explain
 \fBwskit agent-settings explain\fR
@@ -195,10 +192,16 @@ apply the agent-settings unit
 explain the agent-settings unit
 
 .SS wskit agent-settings plan
-\fBwskit agent-settings plan\fR
+\fBwskit agent-settings plan [flags]\fR
 
 .PP
 plan the agent-settings unit
+
+.PP
+\fB--login-used-by string\fR
+
+.PP
+say who uses this login: agents-only or person
 
 .SS wskit agent-settings revert
 \fBwskit agent-settings revert\fR
@@ -492,7 +495,7 @@ the run ID whose timer to disarm
 \fBwskit doctor\fR
 
 .PP
-Check for crash reports in /var/crash (Linux only)
+Check every part of the kit and this machine (changes nothing)
 
 .SS wskit doctor apply
 \fBwskit doctor apply\fR
@@ -528,7 +531,7 @@ status the doctor unit
 \fBwskit doctor verify\fR
 
 .PP
-Check for crash reports in /var/crash (Linux only)
+Check every part of the kit and this machine (changes nothing)
 
 .SS wskit explain
 \fBwskit explain [subject]\fR
@@ -667,22 +670,10 @@ revert the indexing unit
 status the indexing unit
 
 .SS wskit indexing verify
-\fBwskit indexing verify [flags]\fR
+\fBwskit indexing verify\fR
 
 .PP
 verify the indexing unit
-
-.PP
-\fB--control-dir string\fR
-
-.PP
-indexed control directory for Spotlight probe readiness
-
-.PP
-\fB--workspace string\fR
-
-.PP
-verify Spotlight exclusion on a workspace directory (AC-6 hand-over probe)
 
 .SS wskit interview
 \fBwskit interview\fR
@@ -738,6 +729,12 @@ verify the machine-identity unit
 .PP
 The mcp unit (agent)
 
+.SS wskit mcp add
+\fBwskit mcp add NAME\fR
+
+.PP
+Give every agent program one more MCP server
+
 .SS wskit mcp apply
 \fBwskit mcp apply\fR
 
@@ -755,6 +752,12 @@ explain the mcp unit
 
 .PP
 plan the mcp unit
+
+.SS wskit mcp remove
+\fBwskit mcp remove NAME\fR
+
+.PP
+Take one MCP server out of every agent program
 
 .SS wskit mcp revert
 \fBwskit mcp revert\fR
@@ -833,6 +836,54 @@ Show the next action for the conductor
 
 .PP
 read an exported setup plan
+
+.SS wskit orca
+\fBwskit orca\fR
+
+.PP
+The orca unit (agent)
+
+.PP
+\fB--topology string\fR
+
+.PP
+select single or separate accounts
+
+.SS wskit orca apply
+\fBwskit orca apply\fR
+
+.PP
+apply the orca unit
+
+.SS wskit orca explain
+\fBwskit orca explain\fR
+
+.PP
+explain the orca unit
+
+.SS wskit orca plan
+\fBwskit orca plan\fR
+
+.PP
+plan the orca unit
+
+.SS wskit orca revert
+\fBwskit orca revert\fR
+
+.PP
+revert the orca unit
+
+.SS wskit orca status
+\fBwskit orca status\fR
+
+.PP
+status the orca unit
+
+.SS wskit orca verify
+\fBwskit orca verify\fR
+
+.PP
+verify the orca unit
 
 .SS wskit packages
 \fBwskit packages\fR
@@ -960,6 +1011,54 @@ select single or separate accounts
 .PP
 select units by ID, comma separated or repeated
 
+.SS wskit power
+\fBwskit power\fR
+
+.PP
+The power unit (ops)
+
+.SS wskit power apply
+\fBwskit power apply\fR
+
+.PP
+apply the power unit
+
+.SS wskit power comeback
+\fBwskit power comeback\fR
+
+.PP
+check whether this Mac comes back after a power cut (changes nothing)
+
+.SS wskit power explain
+\fBwskit power explain\fR
+
+.PP
+explain the power unit
+
+.SS wskit power plan
+\fBwskit power plan\fR
+
+.PP
+plan the power unit
+
+.SS wskit power revert
+\fBwskit power revert\fR
+
+.PP
+revert the power unit
+
+.SS wskit power status
+\fBwskit power status\fR
+
+.PP
+status the power unit
+
+.SS wskit power verify
+\fBwskit power verify\fR
+
+.PP
+verify the power unit
+
 .SS wskit remote-desktop
 \fBwskit remote-desktop\fR
 
@@ -1002,6 +1101,39 @@ status the remote-desktop unit
 .PP
 verify the remote-desktop unit
 
+.SS wskit repository-test
+\fBwskit repository-test\fR
+
+.PP
+Run a repository's own full test and show the kept results
+
+.SS wskit repository-test results
+\fBwskit repository-test results [FOLDER] [flags]\fR
+
+.PP
+Show the last kept test results, newest first
+
+.PP
+\fB--last int\fR
+
+.PP
+show at most this many results
+
+.SS wskit repository-test run
+\fBwskit repository-test run FOLDER [flags]\fR
+
+.PP
+Run the full test of the repository in FOLDER and keep the result
+
+.PP
+Runs the test command that the machine profile names for the repository in FOLDER. If it names none and the repository has a CodeFlow test configuration, the command is codeflow test --mode full. Without --apply it shows the command and runs nothing. Exit status 0 always means that the test passed on a clean, unchanged commit, so a preview ends with 2.
+
+.PP
+\fB--time-limit string\fR
+
+.PP
+stop the test after this time, for example 90m (default: the profile's limit, or none)
+
 .SS wskit resource-limits
 \fBwskit resource-limits\fR
 
@@ -1020,6 +1152,12 @@ apply the resource-limits unit
 .PP
 explain the resource-limits unit
 
+.SS wskit resource-limits jobs
+\fBwskit resource-limits jobs\fR
+
+.PP
+Show the heavy jobs of this account, their limit and its reason
+
 .SS wskit resource-limits plan
 \fBwskit resource-limits plan\fR
 
@@ -1031,6 +1169,27 @@ plan the resource-limits unit
 
 .PP
 revert the resource-limits unit
+
+.SS wskit resource-limits run
+\fBwskit resource-limits run [flags] -- COMMAND [ARG...]\fR
+
+.PP
+Run a heavy job, such as a full test, when memory allows it
+
+.PP
+On macOS the job waits while memory is short or while too many heavy jobs run. When memory is critically short, the newest heavy job is stopped with its children, first politely and then by force. The output and the exit status of the job pass through unchanged. Exit status 75 means that the job found no room within its wait limit and never started. Exit status 79 means that it was stopped because memory was critically short. Exit status 130 means that it was cancelled while it waited. The job cannot read from the terminal. On Linux the agent-work memory group holds the limit: a heavy job starts at once and is not counted.
+
+.PP
+\fB--name string\fR
+
+.PP
+name shown to other callers and in the log (default: the program's name)
+
+.PP
+\fB--wait duration\fR
+
+.PP
+how long the job may wait for room, such as 45m; 0 means not at all
 
 .SS wskit resource-limits status
 \fBwskit resource-limits status\fR
@@ -1051,16 +1210,58 @@ verify the resource-limits unit
 List recorded restore points
 
 .PP
+restore-points lists the points that an administrator recorded for this machine. Where there are none, it lists those in the journal of this account. It changes no part. When an administrator runs it, it first writes the list for every account again if a command was cut off before that.
+
+.PP
+\fBwskit restore-points mark-stable\fR records a new one. A person runs that as administrator.
+
+.PP
 \fB--journal string\fR
 
 .PP
 read restore points from this journal directory
 
+.SS wskit restore-points mark-stable
+\fBwskit restore-points mark-stable\fR
+
+.PP
+Mark the present state as stable (a person runs it as administrator)
+
+.PP
+mark-stable records a restore point and marks it as stable. A person runs it as administrator, with the staged program:
+
+.PP
+sudo /opt/agent-workstation-kit/bin/wskit restore-points mark-stable
+
+.PP
+It first asks everything live. \fBwskit doctor\fR must find nothing wrong with the parts of the administrator, and \fBwskit audit-agent verify\fR must pass in the account of the agents. The administrator's program starts that check as the account. The record that the account keeps does not count, and neither does a missing or unreadable answer.
+
+.PP
+Without --apply it only shows what it found. With --apply it asks everything again and then writes the point. It changes no part and no account. If anything is not in place, it writes nothing and says why (exit 2).
+
+.PP
+--config names the file with the account of the agents, agent under [accounts].
+
+.PP
+\fBwskit revert --to stable\fR lists the way back to the newest mark.
+
 .SS wskit resume
 \fBwskit resume [flags]\fR
 
 .PP
-Resume an interrupted run
+Name the saved copies of an interrupted run (does not put them back)
+
+.PP
+This version does not put files back after an interrupted run. resume changes nothing and exits with status 2, with and without --restore-only.
+
+.PP
+If a run of this account was interrupted, resume names each file and setting that is not as it was before the run, its saved copy, the folder of the saved copies, and the steps with which you put them back by hand. Until you have done these steps, a new apply or undo of this part, and of every other part that writes files, stops with exit status 4.
+
+.PP
+If the run is still at work, or its journal is damaged, resume says so and exits with status 4.
+
+.PP
+Not available in this version: putting an interrupted run back, continuing it, and running as root.
 
 .PP
 \fB--journal string\fR
@@ -1072,19 +1273,37 @@ use this journal directory
 \fB--restore-only\fR
 
 .PP
-finish restoring the interrupted step without reapplying it
+makes no difference in this version, which does not put files back
 
 .SS wskit revert
 \fBwskit revert [flags]\fR
 
 .PP
-Revert to a restore point or to the baseline
+Undo this account's changes, back to the baseline (--to stable only lists steps)
+
+.PP
+revert --to baseline puts every file and setting that wskit changed under this account back as it was before the first change.
+
+.PP
+It works only while everything is exactly as wskit left it: content, permissions, owner, ACL and extended attributes. If anything differs, it changes nothing and names what differs (exit 6). One exception: from a .zshrc that you edited since, it takes only the unchanged block of the shell part out and keeps every other line.
+
+.PP
+Without --apply it only shows what would happen. --apply also needs --approve-plan with the value that the preview shows, so it does what you read and nothing else. Close programs that write these files first: a file they save in the moment between the last comparison and its replacement can be lost.
+
+.PP
+If a file changes during the command, the command stops there. It says what is back and what is not, and can run again later.
+
+.PP
+revert --to stable lists the way back to the mark that \fBwskit restore-points mark-stable\fR made, and changes nothing. A person runs it as administrator, with the staged program. It names, in the right order, the undo commands of the parts for administrators that were first applied after the mark. The person runs these steps, each with its own preview and approval. A part that was applied again or taken out since the mark cannot go back to it, and the list says what to do instead and which options the part had at the mark. After an undo, a part that stays can wait for a check, and the health check of the administrator names it. The parts of the accounts are not covered. While something is on the list, the command ends with exit 3. It takes no --apply.
+
+.PP
+Not available in this version: keeping or overwriting your own edits (--drift keep, --drift overwrite), other restore points, and running as root with --to baseline. Every part for administrators has its own undo, for example \fBwskit baseline revert\fR\&.
 
 .PP
 \fB--drift string\fR
 
 .PP
-how to handle drifted targets: stop, keep or overwrite
+what to do when a file differs: stop
 
 .PP
 \fB--journal string\fR
@@ -1096,7 +1315,49 @@ use this journal directory
 \fB--to string\fR
 
 .PP
-the restore point or baseline to revert to
+baseline, or stable, which only lists the way back
+
+.SS wskit runaway-watch
+\fBwskit runaway-watch\fR
+
+.PP
+The runaway-watch unit (ops)
+
+.SS wskit runaway-watch apply
+\fBwskit runaway-watch apply\fR
+
+.PP
+install the watch for memory and disk
+
+.SS wskit runaway-watch explain
+\fBwskit runaway-watch explain\fR
+
+.PP
+explain the runaway-watch unit
+
+.SS wskit runaway-watch plan
+\fBwskit runaway-watch plan\fR
+
+.PP
+show the limits of the watch, what it can stop and what would change
+
+.SS wskit runaway-watch revert
+\fBwskit runaway-watch revert\fR
+
+.PP
+remove the watch
+
+.SS wskit runaway-watch status
+\fBwskit runaway-watch status\fR
+
+.PP
+show whether the watch runs and what it stopped
+
+.SS wskit runaway-watch verify
+\fBwskit runaway-watch verify\fR
+
+.PP
+check that the watch runs now and after a sign-in
 
 .SS wskit runtimes
 \fBwskit runtimes\fR
@@ -1151,6 +1412,12 @@ Run setup by stage (previews unless --apply is given)
 
 .PP
 run every stage in order
+
+.PP
+\fB--done stringArray\fR
+
+.PP
+say that a step of a person is done, by its name (repeatable)
 
 .PP
 \fB--plan-file string\fR
@@ -1338,23 +1605,110 @@ status the tools unit
 .PP
 verify the tools unit
 
+.SS wskit tunnel
+\fBwskit tunnel\fR
+
+.PP
+Finish the sign-in of a remote program in your own browser
+
+.SS wskit tunnel auth
+\fBwskit tunnel auth [flags]\fR
+
+.PP
+Open a sign-in of a workstation in your own browser
+
+.PP
+Run this on your own machine. The workstation prints the whole command. It fetches the address of the sign-in over SSH, opens a tunnel for the answer if the sign-in needs one, and opens your browser. The tunnel listens only on this machine. It closes when a connection to it was made and has ended, with Ctrl-C, and at the time limit.
+
+.PP
+\fB--handle string\fR
+
+.PP
+the handle that the workstation printed
+
+.PP
+\fB--host string\fR
+
+.PP
+the workstation, as SSH knows it
+
+.PP
+\fB--time-limit int\fR
+
+.PP
+seconds after which the tunnel closes, from 30 to 3600
+
+.SS wskit tunnel close
+\fBwskit tunnel close PORT\fR
+
+.PP
+Close the tunnel on a port of this machine
+
+.SS wskit tunnel fetch
+\fBwskit tunnel fetch HANDLE\fR
+
+.PP
+Hand the address of a sign-in over, once
+
+.PP
+\fBwskit tunnel auth\fR runs this on the workstation over SSH. It prints the address and deletes it.
+
+.SS wskit tunnel hook
+\fBwskit tunnel hook [flags]\fR
+
+.PP
+Keep the address of a sign-in and print the command for your own machine
+
+.PP
+The hook of browser-tunnel runs this on the workstation and writes the address to its standard input. It never prints the address.
+
+.PP
+\fB--host string\fR
+
+.PP
+the name of this workstation on your own machine
+
+.PP
+\fB--time-limit int\fR
+
+.PP
+seconds for which the address is kept, from 30 to 3600
+
+.SS wskit tunnel open
+\fBwskit tunnel open PORT [flags]\fR
+
+.PP
+Open a page of a workstation in your own browser
+
+.PP
+Run this on your own machine. It opens a tunnel to a program that listens on PORT of the workstation, and opens its page in your browser. The tunnel listens only on this machine. It closes with Ctrl-C, and at the time limit.
+
+.PP
+\fB--host string\fR
+
+.PP
+the workstation, as SSH knows it
+
+.PP
+\fB--time-limit int\fR
+
+.PP
+seconds after which the tunnel closes, from 30 to 3600
+
+.SS wskit tunnel status
+\fBwskit tunnel status\fR
+
+.PP
+Show the open tunnels of this account
+
 .SS wskit unmanage
-\fBwskit unmanage UNIT [flags]\fR
+\fBwskit unmanage\fR
 
 .PP
-Stop managing a unit and keep its files
+Not available in this version
 
 .PP
-\fB--journal string\fR
-
-.PP
-use this journal directory
-
-.PP
-\fB--reason string\fR
-
-.PP
-reason for removing active management of this unit
+unmanage is not available in this version. It changes nothing and exits with status 2. To undo what a unit changed, use its own revert command, for example \fBwskit agent-placement revert\fR\&.
 
 .SS wskit version
 \fBwskit version\fR

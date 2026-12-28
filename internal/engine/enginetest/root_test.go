@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
@@ -56,5 +57,22 @@ func TestNewRootEngineRejectsMissingScopeOrRoot(t *testing.T) {
 	}
 	if err := eng.CheckBaselineGate(contract.UnitSSH, contract.ScopeRoot); err != nil {
 		t.Fatalf("CheckBaselineGate after SeedPublicBaselineReceipt: %v", err)
+	}
+
+	// An interrupted baseline can leave the receipt without its record. That is no
+	// baseline for another part.
+	validOpts.BaselineRecord = filepath.Join(dir, "baseline.json")
+	if eng, err = enginetest.NewRootEngine(t, validOpts); err != nil {
+		t.Fatal(err)
+	}
+	err = eng.CheckBaselineGate(contract.UnitPower, contract.ScopeRoot)
+	if !errors.Is(err, engine.ErrBaselineRequired) || !strings.Contains(err.Error(), validOpts.BaselineRecord) || engine.ExitCode(err) != contract.ExitRefused {
+		t.Fatalf("CheckBaselineGate without the record = %v, want ErrBaselineRequired with its path", err)
+	}
+	if err := os.WriteFile(validOpts.BaselineRecord, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.CheckBaselineGate(contract.UnitPower, contract.ScopeRoot); err != nil {
+		t.Fatalf("CheckBaselineGate with both files: %v", err)
 	}
 }

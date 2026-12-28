@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -69,6 +71,10 @@ func (id PointID) Validate() error {
 type PointUnit struct {
 	Unit     contract.UnitID  `json:"unit"`
 	Receipts []contract.RunID `json:"receipts"`
+	// Options are what the unit was applied with. Only the journal has them: a
+	// name or an address of a person can be among them, so the public list leaves
+	// them out. Nil means that the unit remembers none, and empty that it had none.
+	Options map[contract.ConfigKey]string `json:"options,omitzero"`
 }
 
 // KeptDeb records one kept .deb package cached for Ubuntu package downgrades
@@ -161,6 +167,8 @@ type RestorePoint struct {
 	Units         []PointUnit            `json:"units"`
 	KeptDebs      []KeptDeb              `json:"kept_debs,omitempty"`
 	AccountRefs   []CrossAccountRef      `json:"account_refs,omitempty"`
+	// Machine tells the machine of the point from another one. It is a checksum.
+	Machine contract.Digest `json:"machine,omitempty"`
 }
 
 // Runs returns every receipt RunID referenced by p in this journal.
@@ -187,6 +195,9 @@ func (p RestorePoint) validate() error {
 	}
 	if err := p.ID.Validate(); err != nil {
 		return err
+	}
+	if p.Machine != "" && !validDigest(p.Machine) {
+		return fmt.Errorf("%w: point %q has invalid machine %q", ErrInvalidPoint, p.ID, p.Machine)
 	}
 	if p.ID == PointStable {
 		return fmt.Errorf("%w: %q is a reserved alias", ErrInvalidPoint, p.ID)
@@ -262,6 +273,14 @@ type PointSpec struct {
 	// is bound automatically.
 	KeptDebs    []string
 	AccountRefs []CrossAccountRef
+	Machine     contract.Digest
+	// Options are the options of the units that the point names.
+	Options map[contract.UnitID]map[contract.ConfigKey]string
+	// Prepare, when set, runs while the host lock keeps every other change out, so
+	// what it finds still holds when the point is written. It first asks whether a
+	// change is open, because it knows the way on. It can fill State, AccountRefs,
+	// Machine and Options. With an error nothing is recorded.
+	Prepare func(ctx context.Context, spec *PointSpec) error
 }
 
 // PruneOptions configure Engine.Prune.
@@ -432,6 +451,24 @@ func ReadRestorePointsDir(journalDir string) (RestorePointsExport, error) {
 	return exp, nil
 }
 
+// ReadRestorePointsExport reads the list that an administrator's journal leaves in
+// publicDir for every account. found is false when there is none.
+func ReadRestorePointsExport(publicDir string) (exp RestorePointsExport, found bool, err error) {
+	path := filepath.Join(publicDir, pointExportFile)
+	if found, err = readJSON(path, &exp); err != nil || !found {
+		return RestorePointsExport{}, false, err
+	}
+	if exp.Schema != pointExportSchema {
+		return RestorePointsExport{}, false, fmt.Errorf("%w: %q has the schema %q", ErrCorruptRecord, path, exp.Schema)
+	}
+	for _, p := range exp.Points {
+		if err := p.validate(); err != nil {
+			return RestorePointsExport{}, false, fmt.Errorf("%w: %q: %w", ErrCorruptRecord, path, err)
+		}
+	}
+	return exp, true, nil
+}
+
 // RestorePoints reads and returns every advertised restore point from disk in
 // deterministic order (baseline first, then chronological).
 func (e *Engine) RestorePoints(ctx context.Context) ([]RestorePoint, error) {
@@ -455,13 +492,55 @@ func (e *Engine) ResolvePoint(ctx context.Context, id PointID) (*RestorePoint, e
 	return resolvePointFromList(points, id)
 }
 
+// PublishPoints writes the public list again when it differs from the points of the
+// journal. A command that was cut off between the two leaves them like that.
+func (e *Engine) PublishPoints(ctx context.Context) error {
+	if e.opts.PublicExportDir == "" {
+		return nil
+	}
+	l := &locks{e: e}
+	return l.withJournal(ctx, func() error {
+		data, points, err := e.pointsPublicExportLocked()
+		if err != nil {
+			return err
+		}
+		// A list that cannot be read is written again like one that differs.
+		now, err := readFileAt(filepath.Join(e.opts.PublicExportDir, pointExportFile))
+		if (err == nil && bytes.Equal(now, data)) || (errors.Is(err, fs.ErrNotExist) && points == 0) {
+			return nil
+		}
+		if err := e.writePointsPublicExportLocked(); err != nil {
+			return fmt.Errorf("write the list of points for every account: %w", err)
+		}
+		return nil
+	})
+}
+
 func (e *Engine) writePointsPublicExportLocked() error {
 	if e.opts.PublicExportDir == "" {
 		return nil
 	}
-	points, err := e.readPointsLocked()
+	data, _, err := e.pointsPublicExportLocked()
 	if err != nil {
 		return err
+	}
+	if err := e.mkdirAllDurable(e.opts.PublicExportDir); err != nil {
+		return err
+	}
+	return e.atomicWrite(filepath.Join(e.opts.PublicExportDir, pointExportFile), fileSpec{data: data, perm: publicExportMode})
+}
+
+// pointsPublicExportLocked returns the text of the public list and how many points it
+// has. The options of the units are not in it.
+func (e *Engine) pointsPublicExportLocked() (data []byte, count int, err error) {
+	points, err := e.readPointsLocked()
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, p := range points {
+		for i := range p.Units {
+			p.Units[i].Options = nil // points were just read, so nobody else has them
+		}
 	}
 	exp := RestorePointsExport{
 		Schema: pointExportSchema,
@@ -470,14 +549,8 @@ func (e *Engine) writePointsPublicExportLocked() error {
 	if st, err := resolvePointFromList(points, PointStable); err == nil && st != nil {
 		exp.Stable = st.ID
 	}
-	if err := e.mkdirAllDurable(e.opts.PublicExportDir); err != nil {
-		return err
-	}
-	data, err := marshalIndentedJSON(exp)
-	if err != nil {
-		return err
-	}
-	return e.atomicWrite(filepath.Join(e.opts.PublicExportDir, pointExportFile), fileSpec{data: data, perm: publicExportMode})
+	data, err = marshalIndentedJSON(exp)
+	return data, len(points), err
 }
 
 func marshalIndentedJSON(v any) ([]byte, error) {
@@ -595,6 +668,19 @@ func (e *Engine) RecordBaselinePoint(ctx context.Context, spec BaselinePointSpec
 	return out, err
 }
 
+// refuseUnfinished returns an error while a run of this journal is open. The caller
+// holds the journal lock.
+func (e *Engine) refuseUnfinished(ctx context.Context) error {
+	rec, err := e.readRecord()
+	if err != nil {
+		return err
+	}
+	if rec.unfinished() {
+		return e.blockedBy(ctx, rec)
+	}
+	return nil
+}
+
 // RecordPoint records a restore point referencing all currently applied units'
 // receipts, their kept .deb packages, any cross-account references, the kit
 // release binary and the normalised state digest.
@@ -627,6 +713,18 @@ func (e *Engine) RecordPoint(ctx context.Context, spec PointSpec) (RestorePoint,
 		return RestorePoint{}, fmt.Errorf("%w: invalid stage %q", ErrInvalidPoint, spec.Stage)
 	}
 
+	l := &locks{e: e}
+	if err := l.takeHost(ctx); err != nil {
+		return RestorePoint{}, err
+	}
+	defer l.releaseHost()
+
+	if spec.Prepare != nil {
+		if err := spec.Prepare(ctx, &spec); err != nil {
+			return RestorePoint{}, err
+		}
+	}
+
 	dig := spec.StateDigest
 	if dig == "" {
 		if spec.State != nil {
@@ -647,23 +745,13 @@ func (e *Engine) RecordPoint(ctx context.Context, spec PointSpec) (RestorePoint,
 		return RestorePoint{}, fmt.Errorf("%w: invalid state digest %q", ErrInvalidPoint, dig)
 	}
 
-	l := &locks{e: e}
-	if err := l.takeHost(ctx); err != nil {
-		return RestorePoint{}, err
-	}
-	defer l.releaseHost()
-
 	var out RestorePoint
 	err := l.withJournal(ctx, func() error {
 		if err := e.prepareJournal(); err != nil {
 			return err
 		}
-		rec, err := e.readRecord()
-		if err != nil {
+		if err := e.refuseUnfinished(ctx); err != nil {
 			return err
-		}
-		if rec.unfinished() {
-			return e.blockedBy(ctx, rec)
 		}
 		if existing, err := e.readPoint(spec.ID); err != nil {
 			return err
@@ -694,6 +782,7 @@ func (e *Engine) RecordPoint(ctx context.Context, spec PointSpec) (RestorePoint,
 			units = append(units, PointUnit{
 				Unit:     en.Unit,
 				Receipts: slices.Clone(en.Receipts),
+				Options:  maps.Clone(spec.Options[en.Unit]),
 			})
 		}
 
@@ -714,20 +803,33 @@ func (e *Engine) RecordPoint(ctx context.Context, spec PointSpec) (RestorePoint,
 			Units:         units,
 			KeptDebs:      debs,
 			AccountRefs:   slices.Clone(spec.AccountRefs),
+			Machine:       spec.Machine,
 		}
 		if err := pt.validate(); err != nil {
 			return err
 		}
-		if err := e.writeJSON(e.pointPath(pt.ID), pt); err != nil {
-			return err
+		err = e.writeJSON(e.pointPath(pt.ID), pt)
+		if err == nil {
+			err = e.writePointsPublicExportLocked()
 		}
-		if err := e.writePointsPublicExportLocked(); err != nil {
-			return err
+		if err != nil {
+			return e.takePointBackLocked(pt.ID, err)
 		}
 		out = pt
 		return nil
 	})
 	return out, err
+}
+
+// takePointBackLocked removes the new point id, because a point and the public list
+// belong together, and returns why. A write can fail after its file is in place, so the
+// list is written once more without the point. PublishPoints repairs what stays wrong.
+func (e *Engine) takePointBackLocked(id PointID, why error) error {
+	if err := e.removeJournalFile(filepath.Join(e.opts.JournalDir, pointsDir), string(id)+jsonExt); err != nil {
+		return fmt.Errorf("the point %s was not finished (%w) and could not be taken back: %w", id, why, err)
+	}
+	_ = e.writePointsPublicExportLocked()
+	return fmt.Errorf("the point %s was taken back, because it could not be written whole: %w", id, why)
 }
 
 func (e *Engine) readDebIndexLocked() (*debIndex, error) {

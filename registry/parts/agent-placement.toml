@@ -1,0 +1,4 @@
+page = "docs/agent-placement.md"
+ubuntu = "Installs `~/.local/bin/agent-work-shell`. A shell started with it runs in its own group, `agent-work.slice`. If the user's service manager cannot be reached or refuses, the shell starts outside the group and prints a warning."
+mac = "Installs the same file. A shell started with it runs at a lower priority. macOS has no memory limit for a group."
+not_proven = ["The memory limit for the group on Ubuntu comes from the part `resource-limits`. Without it the group has none."]

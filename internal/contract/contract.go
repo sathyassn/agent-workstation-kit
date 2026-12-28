@@ -75,11 +75,13 @@ type Sink interface {
 type StateProvider interface {
 	Name() StateProviderName
 	Read(ctx context.Context, key StateKey) (State, error)
-	// Write sets one key. Tx.SetState is the only caller: it refuses a key
-	// the unit did not declare and takes a Snapshot first, so a Write is
-	// always undoable through Restore. Write need not be atomic: on an
-	// error it may leave the key partly written, because the engine then
-	// restores the snapshot it took before the call.
+	// Write sets one key. A unit reaches it only through Tx.SetState, which
+	// refuses a key the unit did not declare and takes a Snapshot first, so
+	// the Write is always undoable through Restore. Engine.PutBack calls it
+	// to return a key to the value from before an interrupted run. Write
+	// need not be atomic: on an error it may leave the key partly written,
+	// because SetState then restores its snapshot, and a put-back stays open
+	// and can run again.
 	Write(ctx context.Context, key StateKey, want State) error
 	Snapshot(ctx context.Context) (Snapshot, error)
 	Restore(ctx context.Context, s Snapshot) error
@@ -119,10 +121,15 @@ const (
 	ProviderSysctl      StateProviderName = "sysctl"
 	ProviderPackages    StateProviderName = "packages"
 	ProviderAccounts    StateProviderName = "accounts"
+	ProviderLinger      StateProviderName = "linger"   // accounts whose programs run without a sign-in
+	ProviderServices    StateProviderName = "services" // units of systemd
 	ProviderLaunchd     StateProviderName = "launchd"
 	ProviderAppFirewall StateProviderName = "app-firewall"
 	ProviderIndexing    StateProviderName = "indexing"
 	ProviderGSettings   StateProviderName = "gsettings"
+	ProviderPower       StateProviderName = "power"
+	// ProviderFiles are the files of one administrator part (package managed).
+	ProviderFiles StateProviderName = "files"
 )
 
 // Description is what a unit declares before anything runs: the only paths,
@@ -341,6 +348,9 @@ type CheckResult struct {
 	Name   CheckName `json:"name"`
 	OK     bool      `json:"ok"`
 	Detail string    `json:"detail"`
+	// Partial says that the check found nothing wrong and could not look at everything.
+	// Detail names what is left. Such a check does not prove a part after an undo.
+	Partial bool `json:"partial,omitempty"`
 }
 
 // Event is one line of a run's event stream.

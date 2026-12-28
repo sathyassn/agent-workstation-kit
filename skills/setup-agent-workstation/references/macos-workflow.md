@@ -20,7 +20,7 @@
 7. Configure the recommended Tailscale macOS variant, Screen Sharing/NoMachine, SSH, firewall, sleep, restart-after-power-failure, and KVM with a tested recovery path.
 8. Install tooling under `agent-NN`; authenticate model, GitHub, GitLab, optional Atlassian, and vault identities through Keychain or the approved secret broker. Provider administrators create identities from trusted administrative machines, not the agent host.
 9. Have a human approve Xcode license, signing, simulators, Screen Recording, Accessibility, Automation, Developer Tools, browser, and application privacy prompts.
-10. Validate OrbStack's Docker-compatible workflow; use Docker Desktop only when needed.
+10. Validate Colima's Docker-compatible workflow; use Docker Desktop only when needed.
 11. Validate identity drift, reboot/FileVault unlock, remote graphical access, SSH, builds, simulators, agents, browser tests, backup/restore, and burn-in.
 
 Do not attempt to launch graphical applications across macOS user sessions with `sudo -u`. Operate applications inside the owning `agent-NN` graphical session.

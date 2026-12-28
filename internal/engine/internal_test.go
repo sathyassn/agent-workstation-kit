@@ -107,11 +107,23 @@ func TestLockWaitHonoursContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer held.release()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	if _, err := acquireLock(ctx, path, time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+	noted := 0
+	if _, err := acquireLockNoting(ctx, path, time.Millisecond, func() { noted++ }); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v, want deadline exceeded", err)
+	}
+	if noted != 1 {
+		t.Errorf("a call that waits noted the other holder %d times, want once", noted)
+	}
+	held.release()
+	free, err := acquireLockNoting(context.Background(), path, time.Millisecond, func() { noted++ })
+	if err != nil {
+		t.Fatal(err)
+	}
+	free.release()
+	if noted != 1 {
+		t.Error("a call that does not wait noted another holder")
 	}
 }
 

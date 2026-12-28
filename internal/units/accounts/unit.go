@@ -1,1236 +1,841 @@
 package accounts
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
-	"os/user"
-	"path/filepath"
+	"regexp"
+	"runtime"
 	"slices"
-	"strconv"
 	"strings"
-	"sync"
-	"time"
+	"unicode/utf8"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
-)
-
-// Check names reported by Verify.
-const (
-	CheckManifest          = "accounts.state_manifest"
-	CheckWorkingAccount    = "accounts.working_account"
-	CheckMacOSAuthDisabled = "accounts.macos_auth_disabled"
+	"github.com/sathyassn/agent-workstation-kit/internal/managed"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform/darwin"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform/linux"
 )
 
 const (
-	filePerm       fs.FileMode = 0o600
-	maxCachedPlans int         = 32
+	rulesDir = "/etc/polkit-1/rules.d"
+	// rulePath is the rule of the kit about the agent account.
+	rulePath = rulesDir + "/10-wskit-agent.rules"
+
+	wheelGroup = "wheel"
+
+	firstLinuxUID = 1000
+	firstMacUID   = 501
 )
 
-// FileState summarises a target file inspected without following symlinks.
-type FileState struct {
-	Exists  bool
-	Regular bool
-	Symlink bool
-	Mode    fs.FileMode
-	Data    []byte
-}
-
-// AccountState describes the observed state of one local OS account.
-type AccountState struct {
-	Exists           bool
-	HomeDir          string
-	PasswordDisabled bool
-	Groups           []string
-}
-
-// AccountManager abstracts OS user/group lifecycle operations so unit tests
-// run without root or host account mutation.
-type AccountManager interface {
-	Lookup(ctx context.Context, name string) (AccountState, error)
-	Create(ctx context.Context, name string, disabledPassword bool, groups []string) error
-	EnsureGroups(ctx context.Context, name string, groups []string) error
-	RemoveGroups(ctx context.Context, name string, groups []string) error
-	Delete(ctx context.Context, name string) error
-}
-
-// Host abstracts filesystem and local account operations.
-type Host interface {
-	OS() string
-	StateDir() string
-	ArchiveDir() string
-	Owner(ctx context.Context) (contract.Owner, error)
-	ActiveSignInUsers(ctx context.Context) ([]string, error)
-	ReadFile(ctx context.Context, path string) (FileState, error)
-	LookupAccount(ctx context.Context, name string) (AccountState, error)
-	CreateAccount(ctx context.Context, name string, disabledPassword bool, groups []string) error
-	EnsureGroups(ctx context.Context, name string, groups []string) error
-	RemoveGroups(ctx context.Context, name string, groups []string) error
-	DeleteAccount(ctx context.Context, name string) error
-}
-
-// NativeTxHost is an optional Host capability indicating whether account/group
-// mutations should run natively through contract.Tx.Run instead of a custom
-// injected AccountManager or CommandRunner.
-type NativeTxHost interface {
-	UseTxRun() bool
-	MacOSUID() int
-}
-
-// UIDChecker is an optional Host capability for probing whether a numeric UID
-// is already allocated on the host (used on macOS to avoid UniqueID collisions).
-type UIDChecker interface {
-	UIDExists(ctx context.Context, uid int) (bool, error)
-}
-
-// UIDLookupFunc reports whether uid is already allocated on the host.
-type UIDLookupFunc func(ctx context.Context, uid int) (bool, error)
-
-// BackupReader is the optional backup-lookup capability supplied by a revert Tx.
-type BackupReader interface {
-	Backup(ref contract.BackupRef) ([]byte, bool)
-}
-
-// StateManifest is the durable JSON record written by Apply to accounts-state.json.
-type StateManifest struct {
-	OS                    string   `json:"os"`
-	Topology              Topology `json:"topology"`
-	WorkingUser           string   `json:"working_user"`
-	AdminUser             string   `json:"admin_user"`
-	SignInAccount         string   `json:"signin_account"`
-	ExtraGroups           []string `json:"extra_groups"`
-	AddedGroups           []string `json:"added_groups"`
-	CreatedWorking        bool     `json:"created_working"`
-	MacOSDisabledPassword bool     `json:"macos_disabled_password"`
-	AdminHandover         string   `json:"admin_handover"`
-	PasswordChangeWarning string   `json:"password_change_warning"`
-	PasswordSetHandover   string   `json:"password_set_handover"`
-}
-
-// CommandRunner executes one OS command (used by OSHost's default native
-// account-creation path; injectable for unit tests).
-type CommandRunner func(ctx context.Context, argv []string) error
-
-// OSHost is the default Host backed by the local filesystem and native OS
-// account commands (or an injected AccountManager / CommandRunner in tests).
-type OSHost struct {
-	osName        string
-	stateDir      string
-	archiveDir    string
-	mgr           AccountManager
-	cmdRunner     CommandRunner
-	activeSignIns []string
-	hasSignIns    bool
-	macOSUID      int
-	uidLookup     UIDLookupFunc
-}
-
-// OSHostOption customises an OSHost.
-type OSHostOption func(*OSHost)
-
-// WithStateDir overrides the directory holding accounts-state.json.
-func WithStateDir(dir string) OSHostOption { return func(h *OSHost) { h.stateDir = dir } }
-
-// WithArchiveDir overrides the directory holding home archives.
-func WithArchiveDir(dir string) OSHostOption { return func(h *OSHost) { h.archiveDir = dir } }
-
-// WithAccountManager injects the AccountManager implementation.
-func WithAccountManager(m AccountManager) OSHostOption { return func(h *OSHost) { h.mgr = m } }
-
-// WithCommandRunner injects the command runner used by OSHost's native
-// account/group command execution path.
-func WithCommandRunner(fn CommandRunner) OSHostOption { return func(h *OSHost) { h.cmdRunner = fn } }
-
-// WithActiveSignInUsers overrides live sign-in / SUDO_USER / active session
-// detection for tests.
-func WithActiveSignInUsers(users []string) OSHostOption {
-	return func(h *OSHost) {
-		h.activeSignIns = slices.Clone(users)
-		h.hasSignIns = true
+// leadsToRights says whether the members of group can get administrator rights, also
+// without a password.
+func leadsToRights(group string) bool {
+	switch group {
+	case rootName, linuxAdmins, macAdmins, wheelGroup, "adm", "shadow", "disk", "docker", "podman", "lxd", "incus", "libvirt":
+		return true
 	}
+	return false
 }
 
-// WithMacOSUID overrides the starting UniqueID allocated for new macOS accounts (>= 501).
-func WithMacOSUID(uid int) OSHostOption { return func(h *OSHost) { h.macOSUID = uid } }
+// powerfulOnAMac are the groups of leadsToRights that macOS has itself.
+func powerfulOnAMac() []string { return []string{macAdmins, wheelGroup} }
 
-// WithUIDLookup injects a UID allocation probe for tests.
-func WithUIDLookup(fn UIDLookupFunc) OSHostOption { return func(h *OSHost) { h.uidLookup = fn } }
+// Machine is where the part runs.
+type Machine struct {
+	// OS is OSLinux or OSMacOS.
+	OS       string
+	Accounts *platform.Accounts
+	// Host is the zero value on the real machine.
+	Host platform.HostReader
+	// Dir is the folder of the record. Empty is the folder for administrators.
+	Dir string
+	// Administrator says whether this program runs as the administrator of the system.
+	// Nil asks the system.
+	Administrator func() bool
+}
 
-// NewOSHost constructs an OSHost for osName ("linux" or "macos").
-func NewOSHost(osName string, opts ...OSHostOption) *OSHost {
-	h := &OSHost{
-		osName:     osName,
-		stateDir:   DefaultStateDir,
-		archiveDir: DefaultArchiveDir,
-		macOSUID:   defaultMacOSUID,
+func (m Machine) administrator() bool {
+	if m.Administrator != nil {
+		return m.Administrator()
 	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(h)
+	return os.Geteuid() == 0
+}
+
+// New returns the part for this machine.
+func New() (*managed.Unit, error) {
+	if runtime.GOOS == platform.Darwin {
+		return NewOn(Machine{OS: OSMacOS, Accounts: darwin.NewAccounts(platform.HostReader{})})
+	}
+	return NewOn(Machine{OS: OSLinux, Accounts: linux.NewAccounts(platform.HostReader{})})
+}
+
+// NewOn returns the part for m.
+func NewOn(m Machine) (*managed.Unit, error) {
+	var u *managed.Unit
+	o := managed.Options{
+		Unit: contract.UnitAccounts, DependsOn: []contract.UnitID{contract.UnitMachineIdentity},
+		Providers: []contract.StateProvider{keeper{m.Accounts}}, OwnsKey: platform.IsAccountKey,
+		Want: func(ctx context.Context, in contract.Inputs) (managed.Want, error) { return m.want(ctx, in, u.Made) },
+		// verify, status and the check after an apply look again at everything that the preview
+		// looks at, with its own check, because the part makes none of it and a person can
+		// change it any time.
+		BlockedFails: true,
+		Host:         m.Host, Dir: m.Dir,
+	}
+	if m.OS == OSLinux {
+		o.Paths = []string{rulePath}
+		o.FileStays = m.ruleStays
+	} else {
+		o.Check = func(ctx context.Context) ([]contract.CheckResult, error) {
+			made, err := u.Made()
+			if err != nil {
+				return nil, fmt.Errorf("accounts: %w", err)
+			}
+			return m.signIns(ctx, made)
 		}
 	}
-	return h
+	u, err := managed.New(o)
+	if err != nil {
+		return nil, fmt.Errorf("accounts: %w", err)
+	}
+	return u, nil
 }
 
-// UseTxRun reports whether Unit should execute native OS account commands
-// through contract.Tx.Run (true when no custom AccountManager or CommandRunner
-// is injected).
-func (h *OSHost) UseTxRun() bool { return h.mgr == nil && h.cmdRunner == nil }
-
-// MacOSUID returns the starting UniqueID used when creating a new macOS account.
-func (h *OSHost) MacOSUID() int {
-	if h.macOSUID >= 501 {
-		return h.macOSUID
+// ruleStays leaves the rule for polkit that an earlier version of wskit wrote, after an undo
+// and after the rollback of an interrupted apply. wskit no longer writes or removes the rule:
+// it holds the name of a login, and that name can go to another login between a look and a write.
+func (m Machine) ruleStays(_ context.Context, path string) (string, error) {
+	if path != rulePath {
+		return "", nil
 	}
-	return defaultMacOSUID
+	agent := "of the agents"
+	if name := m.ruleAgent(); name != "" {
+		agent = name
+	}
+	return "The file " + rulePath + " stays. An earlier version of wskit wrote it, and wskit no longer writes or removes it. " +
+		"It limits what the account " + agent + " may do through polkit. An administrator removes it by hand, as docs/accounts.md says.", nil
 }
 
-// UIDExists reports whether numeric uid is already allocated on the host.
-func (h *OSHost) UIDExists(ctx context.Context, uid int) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, fmt.Errorf("lookup uid %d: %w", uid, err)
+// ruleUser is the line of PolkitRule that names the account of the agents.
+var ruleUser = regexp.MustCompile(`subject\.user !== "([^"]+)"`)
+
+// ruleAgent is the account that the rule of the kit names now, or "".
+func (m Machine) ruleAgent() string {
+	text, err := m.Host.Text(rulePath)
+	if err != nil {
+		return ""
 	}
-	if h.uidLookup != nil {
-		return h.uidLookup(ctx, uid)
+	found := ruleUser.FindStringSubmatch(text)
+	if found == nil {
+		return ""
 	}
-	if _, err := user.LookupId(strconv.Itoa(uid)); err != nil {
-		var unknown user.UnknownUserIdError
-		if errors.As(err, &unknown) {
-			return false, nil
+	return found[1]
+}
+
+// signIns checks on a Mac that nobody can sign in with an account that the kit made,
+// until somebody gives it a password.
+func (m Machine) signIns(ctx context.Context, made []contract.StateKey) ([]contract.CheckResult, error) {
+	var out []contract.CheckResult
+	for _, key := range made {
+		name, isUser := strings.CutPrefix(string(key), string(platform.UserKey("")))
+		if !isUser {
+			continue
 		}
-		return false, fmt.Errorf("lookup uid %d: %w", uid, err)
-	}
-	return true, nil
-}
-
-// ActiveSignInUsers returns the deduplicated list of live sign-in, SUDO_USER,
-// and current-session accounts on the host so Revert never removes an active
-// sign-in account even if accounts.signin was configured differently.
-func (h *OSHost) ActiveSignInUsers(ctx context.Context) ([]string, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("active sign-in users: %w", err)
-	}
-	if h.hasSignIns {
-		return slices.Clone(h.activeSignIns), nil
-	}
-	seen := map[string]bool{}
-	var out []string
-	add := func(name string) {
-		name = strings.TrimSpace(name)
-		if name != "" && !seen[name] {
-			seen[name] = true
-			out = append(out, name)
+		_, found, err := m.Accounts.Account(ctx, name)
+		if err != nil {
+			return nil, fmt.Errorf("accounts: %w", err)
 		}
-	}
-	for _, envKey := range []string{"SUDO_USER", "LOGNAME", "USER"} {
-		add(os.Getenv(envKey))
-	}
-	if u, err := user.Current(); err == nil {
-		add(u.Username)
+		if !found {
+			continue // the check of the account itself says so
+		}
+		now, err := darwin.SignInOf(ctx, m.Host, name)
+		if err != nil {
+			return nil, fmt.Errorf("accounts: %w", err)
+		}
+		if now == darwin.SignInUnmarked && !m.administrator() {
+			// macOS hides the mark from everybody else and says that there is none.
+			return nil, fmt.Errorf("accounts: the sign-in of %s: %w", name, managed.ErrNeedsAdministrator)
+		}
+		check := contract.CheckResult{Name: contract.CheckName("sign-in of " + name), OK: true}
+		switch now {
+		case darwin.SignInOff:
+			check.Detail = "turned off"
+		case darwin.SignInPassword:
+			check.Detail = "somebody set a password"
+		default:
+			check.OK = false
+			check.Detail = "macOS does not show that it is turned off, so the sign-in can be on"
+		}
+		out = append(out, check)
 	}
 	return out, nil
 }
 
-// OS returns the host operating system name.
-func (h *OSHost) OS() string { return h.osName }
-
-// StateDir returns the directory holding accounts-state.json.
-func (h *OSHost) StateDir() string { return h.stateDir }
-
-// ArchiveDir returns the directory holding home archives.
-func (h *OSHost) ArchiveDir() string { return h.archiveDir }
-
-// Owner returns the current process UID/GID as a contract.Owner.
-func (h *OSHost) Owner(ctx context.Context) (contract.Owner, error) {
-	if err := ctx.Err(); err != nil {
-		return contract.Owner{}, fmt.Errorf("owner: %w", err)
-	}
-	u, err := user.Current()
-	if err != nil {
-		return contract.Owner{}, fmt.Errorf("current user: %w", err)
-	}
-	uid, err := strconv.Atoi(u.Uid)
-	if err != nil {
-		return contract.Owner{}, fmt.Errorf("parse uid %q: %w", u.Uid, err)
-	}
-	gid, err := strconv.Atoi(u.Gid)
-	if err != nil {
-		return contract.Owner{}, fmt.Errorf("parse gid %q: %w", u.Gid, err)
-	}
-	return contract.Owner{UID: uid, GID: gid}, nil
+// wish collects what the part wants.
+type wish struct {
+	Machine
+	managed.Want
+	config Config
+	// made are the keys that the kit made in earlier applies.
+	made []contract.StateKey
 }
 
-// ReadFile inspects path with Lstat and reads its bytes if it is a regular file.
-func (h *OSHost) ReadFile(ctx context.Context, path string) (FileState, error) {
-	if err := ctx.Err(); err != nil {
-		return FileState{}, fmt.Errorf("read %s: %w", path, err)
+func (m Machine) want(ctx context.Context, in contract.Inputs, made func() ([]contract.StateKey, error)) (managed.Want, error) {
+	if in.Topology == contract.TopologySingle {
+		return managed.Want{Skip: "This machine has one account for everything, so the part checks no account."}, nil
 	}
-	info, err := os.Lstat(path)
+	c, err := ParseConfig(in.Config)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return FileState{Exists: false}, nil
+		return managed.Want{}, err
+	}
+	w := &wish{Machine: m, config: c}
+	if w.made, err = made(); err != nil {
+		return managed.Want{}, fmt.Errorf("accounts: %w", err)
+	}
+	if err := w.admin(ctx); err != nil {
+		return managed.Want{}, err
+	}
+	for _, name := range append([]string{c.Agent}, c.People...) {
+		if err := w.account(ctx, name); err != nil {
+			return managed.Want{}, err
 		}
-		return FileState{}, fmt.Errorf("lstat %s: %w", path, err)
 	}
-	st := FileState{
-		Exists:  true,
-		Regular: info.Mode().IsRegular(),
-		Symlink: info.Mode()&os.ModeSymlink != 0,
-		Mode:    info.Mode().Perm(),
+	if err := w.groups(ctx); err != nil {
+		return managed.Want{}, err
 	}
-	if !st.Regular || st.Symlink {
-		return st, nil
+	if err := w.roles(ctx); err != nil {
+		return managed.Want{}, err
 	}
-	data, err := os.ReadFile(path) //nolint:gosec // owned state manifest path
-	if err != nil {
-		return FileState{}, fmt.Errorf("read %s: %w", path, err)
+	if err := w.byHand(ctx); err != nil {
+		return managed.Want{}, err
 	}
-	st.Data = data
-	return st, nil
+	if err := w.rule(ctx); err != nil {
+		return managed.Want{}, err
+	}
+	return w.Want, nil
 }
 
-func (h *OSHost) runCommands(ctx context.Context, cmds [][]string) error {
-	runner := h.cmdRunner
-	if runner == nil {
-		runner = func(runCtx context.Context, argv []string) error {
-			cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...) //nolint:gosec // trusted static system binary from Build*Commands
-			if out, runErr := cmd.CombinedOutput(); runErr != nil {
-				return fmt.Errorf("%s failed: %w (%s)", argv[0], runErr, strings.TrimSpace(string(out)))
+// byHand blocks the preview with one list of what is missing or different. wskit makes and
+// changes no login, home folder, group or membership: an administrator does that.
+func (w *wish) byHand(ctx context.Context) error {
+	var missing []string
+	for _, s := range w.Settings {
+		st, err := w.Accounts.Read(ctx, s.Key)
+		if err != nil && !errors.Is(err, platform.ErrStateNotSet) {
+			return fmt.Errorf("accounts: %w", err)
+		}
+		if st.Value != s.Value {
+			missing = append(missing, w.lack(s.Key, st.Value))
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	w.block("This is missing or different: %s An administrator sets it up in the settings of the system, as docs/accounts.md says. wskit makes and changes no login, home folder, group or membership",
+		strings.Join(missing, " "))
+	return nil
+}
+
+// lack is the sentence about the key that does not have the value of the plan. now is its value.
+func (w *wish) lack(key contract.StateKey, now string) string {
+	if group, user, ok := platform.MemberOf(key); ok {
+		return user + " is not in the group " + group + "."
+	}
+	if group, ok := strings.CutPrefix(string(key), string(platform.GroupKey(""))); ok {
+		return "There is no group " + group + "."
+	}
+	if name, ok := strings.CutPrefix(string(key), string(platform.HomeKey(""))); ok {
+		if now == "" {
+			return "The account " + name + " has no home folder."
+		}
+		return "The home folder of " + name + " has the rights " + now + ", and only its owner may open it (" + platform.PrivateHome + ")."
+	}
+	name, _ := strings.CutPrefix(string(key), string(platform.UserKey("")))
+	if now != "" {
+		return "There is only a part of the account " + name + "."
+	}
+	return "There is no account " + name + "."
+}
+
+func (w *wish) block(format string, values ...any) {
+	w.Blocked = append(w.Blocked, fmt.Sprintf(format, values...))
+}
+
+func (w *wish) note(format string, values ...any) {
+	w.Notes = append(w.Notes, "  "+fmt.Sprintf(format, values...))
+}
+
+func (w *wish) present(key contract.StateKey, label string) {
+	w.Settings = append(w.Settings, managed.Setting{Provider: w.Accounts, Key: key, Value: platform.AccountPresent, Label: label})
+}
+
+func (w *wish) lookUp(ctx context.Context, name string) (contract.AccountEntry, bool, error) {
+	account, found, err := w.Accounts.Account(ctx, name)
+	if err != nil {
+		return account, false, fmt.Errorf("accounts: %w", err)
+	}
+	return account, found, nil
+}
+
+// admin checks the administrator. The kit gives nobody administrator rights.
+func (w *wish) admin(ctx context.Context) error {
+	group := linuxAdmins
+	if w.OS == OSMacOS {
+		group = macAdmins
+	}
+	name := w.config.Admin
+	account, found, err := w.lookUp(ctx, name)
+	if err != nil {
+		return err
+	}
+	in := slices.Contains(account.Groups, group)
+	if found && !in {
+		if in, _, err = w.Accounts.InGroup(ctx, group, name); err != nil {
+			return fmt.Errorf("accounts: %w", err)
+		}
+	}
+	switch {
+	case !found:
+		w.block("The administrator %s has no account here. Make it in the settings of the system first, because wskit gives nobody administrator rights", name)
+		return w.homeLeft(ctx, name)
+	case !in:
+		w.block("%s is not an administrator: it is not in the group %s. Change that first, or name another account in %s", name, group, ConfigKeyAdmin)
+	default:
+		return w.closeHome(ctx, name)
+	}
+	return nil
+}
+
+// closeHome looks at the home of name: owner, rights and, on a Mac, the access list. It runs for
+// every login of the options that is there. A second login with the same number owns the same
+// files, so that blocks too.
+func (w *wish) closeHome(ctx context.Context, name string) error {
+	uid, others, err := w.Accounts.SameNumber(ctx, name)
+	if err != nil {
+		return fmt.Errorf("accounts: %w", err)
+	}
+	if len(others) > 0 {
+		w.block("The logins %s and %s have the same number %d, so each of them owns the files of the others, also the home folder. "+
+			"An administrator gives each login a number of its own first, as docs/accounts.md says", name, strings.Join(others, ", "), uid)
+		return nil
+	}
+	trouble, err := w.Accounts.HomeTrouble(ctx, name)
+	if err != nil {
+		return fmt.Errorf("accounts: %w", err)
+	}
+	if trouble != "" {
+		w.block("%s", trouble)
+		return nil
+	}
+	w.Settings = append(w.Settings, managed.Setting{
+		Provider: w.Accounts, Key: platform.HomeKey(name), Value: platform.PrivateHome, Label: "Rights of the home folder of " + name,
+	})
+	return nil
+}
+
+// roles looks at the home of each login that has only a role in a group, as at the homes of the
+// people. A missing one is named by groups.
+func (w *wish) roles(ctx context.Context) error {
+	seen := map[string]bool{w.config.Admin: true, w.config.Agent: true}
+	for _, person := range w.config.People {
+		seen[person] = true
+	}
+	for _, g := range w.wantedGroups() {
+		for _, member := range g.members {
+			if seen[member] {
+				continue
 			}
+			seen[member] = true
+			_, found, err := w.lookUp(ctx, member)
+			if err != nil {
+				return err
+			}
+			if found {
+				if err := w.closeHome(ctx, member); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// account wants the account name with a home that only its owner reads.
+func (w *wish) account(ctx context.Context, name string) error {
+	account, found, err := w.lookUp(ctx, name)
+	if err != nil {
+		return err
+	}
+	w.present(platform.UserKey(name), "Account "+name)
+	if !found {
+		return w.homeLeft(ctx, name) // byHand names the account in its list
+	}
+	if open, err := w.leftOpen(ctx, name); err != nil || open {
+		return err
+	}
+	if err := w.closeHome(ctx, name); err != nil {
+		return err
+	}
+	return w.reused(ctx, account)
+}
+
+// homeLeft blocks the preview when the account name is missing and a folder stands at the place
+// of its home: it is somebody's, and a new account there would get its files. It runs for every
+// login that the options name: the administrator, the agent account, the people, and logins
+// that have only a role in a group.
+func (w *wish) homeLeft(ctx context.Context, name string) error {
+	left, err := w.Accounts.HomeWithoutAccount(ctx, name)
+	if err != nil {
+		return fmt.Errorf("accounts: %w", err)
+	}
+	if left != "" {
+		w.block("%s", left)
+	}
+	return nil
+}
+
+// leftOpen blocks the preview for an account on a Mac that the closing of an interrupted run
+// left, while macOS does not show that its sign-in is off or that a person gave it a password.
+// The run can have ended before wskit looked at the mark. Then wskit gives the account no home
+// folder and no group. useradd on Ubuntu makes a locked account in one step.
+func (w *wish) leftOpen(ctx context.Context, name string) (bool, error) {
+	if w.OS != OSMacOS {
+		return false, nil
+	}
+	cut, err := w.Accounts.LeftByCut(name)
+	if err != nil {
+		return false, fmt.Errorf("accounts: %w", err)
+	}
+	if !cut {
+		return false, nil
+	}
+	now, err := darwin.SignInOf(ctx, w.Host, name)
+	if err != nil {
+		return false, fmt.Errorf("accounts: %w", err)
+	}
+	if now == darwin.SignInOff || now == darwin.SignInPassword {
+		return false, nil
+	}
+	w.block("The account %s is left of an interrupted run, and macOS does not show that its sign-in is off. "+
+		"wskit gives it no home folder and no group until that is so. An administrator looks at it with "+
+		"`dscl . -read /Users/%s AuthenticationAuthority`: it shows ;DisabledUser; when nobody can sign in", name, name)
+	return true, nil
+}
+
+// reused checks an account that is there already.
+func (w *wish) reused(ctx context.Context, account contract.AccountEntry) error {
+	lowest := firstLinuxUID
+	if w.OS == OSMacOS {
+		lowest = firstMacUID
+	}
+	if account.UID < lowest {
+		w.block("%s is an account of the system. Choose another name", account.Name)
+	}
+	if account.Name != w.config.Agent {
+		return nil
+	}
+	var powerful []string
+	first := "Take it out first"
+	for _, name := range account.Groups {
+		if !leadsToRights(name) {
+			continue
+		}
+		powerful = append(powerful, name)
+		group, _, err := w.Accounts.Group(ctx, name)
+		if err != nil {
+			return fmt.Errorf("accounts: %w", err)
+		}
+		if group.GID == account.GID {
+			first = name + " is its main group, so give it another main group first"
+		}
+	}
+	if len(powerful) > 0 {
+		w.block("%s is in %s, and that leads to administrator rights. The account of the agents must not have them. %s",
+			account.Name, strings.Join(powerful, ", "), first)
+	}
+	return w.through(ctx, account)
+}
+
+// through blocks an account of the agents that is in a group with administrator rights
+// only through another group. A group of a Mac can hold others, so macOS answers.
+func (w *wish) through(ctx context.Context, account contract.AccountEntry) error {
+	if w.OS != OSMacOS {
+		return nil
+	}
+	for _, group := range powerfulOnAMac() {
+		if slices.Contains(account.Groups, group) {
+			continue // reused has named it
+		}
+		if _, there, err := w.Accounts.Group(ctx, group); err != nil {
+			return fmt.Errorf("accounts: %w", err)
+		} else if !there {
+			continue
+		}
+		in, known, err := w.Accounts.InGroup(ctx, group, account.Name)
+		switch {
+		case err != nil:
+			return fmt.Errorf("accounts: %w", err)
+		case !known:
+			w.block("macOS does not say whether %s is in the group %s, and that leads to administrator rights. The account of the agents must not have them", account.Name, group)
+		case in:
+			w.block("%s is in %s through another group, and that leads to administrator rights. The account of the agents must not have them. Take it out first", account.Name, group)
+		}
+	}
+	return nil
+}
+
+// wantedGroup is one of the two groups of the agent account with the members of the options.
+type wantedGroup struct {
+	name    string
+	members []string
+}
+
+func (w *wish) wantedGroups() []wantedGroup {
+	return []wantedGroup{
+		{OperatorsGroup(w.config.Agent), w.config.Operators},
+		{ViewersGroup(w.config.Agent), w.config.Viewers},
+	}
+}
+
+// Remembered returns the options of the last apply of accounts on m. found is false when the
+// part kept none.
+func Remembered(m Machine) (in contract.Inputs, found bool, err error) {
+	u, err := NewOn(m)
+	if err != nil {
+		return contract.Inputs{}, false, err
+	}
+	return u.Remembered() //nolint:wrapcheck // it names the part
+}
+
+// GroupsAsOptions checks the two groups of the agent account against in, the options of the
+// last apply of accounts, with the same check as the preview of accounts: each wanted login is
+// in the group in effect, and nobody else is. agentctl asks it before it writes its rule for
+// sudo, which gives the whole group its rights. found is false when accounts kept no options;
+// that blocks too. It returns whole sentences.
+func GroupsAsOptions(ctx context.Context, m Machine, agent string, in contract.Inputs, found bool) ([]string, error) {
+	if !found {
+		return []string{"The part accounts has kept no options here, so wskit cannot tell who may be in the groups of " + agent +
+			". Apply accounts first, after an administrator set up the accounts by hand, as docs/accounts.md says"}, nil
+	}
+	c, err := ParseConfig(in.Config)
+	if err != nil {
+		return nil, err
+	}
+	if c.Agent != agent {
+		return []string{fmt.Sprintf("The last apply of accounts was for the account %s, not for %s. Apply accounts with the same options first", c.Agent, agent)}, nil
+	}
+	w := &wish{Machine: m, config: c}
+	for _, g := range w.wantedGroups() {
+		effective, there, _, err := m.Accounts.Members(ctx, g.name)
+		if err != nil {
+			return nil, fmt.Errorf("accounts: %w", err)
+		}
+		if !there {
+			continue // the caller names a missing group
+		}
+		for _, member := range g.members {
+			if !slices.Contains(effective, member) {
+				w.block("%s is not in the group %s, which the options of accounts name", member, g.name)
+			}
+		}
+		if err := w.onlyThese(ctx, g.name, g.members); err != nil {
+			return nil, err
+		}
+	}
+	return w.Blocked, nil
+}
+
+// groups wants the two groups that agentctl asks about, with their members.
+func (w *wish) groups(ctx context.Context) error {
+	for _, g := range w.wantedGroups() {
+		w.present(platform.GroupKey(g.name), "Group "+g.name)
+		// A wanted login counts as a member also through its main group or, on a Mac, through a
+		// group inside, as the system counts it.
+		effective, there, _, err := w.Accounts.Members(ctx, g.name)
+		if err != nil {
+			return fmt.Errorf("accounts: %w", err)
+		}
+		for _, member := range g.members {
+			if there && slices.Contains(effective, member) {
+				continue
+			}
+			if !slices.Contains(w.config.People, member) {
+				_, found, err := w.lookUp(ctx, member)
+				if err != nil {
+					return err
+				}
+				if !found {
+					w.block("%s should be in %s and has no account here. Name it in %s too, or an administrator makes the account in the settings of the system first", member, g.name, ConfigKeyPeople)
+					if err := w.homeLeft(ctx, member); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+			w.present(platform.MemberKey(g.name, member), member+" in "+g.name)
+		}
+		if err := w.onlyThese(ctx, g.name, g.members); err != nil {
+			return err
+		}
+	}
+	if len(w.config.Operators) > 0 {
+		if w.OS == OSLinux {
+			// The group gives this only through the rule of agentctl, which exists on Ubuntu alone.
+			w.note("After agentctl is applied, who is in %s can run commands as %s through it.", OperatorsGroup(w.config.Agent), w.config.Agent)
+		}
+	}
+	return nil
+}
+
+// onlyThese blocks the preview when somebody else is in group in effect: through the list of
+// the group, through the main group, or on a Mac through a group inside of it. Each such login
+// could work as the agent account or watch it. A list that the system does not give in full
+// blocks too.
+func (w *wish) onlyThese(ctx context.Context, group string, wanted []string) error {
+	ghosts, err := w.Accounts.ListedWithoutLogin(ctx, group)
+	if err != nil {
+		return fmt.Errorf("accounts: %w", err)
+	}
+	for _, name := range ghosts {
+		w.block("The group %s lists %s, and there is no such login. A new login with that name would be in the group at once. "+
+			"An administrator takes the name out of the group in the settings of the system", group, name)
+	}
+	extra, found, known, err := ExtraMembers(ctx, w.Accounts, group, wanted)
+	switch {
+	case err != nil:
+		return fmt.Errorf("accounts: %w", err)
+	case !found:
+		return nil // byHand names the missing group
+	case !known:
+		w.block("The system does not say for every login whether it is in the group %s, so wskit cannot tell who can use the account %s. "+
+			"An administrator checks the group in the settings of the system", group, w.config.Agent)
+	case len(extra) > 0:
+		w.block("%s in the group %s, and the options do not name it there. An administrator takes it out of the group in the settings of the system, "+
+			"or you name it in %s", nameList(extra), group, groupOption(group, w.config.Agent))
+	}
+	return nil
+}
+
+// ExtraMembers are those in group in effect who are not in wanted. found is false without the
+// group, and known is false when the system does not give the whole list.
+func ExtraMembers(ctx context.Context, a *platform.Accounts, group string, wanted []string) (extra []string, found, known bool, err error) {
+	members, found, known, err := a.Members(ctx, group)
+	if err != nil || !found {
+		return nil, found, known, err //nolint:wrapcheck // the callers name the part
+	}
+	for _, name := range members {
+		if !slices.Contains(wanted, name) {
+			extra = append(extra, name)
+		}
+	}
+	return extra, true, known, nil
+}
+
+// nameList is "alice is" or "alice, bob are".
+func nameList(names []string) string {
+	if len(names) == 1 {
+		return names[0] + " is"
+	}
+	return strings.Join(names, ", ") + " are"
+}
+
+// groupOption is the option that names the members of group.
+func groupOption(group, agent string) contract.ConfigKey {
+	if group == ViewersGroup(agent) {
+		return ConfigKeyViewers
+	}
+	return ConfigKeyOperators
+}
+
+// rule checks the rule of polkit on Ubuntu, which an administrator puts in place by hand.
+// wskit writes it no longer: the rule holds the name of a login, and that name can go to another
+// login between a look and a write.
+func (w *wish) rule(ctx context.Context) error {
+	if w.OS != OSLinux {
+		return nil
+	}
+	installed, err := w.polkitInstalled()
+	if err != nil {
+		return err
+	}
+	if !installed {
+		w.note("polkit is not installed, so it needs no rule about %s.", w.config.Agent)
+		return nil
+	}
+	// polkit reads its rules from this folder. Without it, the rule cannot be in place.
+	info, err := os.Lstat(w.Host.Path(rulesDir))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		w.block("The folder %s is missing. polkit is installed and reads its rules there, so the rule that limits what the account %s may do is not in place. "+
+			"An administrator makes the folder and puts the rule in it by hand, as docs/accounts.md says", rulesDir, w.config.Agent)
+		return nil
+	case err != nil:
+		w.block("wskit cannot look at the folder %s (%v), so it cannot tell whether the rule for polkit is in place. An administrator checks it, as docs/accounts.md says", rulesDir, err)
+		return nil
+	case info.Mode()&fs.ModeSymlink == 0 && !info.IsDir():
+		w.block("%s is not a folder. polkit is installed and reads its rules there, so the rule that limits what the account %s may do is not in place. "+
+			"An administrator makes it a folder and puts the rule in it by hand, as docs/accounts.md says", rulesDir, w.config.Agent)
+		return nil
+	}
+	unsafe, err := w.unsafeOnTheWay()
+	if err != nil {
+		return err
+	}
+	if unsafe != "" {
+		w.block("%s", unsafe)
+		return nil
+	}
+	// Text reads a missing file as empty, so the file itself is asked first.
+	file, err := os.Lstat(w.Host.Path(rulePath))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		w.block("The file %s is missing. polkit is installed, and the file limits what the account %s may do through it. "+
+			"An administrator puts it in place by hand, with the text in docs/accounts.md", rulePath, w.config.Agent)
+		return nil
+	case err != nil:
+		w.block("wskit cannot look at the file %s (%v), so it cannot tell who may change the rule. An administrator checks it, as docs/accounts.md says", rulePath, err)
+		return nil
+	case !file.Mode().IsRegular():
+		w.block("%s is not a plain file, for example a link. An administrator puts the rule in place as a plain file, as docs/accounts.md says", rulePath)
+		return nil
+	}
+	// Whoever can change the rule can give the account of the agents back what it refuses.
+	owner, err := w.Host.OwnerOf(rulePath, file)
+	switch {
+	case err != nil:
+		w.block("wskit cannot read the owner of %s (%v), so it cannot tell who may change the rule. An administrator checks it, as docs/accounts.md says", rulePath, err)
+		return nil
+	case owner != 0 || file.Mode().Perm()&0o022 != 0:
+		w.block("%s belongs to the number %d and has the rights %04o. It must belong to root, and nobody else may write it. An administrator sets that, as docs/accounts.md says",
+			rulePath, owner, uint32(file.Mode().Perm()))
+		return nil
+	}
+	text, err := w.Host.Text(rulePath)
+	if err != nil {
+		return fmt.Errorf("accounts: read %s: %w", rulePath, err)
+	}
+	if old := w.ruleAgent(); old != "" && old != w.config.Agent {
+		_, found, err := w.lookUp(ctx, old)
+		if err != nil {
+			return err
+		}
+		if found {
+			w.block("The file %s limits the account %s, which is still there, so wskit does not change the account of the agents to %s", rulePath, old, w.config.Agent)
 			return nil
 		}
 	}
-	for _, argv := range cmds {
-		if err := runner(ctx, argv); err != nil {
-			return fmt.Errorf("%s: %w", argv[0], err)
-		}
+	if !SameRule(text, w.config.Agent) || !utf8.ValidString(text) {
+		w.block("The file %s is not the rule for %s that docs/accounts.md shows. An administrator puts that text in place by hand", rulePath, w.config.Agent)
 	}
+	// The part wants no file, so the engine has nothing to write. A file that an earlier
+	// version wrote stays through ruleStays, also in an apply.
 	return nil
 }
 
-// LookupAccount queries local account state via the configured AccountManager,
-// or natively via os/user (plus group ID resolution) when no custom manager is
-// injected.
-func (h *OSHost) LookupAccount(ctx context.Context, name string) (AccountState, error) {
-	if err := ctx.Err(); err != nil {
-		return AccountState{}, fmt.Errorf("lookup account %s: %w", name, err)
+// polkitPaths are the program of polkit on Ubuntu, older and newer places, and its service file
+// in each folder where systemd looks for a unit file, also those for a file of an administrator.
+func polkitPaths() []string {
+	return []string{
+		"/usr/lib/polkit-1/polkitd", "/usr/libexec/polkitd",
+		"/etc/systemd/system/polkit.service", "/run/systemd/system/polkit.service",
+		"/usr/local/lib/systemd/system/polkit.service",
+		"/usr/lib/systemd/system/polkit.service", "/lib/systemd/system/polkit.service",
 	}
-	if h.mgr != nil {
-		st, err := h.mgr.Lookup(ctx, name)
+}
+
+// polkitInstalled asks polkit itself: its program or its service file. It looks at the files and
+// starts no systemctl. A link counts as there. The folder of the rules counts too, so that a
+// polkit in another place is not missed.
+func (w *wish) polkitInstalled() (bool, error) {
+	for _, path := range append(polkitPaths(), rulesDir) {
+		_, err := os.Lstat(w.Host.Path(path))
+		switch {
+		case err == nil:
+			return true, nil
+		case !errors.Is(err, fs.ErrNotExist):
+			return false, fmt.Errorf("accounts: look at %s: %w", path, err)
+		}
+	}
+	return false, nil
+}
+
+// unsafeOnTheWay says why a folder above the rule for polkit is not safe, or "". Each must be a
+// folder and not a link, belong to root, and let nobody else write in it. Otherwise another
+// account could put another rule in place, or lead the check to another file than polkit reads.
+func (w *wish) unsafeOnTheWay() (string, error) {
+	for _, dir := range []string{"/", "/etc", "/etc/polkit-1", rulesDir} {
+		info, err := os.Lstat(w.Host.Path(dir))
 		if err != nil {
-			return AccountState{}, fmt.Errorf("lookup account %s: %w", name, err)
+			return "", fmt.Errorf("accounts: look at %s: %w", dir, err)
 		}
-		return st, nil
-	}
-	u, err := user.Lookup(name)
-	if err != nil {
-		var unknown user.UnknownUserError
-		if errors.As(err, &unknown) {
-			return AccountState{Exists: false}, nil
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Sprintf("%s is a link, so wskit cannot tell which file polkit reads as %s. An administrator makes it a folder, as docs/accounts.md says", dir, rulePath), nil
 		}
-		return AccountState{}, fmt.Errorf("lookup account %s: %w", name, err)
-	}
-	gids, err := u.GroupIds()
-	if err != nil {
-		return AccountState{}, fmt.Errorf("lookup groups for %s: %w", name, err)
-	}
-	groups := make([]string, 0, len(gids))
-	for _, gid := range gids {
-		if grp, gErr := user.LookupGroupId(gid); gErr == nil && grp.Name != "" {
-			groups = append(groups, grp.Name)
-		}
-	}
-	slices.Sort(groups)
-	pwdDisabled := false
-	if h.osName == OSMacOS {
-		if out, err := exec.CommandContext(ctx, dsclBin, ".", "-read", "/Users/"+name, "AuthenticationAuthority").CombinedOutput(); err == nil { //nolint:gosec // static dscl read
-			pwdDisabled = strings.Contains(string(out), ";DisabledUser;")
-		}
-	}
-	return AccountState{
-		Exists:           true,
-		HomeDir:          u.HomeDir,
-		PasswordDisabled: pwdDisabled,
-		Groups:           groups,
-	}, nil
-}
-
-// CreateAccount creates a local account via the configured AccountManager, or
-// via BuildCreateAccountCommandsWithUID + the host command runner when no
-// custom AccountManager is injected (EPC-014 AC-1). On macOS, if any step
-// fails after creating the directory record, a cleanup delete runs so no
-// partial account is left behind.
-func (h *OSHost) CreateAccount(ctx context.Context, name string, disabledPassword bool, groups []string) error {
-	if h.mgr != nil {
-		if err := h.mgr.Create(ctx, name, disabledPassword, groups); err != nil {
-			return fmt.Errorf("create account %s: %w", name, err)
-		}
-		return nil
-	}
-	cmds, err := BuildCreateAccountCommandsWithUID(h.osName, name, disabledPassword, groups, h.MacOSUID())
-	if err != nil {
-		return fmt.Errorf("build create commands for %s: %w", name, err)
-	}
-	for i, argv := range cmds {
-		if err := h.runCommands(ctx, [][]string{argv}); err != nil {
-			if h.osName == OSMacOS && i > 0 {
-				if cleanupCmds, cErr := BuildDeleteAccountCommands(OSMacOS, name); cErr == nil {
-					_ = h.runCommands(ctx, cleanupCmds)
-				}
-			}
-			return fmt.Errorf("create account %s (%s): %w", name, argv[0], err)
-		}
-	}
-	return nil
-}
-
-// EnsureGroups ensures groups on name via the configured AccountManager or
-// native OS commands.
-func (h *OSHost) EnsureGroups(ctx context.Context, name string, groups []string) error {
-	if h.mgr != nil {
-		if err := h.mgr.EnsureGroups(ctx, name, groups); err != nil {
-			return fmt.Errorf("ensure groups on %s: %w", name, err)
-		}
-		return nil
-	}
-	cmds, err := BuildEnsureGroupsCommands(h.osName, name, groups)
-	if err != nil {
-		return fmt.Errorf("build ensure-groups commands for %s: %w", name, err)
-	}
-	if err := h.runCommands(ctx, cmds); err != nil {
-		return fmt.Errorf("ensure groups on %s: %w", name, err)
-	}
-	return nil
-}
-
-// RemoveGroups removes groups added during Apply via the configured
-// AccountManager or native OS commands.
-func (h *OSHost) RemoveGroups(ctx context.Context, name string, groups []string) error {
-	if h.mgr != nil {
-		if err := h.mgr.RemoveGroups(ctx, name, groups); err != nil {
-			return fmt.Errorf("remove groups on %s: %w", name, err)
-		}
-		return nil
-	}
-	cmds, err := BuildRemoveGroupsCommands(h.osName, name, groups)
-	if err != nil {
-		return fmt.Errorf("build remove-groups commands for %s: %w", name, err)
-	}
-	if err := h.runCommands(ctx, cmds); err != nil {
-		return fmt.Errorf("remove groups on %s: %w", name, err)
-	}
-	return nil
-}
-
-// DeleteAccount deletes a local account via the configured AccountManager or
-// native OS commands.
-func (h *OSHost) DeleteAccount(ctx context.Context, name string) error {
-	if h.mgr != nil {
-		if err := h.mgr.Delete(ctx, name); err != nil {
-			return fmt.Errorf("delete account %s: %w", name, err)
-		}
-		return nil
-	}
-	cmds, err := BuildDeleteAccountCommands(h.osName, name)
-	if err != nil {
-		return fmt.Errorf("build delete commands for %s: %w", name, err)
-	}
-	if err := h.runCommands(ctx, cmds); err != nil {
-		return fmt.Errorf("delete account %s: %w", name, err)
-	}
-	return nil
-}
-
-type planBundle struct {
-	osName         string
-	cfg            Config
-	manifestPath   string
-	manifestData   []byte
-	manifestBefore FileState
-	workingBefore  AccountState
-	createdWorking bool
-	chosenMacUID   int
-	changes        []contract.Change
-}
-
-// Unit implements contract.Unit for contract.UnitAccounts (EPC-014).
-type Unit struct {
-	host  Host
-	mu    sync.Mutex
-	plans map[contract.PlanID]planBundle
-	order []contract.PlanID
-}
-
-var _ contract.Unit = (*Unit)(nil)
-
-// New constructs an accounts Unit backed by host.
-func New(host Host) *Unit {
-	return &Unit{
-		host:  host,
-		plans: make(map[contract.PlanID]planBundle),
-	}
-}
-
-// ID returns contract.UnitAccounts.
-func (u *Unit) ID() contract.UnitID { return contract.UnitAccounts }
-
-// Describe returns static metadata and owned paths for the accounts unit.
-func (u *Unit) Describe(ctx context.Context) (contract.Description, error) {
-	if err := ctx.Err(); err != nil {
-		return contract.Description{}, fmt.Errorf("describe %s: %w", u.ID(), err)
-	}
-	return contract.Description{
-		Unit:           u.ID(),
-		Scope:          contract.ScopeRoot,
-		DependsOn:      []contract.UnitID{contract.UnitMachineIdentity},
-		Capabilities:   []contract.Capability{},
-		OwnedPaths:     []string{u.manifestPath()},
-		OwnedStateKeys: []contract.StateKey{"accounts.working", "accounts.groups"},
-		Irreversible:   []string{},
-		DeclaredEnv:    []string{},
-	}, nil
-}
-
-// Status reports whether accounts-state.json exists on the host.
-func (u *Unit) Status(ctx context.Context) (contract.Status, error) {
-	if err := ctx.Err(); err != nil {
-		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
-	}
-	st, err := u.host.ReadFile(ctx, u.manifestPath())
-	if err != nil {
-		return contract.Status{}, fmt.Errorf("status %s: %w", u.ID(), err)
-	}
-	return contract.Status{Unit: u.ID(), Applied: st.Exists && st.Regular && !st.Symlink, Drift: []string{}}, nil
-}
-
-// Plan validates topology and account config, checks state-dir prerequisite,
-// probes working account state, and builds the deterministic plan.
-func (u *Unit) Plan(ctx context.Context, in contract.Inputs) (contract.Plan, error) {
-	if err := ctx.Err(); err != nil {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
-	}
-	osName := u.host.OS()
-	if osName != OSLinux && osName != OSMacOS {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w: unsupported os %q", u.ID(), ErrInvalidConfig, osName)
-	}
-	cfg, nonDefaults, err := ParseConfig(in.Config)
-	if err != nil {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
-	}
-	if nonDefaults == nil {
-		nonDefaults = []contract.ConfigKey{}
-	}
-
-	blockers := []string{}
-	stateDir := u.host.StateDir()
-	dirState, err := u.host.ReadFile(ctx, stateDir)
-	if err != nil {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
-	}
-	if !dirState.Exists {
-		blockers = append(blockers, stateDir+" directory does not exist (create with mode 0700 before apply)")
-	} else if dirState.Symlink || dirState.Regular {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a directory", u.ID(), ErrInvalidConfig, stateDir)
-	}
-
-	workingBefore, err := u.host.LookupAccount(ctx, cfg.WorkingUser)
-	if err != nil {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
-	}
-
-	createdWorking := !workingBefore.Exists
-	chosenMacUID := 0
-	if osName == OSMacOS && createdWorking {
-		_, startUID := u.useTxRun()
-		if nh, ok := u.host.(NativeTxHost); ok {
-			startUID = nh.MacOSUID()
-		}
-		if checker, ok := u.host.(UIDChecker); ok {
-			const maxUIDProbe = 100
-			for cand := startUID; cand < startUID+maxUIDProbe; cand++ {
-				taken, uErr := checker.UIDExists(ctx, cand)
-				if uErr != nil {
-					return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), uErr)
-				}
-				if !taken {
-					chosenMacUID = cand
-					break
-				}
-			}
-			if chosenMacUID == 0 {
-				blockers = append(blockers, fmt.Sprintf("no free macOS UniqueID found in range %d..%d", startUID, startUID+maxUIDProbe-1))
-			}
-		} else {
-			chosenMacUID = startUID
-		}
-	}
-	addedGroups := []string{}
-	if !createdWorking {
-		for _, g := range cfg.ExtraGroups {
-			if !slices.Contains(workingBefore.Groups, g) {
-				addedGroups = append(addedGroups, g)
-			}
-		}
-	}
-	manifest := StateManifest{
-		OS:                    osName,
-		Topology:              cfg.Topology,
-		WorkingUser:           cfg.WorkingUser,
-		AdminUser:             cfg.AdminUser,
-		SignInAccount:         cfg.SignInAccount,
-		ExtraGroups:           slices.Clone(cfg.ExtraGroups),
-		AddedGroups:           addedGroups,
-		CreatedWorking:        createdWorking,
-		MacOSDisabledPassword: osName == OSMacOS,
-		AdminHandover:         AdminHandover(osName, cfg.AdminUser, "wskit accounts verify"),
-		PasswordChangeWarning: PasswordChangeWarning(osName, cfg.WorkingUser),
-		PasswordSetHandover:   PasswordSetHandover(osName, cfg.AdminUser, cfg.WorkingUser),
-	}
-	if manifest.ExtraGroups == nil {
-		manifest.ExtraGroups = []string{}
-	}
-	manifestData, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return contract.Plan{}, fmt.Errorf("plan %s: marshal manifest: %w", u.ID(), err)
-	}
-	manifestData = append(manifestData, '\n')
-
-	manifestPath := u.manifestPath()
-	manifestBefore, err := u.host.ReadFile(ctx, manifestPath)
-	if err != nil {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w", u.ID(), err)
-	}
-	if manifestBefore.Exists && (manifestBefore.Symlink || !manifestBefore.Regular) {
-		return contract.Plan{}, fmt.Errorf("plan %s: %w: %s is not a regular file", u.ID(), ErrInvalidConfig, manifestPath)
-	}
-
-	changes := []contract.Change{fileChange(manifestPath, manifestBefore, manifestData)}
-	cannotUndo := []string{}
-
-	acctAction := contract.ActionNone
-	if createdWorking {
-		acctAction = contract.ActionCreate
-		cannotUndo = append(cannotUndo, "removing created account "+cfg.WorkingUser+" requires a verified home archive and is refused if it is the sign-in account")
-	}
-	changes = append(changes, contract.Change{
-		Target: "account:" + cfg.WorkingUser,
-		Action: acctAction,
-		Risk:   contract.RiskHigh,
-	})
-
-	if len(cfg.ExtraGroups) > 0 {
-		grpAction := contract.ActionNone
-		if createdWorking || !hasAllGroups(workingBefore.Groups, cfg.ExtraGroups) {
-			grpAction = contract.ActionSet
-		}
-		changes = append(changes, contract.Change{
-			Target: "account:groups:" + cfg.WorkingUser,
-			Action: grpAction,
-			Risk:   contract.RiskMedium,
-		})
-	}
-
-	b := planBundle{
-		osName:         osName,
-		cfg:            cfg,
-		manifestPath:   manifestPath,
-		manifestData:   manifestData,
-		manifestBefore: manifestBefore,
-		workingBefore:  workingBefore,
-		createdWorking: createdWorking,
-		chosenMacUID:   chosenMacUID,
-		changes:        slices.Clone(changes),
-	}
-	planID, planDigest := computePlanID(b)
-	u.cachePlan(planID, b)
-
-	return contract.Plan{
-		ID:          planID,
-		Unit:        u.ID(),
-		Digest:      planDigest,
-		Changes:     changes,
-		NonDefaults: nonDefaults,
-		BlockedBy:   blockers,
-		CannotUndo:  cannotUndo,
-	}, nil
-}
-
-// CheckPreconditions verifies live host facts for an approved root plan under
-// the engine's host and journal locks before Apply mutates the target.
-func (u *Unit) CheckPreconditions(ctx context.Context, p contract.Plan) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
-	}
-	b, err := u.lookup(p.ID)
-	if err != nil {
-		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
-	}
-	if p.Unit != u.ID() || !slices.Equal(p.Changes, b.changes) {
-		return fmt.Errorf("preconditions %s: %w: plan does not match approved change set", u.ID(), ErrPlanDrifted)
-	}
-	if err := verifyPreApplyState(ctx, u.host, b.manifestPath, b.manifestBefore); err != nil {
-		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
-	}
-	curAcct, err := u.host.LookupAccount(ctx, b.cfg.WorkingUser)
-	if err != nil {
-		return fmt.Errorf("preconditions %s: %w", u.ID(), err)
-	}
-	if curAcct.Exists != b.workingBefore.Exists {
-		return fmt.Errorf("preconditions %s: %w: account %s existence changed since plan", u.ID(), ErrPlanDrifted, b.cfg.WorkingUser)
-	}
-	if !b.createdWorking && !sameGroupSet(curAcct.Groups, b.workingBefore.Groups) {
-		return fmt.Errorf("preconditions %s: %w: account %s groups changed since plan", u.ID(), ErrPlanDrifted, b.cfg.WorkingUser)
-	}
-	return nil
-}
-
-// Apply re-checks pre-apply file and account drift, creates the working
-// account if absent (with disabled password on macOS, AC-1), ensures extra
-// groups, and writes accounts-state.json via tx.WriteFile.
-func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("apply %s: %w", u.ID(), err)
-	}
-	b, err := u.lookup(p.ID)
-	if err != nil {
-		return fmt.Errorf("apply %s: %w", u.ID(), err)
-	}
-
-	if err := verifyPreApplyState(ctx, u.host, b.manifestPath, b.manifestBefore); err != nil {
-		return fmt.Errorf("apply %s: %w", u.ID(), err)
-	}
-	curAcct, err := u.host.LookupAccount(ctx, b.cfg.WorkingUser)
-	if err != nil {
-		return fmt.Errorf("apply %s: %w", u.ID(), err)
-	}
-	if curAcct.Exists != b.workingBefore.Exists {
-		return fmt.Errorf("apply %s: %w: account %s existence changed since plan", u.ID(), ErrPlanDrifted, b.cfg.WorkingUser)
-	}
-	if !b.createdWorking && !sameGroupSet(curAcct.Groups, b.workingBefore.Groups) {
-		return fmt.Errorf("apply %s: %w: account %s groups changed since plan", u.ID(), ErrPlanDrifted, b.cfg.WorkingUser)
-	}
-
-	// Record intended account/group state in the transaction BEFORE mutating
-	// host account/group state so a failure or interruption is always durable
-	// and recoverable through the engine (EPC-014 AC-2, AC-4).
-	if !b.manifestBefore.Exists || !bytes.Equal(b.manifestBefore.Data, b.manifestData) {
-		owner, err := u.host.Owner(ctx)
+		owner, err := w.Host.OwnerOf(dir, info)
 		if err != nil {
-			return fmt.Errorf("apply %s: read owner: %w", u.ID(), err)
+			return fmt.Sprintf("wskit cannot read the owner of %s (%v), so it cannot tell who may change the rule %s. An administrator checks it, as docs/accounts.md says", dir, err, rulePath), nil
 		}
-		perm := filePerm
-		if b.manifestBefore.Exists && b.manifestBefore.Mode != 0 {
-			perm = b.manifestBefore.Mode
-		}
-		if err := tx.WriteFile(ctx, b.manifestPath, b.manifestData, perm, owner); err != nil {
-			return fmt.Errorf("apply %s: write %s: %w", u.ID(), b.manifestPath, err)
+		if owner != 0 || info.Mode().Perm()&0o022 != 0 {
+			return fmt.Sprintf("The folder %s belongs to the number %d and has the rights %04o, so somebody other than root could change the rule %s. "+
+				"It must belong to root, and nobody else may write in it. An administrator sets that, as docs/accounts.md says", dir, owner, uint32(info.Mode().Perm()), rulePath), nil
 		}
 	}
-
-	// AC-1 & AC-8: Only emit password guidance when creating a new working
-	// account. On macOS, AC-1 disables the password so emit a note rather than
-	// a passwd handover. On Linux, emit the keyring warning BEFORE the command.
-	if b.createdWorking {
-		if b.osName == OSMacOS {
-			tx.Emit(contract.Event{
-				Unit: u.ID(),
-				Kind: contract.EventOutput,
-				Text: fmt.Sprintf("Account %s will be created on macOS with a disabled password (it cannot sign in with a password). If you ever set a password later: %s", b.cfg.WorkingUser, PasswordChangeWarning(b.osName, b.cfg.WorkingUser)),
-			})
-		} else {
-			tx.Emit(contract.Event{
-				Unit: u.ID(),
-				Kind: contract.EventWarning,
-				Text: PasswordChangeWarning(b.osName, b.cfg.WorkingUser),
-			})
-			tx.Emit(contract.Event{
-				Unit: u.ID(),
-				Kind: contract.EventHandover,
-				Text: PasswordSetHandover(b.osName, b.cfg.AdminUser, b.cfg.WorkingUser),
-			})
-		}
-	}
-
-	if b.createdWorking {
-		disabledPassword := b.osName == OSMacOS
-		if err := u.createAccount(ctx, tx, b.osName, b.cfg.WorkingUser, disabledPassword, b.cfg.ExtraGroups, b.chosenMacUID); err != nil {
-			return fmt.Errorf("apply %s: %w", u.ID(), err)
-		}
-	} else if len(b.cfg.ExtraGroups) > 0 && !hasAllGroups(curAcct.Groups, b.cfg.ExtraGroups) {
-		if err := u.ensureGroups(ctx, tx, b.osName, b.cfg.WorkingUser, b.cfg.ExtraGroups); err != nil {
-			return fmt.Errorf("apply %s: %w", u.ID(), err)
-		}
-	}
-	return nil
+	return "", nil
 }
 
-// Verify checks accounts-state.json, working account presence + groups, and on
-// macOS confirms PasswordDisabled == true for newly created accounts (AC-1).
-func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, error) {
-	if err := ctx.Err(); err != nil {
-		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
-	}
-	b, err := u.lookup(p.ID)
-	if err != nil {
-		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
-	}
+// The first lines that the rule has had: now, and in the earlier versions of wskit that wrote
+// the file. The rest of the text is the same in all of them.
+const (
+	ruleHead      = "// An administrator puts this file in place by hand. wskit only checks it.\n"
+	firstRuleHead = "// Written by wskit (accounts). The undo of accounts removes it.\n"
+	laterRuleHead = "// wskit wrote this file. An undo leaves it.\n"
+)
 
-	var manifestIssues, acctIssues, macPwdIssues []string
-	mState, err := u.host.ReadFile(ctx, b.manifestPath)
-	if err != nil {
-		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
-	}
-	if !mState.Exists || mState.Symlink || !mState.Regular || !bytes.Equal(mState.Data, b.manifestData) {
-		manifestIssues = append(manifestIssues, b.manifestPath+" missing or differs from plan")
-	}
-
-	acct, err := u.host.LookupAccount(ctx, b.cfg.WorkingUser)
-	if err != nil {
-		return contract.Result{}, fmt.Errorf("verify %s: %w", u.ID(), err)
-	}
-	if !acct.Exists {
-		acctIssues = append(acctIssues, "working account "+b.cfg.WorkingUser+" does not exist")
-	} else if !hasAllGroups(acct.Groups, b.cfg.ExtraGroups) {
-		acctIssues = append(acctIssues, "working account "+b.cfg.WorkingUser+" missing required groups")
-	}
-	if b.osName == OSMacOS && b.createdWorking && (!acct.Exists || !acct.PasswordDisabled) {
-		macPwdIssues = append(macPwdIssues, "macOS account "+b.cfg.WorkingUser+" does not have a disabled password")
-	}
-
-	checks := []contract.CheckResult{
-		{Name: CheckManifest, OK: len(manifestIssues) == 0, Detail: detailOrOK(manifestIssues)},
-		{Name: CheckWorkingAccount, OK: len(acctIssues) == 0, Detail: detailOrOK(acctIssues)},
-	}
-	if b.osName == OSMacOS {
-		checks = append(checks, contract.CheckResult{
-			Name:   CheckMacOSAuthDisabled,
-			OK:     len(macPwdIssues) == 0,
-			Detail: detailOrOK(macPwdIssues),
-		})
-	}
-	outcome := contract.OutcomeVerified
-	if len(manifestIssues) > 0 || len(acctIssues) > 0 || len(macPwdIssues) > 0 {
-		outcome = contract.OutcomeFailed
-	}
-	return contract.Result{Unit: u.ID(), Outcome: outcome, Checks: checks}, nil
-}
-
-// ArchiveWorkingHome archives the eligible working account's live home
-// directory into u.host.ArchiveDir() bound to manifestDigest so Revert can
-// verify freshness and manifest binding before deleting the account.
-func (u *Unit) ArchiveWorkingHome(ctx context.Context, manifest StateManifest, manifestDigest contract.Digest) (ArchiveRecord, error) {
-	if err := ctx.Err(); err != nil {
-		return ArchiveRecord{}, fmt.Errorf("archive working home %s: %w", manifest.WorkingUser, err)
-	}
-	curAcct, err := u.host.LookupAccount(ctx, manifest.WorkingUser)
-	if err != nil {
-		return ArchiveRecord{}, fmt.Errorf("archive working home %s: %w", manifest.WorkingUser, err)
-	}
-	if !curAcct.Exists || curAcct.HomeDir == "" {
-		return ArchiveRecord{}, fmt.Errorf("%w: account %s has no live home directory to archive", ErrArchiveRequired, manifest.WorkingUser)
-	}
-	archivePath := filepath.Join(u.host.ArchiveDir(), manifest.WorkingUser+".tar.gz")
-	return ArchiveHomeForManifest(ctx, manifest.WorkingUser, curAcct.HomeDir, archivePath, manifestDigest)
-}
-
-// RemoveAccountSafely enforces EPC-014 AC-2, AC-5, and AC-6 using trusted
-// manifest state, live active sign-in / SUDO_USER checks, and live account
-// lookup (never an untrusted caller sign-in):
-//   - Forbids account removal in single topology, for admin/sign-in accounts,
-//     or for any live sign-in / SUDO_USER / active-session account.
-//   - Refuses to remove any account until its home archive exists, binds to
-//     the eligible account and its non-empty current home, and passes SHA-256.
-func (u *Unit) RemoveAccountSafely(ctx context.Context, manifest StateManifest, archive ArchiveRecord) error {
-	return u.removeAccountSafelyWithTx(ctx, nil, manifest, archive, "")
-}
-
-func (u *Unit) removeAccountSafelyWithTx(ctx context.Context, tx contract.Tx, manifest StateManifest, archive ArchiveRecord, expectedManifestDigest contract.Digest) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("remove account %s: %w", manifest.WorkingUser, err)
-	}
-	if manifest.Topology == TopologySingle ||
-		!manifest.CreatedWorking ||
-		manifest.WorkingUser == "" ||
-		manifest.WorkingUser == manifest.SignInAccount ||
-		manifest.WorkingUser == manifest.AdminUser {
-		return fmt.Errorf("%w: %q cannot be removed (topology=%s, created=%t)", ErrSignInAccountProtected, manifest.WorkingUser, manifest.Topology, manifest.CreatedWorking)
-	}
-	activeUsers, err := u.host.ActiveSignInUsers(ctx)
-	if err != nil {
-		return fmt.Errorf("remove account %s: %w", manifest.WorkingUser, err)
-	}
-	if slices.Contains(activeUsers, manifest.WorkingUser) {
-		return fmt.Errorf("%w: %q is an active sign-in or SUDO_USER session account", ErrSignInAccountProtected, manifest.WorkingUser)
-	}
-	curAcct, err := u.host.LookupAccount(ctx, manifest.WorkingUser)
-	if err != nil {
-		return fmt.Errorf("remove account %s: %w", manifest.WorkingUser, err)
-	}
-	if !curAcct.Exists {
-		return nil
-	}
-	if err := VerifyArchiveForManifest(archive, u.host.ArchiveDir(), manifest.WorkingUser, curAcct.HomeDir, expectedManifestDigest); err != nil {
-		return fmt.Errorf("remove account %s: %w", manifest.WorkingUser, err)
-	}
-	liveHash, err := HashHomeArchive(ctx, curAcct.HomeDir)
-	if err != nil {
-		return fmt.Errorf("remove account %s: %w: hash live home: %w", manifest.WorkingUser, ErrArchiveRequired, err)
-	}
-	if liveHash != archive.SHA256 {
-		return fmt.Errorf("remove account %s: %w: live home %s changed since archive was created", manifest.WorkingUser, ErrArchiveRequired, curAcct.HomeDir)
-	}
-	if err := u.deleteAccount(ctx, tx, manifest.OS, manifest.WorkingUser); err != nil {
-		return fmt.Errorf("remove account %s: %w", manifest.WorkingUser, err)
-	}
-	return nil
-}
-
-// Revert pre-validates post-apply drift and backup Before digests BEFORE
-// mutating anything, restores added groups or removes a newly created
-// non-sign-in working account (ONLY after verifying its home archive in
-// ArchiveDir), and then restores or removes accounts-state.json byte-for-byte.
-// It is retry-safe and idempotent if interrupted mid-revert (AC-2, AC-4, AC-5).
-func (u *Unit) Revert(ctx context.Context, tx contract.Tx, r contract.Receipt) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("revert %s: %w", u.ID(), err)
-	}
-	owner, err := u.host.Owner(ctx)
-	if err != nil {
-		return fmt.Errorf("revert %s: read owner: %w", u.ID(), err)
-	}
-	reader, _ := tx.(BackupReader)
-	preloaded := make(map[contract.BackupRef][]byte, len(r.Changes))
-	alreadyDone := make([]bool, len(r.Changes))
-	var appliedManifest *StateManifest
-	var appliedManifestDigest contract.Digest
-
-	for i, ch := range r.Changes {
-		switch ch.Action {
-		case contract.ActionCreate:
-			cur, err := u.host.ReadFile(ctx, ch.Target)
-			if err != nil {
-				return fmt.Errorf("revert %s: read %s: %w", u.ID(), ch.Target, err)
-			}
-			if !cur.Exists {
-				alreadyDone[i] = true
-				continue
-			}
-			if cur.Symlink || !cur.Regular || ch.After == "" || digestBytes(cur.Data) != ch.After {
-				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
-			}
-			if ch.Target == u.manifestPath() {
-				var m StateManifest
-				if err := json.Unmarshal(cur.Data, &m); err == nil {
-					appliedManifest = &m
-					appliedManifestDigest = ch.After
-				}
-			}
-		case contract.ActionReplace:
-			if reader == nil {
-				return fmt.Errorf("revert %s: %w: no backup reader for %s", u.ID(), ErrBackupMissing, ch.Target)
-			}
-			orig, ok := reader.Backup(ch.Backup)
-			if !ok {
-				return fmt.Errorf("revert %s: %w: backup %s for %s", u.ID(), ErrBackupMissing, ch.Backup, ch.Target)
-			}
-			if ch.Before != "" && digestBytes(orig) != ch.Before {
-				return fmt.Errorf("revert %s: %w: backup %s for %s does not match receipt before digest", u.ID(), ErrChecksumMismatch, ch.Backup, ch.Target)
-			}
-			preloaded[ch.Backup] = orig
-
-			cur, err := u.host.ReadFile(ctx, ch.Target)
-			if err != nil {
-				return fmt.Errorf("revert %s: read %s: %w", u.ID(), ch.Target, err)
-			}
-			if !cur.Exists || cur.Symlink || !cur.Regular {
-				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
-			}
-			if bytes.Equal(cur.Data, orig) {
-				alreadyDone[i] = true
-				continue
-			}
-			if ch.After == "" || digestBytes(cur.Data) != ch.After {
-				return fmt.Errorf("revert %s: %w: %s was modified after apply", u.ID(), ErrPlanDrifted, ch.Target)
-			}
-			if ch.Target == u.manifestPath() {
-				var m StateManifest
-				if err := json.Unmarshal(cur.Data, &m); err == nil {
-					appliedManifest = &m
-					appliedManifestDigest = ch.After
-				}
-			}
-		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
+// SameRule says whether text is the rule for agent, byte for byte: the text of PolkitRule, or the
+// text that an earlier version of wskit wrote. wskit reads no comment and no line of it.
+func SameRule(text, agent string) bool {
+	for _, head := range []string{ruleHead, firstRuleHead, laterRuleHead} {
+		if text == string(ruleWith(head, agent)) {
+			return true
 		}
 	}
-
-	// Restore account/group state recorded in the applied manifest BEFORE
-	// removing or restoring accounts-state.json so an interrupted revert can
-	// always retry cleanly.
-	if appliedManifest != nil {
-		if !appliedManifest.CreatedWorking && len(appliedManifest.AddedGroups) > 0 {
-			curAcct, err := u.host.LookupAccount(ctx, appliedManifest.WorkingUser)
-			if err != nil {
-				return fmt.Errorf("revert %s: %w", u.ID(), err)
-			}
-			if curAcct.Exists {
-				var stillPresent []string
-				for _, g := range appliedManifest.AddedGroups {
-					if slices.Contains(curAcct.Groups, g) {
-						stillPresent = append(stillPresent, g)
-					}
-				}
-				if len(stillPresent) > 0 {
-					if err := u.removeGroups(ctx, tx, appliedManifest.OS, appliedManifest.WorkingUser, stillPresent); err != nil {
-						return fmt.Errorf("revert %s: %w", u.ID(), err)
-					}
-				}
-			}
-		} else if appliedManifest.CreatedWorking &&
-			appliedManifest.Topology == TopologySeparate &&
-			appliedManifest.WorkingUser != appliedManifest.SignInAccount &&
-			appliedManifest.WorkingUser != appliedManifest.AdminUser {
-			curAcct, err := u.host.LookupAccount(ctx, appliedManifest.WorkingUser)
-			if err != nil {
-				return fmt.Errorf("revert %s: %w", u.ID(), err)
-			}
-			if curAcct.Exists {
-				rec, err := LoadArchiveRecord(u.host.ArchiveDir(), appliedManifest.WorkingUser)
-				if err != nil {
-					return fmt.Errorf("revert %s: %w", u.ID(), err)
-				}
-				if err := u.removeAccountSafelyWithTx(ctx, tx, *appliedManifest, rec, appliedManifestDigest); err != nil {
-					return fmt.Errorf("revert %s: %w", u.ID(), err)
-				}
-			}
-		}
-	}
-
-	for i := len(r.Changes) - 1; i >= 0; i-- {
-		if alreadyDone[i] {
-			continue
-		}
-		ch := r.Changes[i]
-		switch ch.Action {
-		case contract.ActionCreate:
-			if err := tx.Remove(ctx, ch.Target); err != nil {
-				return fmt.Errorf("revert %s: remove %s: %w", u.ID(), ch.Target, err)
-			}
-		case contract.ActionReplace:
-			perm := filePerm
-			if cur, err := u.host.ReadFile(ctx, ch.Target); err == nil && cur.Exists && cur.Regular && cur.Mode != 0 {
-				perm = cur.Mode
-			}
-			if err := tx.WriteFile(ctx, ch.Target, preloaded[ch.Backup], perm, owner); err != nil {
-				return fmt.Errorf("revert %s: restore %s: %w", u.ID(), ch.Target, err)
-			}
-		case contract.ActionNone, contract.ActionRemove, contract.ActionSet:
-		}
-	}
-	return nil
+	return false
 }
 
-func (u *Unit) manifestPath() string { return filepath.Join(u.host.StateDir(), ManifestFilename) }
+// PolkitRule refuses to agent what polkit could allow without sudo. An administrator puts it
+// in place by hand, as docs/accounts.md shows.
+func PolkitRule(agent string) []byte { return ruleWith(ruleHead, agent) }
 
-func (u *Unit) cachePlan(id contract.PlanID, b planBundle) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if _, exists := u.plans[id]; !exists {
-		if len(u.order) >= maxCachedPlans {
-			delete(u.plans, u.order[0])
-			u.order = u.order[1:]
-		}
-		u.order = append(u.order, id)
-	}
-	u.plans[id] = b
-}
-
-func (u *Unit) lookup(id contract.PlanID) (planBundle, error) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	b, ok := u.plans[id]
-	if !ok {
-		return planBundle{}, fmt.Errorf("%w: %s", ErrPlanUnknown, id)
-	}
-	return b, nil
-}
-
-func (u *Unit) useTxRun() (bool, int) {
-	if nh, ok := u.host.(NativeTxHost); ok && nh.UseTxRun() {
-		return true, nh.MacOSUID()
-	}
-	return false, defaultMacOSUID
-}
-
-func runTxCommands(ctx context.Context, tx contract.Tx, cmds [][]string) error {
-	for _, argv := range cmds {
-		res, err := tx.Run(ctx, contract.Command{Argv: argv, Timeout: 30 * time.Second})
-		if err != nil {
-			return fmt.Errorf("%s: %w", argv[0], err)
-		}
-		if res.ExitCode != 0 {
-			return fmt.Errorf("%s exited with code %d", argv[0], res.ExitCode)
-		}
-	}
-	return nil
-}
-
-func (u *Unit) createAccount(ctx context.Context, tx contract.Tx, osName, name string, disabledPassword bool, groups []string, chosenMacUID int) error {
-	if useTx, macUID := u.useTxRun(); useTx && tx != nil {
-		if chosenMacUID >= 501 {
-			macUID = chosenMacUID
-		}
-		cmds, err := BuildCreateAccountCommandsWithUID(osName, name, disabledPassword, groups, macUID)
-		if err != nil {
-			return err
-		}
-		for i, argv := range cmds {
-			if err := runTxCommands(ctx, tx, [][]string{argv}); err != nil {
-				if osName == OSMacOS && i > 0 {
-					if cleanupCmds, cErr := BuildDeleteAccountCommands(OSMacOS, name); cErr == nil {
-						_ = runTxCommands(ctx, tx, cleanupCmds)
-					}
-				}
-				return fmt.Errorf("create account %s: %w", name, err)
-			}
-		}
-		return nil
-	}
-	if err := u.host.CreateAccount(ctx, name, disabledPassword, groups); err != nil {
-		return fmt.Errorf("create account %s: %w", name, err)
-	}
-	return nil
-}
-
-func (u *Unit) ensureGroups(ctx context.Context, tx contract.Tx, osName, name string, groups []string) error {
-	if useTx, _ := u.useTxRun(); useTx && tx != nil {
-		cmds, err := BuildEnsureGroupsCommands(osName, name, groups)
-		if err != nil {
-			return err
-		}
-		return runTxCommands(ctx, tx, cmds)
-	}
-	if err := u.host.EnsureGroups(ctx, name, groups); err != nil {
-		return fmt.Errorf("ensure groups on %s: %w", name, err)
-	}
-	return nil
-}
-
-func (u *Unit) removeGroups(ctx context.Context, tx contract.Tx, osName, name string, groups []string) error {
-	if useTx, _ := u.useTxRun(); useTx && tx != nil {
-		cmds, err := BuildRemoveGroupsCommands(osName, name, groups)
-		if err != nil {
-			return err
-		}
-		return runTxCommands(ctx, tx, cmds)
-	}
-	if err := u.host.RemoveGroups(ctx, name, groups); err != nil {
-		return fmt.Errorf("remove groups on %s: %w", name, err)
-	}
-	return nil
-}
-
-func (u *Unit) deleteAccount(ctx context.Context, tx contract.Tx, osName, name string) error {
-	if useTx, _ := u.useTxRun(); useTx && tx != nil {
-		if osName == "" {
-			osName = u.host.OS()
-		}
-		cmds, err := BuildDeleteAccountCommands(osName, name)
-		if err != nil {
-			return err
-		}
-		return runTxCommands(ctx, tx, cmds)
-	}
-	if err := u.host.DeleteAccount(ctx, name); err != nil {
-		return fmt.Errorf("delete account %s: %w", name, err)
-	}
-	return nil
-}
-
-func sameGroupSet(a, b []string) bool {
-	sa := slices.Clone(a)
-	sb := slices.Clone(b)
-	slices.Sort(sa)
-	slices.Sort(sb)
-	return slices.Equal(slices.Compact(sa), slices.Compact(sb))
-}
-
-func hasAllGroups(have, want []string) bool {
-	for _, g := range want {
-		if !slices.Contains(have, g) {
-			return false
-		}
-	}
-	return true
-}
-
-func fileChange(target string, before FileState, want []byte) contract.Change {
-	after := digestBytes(want)
-	if !before.Exists {
-		return contract.Change{Target: target, Action: contract.ActionCreate, After: after, Risk: contract.RiskLow}
-	}
-	beforeDigest := digestBytes(before.Data)
-	if beforeDigest == after {
-		return contract.Change{Target: target, Action: contract.ActionNone, Before: beforeDigest, After: after, Risk: contract.RiskLow}
-	}
-	return contract.Change{Target: target, Action: contract.ActionReplace, Before: beforeDigest, After: after, Risk: contract.RiskLow}
-}
-
-func verifyPreApplyState(ctx context.Context, host Host, path string, planned FileState) error {
-	cur, err := host.ReadFile(ctx, path)
-	if err != nil {
-		return fmt.Errorf("read %s: %w", path, err)
-	}
-	if cur.Exists != planned.Exists || cur.Regular != planned.Regular || cur.Symlink != planned.Symlink || !bytes.Equal(cur.Data, planned.Data) {
-		return fmt.Errorf("%w: %s changed since plan", ErrPlanDrifted, path)
-	}
-	return nil
-}
-
-func computePlanID(b planBundle) (contract.PlanID, contract.Digest) {
-	h := sha256.New()
-	_, _ = h.Write([]byte(b.osName + "\x00" + b.manifestPath + "\x00"))
-	_, _ = h.Write(b.manifestData)
-	_, _ = h.Write([]byte{0})
-	if b.manifestBefore.Exists {
-		_, _ = h.Write([]byte("m=1:"))
-	} else {
-		_, _ = h.Write([]byte("m=0:"))
-	}
-	_, _ = h.Write(b.manifestBefore.Data)
-	_, _ = h.Write([]byte{0})
-	if b.workingBefore.Exists {
-		_, _ = h.Write([]byte("w=1:"))
-	} else {
-		_, _ = h.Write([]byte("w=0:"))
-	}
-	if b.workingBefore.PasswordDisabled {
-		_, _ = h.Write([]byte("pwd=disabled:"))
-	} else {
-		_, _ = h.Write([]byte("pwd=enabled:"))
-	}
-	_, _ = h.Write([]byte(strings.Join(b.workingBefore.Groups, ",")))
-	if b.chosenMacUID != 0 {
-		_, _ = h.Write([]byte("\x00uid=" + strconv.Itoa(b.chosenMacUID)))
-	}
-	sum := hex.EncodeToString(h.Sum(nil))
-	return contract.PlanID("accounts-" + sum[:16]), contract.Digest(sum)
-}
-
-func digestBytes(b []byte) contract.Digest {
-	sum := sha256.Sum256(b)
-	return contract.Digest(hex.EncodeToString(sum[:]))
-}
-
-func detailOrOK(issues []string) string {
-	if len(issues) == 0 {
-		return "ok"
-	}
-	return strings.Join(issues, "; ")
+// ruleWith is the rule for agent below the first line head.
+func ruleWith(head, agent string) []byte {
+	return []byte(head + `//
+// The account ` + agent + ` cannot change the network, DNS, services, packages, accounts,
+// disks, power or time through polkit. All other accounts keep the rules of the system.
+polkit.addRule(function (action, subject) {
+  if (subject.user !== "` + agent + `") {
+    return polkit.Result.NOT_HANDLED;
+  }
+  var denied = [
+    "org.freedesktop.NetworkManager.",
+    "org.freedesktop.network1.",
+    "org.freedesktop.resolve1.",
+    "org.freedesktop.systemd1.",
+    "org.freedesktop.packagekit.",
+    "io.snapcraft.",
+    "org.freedesktop.accounts.",
+    "org.freedesktop.udisks2.",
+    "org.freedesktop.login1.",
+    "org.freedesktop.timedate1."
+  ];
+  for (var i = 0; i < denied.length; i++) {
+    if (action.id.indexOf(denied[i]) === 0) {
+      return polkit.Result.NO;
+    }
+  }
+  return polkit.Result.NOT_HANDLED;
+});
+`)
 }

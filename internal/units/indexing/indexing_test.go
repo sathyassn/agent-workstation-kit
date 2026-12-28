@@ -21,6 +21,7 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/darwin"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform/darwin/darwintest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/registry"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/indexing"
@@ -582,6 +583,7 @@ func TestAC2_EngineApplyAndRollbackOnFailure(t *testing.T) {
 		self := table.Spawn()
 		cont := platformtest.NewContainment(table)
 		cont.SetRun(func(ctx context.Context, spec platform.LaunchSpec) (contract.CommandResult, error) {
+			darwintest.CheckJobFile(t, spec)
 			res, err := env.Run(ctx, platform.ExecSpec{Argv: spec.Argv, Env: spec.Env, Dir: spec.Dir})
 			if spec.Output != nil && res.Stdout != "" {
 				_, _ = spec.Output.Write([]byte(res.Stdout))

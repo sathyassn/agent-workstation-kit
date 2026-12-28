@@ -30,20 +30,10 @@ units = []
 [purpose.agent-host]
 topology = "separate"
 remote_access = true
-units = ["mesh-vpn", "firewall", "ssh", "remote-desktop", "agentctl", "workloads", "resource-limits", "agent-placement"]
+units = ["mesh-vpn", "firewall", "ssh", "remote-desktop", "agentctl", "workloads", "resource-limits", "agent-placement", "power"]
 
-# Best-practice defaults. Shares are percentages, read at run time.
-[defaults.resources]
-memory_high_percent = 70
-memory_max_percent = 80
-swap_max_percent = 10
-memory_reserve_percent = 10
-oomd_pressure_percent = 60
-swappiness = "auto"
-zram_percent = 0
-tmp = "auto"
-disk_free_floor_percent = 10
-
+# Best-practice defaults. The part resource-limits computes its own from the
+# machine, see docs/units/resource-limits.md.
 [defaults.form_factor.portable]
 remote_access = false
 zram_percent = 25

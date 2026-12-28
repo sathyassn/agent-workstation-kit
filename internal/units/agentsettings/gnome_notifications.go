@@ -158,24 +158,40 @@ func NewGnomeNotifications(opts GnomeNotificationsOptions) (*GnomeNotificationsU
 func (*GnomeNotificationsUnit) ID() contract.UnitID { return contract.UnitAgentSettings }
 
 // Describe declares the non-root user scope, owned GSettings state keys, and
-// desktop session environment variables.
+// desktop session environment variables. Without a GNOME desktop it declares no key,
+// because the engine reads every declared key before the first change.
 func (u *GnomeNotificationsUnit) Describe(ctx context.Context) (contract.Description, error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Description{}, fmt.Errorf("describe gnome notifications: %w", err)
 	}
+	keys := []contract.StateKey{}
+	avail, _, err := u.available(ctx)
+	if err != nil {
+		return contract.Description{}, fmt.Errorf("describe gnome notifications: %w", err)
+	}
+	if avail {
+		for _, entry := range managedGnomeNotificationEntries() {
+			keys = append(keys, entry.key)
+		}
+	}
 	return contract.Description{
-		Unit:         u.ID(),
-		Scope:        contract.ScopeUser,
-		DependsOn:    []contract.UnitID{},
-		Capabilities: []contract.Capability{},
-		OwnedPaths:   []string{},
-		OwnedStateKeys: []contract.StateKey{
-			platform.GSettingsKeyNotificationsShowInLockScreen,
-			platform.GSettingsKeyNotificationsSettingsDaemonEnable,
-		},
-		Irreversible: []string{},
-		DeclaredEnv:  []string{"HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"},
+		Unit:           u.ID(),
+		Scope:          contract.ScopeUser,
+		DependsOn:      []contract.UnitID{},
+		Capabilities:   []contract.Capability{},
+		OwnedPaths:     []string{},
+		OwnedStateKeys: keys,
+		Irreversible:   []string{},
+		DeclaredEnv:    []string{"HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"},
 	}, nil
+}
+
+// available reports whether this machine has the settings, and if not, why.
+func (u *GnomeNotificationsUnit) available(ctx context.Context) (bool, string, error) {
+	if u.osName != gnomeNotificationsLinuxOS {
+		return false, gnomeNotificationsNonLinuxReason, nil
+	}
+	return u.provider.Available(ctx) //nolint:wrapcheck // the callers say what they did
 }
 
 // Check inspects the current GNOME notification settings read-only and reports
@@ -185,14 +201,7 @@ func (u *GnomeNotificationsUnit) Check(ctx context.Context) (NotificationCheckRe
 	if err := ctx.Err(); err != nil {
 		return NotificationCheckReport{}, fmt.Errorf("check gnome notifications: %w", err)
 	}
-	if u.osName != gnomeNotificationsLinuxOS {
-		return NotificationCheckReport{
-			Applicable: false,
-			SkipReason: gnomeNotificationsNonLinuxReason,
-			InSync:     true,
-		}, nil
-	}
-	avail, reason, err := u.provider.Available(ctx)
+	avail, reason, err := u.available(ctx)
 	if err != nil {
 		return NotificationCheckReport{}, fmt.Errorf("check gnome notifications: %w", err)
 	}

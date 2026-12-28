@@ -56,6 +56,8 @@ type rootPlanBundle struct {
 	RevertedRunIDs []contract.RunID  `json:"reverted_run_ids,omitempty"`
 	Context        rootPlanContext   `json:"context"`
 	Files          map[string][]byte `json:"files"`
+	// StagedAt is when the preview was saved. It is not part of the digest.
+	StagedAt *time.Time `json:"staged_at,omitempty"`
 }
 
 type rootPlanContext struct {
@@ -161,6 +163,8 @@ func (e *Engine) StageRootPlan(ctx context.Context, u RootUnit, in contract.Inpu
 		return contract.Plan{}, err
 	}
 	staged.Plan = p
+	stagedAt := e.opts.Now().UTC()
+	staged.StagedAt = &stagedAt
 	if err := ctx.Err(); err != nil {
 		return contract.Plan{}, fmt.Errorf("stage root plan: %w", err)
 	}
@@ -177,6 +181,18 @@ func (e *Engine) StageRootPlan(ctx context.Context, u RootUnit, in contract.Inpu
 func (e *Engine) ReadRootPlan(digest contract.Digest) (contract.Plan, error) {
 	staged, err := e.readRootBundle(digest)
 	return staged.Plan, err
+}
+
+// StagedRootInputs returns the inputs that a saved preview was made from. Nothing
+// is approved by them: the approved run reads and checks them again.
+func (e *Engine) StagedRootInputs(p contract.Plan) (contract.Inputs, error) {
+	staged, err := e.readRootBundle(p.Digest)
+	if err != nil {
+		return contract.Inputs{}, err
+	}
+	in := staged.Context.Inputs
+	in.Files = staged.Files
+	return cloneInputs(in), nil
 }
 
 func (e *Engine) readRootBundle(digest contract.Digest) (rootPlanBundle, error) {
@@ -281,13 +297,24 @@ func (e *Engine) ApplyRootWithDrift(ctx context.Context, u RootUnit, p contract.
 		subtle.ConstantTimeCompare([]byte(short), []byte(phrase)) != 1 {
 		return e.BlockRootStep(u.ID(), p.Digest, false)
 	}
+	if closes, err := e.closeInterruptedApply(ctx, u, p); closes {
+		return err
+	}
 	uidText, _ := e.opts.LookupEnv("SUDO_UID")
 	uid, err := strconv.ParseUint(uidText, 10, 32)
 	if err != nil {
 		uid = uint64(os.Getuid()) //nolint:gosec // OS user IDs are non-negative uint32 values.
 	}
 	approval := &rootApproval{PlanDigest: p.Digest, AccountUID: uint32(uid), Time: e.opts.Now().UTC()}
-	return e.apply(ctx, u, desc, p, approval, choice)
+	return e.around(ctx, func(ctx context.Context) error { return e.apply(ctx, u, desc, p, approval, choice) })
+}
+
+// around carries an approved change through Options.Around.
+func (e *Engine) around(ctx context.Context, change func(context.Context) error) error {
+	if e.opts.Around == nil {
+		return change(ctx)
+	}
+	return e.opts.Around(ctx, change)
 }
 
 func canonicalReceiptEqual(a, b contract.Receipt) bool {
@@ -1108,41 +1135,13 @@ func (e *Engine) FindStagedRootPlanByPhrase(unit contract.UnitID, op Operation, 
 	if len(phrase) != approvalPhraseLength {
 		return contract.Plan{}, false, nil
 	}
-	dirPath := filepath.Join(e.opts.JournalDir, rootPlansDir)
-	dir, err := openDir(dirPath)
-	if errors.Is(err, fs.ErrNotExist) {
-		return contract.Plan{}, false, nil
-	}
+	bundles, err := e.stagedRootBundles(unit, op)
 	if err != nil {
-		return contract.Plan{}, false, fmt.Errorf("open root plans dir: %w", err)
+		return contract.Plan{}, false, err
 	}
-	names, listErr := listDir(dir)
-	_ = dir.Close()
-	if listErr != nil {
-		return contract.Plan{}, false, fmt.Errorf("list root plans: %w", listErr)
-	}
-	slices.Sort(names)
 	var matched contract.Plan
 	found := false
-	for _, n := range names {
-		if !strings.HasSuffix(n, jsonExt) || strings.Contains(n, tempMarker) {
-			continue
-		}
-		var staged rootPlanBundle
-		ok, err := readJSON(filepath.Join(dirPath, n), &staged)
-		if err != nil || !ok {
-			continue
-		}
-		if op == OpRevert {
-			if staged.Op != OpRevert {
-				continue
-			}
-		} else if staged.Op == OpRevert {
-			continue
-		}
-		if staged.Plan.Unit != unit || !validDigest(staged.Plan.Digest) {
-			continue
-		}
+	for _, staged := range bundles {
 		short := ApprovalPhrase(staged.Plan.Digest)
 		if subtle.ConstantTimeCompare([]byte(short), []byte(phrase)) != 1 {
 			continue
@@ -1158,6 +1157,145 @@ func (e *Engine) FindStagedRootPlanByPhrase(unit contract.UnitID, op Operation, 
 		found = true
 	}
 	return matched, found, nil
+}
+
+// stagedRootBundles reads the saved previews of unit for op, sorted by digest.
+// It skips a file that it cannot read, so such a file approves nothing.
+func (e *Engine) stagedRootBundles(unit contract.UnitID, op Operation) ([]rootPlanBundle, error) {
+	dirPath := filepath.Join(e.opts.JournalDir, rootPlansDir)
+	dir, err := openDir(dirPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open root plans dir: %w", err)
+	}
+	names, listErr := listDir(dir)
+	_ = dir.Close()
+	if listErr != nil {
+		return nil, fmt.Errorf("list root plans: %w", listErr)
+	}
+	slices.Sort(names)
+	var bundles []rootPlanBundle
+	for _, n := range names {
+		if !strings.HasSuffix(n, jsonExt) || strings.Contains(n, tempMarker) {
+			continue
+		}
+		var staged rootPlanBundle
+		ok, err := readJSON(filepath.Join(dirPath, n), &staged)
+		if err != nil || !ok {
+			continue
+		}
+		if (op == OpRevert) != (staged.Op == OpRevert) {
+			continue
+		}
+		if staged.Plan.Unit != unit || !validDigest(staged.Plan.Digest) {
+			continue
+		}
+		bundles = append(bundles, staged)
+	}
+	return bundles, nil
+}
+
+// ApprovedRootPlan returns the saved preview of unit that phrase approves. Only
+// the newest preview counts, and only until a run of the unit finished after
+// it: an approval is for what the person saw last and works once. ApplyRoot
+// then compares the plan with the machine.
+func (e *Engine) ApprovedRootPlan(unit contract.UnitID, phrase string) (contract.Plan, error) {
+	plan, found, err := e.FindStagedRootPlanByPhrase(unit, OpApply, phrase)
+	if err != nil {
+		return contract.Plan{}, err
+	}
+	if !found {
+		return contract.Plan{}, fmt.Errorf("%w: no saved preview of %s has this value", ErrApprovalChanged, unit)
+	}
+	approved, err := e.readRootBundle(plan.Digest)
+	if err != nil {
+		return contract.Plan{}, err
+	}
+	if approved.StagedAt == nil {
+		return contract.Plan{}, fmt.Errorf("%w: the preview of %s does not say when it was saved", ErrApprovalChanged, unit)
+	}
+	bundles, err := e.stagedRootBundles(unit, OpApply)
+	if err != nil {
+		return contract.Plan{}, err
+	}
+	for _, other := range bundles {
+		if other.Plan.Digest != plan.Digest && other.StagedAt != nil && !other.StagedAt.Before(*approved.StagedAt) {
+			return contract.Plan{}, fmt.Errorf("%w: there is a newer preview of %s", ErrApprovalChanged, unit)
+		}
+	}
+	runs, err := e.readUnitReceipts(unit)
+	if err != nil {
+		return contract.Plan{}, err
+	}
+	for _, run := range runs {
+		if !run.receipt.Time.Before(*approved.StagedAt) {
+			return contract.Plan{}, fmt.Errorf("%w: %s was applied or undone after this preview", ErrApprovalChanged, unit)
+		}
+	}
+	return plan, nil
+}
+
+// checkUndoOwnsFiles refuses an undo that would remove a file which the journal
+// does not show as created by unit. The indexing unit is older than this rule
+// and proves its files itself.
+func (e *Engine) checkUndoOwnsFiles(unit contract.UnitID, p contract.Plan, files map[string][]byte) error {
+	if unit == contract.UnitIndexing {
+		return nil
+	}
+	runs, err := e.readUnitReceiptsChronological(unit)
+	if err != nil {
+		return err
+	}
+	created := map[string]bool{}
+	seen := map[string]bool{}
+	for _, run := range runs {
+		for path, change := range run.transitions {
+			if !seen[path] {
+				seen[path] = true
+				created[path] = change.from == ""
+			}
+		}
+	}
+	paths := slices.Collect(maps.Keys(files))
+	for _, ch := range p.Changes {
+		if ch.Action == contract.ActionRemove && filepath.IsAbs(ch.Target) {
+			paths = append(paths, filepath.Clean(ch.Target))
+		}
+	}
+	slices.Sort(paths)
+	for _, path := range slices.Compact(paths) {
+		if !created[path] {
+			return fmt.Errorf("%w: the journal does not show that %s created %s, so the undo does not touch it", ErrRootInputsChanged, unit, path)
+		}
+	}
+	return nil
+}
+
+// checkBaselineUnused refuses the undo of the baseline while another
+// administrator part is applied, because every one of them needs it.
+func (e *Engine) checkBaselineUnused(unit contract.UnitID) error {
+	if unit != contract.UnitBaseline {
+		return nil
+	}
+	idx, err := e.readUnitIndex()
+	if err != nil {
+		return err
+	}
+	var parts []string
+	for i := range idx.Units {
+		en := &idx.Units[i]
+		// The changes of an unmanaged part are still on the machine.
+		if (en.applied() || en.Unmanaged) && RequiresRootBaseline(en.Unit, contract.ScopeRoot) {
+			parts = append(parts, string(en.Unit))
+		}
+	}
+	if len(parts) > 0 {
+		slices.Sort(parts)
+		return fmt.Errorf("%w: %s", ErrBaselineInUse, strings.Join(parts, ", "))
+	}
+	return nil
 }
 
 // StageRootRevert previews a root unit revert and writes a private staged
@@ -1177,6 +1315,9 @@ func (e *Engine) StageRootRevert(ctx context.Context, u RootRevertUnit, receipt 
 	if err := e.verifyJournalReceipt(u.ID(), receipt); err != nil {
 		return contract.Plan{}, err
 	}
+	if err := e.checkBaselineUnused(u.ID()); err != nil {
+		return contract.Plan{}, err
+	}
 	p, files, err := u.PlanRevert(ctx, receipt)
 	if err != nil {
 		return contract.Plan{}, fmt.Errorf("plan revert %s: %w", u.ID(), err)
@@ -1192,6 +1333,9 @@ func (e *Engine) StageRootRevert(ctx context.Context, u RootRevertUnit, receipt 
 		clonedFiles[name] = bytes.Clone(data)
 	}
 	if err := e.verifyJournaledRevertFiles(u.ID(), clonedFiles); err != nil {
+		return contract.Plan{}, err
+	}
+	if err := e.checkUndoOwnsFiles(u.ID(), p, clonedFiles); err != nil {
 		return contract.Plan{}, err
 	}
 	activeRunIDs, err := e.activeApplyRunIDs(u.ID())
@@ -1246,7 +1390,7 @@ func (e *Engine) StageRootRevert(ctx context.Context, u RootRevertUnit, receipt 
 // RevertRoot executes an approved root revert inside a resumable journaled
 // transaction under the host and journal locks (SPC-001). Non-root callers,
 // missing/wrong phrases, blocked plans, and stale staged state refuse before
-// any mutation.
+// any mutation. When the same undo was cut off before, RevertRoot finishes it.
 func (e *Engine) RevertRoot(ctx context.Context, u RootRevertUnit, p contract.Plan, phrase string) (err error) {
 	defer redactReturnedError(&err)
 	desc, err := u.Describe(ctx)
@@ -1277,8 +1421,91 @@ func (e *Engine) RevertRoot(ctx context.Context, u RootRevertUnit, p contract.Pl
 	if err != nil {
 		uid = uint64(os.Getuid()) //nolint:gosec // OS user IDs are non-negative uint32 values.
 	}
+	if closes, err := e.closeInterruptedApply(ctx, u, p); closes {
+		return err
+	}
+	unit, open, err := e.UnfinishedRootRevert()
+	if err != nil {
+		return err
+	}
+	if unit == u.ID() && open == p.Digest {
+		// The approval of the undo that was cut off is still in the journal, and
+		// Resume checks the machine again before it goes on.
+		res, err := e.Resume(ctx, nil, ResumeOptions{
+			ResolveRootUnit: func(context.Context, contract.UnitID) (RootUnit, error) { return u, nil },
+			approved:        func(r *Record) bool { return r.rootUnitRevert() && r.PlanDigest == p.Digest },
+		})
+		if err != nil || res.Action != ResumeNothing {
+			return err
+		}
+	}
 	approval := &rootApproval{PlanDigest: p.Digest, AccountUID: uint32(uid), Time: e.opts.Now().UTC()}
-	return e.revertRoot(ctx, u, desc, p, approval)
+	return e.around(ctx, func(ctx context.Context) error { return e.revertRoot(ctx, u, desc, p, approval) })
+}
+
+// UnfinishedRootRevert returns the unit and the plan digest of an approved undo
+// that did not finish. It keeps every other change out until RevertRoot runs
+// with the same plan again. Both are empty when there is none.
+func (e *Engine) UnfinishedRootRevert() (contract.UnitID, contract.Digest, error) {
+	rec, err := e.readRecord()
+	if err != nil || !rec.unfinished() || !rec.rootUnitRevert() || rec.TakeBack {
+		return "", "", err
+	}
+	return rec.Unit, rec.PlanDigest, nil
+}
+
+// closePlanID starts the ID of a plan that closes an interrupted apply.
+const closePlanID = "close-interrupted-"
+
+// InterruptedRootApply returns the plan that closes an approved apply which was
+// cut off, and keeps every other change out until then. It puts back what the
+// run changed. For a run that had finished its work, the journal is its only
+// change. The plan names the run, so no other approval fits. ApplyRoot and
+// RevertRoot both carry it out. open is false while the run is still at work.
+func (e *Engine) InterruptedRootApply(ctx context.Context) (p contract.Plan, open bool, err error) {
+	rec, err := e.readRecord()
+	if err != nil || !rec.unfinished() || rec.Op != OpApply || rec.RootApproval == nil || rec.TakeBack || errors.Is(e.blockedBy(ctx, rec), ErrActiveExecutor) {
+		return p, false, err
+	}
+	receipt, receiptErr := e.readReceipt(rec.RunID)
+	run, planErr := e.ReadRootPlan(rec.PlanDigest)
+	if err := errors.Join(receiptErr, planErr); err != nil {
+		return p, false, err
+	}
+	p = contract.Plan{ID: contract.PlanID(closePlanID + string(rec.RunID)), Unit: rec.Unit, InputsDigest: rec.PlanDigest}
+	if receipt == nil || receipt.Outcome == contract.OutcomeFailed {
+		for _, c := range slices.Backward(run.Changes) {
+			if c.Action == contract.ActionCreate {
+				c.Action = contract.ActionRemove
+			}
+			if c.Before, c.After = c.After, c.Before; c.Action != contract.ActionNone {
+				p.Changes = append(p.Changes, c)
+			}
+		}
+	}
+	p.Changes = append(p.Changes, contract.Change{Target: e.recordPath(), Action: contract.ActionReplace, Risk: contract.RiskLow})
+	p.Digest, err = planDigest(p)
+	return p, err == nil, err
+}
+
+// closeInterruptedApply carries p out when it is the plan of InterruptedRootApply.
+// After an error or another interruption the same approval works again. Files
+// that somebody else changed stay and are named, and then the run is closed.
+func (e *Engine) closeInterruptedApply(ctx context.Context, u RootUnit, p contract.Plan) (closes bool, err error) {
+	if !strings.HasPrefix(string(p.ID), closePlanID) {
+		return false, nil
+	}
+	if now, open, err := e.InterruptedRootApply(ctx); err != nil || !open || now.Digest != p.Digest {
+		return true, errors.Join(ErrApprovalChanged, err)
+	}
+	resolve := func(context.Context, contract.UnitID) (contract.Unit, contract.Plan, error) {
+		return u, contract.Plan{}, nil
+	}
+	_, err = e.Resume(ctx, resolve, ResumeOptions{
+		RestoreOnly: true,
+		approved:    func(r *Record) bool { return p.ID == contract.PlanID(closePlanID+string(r.RunID)) },
+	})
+	return true, err
 }
 
 func (e *Engine) checkRootRevertInputs(
@@ -1325,6 +1552,9 @@ func (e *Engine) checkRootRevertInputs(
 		}
 	}
 	if err := e.verifyJournaledRevertFiles(u.ID(), staged.Files); err != nil {
+		return contract.Plan{}, contract.Receipt{}, err
+	}
+	if err := e.checkBaselineUnused(u.ID()); err != nil {
 		return contract.Plan{}, contract.Receipt{}, err
 	}
 	if desc.Scope != contract.ScopeRoot {

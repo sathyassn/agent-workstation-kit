@@ -33,7 +33,7 @@ done
 
 [[ ${EUID:-$(id -u)} -ne 0 ]] || die 'Run as the target human or agent-NN account, never root.'
 # A new Mac agent shell may not yet have loaded Homebrew's environment.
-if [[ $(uname -s) == Darwin ]]; then
+if [[ $(uname -s) == Darwin ]] && ! command_exists mise; then
   if [[ -x /opt/homebrew/bin/mise ]]; then export PATH="/opt/homebrew/bin:$PATH";
   elif [[ -x /usr/local/bin/mise ]]; then export PATH="/usr/local/bin:$PATH"; fi
 fi
@@ -61,7 +61,7 @@ fi
 repo_dir=$(cd "$script_dir/.." && pwd)
 managed_config="$repo_dir/config/mise.toml"
 global_config="$HOME/.config/mise/config.toml"
-desired_config=$(mktemp)
+desired_config=$(mktemp "${TMPDIR:-/tmp}/mise-config.XXXXXX")
 trap 'rm -f "$desired_config"' EXIT
 cp -- "$managed_config" "$desired_config"
 if [[ "$install_gws" == true ]]; then
@@ -69,21 +69,30 @@ if [[ "$install_gws" == true ]]; then
 fi
 
 log "Mode: $([[ "$APPLY_CHANGES" == true ]] && printf APPLY || printf PREVIEW)"
-if [[ -e "$global_config" ]] && ! cmp -s "$desired_config" "$global_config"; then
+# A link is never replaced or followed, also when it leads nowhere.
+if [[ -L "$global_config" ]]; then
+  if [[ "$APPLY_CHANGES" == true ]]; then
+    die "$global_config is a link. This script does not replace it. Look where it leads, move it away, and run this script again."
+  fi
+  warn "$global_config is a link; apply will stop until you moved it away."
+elif [[ -e "$global_config" ]] && ! cmp -s "$desired_config" "$global_config"; then
   if [[ "$APPLY_CHANGES" == true ]]; then
     die "$global_config already exists and differs from the reviewed fleet baseline. Merge it manually; no overwrite is allowed."
   fi
   warn "$global_config differs from the managed baseline; apply will stop until it is reviewed and merged."
 fi
 run install -d -m 0755 "$HOME/.config/mise"
-if [[ ! -e "$global_config" ]]; then
+if [[ ! -e "$global_config" && ! -L "$global_config" ]]; then
   run install -m 0644 "$desired_config" "$global_config"
 fi
-run env MISE_GLOBAL_CONFIG_FILE="$global_config" mise --yes install
-run env MISE_GLOBAL_CONFIG_FILE="$global_config" mise lock
+# mise sees only this one file: no project file, no variable and no trust list of the
+# person. It writes mise.lock beside the file by itself.
+python_bin=$(find_toolkit_python)
+run "$python_bin" "$script_dir/lib/mise_tools.py" install "$global_config"
+run "$python_bin" "$script_dir/lib/mise_tools.py" check "$global_config"
 
 if [[ "$APPLY_CHANGES" == true ]]; then
-  mise doctor || warn 'mise doctor reported findings; installation completed, but review its diagnostics before acceptance.'
+  "$python_bin" "$script_dir/lib/mise_tools.py" doctor "$global_config" || warn 'mise doctor reported findings; installation completed, but review its diagnostics before acceptance.'
 fi
 
 cat <<EOF

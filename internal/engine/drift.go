@@ -67,6 +67,12 @@ type receiptBackupStatusUnit interface {
 	) (contract.Status, error)
 }
 
+// journalStatusUnit is an optional interface for units that also need the files
+// that a run wrote and that an undo then left (see leftFiles).
+type journalStatusUnit interface {
+	StatusWithJournal(ctx context.Context, last *contract.Receipt, left []string) (contract.Status, error)
+}
+
 func validateDriftChoice(choice DriftChoice) error {
 	switch choice {
 	case "", DriftAdopt, DriftReapply, DriftIgnore:
@@ -95,6 +101,11 @@ func (e *Engine) Status(ctx context.Context, u contract.Unit) (_ contract.Status
 			}
 			return e.readVerifiedBackup(u.ID(), run, path)
 		})
+	case journalStatusUnit:
+		var left []string
+		if left, err = e.leftFiles(u.ID()); err == nil {
+			status, err = ru.StatusWithJournal(ctx, last, left)
+		}
 	case receiptStatusUnit:
 		status, err = ru.StatusWithReceipt(ctx, last)
 	default:
@@ -118,6 +129,87 @@ func (e *Engine) Status(ctx context.Context, u contract.Unit) (_ contract.Status
 		status.Drift = drift
 	}
 	return status, nil
+}
+
+// LastApplied reads a journal folder and returns the last apply of unit, with the
+// last change of every target that its runs made. It is nil when no run is
+// recorded, or when an undo took them back. Then only left can show that the kit
+// wrote what is there now: the files that an undo left, because somebody had
+// changed them.
+func LastApplied(journalDir string, unit contract.UnitID) (last *contract.Receipt, left []string, err error) {
+	if !filepath.IsAbs(journalDir) {
+		return nil, nil, fmt.Errorf("%w: the journal folder must be absolute", ErrInvalidOptions)
+	}
+	dir, err := canonical(journalDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	e := &Engine{opts: Options{JournalDir: dir, Scope: contract.ScopeUser}}
+	if last, err = e.lastVerifiedReceipt(unit); err == nil {
+		left, err = e.leftFiles(unit)
+	}
+	if err != nil {
+		return nil, nil, unusable(err)
+	}
+	return last, left, nil
+}
+
+// LiveDrift returns what an apply of u would refuse as drift. It only reads, and
+// takes no lock. journalDir is empty while the unit has no journal.
+func LiveDrift(ctx context.Context, journalDir string, u contract.Unit) ([]string, error) {
+	e := &Engine{opts: Options{Scope: contract.ScopeUser}}
+	if journalDir != "" {
+		dir, err := canonical(journalDir)
+		if err != nil {
+			return nil, err
+		}
+		e.opts.JournalDir = dir
+	}
+	status, err := e.Status(ctx, u)
+	if err != nil {
+		return nil, unusable(err)
+	}
+	return status.Drift, nil
+}
+
+// leftFiles returns the files that a run of unit wrote and that stayed when the run
+// was put back, because somebody had changed them. A file is not in the list any
+// more when a later run wrote it, or when a later undo was done with it.
+func (e *Engine) leftFiles(unit contract.UnitID) ([]string, error) {
+	if e.opts.JournalDir == "" {
+		return nil, nil
+	}
+	receipts, err := e.readReceipts()
+	if err != nil {
+		return nil, err
+	}
+	left := map[string]bool{}
+	for _, r := range receipts {
+		if r.Unit != unit {
+			continue
+		}
+		a, err := e.loadAfter(r.RunID)
+		if err != nil {
+			return nil, err
+		}
+		if a == nil {
+			continue // it changed nothing, or it is from before this record
+		}
+		for _, target := range a.Done {
+			delete(left, target)
+		}
+		if len(a.Undoes) > 0 {
+			continue
+		}
+		for _, f := range a.Files {
+			if r.Outcome != contract.OutcomeFailed {
+				delete(left, f.Path)
+			} else if a.stayed(f) {
+				left[f.Path] = true
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(left)), nil
 }
 
 // lastVerifiedReceipt returns the latest verified receipt for unit with its

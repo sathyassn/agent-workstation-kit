@@ -1,15 +1,15 @@
 package browsertunnel_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -17,33 +17,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sathyassn/agent-workstation-kit/internal/contract"
-	"github.com/sathyassn/agent-workstation-kit/internal/engine"
-	"github.com/sathyassn/agent-workstation-kit/internal/engine/enginetest"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
-	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/browsertunnel"
 )
 
-type fakeInspector struct{ id platform.ProcessIdentity }
-
-func (f fakeInspector) Self(context.Context) (platform.ProcessIdentity, error) { return f.id, nil }
-func (f fakeInspector) Alive(context.Context, platform.ProcessIdentity) (bool, error) {
-	return true, nil
-}
-
 type fakeSupervisor struct {
-	mu          sync.Mutex
-	alive       map[string]bool
-	started     []browsertunnel.SupervisorSpec
-	stopped     []string
-	skipAck     bool
-	wrongDead   bool
-	aliveErr    error
-	writeLog    func(spec browsertunnel.SupervisorSpec)
-	sshPID      int
-	expireCh    chan struct{}
-	expiredDone chan struct{}
+	mu        sync.Mutex
+	alive     map[string]bool
+	started   []browsertunnel.SupervisorSpec
+	stopped   []string
+	skipAck   bool
+	wrongDead bool
+	aliveErr  error
+	writeLog  func(spec browsertunnel.SupervisorSpec)
 }
 
 func (s *fakeSupervisor) JobName(port int) string {
@@ -52,62 +38,35 @@ func (s *fakeSupervisor) JobName(port int) string {
 
 func (s *fakeSupervisor) Start(_ context.Context, spec browsertunnel.SupervisorSpec) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.alive == nil {
 		s.alive = make(map[string]bool)
 	}
 	s.alive[spec.JobName] = true
 	s.started = append(s.started, spec)
-	skipAck := s.skipAck
-	wrongDead := s.wrongDead
-	pid := s.sshPID
-	if pid == 0 {
-		pid = 42424
-	}
-	writeLog := s.writeLog
-	expireCh := s.expireCh
-	expiredDone := s.expiredDone
-	s.mu.Unlock()
-
-	if !skipAck {
+	if !s.skipAck {
 		dead := spec.Deadline
-		if wrongDead {
+		if s.wrongDead {
 			dead = dead.Add(time.Minute)
 		}
-		ack := browsertunnel.AckRecord{
-			SchemaVersion: 1,
-			JobName:       spec.JobName,
-			Deadline:      dead,
-		}
-		raw, _ := json.Marshal(ack)
-		if err := os.WriteFile(spec.AckFile, raw, 0o600); err != nil {
-			return fmt.Errorf("write fake ack: %w", err)
-		}
+		writeRecord(spec.AckFile, browsertunnel.AckRecord{SchemaVersion: 1, JobName: spec.JobName, Deadline: dead})
 	}
-	pidRec := browsertunnel.PIDRecord{
-		SchemaVersion: 1,
-		JobName:       spec.JobName,
-		SSHPID:        pid,
-	}
-	pidRaw, _ := json.Marshal(pidRec)
-	if err := os.WriteFile(spec.PIDFile, pidRaw, 0o600); err != nil {
-		return fmt.Errorf("write fake pid: %w", err)
-	}
-	if writeLog != nil {
-		writeLog(spec)
-	}
-	if expireCh != nil {
-		go func(name string) {
-			<-expireCh
-			s.mu.Lock()
-			s.alive[name] = false
-			s.stopped = append(s.stopped, name+":deadline")
-			s.mu.Unlock()
-			if expiredDone != nil {
-				close(expiredDone)
-			}
-		}(spec.JobName)
+	ssh, _ := (&fakeProcesses{}).Identity(context.Background(), 42424)
+	writeRecord(spec.PIDFile, browsertunnel.PIDRecord{SchemaVersion: 1, JobName: spec.JobName, SSH: ssh})
+	if s.writeLog != nil {
+		s.writeLog(spec)
 	}
 	return nil
+}
+
+func writeRecord(path string, v any) {
+	raw, err := json.Marshal(v)
+	if err == nil {
+		err = os.WriteFile(path, raw, 0o600)
+	}
+	if err != nil {
+		panic(err)
+	}
 }
 
 func (s *fakeSupervisor) Stop(_ context.Context, jobName string) error {
@@ -129,172 +88,91 @@ func (s *fakeSupervisor) Alive(_ context.Context, jobName string) (bool, error) 
 	return s.alive[jobName], nil
 }
 
+// fakeProbe is the table of the sockets of this machine.
 type fakeProbe struct {
-	owns bool
+	mu        sync.Mutex
+	listeners []string
+	listErr   error
+	callers   []browsertunnel.Connection
+	callErr   error
 }
 
-func (p *fakeProbe) OwnsListener(context.Context, int, string, int) (bool, error) {
-	return p.owns, nil
+func (p *fakeProbe) Listeners(context.Context, int) ([]string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.listeners), p.listErr
 }
 
-type fakePortChecker struct {
-	available bool
+func (p *fakeProbe) Connections(context.Context, int) ([]browsertunnel.Connection, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.callers), p.callErr
 }
 
-func (c *fakePortChecker) PortAvailable(string, int) bool { return c.available }
-
-type revertTx struct {
-	declared       map[string]bool
-	backups        map[contract.BackupRef][]byte
-	modes          map[contract.BackupRef]fs.FileMode
-	owners         map[contract.BackupRef]contract.Owner
-	writtenOwners  map[string]contract.Owner
-	failRemoveOnce bool
-	events         []contract.Event
+// change edits the table that c reads, also while c waits.
+func (p *fakeProbe) change(edit func(p *fakeProbe)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	edit(p)
 }
 
-var (
-	_ contract.Tx                    = (*revertTx)(nil)
-	_ browsertunnel.BackupReader     = (*revertTx)(nil)
-	_ browsertunnel.BackupMetaReader = (*revertTx)(nil)
-)
-
-func (r *revertTx) Backup(ref contract.BackupRef) ([]byte, bool) {
-	b, ok := r.backups[ref]
-	if !ok {
-		return nil, false
-	}
-	return bytes.Clone(b), true
-}
-func (r *revertTx) BackupMode(ref contract.BackupRef) (fs.FileMode, bool) {
-	m, ok := r.modes[ref]
-	return m, ok
-}
-func (r *revertTx) BackupOwner(ref contract.BackupRef) (contract.Owner, bool) {
-	o, ok := r.owners[ref]
-	return o, ok
-}
-func (r *revertTx) WriteFile(_ context.Context, path string, data []byte, perm fs.FileMode, owner contract.Owner) error {
-	if !r.declared[path] {
-		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
-	}
-	if err := os.WriteFile(path, data, perm); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	if err := os.Chmod(path, perm); err != nil {
-		return fmt.Errorf("chmod %s: %w", path, err)
-	}
-	if r.writtenOwners == nil {
-		r.writtenOwners = make(map[string]contract.Owner)
-	}
-	r.writtenOwners[path] = owner
-	return nil
-}
-func (r *revertTx) Remove(_ context.Context, path string) error {
-	if !r.declared[path] {
-		return &contract.UndeclaredTargetError{Kind: contract.TargetPath, Target: path}
-	}
-	if r.failRemoveOnce {
-		r.failRemoveOnce = false
-		return errors.New("injected remove interruption")
-	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove %s: %w", path, err)
-	}
-	return nil
-}
-func (r *revertTx) Emit(e contract.Event) { r.events = append(r.events, e) }
-func (r *revertTx) RenderTemplate(context.Context, string, contract.TemplateID, contract.TemplateVars, fs.FileMode, contract.Owner) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) EnsureBlock(context.Context, string, contract.ManagedBlock) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) RemoveBlock(context.Context, string, contract.BlockID) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) Package(context.Context, contract.PackageState) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) Service(context.Context, contract.ServiceState) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) UserGroup(context.Context, contract.UserGroupState) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) Check(context.Context, contract.CheckSpec) (contract.CheckResult, error) {
-	return contract.CheckResult{}, errors.New("not implemented")
-}
-func (r *revertTx) SetState(context.Context, contract.StateProvider, contract.StateKey, contract.State) error {
-	return errors.New("not implemented")
-}
-func (r *revertTx) Run(context.Context, contract.Command) (contract.CommandResult, error) {
-	return contract.CommandResult{}, errors.New("not implemented")
-}
-
-func loadVerifiedReceiptAndBackups(t *testing.T, journalDir string, desc contract.Description) (contract.Receipt, *revertTx) {
+func probeOf(t *testing.T, c *browsertunnel.Client) *fakeProbe {
 	t.Helper()
-	entries, err := os.ReadDir(filepath.Join(journalDir, "receipts"))
-	if err != nil || len(entries) == 0 {
-		t.Fatalf("expected receipts, got %v err=%v", entries, err)
+	p, ok := c.Probe.(*fakeProbe)
+	if !ok {
+		t.Fatalf("the probe is %T", c.Probe)
 	}
-	var receipt contract.Receipt
-	found := false
-	for _, ent := range entries {
-		raw, err := os.ReadFile(filepath.Join(journalDir, "receipts", ent.Name())) //nolint:gosec // temp receipt
-		if err != nil {
-			t.Fatalf("read receipt: %v", err)
-		}
-		var cand contract.Receipt
-		if err := json.Unmarshal(raw, &cand); err != nil {
-			t.Fatalf("unmarshal receipt: %v", err)
-		}
-		if cand.Outcome == contract.OutcomeVerified {
-			receipt = cand
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Fatal("no verified receipt found")
-	}
+	return p
+}
 
-	backupDir := filepath.Join(journalDir, "backups", string(receipt.RunID))
-	rawManifest, err := os.ReadFile(filepath.Join(backupDir, "manifest.json")) //nolint:gosec // temp manifest
-	if err != nil {
-		t.Fatalf("read manifest: %v", err)
-	}
-	var manifest engine.Manifest
-	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
-		t.Fatalf("unmarshal manifest: %v", err)
-	}
+// fakeProcesses knows every process. With gone, the number belongs to another one now.
+type fakeProcesses struct {
+	gone bool
+	err  error
+}
 
-	rtx := &revertTx{
-		declared: make(map[string]bool, len(desc.OwnedPaths)),
-		backups:  make(map[contract.BackupRef][]byte, len(manifest.Entries)),
-		modes:    make(map[contract.BackupRef]fs.FileMode, len(manifest.Entries)),
-		owners:   make(map[contract.BackupRef]contract.Owner, len(manifest.Entries)),
-	}
-	for _, p := range desc.OwnedPaths {
-		rtx.declared[p] = true
-	}
-	for _, ent := range manifest.Entries {
-		if ent.Data == "" {
+func (p *fakeProcesses) Identity(_ context.Context, pid int) (platform.ProcessIdentity, error) {
+	return platform.ProcessIdentity{BootID: "boot", PID: pid, StartTime: "1"}, p.err
+}
+
+func (p *fakeProcesses) Alive(context.Context, platform.ProcessIdentity) (bool, error) {
+	return !p.gone && p.err == nil, p.err
+}
+
+// fakePortChecker is a machine with these loopback addresses.
+type fakePortChecker struct {
+	here []string
+	busy bool
+}
+
+func (c *fakePortChecker) PortAvailable(int) ([]string, bool) { return c.here, !c.busy }
+
+var forwardOption = regexp.MustCompile(`^\[?([^\]]+?)\]?:([0-9]+):\[?([^\]]+?)\]?:([0-9]+)$`)
+
+// onlyThisForward are the settings of somebody who has none of their own.
+func onlyThisForward(_ context.Context, args []string) (string, error) {
+	text := "user agent\n"
+	for i, arg := range args {
+		if arg != "-L" {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(backupDir, ent.Data)) //nolint:gosec // temp file backup
-		if err != nil {
-			t.Fatalf("read file backup %s: %v", ent.Data, err)
+		m := forwardOption.FindStringSubmatch(args[i+1])
+		if m == nil {
+			return "", fmt.Errorf("ssh does not know the forward %q", args[i+1])
 		}
-		for _, ch := range receipt.Changes {
-			if ch.Target == ent.Path && ch.Backup != "" {
-				rtx.backups[ch.Backup] = b
-				rtx.modes[ch.Backup] = ent.Mode
-				rtx.owners[ch.Backup] = contract.Owner{UID: ent.UID, GID: ent.GID}
-			}
+		text += fmt.Sprintf("localforward [%s]:%s [%s]:%s\n", m[1], m[2], m[3], m[4])
+	}
+	return text, nil
+}
+
+// logReady writes what ssh logs when repairPort is open.
+func logReady(host string) func(browsertunnel.SupervisorSpec) {
+	return func(spec browsertunnel.SupervisorSpec) {
+		line := fmt.Sprintf("debug1: Local connections to %s:%d forwarded to remote address %s:%d\n", host, repairPort, host, repairPort)
+		if err := os.WriteFile(spec.LogFile, []byte(line), 0o600); err != nil {
+			panic(err)
 		}
 	}
-	return receipt, rtx
 }
 
 func TestRedirectURIAndParityFixtures(t *testing.T) {
@@ -309,8 +187,7 @@ func TestRedirectURIAndParityFixtures(t *testing.T) {
 			Name         string `json:"name"`
 			URL          string `json:"url"`
 			NeedsForward bool   `json:"needs_forward"`
-			BindAddr     string `json:"bind_addr"`
-			Port         int    `json:"port"`
+			browsertunnel.Forward
 		} `json:"redirect_cases"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
@@ -324,48 +201,116 @@ func TestRedirectURIAndParityFixtures(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: ParseRedirectURI error: %v", tc.Name, err)
 		}
-		if got.NeedsForward != tc.NeedsForward || got.BindAddr != tc.BindAddr || got.Port != tc.Port {
-			t.Fatalf("%s: got %+v, want needs=%v bind=%q port=%d", tc.Name, got, tc.NeedsForward, tc.BindAddr, tc.Port)
+		if got.NeedsForward != tc.NeedsForward || !reflect.DeepEqual(got.Forward, tc.Forward) {
+			t.Fatalf("%s: got %+v, want needs=%v %+v", tc.Name, got, tc.NeedsForward, tc.Forward)
 		}
 	}
+}
 
-	// Injection guards: invalid aliases, handles, ports, and non-loopback bind addresses refused.
-	for _, badAlias := range []string{"", "Upper", "a;id", "a b", "-dash"} {
-		if err := browsertunnel.ValidateAlias(badAlias); !errors.Is(err, browsertunnel.ErrInvalidAlias) {
-			t.Fatalf("ValidateAlias(%q) = %v, want ErrInvalidAlias", badAlias, err)
+// Nothing that comes from outside reaches a shell or an option of a program.
+func TestValuesFromOutsideAreRefused(t *testing.T) {
+	t.Parallel()
+	for _, alias := range []string{"", "Upper", "a;id", "a b", "-dash", "a\nb", "lab_*", strings.Repeat("x", 64)} {
+		if err := browsertunnel.ValidateAlias(alias); !errors.Is(err, browsertunnel.ErrInvalidAlias) {
+			t.Errorf("ValidateAlias(%q) = %v", alias, err)
 		}
 	}
-	if err := browsertunnel.ValidateHandle("too-short"); !errors.Is(err, browsertunnel.ErrInvalidHandle) {
-		t.Fatalf("ValidateHandle = %v, want ErrInvalidHandle", err)
-	}
-	if err := browsertunnel.ValidatePort(80); !errors.Is(err, browsertunnel.ErrInvalidPort) {
-		t.Fatalf("ValidatePort(80) = %v, want ErrInvalidPort", err)
-	}
-	if _, err := browsertunnel.BuildSSHArgs("0.0.0.0", 8400, "lab-ws", "/tmp/x.log"); !errors.Is(err, browsertunnel.ErrInvalidConfig) {
-		t.Fatalf("BuildSSHArgs(0.0.0.0) = %v, want ErrInvalidConfig", err)
-	}
-	// Hook binary validation & single-quoting.
-	for _, badHook := range []string{"relative/hook", "/tmp/bad'quote", "/tmp/bad;cmd", "/tmp/has space"} {
-		if err := browsertunnel.ValidateHookBinary(badHook); err == nil {
-			t.Fatalf("ValidateHookBinary(%q) = nil, want error", badHook)
+	for _, handle := range []string{"too-short", strings.Repeat("a", 26), "../../../../etc/passwd0000", repairHandle + "\n"} {
+		if err := browsertunnel.ValidateHandle(handle); !errors.Is(err, browsertunnel.ErrInvalidHandle) {
+			t.Errorf("ValidateHandle(%q) = %v", handle, err)
 		}
 	}
-	if blk := browsertunnel.RenderZshenvHookBlock("/usr/local/bin/wskit-browser-hook"); !strings.Contains(blk, "export BROWSER='/usr/local/bin/wskit-browser-hook'") {
-		t.Fatalf("expected single-quoted BROWSER export, got:\n%s", blk)
+	for _, port := range []int{0, 80, 1023, 65536} {
+		if err := browsertunnel.ValidatePort(port); !errors.Is(err, browsertunnel.ErrInvalidPort) {
+			t.Errorf("ValidatePort(%d) = %v", port, err)
+		}
 	}
-	// Anchored readiness regex rejects unanchored spoofed lines.
-	if browsertunnel.ParseForwardReadyLog([]byte("fake: Local connections to 127.0.0.1:8400 forwarded to remote address 127.0.0.1:8400\n"), 8400) {
-		t.Fatal("expected unanchored readiness line to be rejected")
+	for name, f := range map[string]browsertunnel.Forward{
+		"for everybody":              {Listen: []string{"0.0.0.0"}, Target: "127.0.0.1", Port: 8400},
+		"for everybody with IPv6":    {Listen: []string{"127.0.0.1", "::"}, Target: "localhost", Port: 8400},
+		"without an address":         {Target: "localhost", Port: 8400},
+		"with an empty address":      {Listen: []string{""}, Target: "localhost", Port: 8400},
+		"by a name":                  {Listen: []string{"localhost"}, Target: "localhost", Port: 8400},
+		"twice":                      {Listen: []string{"::1", "::1"}, Target: "localhost", Port: 8400},
+		"to another machine":         {Listen: []string{"127.0.0.1"}, Target: "lab.example.test", Port: 8400},
+		"to nowhere":                 {Listen: []string{"127.0.0.1"}, Port: 8400},
+		"on a port of the system":    {Listen: []string{"127.0.0.1"}, Target: "localhost", Port: 80},
+		"with an option in the name": {Listen: []string{"127.0.0.1"}, Target: "localhost:1 -R 1", Port: 8400},
+	} {
+		if _, err := browsertunnel.BuildSSHArgs(f, "lab-ws", "/tmp/x.log"); !errors.Is(err, browsertunnel.ErrInvalidConfig) && !errors.Is(err, browsertunnel.ErrInvalidPort) {
+			t.Errorf("a forward %s: %v", name, err)
+		}
 	}
-	// Dual-family DefaultPortChecker refuses port bound on 127.0.0.1.
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen tcp4: %v", err)
+	for _, program := range []string{"relative/hook", "/tmp/bad'quote", "/tmp/bad;cmd", "/tmp/has space", "/tmp/../x", "/tmp/a\nb"} {
+		if err := browsertunnel.ValidateProgram(program); err == nil {
+			t.Errorf("ValidateProgram(%q) = nil", program)
+		}
 	}
-	defer func() { _ = ln.Close() }()
-	boundPort := ln.Addr().(*net.TCPAddr).Port
-	if (browsertunnel.DefaultPortChecker{}).PortAvailable("::1", boundPort) {
-		t.Fatalf("DefaultPortChecker.PortAvailable(::1, %d) = true while 127.0.0.1:%d is bound", boundPort, boundPort)
+	for _, address := range []string{"", "file:///etc/passwd", "javascript:alert(1)", "-a", "https://", "https://a.test/\x1b[2J", "https://a.test/" + strings.Repeat("x", 17<<10)} {
+		if _, err := browsertunnel.ParseRedirectURI(address); !errors.Is(err, browsertunnel.ErrInvalidConfig) {
+			t.Errorf("ParseRedirectURI(%.30q) = %v", address, err)
+		} else if address != "" && strings.Contains(err.Error(), address) {
+			t.Errorf("the error repeats the address: %v", err)
+		}
+	}
+}
+
+// Only who asks is shown of an address, never what is in it.
+func TestSignInHostShowsNoSecret(t *testing.T) {
+	t.Parallel()
+	for address, want := range map[string]string{
+		"https://auth.example.test/a?state=hidden#hidden": "https://auth.example.test",
+		"https://hidden:hidden@example.com:8443/hidden":   "https://example.com:8443",
+		"https://\u0430uth.example.test/":                 `https://\u0430uth.example.test`,
+	} {
+		if got, err := browsertunnel.SignInHost(address); err != nil || got != want {
+			t.Errorf("SignInHost = %q, %v, want %q", got, err, want)
+		}
+	}
+}
+
+func TestReadinessLineIsAnchoredAndLoopback(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, prefix, host string
+		want               bool
+	}{
+		{"bracketed_ipv6", "", "[::1]", true},
+		{"unbracketed_ipv6", "", "::1", true},
+		{"ipv4_loopback", "", "127.0.0.1", true},
+		{"localhost", "", "localhost", true},
+		{"wildcard_ipv4", "", "0.0.0.0", false},
+		{"wildcard_ipv6", "", "::", false},
+		{"unanchored", "noise ", "::1", false},
+	} {
+		line := fmt.Sprintf("%sdebug1: Local connections to %s:%d forwarded to remote address %s:%d\n", tc.prefix, tc.host, 9443, tc.host, 9443)
+		if got := browsertunnel.ParseForwardReadyLog([]byte(line), 9443); got != tc.want {
+			t.Errorf("ParseForwardReadyLog(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestAPortInUseOnEitherAddressIsRefused(t *testing.T) {
+	t.Parallel()
+	for network, at := range map[string]string{"tcp4": "127.0.0.1:0", "tcp6": "[::1]:0"} {
+		t.Run(network, func(t *testing.T) {
+			t.Parallel()
+			ln, err := net.Listen(network, at)
+			if err != nil && network == "tcp6" {
+				t.Skipf("this machine has no IPv6: %v", err)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = ln.Close() }()
+			addr, ok := ln.Addr().(*net.TCPAddr)
+			if !ok {
+				t.Fatalf("address %v", ln.Addr())
+			}
+			if here, free := (browsertunnel.DefaultPortChecker{}).PortAvailable(addr.Port); free || len(here) != 0 {
+				t.Errorf("port %d is free on %q while %s is in use", addr.Port, here, ln.Addr())
+			}
+		})
 	}
 }
 
@@ -373,7 +318,7 @@ func TestHandleStoreHookSingleUseConcurrentAndExpiry(t *testing.T) {
 	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "tunnel")
 	store := browsertunnel.NewHandleStore(dir)
-	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	now := time.Now()
 
 	authURL := "https://auth.example.test/authorize?state=demo-state-val&redirect_uri=http%3A%2F%2F127.0.0.1%3A8400%2Fcb"
 	out, err := store.Hook("lab-ws", authURL, 5*time.Minute, now)
@@ -431,418 +376,543 @@ func TestHandleStoreHookSingleUseConcurrentAndExpiry(t *testing.T) {
 	if _, err := store.Fetch(outExp.Handle, now.Add(20*time.Second)); !errors.Is(err, browsertunnel.ErrHandleNotFound) && !errors.Is(err, browsertunnel.ErrHandleExpired) {
 		t.Fatalf("Fetch(expired) = %v, want not found / expired", err)
 	}
-	if _, err := os.Stat(staleTmp); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stale .tmp was not swept: %v", err)
-	}
-	if _, err := os.Stat(staleClaimed); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stale .claimed was not swept: %v", err)
+	if exists(staleTmp) || exists(staleClaimed) {
+		t.Fatal("stale files were not swept")
 	}
 }
 
-func TestClientSpoofProofReadinessAckWatchdogAndPortLock(t *testing.T) {
+// AC-1: without a loopback address in the sign-in no tunnel opens.
+func TestNoForwardForAnotherHost(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
-	runDir := filepath.Join(t.TempDir(), "client-run")
-	handle := "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	sup := &strictSupervisor{}
+	c, _ := repairClient(t, sup)
+	c.FetchURL = func(context.Context, string, string) (string, error) {
+		return "https://auth.example.test/authorize?redirect_uri=https%3A%2F%2Fapp.example.test%3A8443%2Fcb", nil
+	}
+	opened := ""
+	c.OpenBrowser = func(_ context.Context, u string) error { opened = u; return nil }
+	res, err := c.Auth(t.Context(), "lab-ws", repairHandle, time.Minute)
+	if err != nil || res.ForwardOpened || !res.URLOpened || opened == "" || len(sup.started) != 0 {
+		t.Fatalf("result %+v, %v, opened %t, jobs %d", res, err, opened != "", len(sup.started))
+	}
+}
 
-	// 1. AC-1: Non-loopback redirect_uri opens browser directly with ZERO forward!
-	supNoFwd := &fakeSupervisor{}
-	var openedURL string
-	cliNoFwd := &browsertunnel.Client{
-		RunDir:      runDir,
-		Supervisor:  supNoFwd,
-		Probe:       &fakeProbe{owns: true},
-		PortChecker: &fakePortChecker{available: true},
-		FetchURL: func(context.Context, string, string) (string, error) {
-			return "https://auth.example.test/authorize?redirect_uri=https%3A%2F%2Fapp.example.test%3A8443%2Fcb", nil
-		},
-		OpenBrowser: func(_ context.Context, u string) error {
-			openedURL = u
-			return nil
-		},
-	}
-	resNoFwd, err := cliNoFwd.Auth(ctx, "lab-ws", handle, 60*time.Second)
-	if err != nil || resNoFwd.ForwardOpened || !resNoFwd.URLOpened || openedURL == "" {
-		t.Fatalf("non-loopback Auth = %+v err=%v", resNoFwd, err)
-	}
-	if len(supNoFwd.started) != 0 {
-		t.Fatalf("forward opened for non-loopback redirect_uri: %+v", supNoFwd.started)
-	}
-
-	// 2. AC-2: Spoofed readiness (fake non-loopback log OR missing ListenerProbe ownership) NEVER opens browser!
-	browserCalled := false
-	supSpoof := &fakeSupervisor{
-		writeLog: func(spec browsertunnel.SupervisorSpec) {
-			_ = os.WriteFile(spec.LogFile, []byte("debug1: Local connections to 127.0.0.1:8401 forwarded to remote address 127.0.0.1:8401\n"), 0o600)
-		},
-	}
-	cliSpoof := &browsertunnel.Client{
-		RunDir:       runDir,
-		Supervisor:   supSpoof,
-		Probe:        &fakeProbe{owns: false}, // SSH PID does NOT own listener -> spoof refused!
-		PortChecker:  &fakePortChecker{available: true},
-		AckTimeout:   time.Minute,
-		ReadyTimeout: 80 * time.Millisecond,
-		PollInterval: 10 * time.Millisecond,
-		FetchURL: func(context.Context, string, string) (string, error) {
-			return "https://auth.example.test/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A8401%2Fcb", nil
-		},
-		OpenBrowser: func(context.Context, string) error {
-			browserCalled = true
-			return nil
-		},
-	}
-	if _, err := cliSpoof.Auth(ctx, "lab-ws", handle, 60*time.Second); !errors.Is(err, browsertunnel.ErrForwardNotReady) {
-		t.Fatalf("Auth(unowned listener) = %v, want ErrForwardNotReady", err)
-	}
-	if browserCalled {
-		t.Fatal("browser opened despite unverified listener ownership")
-	}
-
-	// 3. AC-8: Missing supervisor ack stops job and fails closed BEFORE ssh/browser!
-	supNoAck := &fakeSupervisor{skipAck: true}
-	cliNoAck := &browsertunnel.Client{
-		RunDir:       runDir,
-		Supervisor:   supNoAck,
-		Probe:        &fakeProbe{owns: true},
-		PortChecker:  &fakePortChecker{available: true},
-		AckTimeout:   60 * time.Millisecond,
-		PollInterval: 10 * time.Millisecond,
-		FetchURL: func(context.Context, string, string) (string, error) {
-			return "https://auth.example.test/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A8402%2Fcb", nil
-		},
-		OpenBrowser: func(context.Context, string) error { return nil },
-	}
-	if _, err := cliNoAck.Auth(ctx, "lab-ws", handle, 60*time.Second); !errors.Is(err, browsertunnel.ErrSupervisorAck) {
-		t.Fatalf("Auth(no ack) = %v, want ErrSupervisorAck", err)
-	}
-	if !slices.Contains(supNoAck.stopped, "wskit-tunnel-8402") {
-		t.Fatalf("supervisor job not stopped after ack timeout: %v", supNoAck.stopped)
-	}
-
-	// 3b. AckRecord with wrong deadline is refused (ErrSupervisorAck).
-	supWrongDead := &fakeSupervisor{wrongDead: true}
-	cliWrongDead := &browsertunnel.Client{
-		RunDir:       runDir,
-		Supervisor:   supWrongDead,
-		Probe:        &fakeProbe{owns: true},
-		PortChecker:  &fakePortChecker{available: true},
-		AckTimeout:   60 * time.Millisecond,
-		PollInterval: 10 * time.Millisecond,
-		FetchURL: func(context.Context, string, string) (string, error) {
-			return "https://auth.example.test/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A8404%2Fcb", nil
-		},
-		OpenBrowser: func(context.Context, string) error { return nil },
-	}
-	if _, err := cliWrongDead.Auth(ctx, "lab-ws", handle, 60*time.Second); !errors.Is(err, browsertunnel.ErrSupervisorAck) {
-		t.Fatalf("Auth(mismatched deadline ack) = %v, want ErrSupervisorAck", err)
-	}
-
-	// 3c. RecoverStaleJob fails closed on Supervisor.Alive error (leaves record intact),
-	// and stops a live stale job before removing record when Alive succeeds.
-	staleRecPath := filepath.Join(runDir, "tunnel-8405.json")
-	staleRaw, _ := json.Marshal(browsertunnel.TunnelRecord{SchemaVersion: 1, Port: 8405, JobName: "wskit-tunnel-8405"})
-	if err := os.WriteFile(staleRecPath, staleRaw, 0o600); err != nil {
-		t.Fatalf("write stale record: %v", err)
-	}
-	supAliveErr := &fakeSupervisor{aliveErr: errors.New("systemd bus unreachable")}
-	cliRecErr := &browsertunnel.Client{RunDir: runDir, Supervisor: supAliveErr}
-	if err := cliRecErr.RecoverStaleJob(ctx, 8405); err == nil {
-		t.Fatal("expected RecoverStaleJob to fail closed on Alive error")
-	}
-	if _, err := os.Stat(staleRecPath); err != nil {
-		t.Fatalf("stale record was removed despite Alive error: %v", err)
-	}
-	supStaleLive := &fakeSupervisor{alive: map[string]bool{"wskit-tunnel-8405": true}}
-	cliRecOK := &browsertunnel.Client{RunDir: runDir, Supervisor: supStaleLive}
-	if err := cliRecOK.RecoverStaleJob(ctx, 8405); err != nil {
-		t.Fatalf("RecoverStaleJob(live): %v", err)
-	}
-	if !slices.Contains(supStaleLive.stopped, "wskit-tunnel-8405") {
-		t.Fatalf("stale live job was not stopped: %v", supStaleLive.stopped)
-	}
-	// Corrupt / job-less stale record falls back to Supervisor.JobName(port).
-	if err := os.WriteFile(staleRecPath, []byte("{corrupt"), 0o600); err != nil {
-		t.Fatalf("write corrupt stale record: %v", err)
-	}
-	supStaleFallback := &fakeSupervisor{alive: map[string]bool{"wskit-tunnel-8405": true}}
-	cliRecFallback := &browsertunnel.Client{RunDir: runDir, Supervisor: supStaleFallback}
-	if err := cliRecFallback.RecoverStaleJob(ctx, 8405); err != nil {
-		t.Fatalf("RecoverStaleJob(corrupt fallback): %v", err)
-	}
-	if !slices.Contains(supStaleFallback.stopped, "wskit-tunnel-8405") {
-		t.Fatalf("corrupt stale record did not stop fallback job: %v", supStaleFallback.stopped)
-	}
-
-	// 3d. ParseForwardReadyLog accepts both bracketed [::1]:PORT and unbracketed ::1:PORT
-	// and rejects wildcard or unanchored lines.
-	for _, tc := range []struct {
-		name   string
-		prefix string
-		host   string
-		want   bool
+// AC-2, AC-4, AC-8: whatever is missing, the browser stays closed and nothing is
+// left open.
+func TestTheBrowserStaysClosed(t *testing.T) {
+	t.Parallel()
+	ready := logReady("127.0.0.1")
+	for name, tc := range map[string]struct {
+		sup    *strictSupervisor
+		change func(c *browsertunnel.Client)
+		want   error
+		jobs   int
 	}{
-		{"bracketed_ipv6", "", "[::1]", true},
-		{"unbracketed_ipv6", "", "::1", true},
-		{"ipv4_loopback", "", "127.0.0.1", true},
-		{"localhost", "", "localhost", true},
-		{"wildcard_ipv4", "", "0.0.0.0", false},
-		{"wildcard_ipv6", "", "::", false},
-		{"unanchored", "noise ", "::1", false},
+		"ssh does not hold the port": {
+			&strictSupervisor{fakeSupervisor: fakeSupervisor{writeLog: ready}}, func(c *browsertunnel.Client) { c.Probe = &fakeProbe{} }, browsertunnel.ErrForwardNotReady, 1,
+		},
+		"ssh listens in a second place": {
+			&strictSupervisor{fakeSupervisor: fakeSupervisor{writeLog: ready}}, func(c *browsertunnel.Client) {
+				c.Probe, c.ReadyTimeout = &fakeProbe{listeners: []string{"127.0.0.1:8410", "*:9000"}}, time.Minute
+			}, browsertunnel.ErrOpensMore, 1,
+		},
+		"nobody can tell where ssh listens": {
+			&strictSupervisor{fakeSupervisor: fakeSupervisor{writeLog: ready}}, func(c *browsertunnel.Client) {
+				c.Probe = &fakeProbe{listeners: []string{"127.0.0.1:8410"}, listErr: errRepair}
+			}, errRepair, 1,
+		},
+		"the number of ssh belongs to another program": {
+			&strictSupervisor{fakeSupervisor: fakeSupervisor{writeLog: ready}}, func(c *browsertunnel.Client) {
+				c.Processes = &fakeProcesses{gone: true}
+			}, browsertunnel.ErrForwardNotReady, 1,
+		},
+		"this machine lacks the address": {
+			&strictSupervisor{}, func(c *browsertunnel.Client) { c.PortChecker = &fakePortChecker{here: []string{"::1"}} }, browsertunnel.ErrInvalidConfig, 0,
+		},
+		"ssh does not say that it is ready": {&strictSupervisor{}, nil, browsertunnel.ErrForwardNotReady, 1},
+		"the job does not answer":           {&strictSupervisor{fakeSupervisor: fakeSupervisor{skipAck: true, writeLog: ready}}, nil, browsertunnel.ErrSupervisorAck, 1},
+		"the job names another time limit":  {&strictSupervisor{fakeSupervisor: fakeSupervisor{wrongDead: true, writeLog: ready}}, nil, browsertunnel.ErrSupervisorAck, 1},
+		"the port is in use": {
+			&strictSupervisor{}, func(c *browsertunnel.Client) { c.PortChecker = &fakePortChecker{busy: true} }, browsertunnel.ErrPortInUse, 0,
+		},
+		"a forward of the person": {
+			&strictSupervisor{}, func(c *browsertunnel.Client) {
+				c.Settings = func(ctx context.Context, args []string) (string, error) {
+					text, err := onlyThisForward(ctx, args)
+					return text + "dynamicforward 1080\n", err
+				}
+			}, browsertunnel.ErrOtherForwards, 0,
+		},
+		"the settings of ssh are not known": {
+			&strictSupervisor{}, func(c *browsertunnel.Client) {
+				c.Settings = func(context.Context, []string) (string, error) { return "", errRepair }
+			}, errRepair, 0,
+		},
 	} {
-		line := fmt.Sprintf("%sdebug1: Local connections to %s:%d forwarded to remote address %s:%d\n", tc.prefix, tc.host, 9443, tc.host, 9443)
-		if got := browsertunnel.ParseForwardReadyLog([]byte(line), 9443); got != tc.want {
-			t.Fatalf("ParseForwardReadyLog(%s) = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-
-	// 4. AC-4: Port already bound is refused!
-	cliInUse := &browsertunnel.Client{
-		RunDir:      runDir,
-		Supervisor:  &fakeSupervisor{},
-		Probe:       &fakeProbe{owns: true},
-		PortChecker: &fakePortChecker{available: false},
-		FetchURL: func(context.Context, string, string) (string, error) {
-			return "https://auth.example.test/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A8403%2Fcb", nil
-		},
-		OpenBrowser: func(context.Context, string) error { return nil },
-	}
-	if _, err := cliInUse.Auth(ctx, "lab-ws", handle, 60*time.Second); !errors.Is(err, browsertunnel.ErrPortInUse) {
-		t.Fatalf("Auth(port in use) = %v, want ErrPortInUse", err)
-	}
-
-	// 5. AC-3 & IPv6 happy path + concurrent flock refusal + deterministic watchdog expiry!
-	var events []string
-	expireCh := make(chan struct{})
-	expiredDone := make(chan struct{})
-	supOK := &fakeSupervisor{
-		expireCh:    expireCh,
-		expiredDone: expiredDone,
-		writeLog: func(spec browsertunnel.SupervisorSpec) {
-			_ = os.WriteFile(spec.LogFile, []byte("debug1: Local connections to [::1]:9443 forwarded to remote address [::1]:9443\n"), 0o600)
-		},
-	}
-	cliOK := &browsertunnel.Client{
-		RunDir:       runDir,
-		Supervisor:   supOK,
-		Probe:        &fakeProbe{owns: true},
-		PortChecker:  &fakePortChecker{available: true},
-		AckTimeout:   time.Minute,
-		ReadyTimeout: time.Minute,
-		PollInterval: 10 * time.Millisecond,
-		FetchURL: func(context.Context, string, string) (string, error) {
-			return "https://auth.example.test/authorize?redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%3A9443%2Fcb", nil
-		},
-		OpenBrowser: func(context.Context, string) error { return nil },
-		OnEvent:     func(ev browsertunnel.TunnelEvent) { events = append(events, ev.Name) },
-	}
-	resV6, err := cliOK.Auth(ctx, "lab-ws", handle, 60*time.Second)
-	if err != nil || !resV6.ForwardOpened || resV6.BindAddr != "::1" || resV6.Port != 9443 {
-		t.Fatalf("IPv6 Auth = %+v err=%v", resV6, err)
-	}
-	if !slices.Contains(events, browsertunnel.EventForwardReady) || !slices.Contains(events, browsertunnel.EventBrowserOpened) {
-		t.Fatalf("missing lifecycle events: %v", events)
-	}
-	// Concurrent second Auth on same port 9443 refused by flock!
-	if _, err := cliOK.Auth(ctx, "lab-ws", handle, 60*time.Second); !errors.Is(err, browsertunnel.ErrPortInUse) {
-		t.Fatalf("concurrent Auth on same port = %v, want ErrPortInUse", err)
-	}
-	// Deterministic watchdog expiry closes supervisor job without sleeping!
-	close(expireCh)
-	<-expiredDone
-	if alive, _ := supOK.Alive(ctx, resV6.JobName); alive {
-		t.Fatal("expected supervisor watchdog to stop tunnel job at deadline")
-	}
-	if err := cliOK.Close(ctx, 9443); err != nil {
-		t.Fatalf("Close: %v", err)
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, dir := repairClient(t, tc.sup)
+			called := false
+			c.OpenBrowser = func(context.Context, string) error { called = true; return nil }
+			if tc.change != nil {
+				tc.change(c)
+			}
+			if _, err := c.Auth(t.Context(), "lab-ws", repairHandle, time.Minute); !errors.Is(err, tc.want) {
+				t.Errorf("error = %v, want %v", err, tc.want)
+			}
+			if called || tc.sup.runs() || len(tc.sup.started) != tc.jobs || exists(filepath.Join(dir, "tunnel-8410.json")) {
+				t.Errorf("browser %t, job runs %t, jobs %d, want %d", called, tc.sup.runs(), len(tc.sup.started), tc.jobs)
+			}
+		})
 	}
 }
 
-func TestUnitTopologyApplyVerifyStatusAndInterruptedRevertThroughRealEngine(t *testing.T) {
+// A browser that does not open leaves no tunnel either.
+func TestAFailedBrowserClosesTheTunnel(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
-	tmp := t.TempDir()
-	realTmp, err := filepath.EvalSymlinks(tmp)
-	if err != nil {
-		t.Fatalf("EvalSymlinks: %v", err)
+	sup := &strictSupervisor{fakeSupervisor: fakeSupervisor{writeLog: logReady("127.0.0.1")}}
+	c, dir := repairClient(t, sup)
+	c.AckTimeout, c.ReadyTimeout = time.Minute, time.Minute
+	c.OpenBrowser = func(context.Context, string) error { return errRepair }
+	if _, err := c.Auth(t.Context(), "lab-ws", repairHandle, time.Minute); !errors.Is(err, errRepair) {
+		t.Fatalf("error = %v", err)
 	}
-	homeDir := filepath.Join(realTmp, "home")
-	runDir := filepath.Join(realTmp, "run", "tunnel")
-	journalDir := filepath.Join(realTmp, "journal")
-	lockPath := filepath.Join(realTmp, "host.lock")
-	for _, d := range []string{homeDir, runDir, journalDir} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			t.Fatalf("mkdir %s: %v", d, err)
+	if len(sup.started) != 1 || sup.runs() || exists(filepath.Join(dir, "tunnel-8410.json")) {
+		t.Error("the tunnel is still there")
+	}
+}
+
+// A run that was cut off left a record. The next one asks for its job first, and
+// changes nothing while nobody can answer.
+func TestRecoverStaleJob(t *testing.T) {
+	t.Parallel()
+	name := "wskit-tunnel-8410"
+	record, _ := json.Marshal(browsertunnel.TunnelRecord{SchemaVersion: 1, Forward: browsertunnel.Forward{Port: repairPort}, JobName: name})
+	for title, tc := range map[string]struct {
+		record  []byte
+		sup     *fakeSupervisor
+		ok      bool
+		stopped []string
+	}{
+		"nobody answers":       {record, &fakeSupervisor{aliveErr: errRepair}, false, nil},
+		"the job runs":         {record, &fakeSupervisor{alive: map[string]bool{name: true}}, true, []string{name}},
+		"the job has ended":    {record, &fakeSupervisor{}, true, nil},
+		"the record is broken": {[]byte("{corrupt"), &fakeSupervisor{alive: map[string]bool{name: true}}, true, []string{name}},
+	} {
+		t.Run(title, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			path := filepath.Join(dir, "tunnel-8410.json")
+			if err := os.WriteFile(path, tc.record, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			c := &browsertunnel.Client{RunDir: dir, Supervisor: tc.sup}
+			if err := c.RecoverStaleJob(t.Context(), repairPort); (err == nil) != tc.ok {
+				t.Fatalf("error = %v", err)
+			}
+			if exists(path) == tc.ok || !slices.Equal(tc.sup.stopped, tc.stopped) {
+				t.Errorf("record there: %t, stopped %q", exists(path), tc.sup.stopped)
+			}
+		})
+	}
+}
+
+// openTunnel is a tunnel over IPv6 that waits for a connection.
+func openTunnel(t *testing.T) (*browsertunnel.Client, *strictSupervisor, func(lines string), *[]browsertunnel.TunnelEvent) {
+	t.Helper()
+	sup := &strictSupervisor{fakeSupervisor: fakeSupervisor{writeLog: logReady("[::1]")}}
+	c, dir := repairClient(t, sup)
+	c.Probe = &fakeProbe{listeners: []string{"[::1]:8410"}}
+	c.Quiet, c.Check, c.AckTimeout, c.ReadyTimeout = 20*time.Millisecond, 5*time.Millisecond, time.Minute, time.Minute
+	c.FetchURL = func(context.Context, string, string) (string, error) {
+		return "https://auth.example.test/authorize?redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%3A8410%2Fcb", nil
+	}
+	events := &[]browsertunnel.TunnelEvent{}
+	c.OnEvent = func(ev browsertunnel.TunnelEvent) { *events = append(*events, ev) }
+	res, err := c.Auth(t.Context(), "lab-ws", repairHandle, time.Minute)
+	if err != nil || !res.ForwardOpened || !slices.Equal(res.Listen, []string{"::1"}) || res.Port != repairPort {
+		t.Fatalf("Auth = %+v, %v", res, err)
+	}
+	return c, sup, func(lines string) {
+		f, err := os.OpenFile(filepath.Join(dir, "tunnel-8410.log"), os.O_APPEND|os.O_WRONLY, 0o600) //nolint:gosec // a file of this test
+		if err == nil {
+			_, err = f.WriteString(lines)
+			err = errors.Join(err, f.Close())
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}, events
+}
+
+func TestASecondSignInOnTheSamePortIsRefused(t *testing.T) {
+	t.Parallel()
+	c, sup, _, _ := openTunnel(t)
+	if _, err := c.Auth(t.Context(), "lab-ws", repairHandle, time.Minute); !errors.Is(err, browsertunnel.ErrPortInUse) {
+		t.Fatalf("second Auth = %v, want ErrPortInUse", err)
+	}
+	if !sup.runs() || len(sup.started) != 1 {
+		t.Fatal("the second sign-in touched the first tunnel")
+	}
+	if err := c.Close(t.Context(), repairPort); err != nil || sup.runs() {
+		t.Fatalf("Close: %v, job runs %t", err, sup.runs())
+	}
+}
+
+// Whatever ends the wait, the job is stopped and its files are gone.
+func TestWaitClosesTheTunnel(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		do     func(c *browsertunnel.Client, sup *strictSupervisor, cancel func())
+		reason string
+	}{
+		"after a connection that is over": {func(c *browsertunnel.Client, _ *strictSupervisor, _ func()) {
+			probeOf(t, c).change(func(p *fakeProbe) { p.callers = []browsertunnel.Connection{{Peer: "[::1]:50000"}} })
+		}, browsertunnel.ReasonConnectionEnded},
+		"after Ctrl-C": {func(_ *browsertunnel.Client, _ *strictSupervisor, cancel func()) { cancel() }, browsertunnel.ReasonCancelled},
+		"when ssh has ended": {func(_ *browsertunnel.Client, sup *strictSupervisor, _ func()) {
+			end := strings.Replace(sup.started[0].RecordFile, ".json", ".end.json", 1)
+			writeRecord(end, browsertunnel.EndRecord{SchemaVersion: 1, JobName: "wskit-tunnel-8410", Reason: browsertunnel.ReasonSSHExit})
+		}, browsertunnel.ReasonSSHExit},
+		"when nothing listens and the job left no word": {func(c *browsertunnel.Client, _ *strictSupervisor, _ func()) {
+			probeOf(t, c).change(func(p *fakeProbe) { p.listeners = nil })
+		}, browsertunnel.ReasonSSHExit},
+		"when ssh is gone and its files cannot be read": {func(c *browsertunnel.Client, _ *strictSupervisor, _ func()) {
+			probeOf(t, c).change(func(p *fakeProbe) { p.listErr, p.callErr = errRepair, errRepair })
+			c.Processes = &fakeProcesses{gone: true}
+		}, browsertunnel.ReasonSSHExit},
+		"when another program has the number of ssh": {func(c *browsertunnel.Client, _ *strictSupervisor, _ func()) {
+			c.Processes = &fakeProcesses{gone: true} // the list of the other program looks right
+		}, browsertunnel.ReasonSSHExit},
+		"when ssh listens in a second place": {func(c *browsertunnel.Client, _ *strictSupervisor, _ func()) {
+			probeOf(t, c).change(func(p *fakeProbe) { p.listeners = append(p.listeners, "*:9000") })
+		}, browsertunnel.ReasonOpensMore},
+		"when another window closed it": {func(_ *browsertunnel.Client, sup *strictSupervisor, _ func()) {
+			_ = os.Remove(sup.started[0].RecordFile)
+		}, browsertunnel.ReasonClose},
+		"when the job missed its time limit": {func(c *browsertunnel.Client, _ *strictSupervisor, _ func()) {
+			c.Now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+		}, browsertunnel.ReasonDeadline},
+		"at the time limit although every check fails": {func(c *browsertunnel.Client, _ *strictSupervisor, _ func()) {
+			probeOf(t, c).change(func(p *fakeProbe) { p.listErr, p.callErr = errRepair, errRepair })
+			began := time.Now()
+			c.Now = func() time.Time { return time.Now().Add(1000 * time.Since(began)) }
+		}, browsertunnel.ReasonDeadline},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, sup, _, events := openTunnel(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			tc.do(c, sup, cancel)
+			reason, _, err := c.Wait(ctx, repairPort)
+			if err != nil || reason != tc.reason || sup.runs() {
+				t.Fatalf("Wait = %q, %v, job runs %t", reason, err, sup.runs())
+			}
+			left, err := filepath.Glob(filepath.Join(c.RunDir, "tunnel-*"))
+			if err != nil || len(left) > 0 {
+				t.Errorf("left: %q, %v", left, err)
+			}
+			if last := (*events)[len(*events)-1]; last.Name != browsertunnel.EventClosed || last.Reason != tc.reason {
+				t.Errorf("last event %+v", last)
+			}
+		})
+	}
+}
+
+// A page makes many connections, so a finished one does not close its tunnel. The time
+// limit, the end of ssh and the person do.
+func TestOpenHoldsATunnelForAPage(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		do     func(c *browsertunnel.Client, sup *strictSupervisor)
+		reason string
+	}{
+		"until the person ends it": {func(*browsertunnel.Client, *strictSupervisor) {}, browsertunnel.ReasonCancelled},
+		"until the time limit": {func(c *browsertunnel.Client, _ *strictSupervisor) {
+			c.Now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+		}, browsertunnel.ReasonDeadline},
+		"until ssh is gone": {func(c *browsertunnel.Client, _ *strictSupervisor) { c.Probe = &fakeProbe{} }, browsertunnel.ReasonSSHExit},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ready := logReady("127.0.0.1")
+			sup := &strictSupervisor{fakeSupervisor: fakeSupervisor{writeLog: ready}}
+			c, dir := repairClient(t, sup)
+			c.Quiet, c.Check, c.AckTimeout, c.ReadyTimeout = time.Millisecond, 5*time.Millisecond, time.Minute, time.Minute
+			c.FetchURL = nil // nothing is fetched
+			var rec browsertunnel.TunnelRecord
+			sup.onStart = func(spec browsertunnel.SupervisorSpec) { rec = readTunnel(t, spec) }
+			opened := ""
+			c.OpenBrowser = func(_ context.Context, address string) error { opened = address; return nil }
+			if err := c.Open(t.Context(), "lab-ws", repairPort, time.Minute); err != nil || opened != "http://127.0.0.1:8410/" || !sup.runs() {
+				t.Fatalf("Open = %v, the browser got %q, job runs %t", err, opened, sup.runs())
+			}
+			// The program there can listen on either address, the browser here needs one.
+			if want := (browsertunnel.Forward{Listen: []string{"127.0.0.1"}, Target: "localhost", Port: repairPort}); !reflect.DeepEqual(rec.Forward, want) {
+				t.Errorf("the forward is %+v, want %+v", rec.Forward, want)
+			}
+			probeOf(t, c).change(func(p *fakeProbe) { p.callers = []browsertunnel.Connection{{Peer: "127.0.0.1:50000"}} })
+			tc.do(c, sup)
+			// Only the person ends a tunnel that nothing else closes. Every other end
+			// comes by itself, and a minute only stops a hang.
+			limit := time.Minute
+			if tc.reason == browsertunnel.ReasonCancelled {
+				limit = 300 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), limit)
+			defer cancel()
+			if reason, _, err := c.Wait(ctx, repairPort); err != nil || reason != tc.reason || sup.runs() || exists(filepath.Join(dir, "tunnel-8410.json")) {
+				t.Errorf("Wait = %q, %v, job runs %t", reason, err, sup.runs())
+			}
+		})
+	}
+}
+
+func TestOpenRefusesWrongValues(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		alias string
+		port  int
+		limit time.Duration
+		want  error
+	}{
+		"an option as a name":  {"-oProxyCommand=id", repairPort, time.Minute, browsertunnel.ErrInvalidAlias},
+		"a port of the system": {"lab-ws", 80, time.Minute, browsertunnel.ErrInvalidPort},
+		"no port":              {"lab-ws", 65536, time.Minute, browsertunnel.ErrInvalidPort},
+		"too short":            {"lab-ws", repairPort, time.Second, browsertunnel.ErrInvalidConfig},
+		"too long":             {"lab-ws", repairPort, 2 * time.Hour, browsertunnel.ErrInvalidConfig},
+	} {
+		sup := &strictSupervisor{}
+		c, dir := repairClient(t, sup)
+		if err := c.Open(t.Context(), tc.alias, tc.port, tc.limit); !errors.Is(err, tc.want) || len(sup.started) != 0 || exists(dir) {
+			t.Errorf("%s: %v, %d jobs", name, err, len(sup.started))
 		}
 	}
-	zshenvPath := filepath.Join(homeDir, ".zshenv")
-	origZshenv := []byte("export EDITOR=vi\n# >>> wskit-browser-tunnel-hook-extra\n# keep this comment\n")
-	if err := os.WriteFile(zshenvPath, origZshenv, 0o640); err != nil { //nolint:gosec // temp fixture
-		t.Fatalf("write .zshenv: %v", err)
+	sup := &strictSupervisor{fakeSupervisor: fakeSupervisor{writeLog: logReady("127.0.0.1")}}
+	c, _ := repairClient(t, sup)
+	c.OpenBrowser = func(context.Context, string) error { return errRepair }
+	if err := c.Open(t.Context(), "lab-ws", repairPort, time.Minute); !errors.Is(err, errRepair) || sup.runs() {
+		t.Errorf("a browser that does not open: %v, job runs %t", err, sup.runs())
 	}
-	hookDir := filepath.Join(homeDir, ".local", "bin")
-	if err := os.MkdirAll(hookDir, 0o700); err != nil {
-		t.Fatalf("mkdir hookDir: %v", err)
-	}
-	hookPath := filepath.Join(hookDir, "wskit-browser-hook")
+}
 
-	owner := contract.Owner{UID: os.Getuid(), GID: os.Getgid()}
-	host := browsertunnel.NewOSHost(browsertunnel.OSLinux,
-		browsertunnel.WithHomeDir(homeDir),
-		browsertunnel.WithRunDir(runDir),
-		browsertunnel.WithOwner(owner),
-	)
-	u := browsertunnel.NewTunnelUnit(host)
-
-	// 0. Finding 7: Missing hook binary blocks Plan and refuses Apply!
-	inLinux := contract.Inputs{
-		Topology: contract.TopologySingle,
-		Config:   map[contract.ConfigKey]string{browsertunnel.ConfigKeyAlias: "lab-ws"},
+func TestWaitDoesNotCloseTooEarly(t *testing.T) {
+	t.Parallel()
+	// These are the lines that ssh writes when a callback has gone through, and the
+	// workstation can write them too.
+	const callback = "debug1: Connection to port 8410 forwarding to ::1 port 8410 requested.\n" +
+		"debug1: channel 3: free: direct-tcpip: listening port 8410 for ::1 port 8410, connect from ::1 port 50000 to ::1 port 8410, nchannels 4\n"
+	for name, tc := range map[string]struct {
+		edit func(p *fakeProbe)
+		log  string
+		tell []string
+	}{
+		"nobody has connected":                 {},
+		"the workstation writes of a callback": {log: callback},
+		"a connection is open":                 {edit: func(p *fakeProbe) { p.callers = []browsertunnel.Connection{{Peer: "[::1]:50000", Live: true}} }},
+		"one is over and one is open": {edit: func(p *fakeProbe) {
+			p.callers = []browsertunnel.Connection{{Peer: "[::1]:50000"}, {Peer: "[::1]:50001", Live: true}}
+		}},
+		"the check of ssh fails": {edit: func(p *fakeProbe) { p.listErr = errRepair }, tell: []string{browsertunnel.EventPortUnknown}},
+		"the check of the connections fails": {edit: func(p *fakeProbe) {
+			p.callers, p.callErr = []browsertunnel.Connection{{Peer: "[::1]:50000"}}, errRepair
+		}, tell: []string{browsertunnel.EventConnectionsUnknown}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, sup, log, events := openTunnel(t)
+			log(tc.log)
+			if tc.edit != nil {
+				probeOf(t, c).change(tc.edit)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+			defer cancel()
+			if reason, _, err := c.Wait(ctx, repairPort); err != nil || reason != browsertunnel.ReasonCancelled || sup.runs() {
+				t.Errorf("Wait = %q, %v, job runs %t", reason, err, sup.runs())
+			}
+			// The person hears of a failed check once, with its reason.
+			var told []string
+			for _, ev := range *events {
+				if ev.Detail != "" {
+					told = append(told, ev.Name)
+					if ev.Detail != errRepair.Error() {
+						t.Errorf("the reason is %q", ev.Detail)
+					}
+				}
+			}
+			if !slices.Equal(told, tc.tell) {
+				t.Errorf("the person hears %q, want %q", told, tc.tell)
+			}
+		})
 	}
-	planMissingHook, err := u.Plan(ctx, inLinux)
+}
+
+// A look that fails between two others neither counts nor starts the count again.
+func TestOnlyCertainMissesCount(t *testing.T) {
+	t.Parallel()
+	c, sup, _, _ := openTunnel(t)
+	p := probeOf(t, c)
+	c.Probe = probeSteps{p, func(look int) {
+		p.change(func(p *fakeProbe) {
+			p.listeners, p.listErr = nil, nil
+			if look%2 == 1 {
+				p.listErr = errRepair
+			}
+		})
+	}, new(int)}
+	if reason, _, err := c.Wait(t.Context(), repairPort); err != nil || reason != browsertunnel.ReasonSSHExit || sup.runs() {
+		t.Fatalf("Wait = %q, %v", reason, err)
+	}
+	if steps, ok := c.Probe.(probeSteps); !ok || *steps.looks != 6 {
+		t.Errorf("it closed after %d looks, want 6 with three certain ones", *steps.looks)
+	}
+}
+
+// probeSteps changes the table before every look at the listeners.
+type probeSteps struct {
+	*fakeProbe
+	before func(look int)
+	looks  *int
+}
+
+func (p probeSteps) Listeners(ctx context.Context, pid int) ([]string, error) {
+	*p.looks++
+	p.before(*p.looks)
+	return p.fakeProbe.Listeners(ctx, pid)
+}
+
+// What an earlier tunnel on this port left in the table is not a connection of this
+// sign-in, also when the table could not be read in the beginning.
+func TestAnEarlierConnectionDoesNotCount(t *testing.T) {
+	t.Parallel()
+	for name, unread := range map[string]bool{"seen before the browser opened": false, "seen at the first look": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, dir := repairClient(t, &strictSupervisor{fakeSupervisor: fakeSupervisor{writeLog: logReady("127.0.0.1")}})
+			c.Quiet, c.Check, c.AckTimeout, c.ReadyTimeout = time.Millisecond, 5*time.Millisecond, time.Minute, time.Minute
+			p := probeOf(t, c)
+			old := browsertunnel.Connection{Peer: "127.0.0.1:50000"}
+			p.callers = []browsertunnel.Connection{old}
+			if unread {
+				p.callErr = errRepair
+			}
+			if _, err := c.Auth(t.Context(), "lab-ws", repairHandle, time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			p.change(func(p *fakeProbe) { p.callErr = nil })
+			done := make(chan string, 1)
+			go func() {
+				reason, _, _ := c.Wait(t.Context(), repairPort)
+				done <- reason
+			}()
+			select {
+			case reason := <-done:
+				t.Fatalf("the tunnel closed: %s", reason)
+			case <-time.After(150 * time.Millisecond):
+			}
+			p.change(func(p *fakeProbe) { p.callers = append(p.callers, browsertunnel.Connection{Peer: "127.0.0.1:50001"}) })
+			if reason := <-done; reason != browsertunnel.ReasonConnectionEnded || exists(filepath.Join(dir, "tunnel-8410.json")) {
+				t.Errorf("after the connection of this sign-in: %q", reason)
+			}
+		})
+	}
+}
+
+// For localhost the browser takes either address, and so does the program on the
+// workstation.
+func TestASignInForLocalhostUsesBothAddresses(t *testing.T) {
+	t.Parallel()
+	const v4, v6 = "127.0.0.1", "::1"
+	at := map[string]string{v4: "127.0.0.1:8410", v6: "[::1]:8410"}
+	for name, tc := range map[string]struct {
+		here   []string
+		listen []string
+		seen   []string
+		want   error
+	}{
+		"both":                      {here: []string{v4, v6}, listen: []string{v4, v6}, seen: []string{at[v4], at[v6]}},
+		"a machine without IPv6":    {here: []string{v4}, listen: []string{v4}, seen: []string{at[v4]}},
+		"a machine without IPv4":    {here: []string{v6}, listen: []string{v6}, seen: []string{at[v6]}},
+		"a machine without either":  {want: browsertunnel.ErrInvalidConfig},
+		"ssh holds one of the two":  {here: []string{v4, v6}, listen: []string{v4, v6}, seen: []string{at[v4]}, want: browsertunnel.ErrForwardNotReady},
+		"ssh holds the other one":   {here: []string{v4, v6}, listen: []string{v4, v6}, seen: []string{at[v6]}, want: browsertunnel.ErrForwardNotReady},
+		"ssh holds more than these": {here: []string{v4}, listen: []string{v4}, seen: []string{at[v4], at[v6]}, want: browsertunnel.ErrOpensMore},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var rec browsertunnel.TunnelRecord
+			sup := &strictSupervisor{fakeSupervisor: fakeSupervisor{writeLog: logReady("127.0.0.1")}}
+			sup.onStart = func(spec browsertunnel.SupervisorSpec) { rec = readTunnel(t, spec) }
+			c, _ := repairClient(t, sup)
+			if tc.want == nil {
+				c.AckTimeout, c.ReadyTimeout = time.Minute, time.Minute
+			}
+			c.PortChecker, c.Probe = &fakePortChecker{here: tc.here}, &fakeProbe{listeners: tc.seen}
+			c.FetchURL = func(context.Context, string, string) (string, error) {
+				return "https://auth.example.test/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A8410%2Fcb", nil
+			}
+			res, err := c.Auth(t.Context(), "lab-ws", repairHandle, time.Minute)
+			if !errors.Is(err, tc.want) || (tc.want == nil && !slices.Equal(res.Listen, tc.listen)) {
+				t.Fatalf("Auth = %+v, %v, want %v", res, err, tc.want)
+			}
+			if sup.runs() != (tc.want == nil) {
+				t.Errorf("the job runs: %t", sup.runs())
+			}
+			if len(tc.listen) == 0 {
+				return
+			}
+			if want := (browsertunnel.Forward{Listen: tc.listen, Target: "localhost", Port: repairPort}); !reflect.DeepEqual(rec.Forward, want) {
+				t.Errorf("the job opens %+v, want %+v", rec.Forward, want)
+			}
+		})
+	}
+}
+
+// readTunnel reads the record that the job gets.
+func readTunnel(t *testing.T, spec browsertunnel.SupervisorSpec) browsertunnel.TunnelRecord {
+	t.Helper()
+	var rec browsertunnel.TunnelRecord
+	raw, err := os.ReadFile(spec.RecordFile)
+	if err == nil {
+		err = json.Unmarshal(raw, &rec)
+	}
 	if err != nil {
-		t.Fatalf("Plan(missing hook): %v", err)
+		t.Errorf("the record of the tunnel: %v", err)
 	}
-	if len(planMissingHook.BlockedBy) == 0 {
-		t.Fatal("expected Plan blocker when wskit-browser-hook does not exist")
-	}
-	if err := u.Apply(ctx, &revertTx{}, planMissingHook); !errors.Is(err, browsertunnel.ErrInvalidConfig) {
-		t.Fatalf("Apply(missing hook) = %v, want ErrInvalidConfig", err)
-	}
-	// Create the hook file/symlink so Plan & Apply proceed.
-	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // temp hook fixture
-		t.Fatalf("write hookPath: %v", err)
-	}
+	return rec
+}
 
-	// 1. AC-10: Separate-agent topology is skipped at Plan time with reason!
-	planSkip, err := u.Plan(ctx, contract.Inputs{Topology: contract.TopologySeparate})
-	if err != nil {
-		t.Fatalf("Plan(separate): %v", err)
+// The list says whether ssh holds the port, and not only that there is a record.
+func TestTunnelsAreListed(t *testing.T) {
+	t.Parallel()
+	c, _, _, _ := openTunnel(t)
+	if err := os.WriteFile(filepath.Join(c.RunDir, "tunnel-9000.json"), []byte("{damaged"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if planSkip.Outcome == nil || *planSkip.Outcome != contract.OutcomeSkipped {
-		t.Fatalf("expected OutcomeSkipped on separate topology, got %+v", planSkip.Outcome)
+	list, err := c.Tunnels(t.Context())
+	if err != nil || len(list) != 2 {
+		t.Fatalf("%+v, %v", list, err)
 	}
-	resSkip, err := u.Verify(ctx, planSkip)
-	if err != nil || resSkip.Outcome != contract.OutcomeSkipped {
-		t.Fatalf("Verify(separate) = %q err=%v, want skipped", resSkip.Outcome, err)
+	if list[0].Port != repairPort || list[0].Alias != "lab-ws" || list[0].Listening != browsertunnel.ListeningOwn || list[0].Problem != nil {
+		t.Errorf("the open one: %+v", list[0])
 	}
-
-	// 2. AC-7 & AC-10: Single-account Linux Apply, Verify, disk-backed Status, and interrupted Revert through real engine!
-	eng, err := engine.New(engine.Options{
-		JournalDir:      journalDir,
-		HostLock:        lockPath,
-		Scope:           contract.ScopeUser,
-		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, t.TempDir()),
-		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-bt")),
-		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-bt"}},
-	})
-	if err != nil {
-		t.Fatalf("engine.New: %v", err)
+	if list[1].Port != 9000 || list[1].Listening != browsertunnel.ListeningUnknown || list[1].Problem == nil {
+		t.Errorf("the damaged one: %+v", list[1])
 	}
-	plan, err := eng.Plan(ctx, u, inLinux)
-	if err != nil {
-		t.Fatalf("eng.Plan: %v", err)
-	}
-	if len(plan.BlockedBy) != 0 {
-		t.Fatalf("unexpected blockers: %v", plan.BlockedBy)
-	}
-	if err := eng.Apply(ctx, u, plan); err != nil {
-		t.Fatalf("eng.Apply: %v", err)
-	}
-	// Exact-line marker matching preserved "# >>> wskit-browser-tunnel-hook-extra"!
-	if gotZsh, _ := os.ReadFile(zshenvPath); !strings.Contains(string(gotZsh), "# >>> wskit-browser-tunnel-hook-extra") { //nolint:gosec // temp file
-		t.Fatalf("exact-line marker matcher clobbered similar comment:\n%s", gotZsh)
-	}
-	res, err := u.Verify(ctx, plan)
-	if err != nil || res.Outcome != contract.OutcomeVerified {
-		t.Fatalf("Verify: outcome=%q err=%v checks=%+v", res.Outcome, err, res.Checks)
-	}
-	st, err := u.Status(ctx)
-	if err != nil || !st.Applied || len(st.Drift) != 0 {
-		t.Fatalf("Status: %+v err=%v", st, err)
-	}
-	// Disk-backed Status works on a brand-new Unit instance!
-	stDisk, err := browsertunnel.NewTunnelUnit(host).Status(ctx)
-	if err != nil || !stDisk.Applied || len(stDisk.Drift) != 0 {
-		t.Fatalf("fresh Unit Status from disk: %+v err=%v", stDisk, err)
-	}
-
-	// Finding 8: Fresh host without runDir creates runDir (0700) during Apply instead of blocking Plan!
-	freshRunDir := filepath.Join(realTmp, "fresh-run", "tunnel")
-	freshHost := browsertunnel.NewOSHost(browsertunnel.OSLinux,
-		browsertunnel.WithHomeDir(homeDir),
-		browsertunnel.WithRunDir(freshRunDir),
-		browsertunnel.WithOwner(owner),
-	)
-	freshUnit := browsertunnel.NewTunnelUnit(freshHost)
-	freshPlan, err := freshUnit.Plan(ctx, inLinux)
-	if err != nil || len(freshPlan.BlockedBy) != 0 {
-		t.Fatalf("fresh host Plan = blockers=%v err=%v, want zero blockers", freshPlan.BlockedBy, err)
-	}
-	freshTx := &revertTx{declared: map[string]bool{freshHost.AliasFilePath(): true, zshenvPath: true}}
-	if err := freshUnit.Apply(ctx, freshTx, freshPlan); err != nil {
-		t.Fatalf("fresh host Apply: %v", err)
-	}
-	if fi, err := os.Stat(freshRunDir); err != nil || fi.Mode().Perm() != 0o700 {
-		t.Fatalf("fresh host runDir not created 0700: err=%v mode=%v", err, fi.Mode().Perm())
-	}
-
-	// Interrupted Revert: fails removing alias file after restoring .zshenv, then resumes cleanly!
-	desc, _ := u.Describe(ctx)
-	receipt, rtx := loadVerifiedReceiptAndBackups(t, journalDir, desc)
-	rtx.failRemoveOnce = true
-	if err := browsertunnel.NewTunnelUnit(host).Revert(ctx, rtx, receipt); err == nil {
-		t.Fatal("expected injected Remove interruption during Revert")
-	}
-	if got, _ := os.ReadFile(zshenvPath); !bytes.Equal(got, origZshenv) { //nolint:gosec // temp file
-		t.Fatalf(".zshenv not restored before interruption: %q", got)
-	}
-	if err := browsertunnel.NewTunnelUnit(host).Revert(ctx, rtx, receipt); err != nil {
-		t.Fatalf("retry Revert: %v", err)
-	}
-	if _, err := os.Stat(host.AliasFilePath()); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("alias file not removed on retry Revert: %v", err)
-	}
-	if fi, err := os.Stat(zshenvPath); err != nil || fi.Mode().Perm() != 0o640 {
-		t.Fatalf("expected restored .zshenv mode 0640, got err=%v mode=%v", err, fi.Mode().Perm())
-	}
-
-	// 3. macOS client-side only (SSH config Include + workstations file; hook skipped with notice).
-	macHome := filepath.Join(realTmp, "mac-home")
-	macSSH := filepath.Join(macHome, ".ssh")
-	macSSHD := filepath.Join(macSSH, "config.d")
-	macJournal := filepath.Join(realTmp, "journal-mac")
-	macLock := filepath.Join(realTmp, "host-mac.lock")
-	for _, d := range []string{macSSHD, macJournal} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			t.Fatalf("mkdir %s: %v", d, err)
+	for name, tc := range map[string]struct {
+		edit    func(p *fakeProbe)
+		want    browsertunnel.Listening
+		problem error
+	}{
+		"nothing listens":      {func(p *fakeProbe) { p.listeners = nil }, browsertunnel.ListeningNot, nil},
+		"the check fails":      {func(p *fakeProbe) { p.listErr = errRepair }, browsertunnel.ListeningUnknown, errRepair},
+		"more is open as well": {func(p *fakeProbe) { p.listeners, p.listErr = []string{"[::1]:8410", "*:80"}, nil }, browsertunnel.ListeningMore, browsertunnel.ErrOpensMore},
+	} {
+		c.Probe = &fakeProbe{listeners: []string{"[::1]:8410"}}
+		probeOf(t, c).change(tc.edit)
+		if list, err = c.Tunnels(t.Context()); err != nil || list[0].Listening != tc.want || !errors.Is(list[0].Problem, tc.problem) {
+			t.Errorf("%s: %+v, %v", name, list, err)
 		}
-	}
-	macHost := browsertunnel.NewOSHost(browsertunnel.OSMacOS,
-		browsertunnel.WithHomeDir(macHome),
-		browsertunnel.WithOwner(owner),
-	)
-	macUnit := browsertunnel.NewTunnelUnit(macHost)
-	macEng, err := engine.New(engine.Options{
-		JournalDir:      macJournal,
-		HostLock:        macLock,
-		Scope:           contract.ScopeUser,
-		PublicExportDir: enginetest.SeedPublicBaselineReceipt(t, t.TempDir()),
-		Containment:     platformtest.NewContainment(platformtest.NewProcessTable("boot-bt-mac")),
-		Inspector:       fakeInspector{id: platform.ProcessIdentity{PID: os.Getpid(), BootID: "boot-bt-mac"}},
-	})
-	if err != nil {
-		t.Fatalf("engine.New(mac): %v", err)
-	}
-	macPlan, err := macEng.Plan(ctx, macUnit, inLinux)
-	if err != nil {
-		t.Fatalf("macEng.Plan: %v", err)
-	}
-	if err := macEng.Apply(ctx, macUnit, macPlan); err != nil {
-		t.Fatalf("macEng.Apply: %v", err)
-	}
-	macRes, err := macUnit.Verify(ctx, macPlan)
-	if err != nil || macRes.Outcome != contract.OutcomeVerified {
-		t.Fatalf("mac Verify: %q err=%v", macRes.Outcome, err)
 	}
 }

@@ -858,6 +858,26 @@ func TestStripANSIAndSingleLine(t *testing.T) {
 	}
 }
 
+// TestPlainErrorKeepsItsLines: a command that an error shows ends where its line
+// ends, and no later line can look like a message of its own.
+func TestPlainErrorKeepsItsLines(t *testing.T) {
+	t.Parallel()
+	var out, errOut bytes.Buffer
+	fe, err := ui.New(ui.Options{Profile: ui.ResolveProfile(ui.ModeInput{Plain: true}), Stdout: &out, Stderr: &errOut})
+	if err != nil {
+		t.Fatalf("ui.New: %v", err)
+	}
+	e := sampleCLIError()
+	e.Message = "files stay:\n  /a: edited\n    run: rm '/a'\r\n\nwskit: \x1b[31mall\rgood\x1b[0m\n"
+	if err := fe.RenderError(e); err != nil {
+		t.Fatalf("RenderError: %v", err)
+	}
+	want := "wskit: files stay:\n  /a: edited\n    run: rm '/a'\n  wskit: all good\n"
+	if errOut.String() != want || out.Len() != 0 {
+		t.Fatalf("stderr = %q, stdout = %q; want %q", errOut.String(), out.String(), want)
+	}
+}
+
 func TestPlainVerboseAndQuiet(t *testing.T) {
 	t.Parallel()
 

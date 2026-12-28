@@ -1,0 +1,9 @@
+page = "docs/ssh.md"
+ubuntu = "Lets only the administrator and the named people in over SSH, only with a key, and turns the SSH server on. The account of the agents cannot come in. The preview stops if an administrator would lose the way in. It runs under the safety timer."
+mac = "The same with Remote Login. The port is always 22."
+not_proven = [
+  "A real login over the private network after the change, and the way back when nobody confirms.",
+  "That open connections go on when the SSH server restarts, and when macOS turns Remote Login off.",
+  "That the SSH server of a real machine refuses the account of the agents.",
+  "A port that somebody gives `ssh.socket` in systemd itself. The part looks only at the settings of the SSH server.",
+]
