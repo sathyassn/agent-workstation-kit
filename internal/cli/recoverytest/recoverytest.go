@@ -352,7 +352,7 @@ var (
 	shownCommand = regexp.MustCompile(`what is there now, run: (.+)`)
 	shownStatus  = regexp.MustCompile(`in (\S+), change the status from "(\w+)" to "idle"`)
 	// The words for a file that the kit leaves.
-	shownCopy   = regexp.MustCompile(`To go back to how it was before, look first whether (.+) is a link\. If it is, stop and copy nothing\. Otherwise copy (.+) to (.+), with the owner (\d+):(\d+) and the mode ([0-7]+)\.`)
+	shownCopy   = regexp.MustCompile(`To go back to how it was before, look first whether (.+) is a link or a folder\. If it is, stop and copy nothing\. Otherwise copy (.+) to (.+), with the owner (\d+):(\d+) and the mode ([0-7]+)\.`)
 	shownRemove = regexp.MustCompile(`To go back to how it was before, remove (.+), which was not there before\.`)
 	shownLink   = regexp.MustCompile(`To go back to how it was before, (.+) is a link to (.+) now\. wskit gives no step to copy or change anything through it\.`)
 )
