@@ -572,16 +572,23 @@ func TestSetupWithoutUnitChecksHOMEByPlannedWork(t *testing.T) {
 		return baseEnv(k)
 	}
 
-	// (a) No --unit, a stage without account work, other HOME: goes on.
-	r := runCLIWithOpts(opts, "setup", "--stage", "baseline", "--apply")
-	if r.err != nil {
-		t.Fatalf("setup --stage baseline --apply with other HOME: %v (stderr=%q)", r.err, r.stderr)
-	}
-	if !strings.Contains(r.stdout, "Next, as root: sudo "+stagedExecutable+" setup --stage baseline --apply") {
-		t.Fatalf("setup --stage baseline --apply output = %q", r.stdout)
-	}
-	if r.stderr != "" {
-		t.Fatalf("setup --stage baseline --apply unexpected stderr: %q", r.stderr)
+	// (a) No --unit, a stage without account work, other HOME: goes on and writes
+	// nothing for the account. On Ubuntu, stage resources selects root-only
+	// resource-limits and its baseline dependency.
+	h.unchanged(t, func() {
+		r := runCLIWithOpts(opts, "setup", "--stage", "resources", "--apply")
+		if r.err != nil {
+			t.Fatalf("setup --stage resources --apply with other HOME: %v (stderr=%q)", r.err, r.stderr)
+		}
+		if !strings.Contains(r.stdout, "Next, as root: sudo "+stagedExecutable+" setup --stage resources --apply") {
+			t.Fatalf("setup --stage resources --apply output = %q", r.stdout)
+		}
+		if r.stderr != "" {
+			t.Fatalf("setup --stage resources --apply unexpected stderr: %q", r.stderr)
+		}
+	})
+	if entries, err := os.ReadDir(otherHome); err != nil || len(entries) != 0 {
+		t.Fatalf("setup --stage resources wrote into other HOME: %v (%v)", entries, err)
 	}
 
 	// (b) No --unit, with account work, other HOME: refused and nothing written.
