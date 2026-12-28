@@ -122,7 +122,7 @@ func (p *part) login(ctx context.Context) (present, error) {
 const (
 	unknownLogin = "wskit cannot tell how you are connected to this machine, so it closes nothing. " +
 		"Run the command in a new SSH connection or at the machine itself, not in tmux, screen or an agent"
-	consoleLogin = "You are at the machine itself, so no connection of yours can be cut"
+	consoleLogin = "You are at the machine itself, so no connection of yours can be cut. wskit sees no connection of yours. It cannot tell about a remote desktop program that it does not know; such a connection can still be cut"
 	confirmAtIt  = "The SSH server is off. You confirm the change with a new login at the machine itself"
 )
 

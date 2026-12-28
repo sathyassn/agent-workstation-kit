@@ -514,3 +514,31 @@ func TestContextStopsTheUnit(t *testing.T) {
 		t.Fatalf("plan after a cancel: %v", err)
 	}
 }
+
+func TestApplyRechecksStagedBundleSignatureAndVersion(t *testing.T) {
+	t.Run("tampered signature keeps inode", func(t *testing.T) {
+		a := newAccount(t)
+		u := a.unit(nil)
+		p := a.plan(u)
+		must(t, u.Prepare(t.Context(), p))
+		// Edit inside staged bundle without changing Orca.app's directory inode.
+		a.tools.CheckErr = darwin.ErrAppIdentity
+		if err := u.Apply(t.Context(), lateFolder{folder: filepath.Join(a.state, "unused")}, p); !errors.Is(err, orca.ErrNotPrepared) {
+			t.Fatalf("Apply after signature tamper = %v, want ErrNotPrepared", err)
+		}
+		absent(t, filepath.Join(a.home, "Applications", "Orca.app"))
+	})
+
+	t.Run("tampered version keeps inode", func(t *testing.T) {
+		a := newAccount(t)
+		u := a.unit(nil)
+		p := a.plan(u)
+		must(t, u.Prepare(t.Context(), p))
+		stagedVersion := filepath.Join(a.state, "orca", "download", "unpacked", "Orca.app", "version")
+		must(t, os.WriteFile(stagedVersion, []byte("9.9.9"), 0o600))
+		if err := u.Apply(t.Context(), lateFolder{folder: filepath.Join(a.state, "unused")}, p); !errors.Is(err, orca.ErrNotPrepared) {
+			t.Fatalf("Apply after version tamper = %v, want ErrNotPrepared", err)
+		}
+		absent(t, filepath.Join(a.home, "Applications", "Orca.app"))
+	})
+}

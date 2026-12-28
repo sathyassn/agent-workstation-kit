@@ -117,7 +117,7 @@ func undoPreview(opts Options, p engine.RecoveryPlan) (undoPreviewWire, error) {
 	if !ok || part.undoNotes == nil || p.Action != engine.RecoveryUndo {
 		return wire, nil
 	}
-	home, err := filepath.EvalSymlinks(resolveAccountHome(opts))
+	home, err := systemAccountHome(opts)
 	if err == nil {
 		wire.Notes, err = part.undoNotes(home)
 	}
@@ -180,9 +180,9 @@ type partRun struct {
 	values map[contract.ConfigKey]string
 }
 
-// newPartRun checks who runs the command, and reads the options. It takes the
-// home folder only from HOME, never from the system, so a command without one
-// cannot reach a home that nobody named.
+// newPartRun checks who runs the command, and reads the options. It works with
+// the account's system home; checkAccountHome has already verified HOME against
+// it (refusing mutating commands on mismatch and noting it on read-only ones).
 func newPartRun(opts Options, f *sharedFlags, part accountPart, verb contract.Verb) (partRun, error) {
 	r := partRun{part: part, opts: opts, flags: f}
 	if opts.effectiveUID() == 0 {
@@ -208,13 +208,9 @@ func newPartRun(opts Options, f *sharedFlags, part accountPart, verb contract.Ve
 		maps.Copy(values, r.values)
 		r.values = values
 	}
-	home := opts.Getenv(homeEnv)
-	if !filepath.IsAbs(home) || filepath.Clean(home) == "/" {
-		return r, NewRefusal(rulePartAccount, fmt.Errorf("%s needs %s with the home folder of the account", part.id, homeEnv))
-	}
 	var err error
-	if r.home, err = filepath.EvalSymlinks(home); err != nil {
-		return r, NewRefusal(rulePartAccount, fmt.Errorf("find the home folder of the account: %w", err))
+	if r.home, err = systemAccountHome(opts); err != nil {
+		return r, err
 	}
 	if r.unit, err = part.open(opts, r.home); err != nil {
 		return r, fmt.Errorf("prepare %s: %w", part.id, err)

@@ -137,8 +137,19 @@ func (r routes) change(ctx context.Context, verb string, to netip.Prefix) error 
 	if to.Addr().Is6() {
 		family = "-6"
 	}
-	_, err := r.run(ctx, family, "route", verb, to.String(), "dev", Interface, "proto", routeProtocol)
-	return err
+	res, err := r.host.RunTool(ctx, ipTool, family, "route", verb, to.String(), "dev", Interface, "proto", routeProtocol)
+	switch {
+	case ctx.Err() != nil:
+		return fmt.Errorf("%w: %w", ErrRoutes, ctx.Err())
+	case err != nil:
+		return fmt.Errorf("%w: %s did not run", ErrRoutes, ipTool)
+	case res.ExitCode != 0:
+		if verb == "add" && strings.Contains(strings.ToLower(res.Stderr), "file exists") {
+			return fmt.Errorf("%w: another route already exists for a destination", ErrRoutes)
+		}
+		return fmt.Errorf("%w: %s ended with %d", ErrRoutes, ipTool, res.ExitCode)
+	}
+	return nil
 }
 
 // throughKit reports whether the system sends traffic for a into the interface of the

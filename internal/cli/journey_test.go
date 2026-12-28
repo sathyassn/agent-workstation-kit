@@ -59,7 +59,7 @@ type journey struct {
 
 // labHost reads and runs below the made-up machine.
 func labHost(l *partsLab) platform.HostReader {
-	return platform.HostReader{Root: l.root, Runner: labRunner{l}, CheckTool: func(string) error { return nil }}
+	return platform.HostReader{Root: l.root, Runner: labRunner{l}, Owner: func(string) int { return 0 }, CheckTool: func(string) error { return nil }}
 }
 
 type labRunner struct{ lab *partsLab }

@@ -60,11 +60,11 @@ type RecoveryTarget struct {
 	Saved string          `json:"saved,omitempty"`
 	Live  contract.Digest `json:"live,omitempty"`
 	Want  contract.Digest `json:"want,omitempty"`
-	// Command is the shell command that puts a target back which the kit
-	// leaves. It replaces or removes what is there.
+	// Command is the shell command that puts a setting back which the kit
+	// leaves. A file has none, because it can change before somebody types it.
 	Command string `json:"command,omitempty"`
-	// ByHand is the change that a person makes in an editor, when there is no
-	// command for it.
+	// ByHand says in words what a person does: for a file, which saved copy goes
+	// where with which owner and mode, and the way back of wskit.
 	ByHand string `json:"by_hand,omitempty"`
 	// Kept are copies of what the file held after a command of the kit, oldest
 	// first. An edit that a person made during the command is in one of them.
@@ -279,7 +279,7 @@ func (e *Engine) fileTarget(run contract.RunID, live, en ManifestEntry) Recovery
 		t.Saved = filepath.Join(e.backupDir(run), en.Data)
 	}
 	if t.NoFolder = live.noFolder; t.NoFolder == "" {
-		t.Command = commandBack(en, t.Saved)
+		t.ByHand = byHandBack(en, live, t.Saved)
 	}
 	if matchesTarget(en, live) {
 		t.Effect = EffectKeep
@@ -388,13 +388,23 @@ func (e *Engine) planPutBackOf(ctx context.Context, rec *Record) (*recovery, err
 		}
 		r.add(t, recoveryStep{live: live, entry: en, data: saved[en.Path]})
 	}
+	gone := map[contract.StateProviderName][]contract.StateKey{}
 	for _, s := range slices.Backward(after.Settings) {
 		t, step, err := e.settingTarget(ctx, s, s.Values[0])
 		if err != nil {
 			return nil, err
 		}
-		if t.Effect != EffectKeep && !r.ownsSetting(s, step.now) {
+		keeper, keeps := step.provider.(workKeeper)
+		switch {
+		case t.Effect != EffectKeep && !r.ownsSetting(s, step.now):
 			t = leave(t, r.after.why(t.Target))
+		case keeps && t.Effect != EffectKeep:
+			if t, err = keepWork(ctx, keeper, t, step, gone[step.provider.Name()]); err != nil {
+				return nil, err
+			}
+			if t.changes() {
+				gone[step.provider.Name()] = append(gone[step.provider.Name()], step.key)
+			}
 		}
 		r.add(t, step)
 	}

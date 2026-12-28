@@ -98,9 +98,11 @@ func validWay(w Way) bool { return w == WayPrivateSSH || w == WayRemoteDesktop |
 type Left struct {
 	Target string `json:"target"`
 	Reason string `json:"reason"`
-	// Saved is the copy from before the change, and Command puts it back.
+	// Saved is the copy from before the change. Command is from an earlier version and
+	// is no longer shown or written; ByHand says in words how a person puts it back.
 	Saved   string `json:"saved,omitempty"`
 	Command string `json:"command,omitempty"`
+	ByHand  string `json:"by_hand,omitempty"`
 	// Kept are copies of what somebody wrote to the target meanwhile.
 	Kept []string `json:"kept,omitempty"`
 }

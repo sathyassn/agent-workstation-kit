@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -299,11 +298,7 @@ func TestAuditAgentAfterAnInterruption(t *testing.T) {
 			"of audit-agent was interrupted", h.path(auditRecord) + ": it was not there before the run",
 		}, putBackArgs...).stderr
 	})
-	for _, m := range shownCommand.FindAllStringSubmatch(message, -1) {
-		if out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", m[1]).CombinedOutput(); err != nil { //nolint:gosec // the command under test
-			t.Fatalf("%s: %v\n%s", m[1], err, out)
-		}
-	}
+	followWords(t, message)
 	if got := h.read(t, auditRecord); got != "(absent)" {
 		t.Fatalf("the record is\n%s", got)
 	}

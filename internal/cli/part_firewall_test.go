@@ -45,7 +45,10 @@ type firewallScene struct {
 	login firewall.Login
 	// down says that the private network is not up now.
 	down bool
-	ufw  *platformtest.UFW
+	// ipv4Only puts the rules in the list for IPv4 only, as when they came while UFW
+	// left IPv6 out.
+	ipv4Only bool
+	ufw      *platformtest.UFW
 }
 
 func (s *firewallScene) journey(t *testing.T, config string) journey {
@@ -62,6 +65,9 @@ func (s *firewallScene) journey(t *testing.T, config string) journey {
 			}
 			if err := s.ufw.AddCards(firewallCard); err != nil {
 				t.Fatal(err)
+			}
+			if s.ipv4Only {
+				s.ufw.SetFamilyRules(s.rules, nil)
 			}
 			l.command = toolsOf(s.ufw)
 			p := firewallWith(firewall.Options{
@@ -140,6 +146,69 @@ func applyFirewall(t *testing.T, lab *partsLab, options ...string) {
 func undoFirewall(t *testing.T, lab *partsLab, way guard.Way) {
 	t.Helper()
 	lab.approved(t, []guard.Way{way}, "", "firewall", "revert", "--apply", "--approve-plan", lab.preview(t, "firewall", "revert").ApprovalPhrase)
+}
+
+// A12: the kit adds its rule beside a rule of a person that only IPv4 has. The undo
+// keeps it, because UFW would delete the rule of the person with it, and says so.
+// Without such a rule the undo takes the rule of the kit away as before.
+func TestFirewallUndoBesideYourRule(t *testing.T) {
+	t.Parallel()
+	const stays = "A rule of yours for port 22 was there before, so this rule stays. Remove it yourself if you do not need it."
+	for name, ipv4Only := range map[string]bool{"a rule of yours for IPv4 only": true, "no rule of yours": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := firewallScene{on: true, ipv4Only: ipv4Only}
+			undoWay := guard.Console // the undo closes SSH again
+			if ipv4Only {
+				s.rules, undoWay = []string{kitRule}, guard.PrivateNetworkSSH
+			}
+			j := s.journey(t, "")
+			lab, _ := j.lab(t)
+			applyFirewall(t, lab, j.withConfig(t)...)
+			// Verify keeps the way of the plan and does not decide anew.
+			lab.want(t, contract.ExitDone, "verified", "firewall", "verify")
+			lab.want(t, contract.ExitDone, "Nothing to change.", append([]string{"firewall", "apply"}, j.withConfig(t)...)...)
+			said := strings.Join(lab.preview(t, "firewall", "revert").Notes, "\n")
+			if strings.Contains(said, stays) != ipv4Only {
+				t.Errorf("the preview of the undo says %q: %t, want %t", stays, !ipv4Only, ipv4Only)
+			}
+			undoFirewall(t, lab, undoWay)
+			data, err := os.ReadFile(filepath.Join(lab.root, "/etc/ufw/user.rules")) //nolint:gosec // below the test's own folder
+			if err != nil {
+				t.Fatal(err)
+			}
+			v4, v6, _ := strings.Cut(string(data), "\nv6\n")
+			kept := strings.Contains(v6, kitRule+" comment")
+			if ipv4Only && (!strings.Contains(v4, kitRule) || !kept) {
+				t.Errorf("after the undo, your rule or the one beside it is gone:\n%s", data)
+			}
+			if !ipv4Only && strings.Contains(string(data), "port 22") {
+				t.Errorf("after the undo, a rule of the kit is left:\n%s", data)
+			}
+			lab.want(t, contract.ExitDone, "is not applied", "firewall", "status")
+		})
+	}
+}
+
+// A12: nobody confirms, so the timer takes the change back. The rule beside a rule of
+// the person stays, and that is settled: the take-back closes the run.
+func TestFirewallTakeBackBesideYourRule(t *testing.T) {
+	t.Parallel()
+	s := firewallScene{on: true, ipv4Only: true, rules: []string{kitRule}}
+	j := s.journey(t, "")
+	lab, _ := j.lab(t)
+	doc := lab.preview(t, append([]string{"firewall", "apply"}, j.withConfig(t)...)...)
+	lab.want(t, contract.ExitPersonMustAct, "waits for you", "firewall", "apply", "--apply", "--approve-plan", doc.ApprovalPhrase)
+	lab.timer.now += time.Hour
+	lab.check(t)
+	lab.want(t, contract.ExitDone, "is not applied", "firewall", "status")
+	data, err := os.ReadFile(filepath.Join(lab.root, "/etc/ufw/user.rules")) //nolint:gosec // below the test's own folder
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v4, _, _ := strings.Cut(string(data), "\nv6\n"); !strings.Contains(v4, kitRule) {
+		t.Errorf("the take-back took your rule away:\n%s", data)
+	}
 }
 
 // UFW was on before the kit and let no SSH in. The undo closes it again, so a person
@@ -336,6 +405,47 @@ func (r aloneHere) Connected(context.Context) ([]platform.NetworkConnection, err
 	c, err := platform.ParseConnection(r.here, r.there)
 	c.PIDs = []int{77}
 	return []platform.NetworkConnection{c}, err
+}
+
+// personAtScreen is a person at the screen of this machine, with a window that runs
+// wskit, while another program runs.
+type personAtScreen struct{ other string }
+
+func (r personAtScreen) Running(context.Context) ([]platform.RunningProcess, error) {
+	process := func(pid, parent, uid int, name string) platform.RunningProcess {
+		return platform.RunningProcess{ProcessIdentity: platform.ProcessIdentity{PID: pid, StartTime: "1", BootID: "boot"}, Parent: parent, UID: uid, Name: name}
+	}
+	self := os.Getpid()
+	out := []platform.RunningProcess{
+		process(10, 1, 501, "loginwindow"),
+		process(11, 1, 0, "gdm-session-wor"),
+		process(12, 11, 501, "gdm-wayland-ses"),
+		process(13, 1, 501, "terminal"),
+		process(self, 13, 0, "wskit"),
+	}
+	if r.other != "" {
+		out = append(out, process(20, 1, 501, r.other))
+	}
+	return out, nil
+}
+
+func (personAtScreen) Connected(context.Context) ([]platform.NetworkConnection, error) {
+	return nil, nil
+}
+
+// A program for remote control that runs without a connection that the system shows
+// leaves the person at the screen at the machine, and the login names it (A04).
+func TestFirewallScreenLoginWithRemoteScreen(t *testing.T) {
+	t.Parallel()
+	if got, err := ownLogin(t.Context(), personAtScreen{}); err != nil || got.Way != guard.Console || got.RemoteControl != "" {
+		t.Fatalf("alone at the screen: %+v, %v", got, err)
+	}
+	for _, other := range []string{"screensharingd", "ARDAgent", "TeamViewer", "gnome-remote-de"} {
+		got, err := ownLogin(t.Context(), personAtScreen{other})
+		if err != nil || got.Way != guard.Console || got.RemoteControl != other || got.Local.IsValid() {
+			t.Errorf("with %s: %+v, %v", other, got, err)
+		}
+	}
 }
 
 // The firewall gets the login as the safety timer finds it.

@@ -121,6 +121,9 @@ type settingAfter struct {
 	Provider contract.StateProviderName `json:"provider"`
 	Key      contract.StateKey          `json:"key"`
 	Values   []string                   `json:"values"`
+	// Intermediate lists known in-flight states between the previous and next
+	// values of a multi-step write, cleared once the write finishes or rolls back.
+	Intermediate []string `json:"intermediate,omitempty"`
 	// Placed and Left are as for a file.
 	Placed bool `json:"placed,omitempty"`
 	Left   bool `json:"left,omitempty"`
@@ -422,6 +425,9 @@ func (r *runAfter) mark(placed bool, targets []string) bool {
 	for i := range r.Settings {
 		if s := &r.Settings[i]; s.Placed != placed && slices.Contains(targets, s.label()) {
 			s.Placed, changed = placed, true
+			if placed {
+				s.Intermediate = nil
+			}
 		}
 	}
 	return changed
@@ -483,15 +489,15 @@ func (a *afterLog) update(change func(next *runAfter) bool) error {
 
 // addSetting makes the next value of a key durable, and with the first one the
 // value before the run.
-func (a *afterLog) addSetting(p contract.StateProviderName, k contract.StateKey, now, next string) error {
+func (a *afterLog) addSetting(p contract.StateProviderName, k contract.StateKey, now, next string, intermediate []string) error {
 	return a.update(func(r *runAfter) bool {
 		label := settingAfter{Provider: p, Key: k}.label()
 		i := slices.IndexFunc(r.Settings, func(s settingAfter) bool { return s.label() == label })
 		if i < 0 {
-			r.Settings = append(r.Settings, settingAfter{Provider: p, Key: k, Values: []string{now, next}})
+			r.Settings = append(r.Settings, settingAfter{Provider: p, Key: k, Values: []string{now, next}, Intermediate: slices.Clone(intermediate)})
 			return true
 		}
-		r.Settings[i].Values, r.Settings[i].Placed = append(slices.Clone(r.Settings[i].Values), next), false
+		r.Settings[i].Values, r.Settings[i].Intermediate, r.Settings[i].Placed = append(slices.Clone(r.Settings[i].Values), next), slices.Clone(intermediate), false
 		return true
 	})
 }
@@ -512,7 +518,7 @@ func (a *afterLog) dropSetting(label, failed string) error {
 		if n == 2 {
 			r.Settings = slices.Delete(r.Settings, i, i+1)
 		} else {
-			r.Settings[i].Values, r.Settings[i].Placed = slices.Clone(r.Settings[i].Values[:n-1]), true
+			r.Settings[i].Values, r.Settings[i].Intermediate, r.Settings[i].Placed = slices.Clone(r.Settings[i].Values[:n-1]), nil, true
 		}
 		return true
 	})
@@ -761,32 +767,82 @@ type LeftFile struct {
 	// Saved is the backup of the content before the run. It is empty when
 	// there was no file before.
 	Saved string
-	// Command is the one shell command that puts the target back.
+	// Command is the one shell command that puts a setting back. A file has none.
 	Command string
-	// ByHand is the change that a person makes in an editor, when there is no command.
+	// ByHand says in words what a person does, such as which saved copy goes where.
 	ByHand string
 	// Why is set when the target stays because of another one. Then there is no
 	// command.
 	Why string
 }
 
-// commandBack is the shell command that a person can run to put a left file
-// back into its state en, whose backup is saved. The target can change between
-// this text and the moment somebody runs it, so the command does not depend on
-// what is there now: install would write into a folder, also behind a link, and
-// rm removes a link and refuses a folder. Without the saved copy nothing is
-// removed.
-func commandBack(en ManifestEntry, saved string) string {
-	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+// hasMetadata says that the file of en had an access list or an extended attribute,
+// which a plain copy does not bring back. A security label (security.*) counts too;
+// only the date of the last use that macOS sets by itself does not.
+func hasMetadata(en ManifestEntry) bool {
+	if en.Kind != KindFile {
+		return false
+	}
+	acl := en.ACL != nil && (len(en.ACL.Access) > 0 || len(en.ACL.Default) > 0)
+	return acl || slices.ContainsFunc(en.Xattrs, func(x XattrEntry) bool { return string(x.Name) != xattrLastUsedDate })
+}
+
+// byHandBack says in words how a person puts a left file back into its state en, whose
+// backup is saved, in the words that follow "To go back to how it was before, ". It shows
+// no command: the target can change between this text and the moment somebody types a
+// command, and a copy brings back neither an access list nor a security label. It
+// promises nothing that this version does not do: wskit does not put the file back for
+// the person. A copy through a link would overwrite the file that the link points to, so
+// the person looks first. It is empty for an entry that has no file to put back.
+//
+// It is the one place for these words; the recovery of every part, the MCP receipt
+// included, uses it. live is the target as it is now: when it is a link, the words give
+// no step at all, only the link and its target (linkWords).
+func byHandBack(en, live ManifestEntry, saved string) string {
+	if live.Kind == KindSymlink {
+		return linkWords(en.Path, live.Link)
+	}
+	// The inspector can see a link only as something other than a file.
+	if live.Kind == kindOther {
+		if link, err := os.Readlink(en.Path); err == nil {
+			return linkWords(en.Path, link)
+		}
+		if notOrdinary(en.Path) {
+			return notFileWords(en.Path)
+		}
+	}
 	switch en.Kind {
 	case KindFile:
-		return fmt.Sprintf("test -f %s && rm -f %s && install -o %d -g %d -m %04o %s %s",
-			quote(saved), quote(en.Path), en.UID, en.GID, shellMode(en.Mode), quote(saved), quote(en.Path))
+		text := fmt.Sprintf("look first whether %s is a link or a folder. If it is, stop and copy nothing. Otherwise copy %s to %s, with the owner %d:%d and the mode %04o",
+			en.Path, saved, en.Path, en.UID, en.GID, shellMode(en.Mode))
+		if hasMetadata(en) {
+			text += ", and give it its access list and extended attributes from before, which a copy does not bring back"
+		}
+		return text + "."
 	case KindAbsent:
-		return "rm " + quote(en.Path)
+		return "remove " + en.Path + ", which was not there before."
 	default:
 		return ""
 	}
+}
+
+// notOrdinary reports whether something other than an ordinary file or a link
+// stands at path now, such as a folder.
+func notOrdinary(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && !info.Mode().IsRegular() && info.Mode()&fs.ModeSymlink == 0
+}
+
+// notFileWords names a target that is no ordinary file now, such as a folder. A copy
+// would go into it, and a removal could take what is in it, so there is no step.
+func notFileWords(path string) string {
+	return path + " is no ordinary file now, for example a folder. wskit gives no step to copy or remove anything there. Decide yourself what belongs at " + path + "."
+}
+
+// linkWords names a target that is a link now, and its target. It gives no step to
+// copy or edit: either would change the file that the link points to.
+func linkWords(path, target string) string {
+	return path + " is a link to " + target + " now. wskit gives no step to copy or change anything through it. Decide yourself what belongs at " + path + "."
 }
 
 // shellMode is the number that chmod and install use for m.
@@ -891,23 +947,12 @@ func (err *FilesLeftError) forScope(scope contract.Scope) {
 	if err == nil || scope != contract.ScopeRoot {
 		return
 	}
+	// Only a setting has a command, one program. A file has words only (byHandBack).
 	for i, f := range err.Files {
 		if f.Command != "" {
-			err.Files[i].Command = withSudo(f)
+			err.Files[i].Command = "sudo " + f.Command
 		}
 	}
-}
-
-// withSudo returns the command of f with sudo before each program in it.
-func withSudo(f LeftFile) string {
-	const and = " && "
-	if f.Saved == "" { // rm alone
-		return "sudo " + f.Command
-	}
-	if strings.Contains(f.Path+f.Saved, and) { // then not every one of them separates two programs
-		return "sudo sh -c '" + strings.ReplaceAll(f.Command, "'", `'\''`) + "'"
-	}
-	return "sudo " + strings.ReplaceAll(f.Command, and, and+"sudo ")
 }
 
 // orNil returns err as an error, or nil when no target was left.

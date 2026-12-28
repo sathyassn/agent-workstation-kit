@@ -131,6 +131,19 @@ ELIGIBLE_SHELL_PATTERNS: tuple[str, ...] = (
     "sh",
 )
 
+# Interpreters whose script arguments decide whether they are running a
+# protected agent, Orca, or the watchdog itself.
+INTERPRETER_PATTERNS: tuple[str, ...] = (
+    "node",
+    "tsx",
+    "python",
+    "python3",
+    "python3.*",
+    "Python",
+    "bash",
+    "sh",
+)
+
 # A program file inside the Orca app belongs to Orca, whatever its name is.
 _ORCA_APP_RE = re.compile(r"/Orca(?: [^/]*)?\.app/")
 # The same for a script inside the app that an interpreter runs: the first
@@ -212,6 +225,7 @@ class ProcessInfo:
     start_time: int = 0
     state: str = ""
     start_lstart: str = ""
+    args_known: bool = True
 
 
 @dataclass(frozen=True)
@@ -219,7 +233,7 @@ class HostMetrics:
     platform: str
     timestamp: float
     mem_total_bytes: int = 0
-    mem_available_bytes: int = 0
+    mem_available_bytes: int | None = None
     slice_mem_current_bytes: int | None = None
     slice_mem_max_bytes: int | None = None
     psi_mem_full_avg10: float = 0.0
@@ -453,6 +467,8 @@ def is_protected_process(proc: ProcessInfo, config: WatchdogConfig) -> bool:
     )
     comm_base = os.path.basename(proc.comm.strip())
     if _matches_any(comm_base, patterns):
+        return True
+    if not proc.args_known and _matches_any(comm_base, INTERPRETER_PATTERNS):
         return True
 
     # Also protect the watchdog script itself when invoked via python3.
@@ -721,6 +737,7 @@ class WatchdogEngine:
             if (
                 not host_pressure_reason
                 and host.mem_total_bytes > 0
+                and host.mem_available_bytes is not None
                 and host.mem_available_bytes < int(cfg.linux_mem_available_floor_gib * GIB)
             ):
                 host_pressure_reason = (
@@ -733,6 +750,7 @@ class WatchdogEngine:
                 host_pressure_reason = "macos_memory_pressure_critical"
             elif (
                 host.mem_total_bytes > 0
+                and host.mem_available_bytes is not None
                 and host.mem_available_bytes < int(cfg.macos_free_ram_floor_gib * GIB)
             ):
                 host_pressure_reason = (
@@ -759,6 +777,13 @@ class WatchdogEngine:
             if top.rss_bytes >= min_rss_bytes:
                 scope = resolve_target_scope(top, all_procs, cfg, by_pid)
                 self._last_host_mem_action_ts = host.timestamp
+                metrics: dict[str, float | int | str] = {
+                    "rss_mib": round(top.rss_bytes / MIB, 1),
+                    "sustained_ticks": self._host_mem_pressure_ticks,
+                    **self._shortage_metrics(host.timestamp, top),
+                }
+                if host.mem_available_bytes is not None:
+                    metrics["mem_available_gib"] = round(host.mem_available_bytes / GIB, 2)
                 out.append(
                     PlannedAction(
                         dimension="memory",
@@ -768,12 +793,7 @@ class WatchdogEngine:
                         target_scope=scope,
                         use_sigstop=False,
                         reason=f"{host_pressure_reason} sustained {self._host_mem_pressure_ticks} ticks",
-                        metrics={
-                            "rss_mib": round(top.rss_bytes / MIB, 1),
-                            "mem_available_gib": round(host.mem_available_bytes / GIB, 2),
-                            "sustained_ticks": self._host_mem_pressure_ticks,
-                            **self._shortage_metrics(host.timestamp, top),
-                        },
+                        metrics=metrics,
                         start_time=top.start_time,
                         expected_comm=top.comm,
                         start_lstart=top.start_lstart,
@@ -1776,7 +1796,7 @@ def collect_linux_snapshot(
 ) -> Snapshot:
     now = time.monotonic()
     mem_total = 0
-    mem_avail = 0
+    mem_avail: int | None = None
     swap_total = 0
     swap_free = 0
     try:
@@ -1862,10 +1882,11 @@ def collect_linux_snapshot(
             pass
 
         cmdline = ""
+        args_known = True
         try:
             cmdline = (pdir / "cmdline").read_text(encoding="utf-8", errors="replace")
         except OSError:
-            pass
+            args_known = False
 
         write_bytes = 0
         try:
@@ -1891,6 +1912,7 @@ def collect_linux_snapshot(
                 write_bytes=write_bytes,
                 start_time=start_time,
                 state=state,
+                args_known=args_known,
             )
         )
 
@@ -1958,8 +1980,8 @@ def parse_macos_swapusage(output: str) -> int:
     return int(val * mult)
 
 
-def parse_macos_vm_stat(output: str) -> tuple[int, int, int]:
-    """Return (available_bytes, pageins, pageouts) from `vm_stat`."""
+def parse_macos_vm_stat(output: str) -> tuple[int | None, int, int]:
+    """Return (available_bytes_or_none, pageins, pageouts) from `vm_stat`."""
     page_size = 4096
     m = re.search(r"page size of (\d+) bytes", output)
     if m:
@@ -1974,9 +1996,11 @@ def parse_macos_vm_stat(output: str) -> tuple[int, int, int]:
         if digits:
             counts[k.strip()] = int(digits)
 
-    free_pages = counts.get("Pages free", 0) + counts.get("Pages inactive", 0)
     pageins = counts.get("Pageins", 0)
     pageouts = counts.get("Pageouts", 0)
+    if "Pages free" not in counts and "Pages inactive" not in counts:
+        return (None, pageins, pageouts)
+    free_pages = counts.get("Pages free", 0) + counts.get("Pages inactive", 0)
     return (free_pages * page_size, pageins, pageouts)
 
 
@@ -2098,7 +2122,8 @@ def parse_darwin_ps_output(
                 comm = parts[6].strip()
             except ValueError:
                 continue
-        cmdline = args_by_pid.get(pid, comm)
+        args_known = pid in args_by_pid
+        cmdline = args_by_pid[pid] if args_known else comm
         write_bytes = (
             write_bytes_fn(pid)
             if (write_bytes_fn is not None and (target_uid is None or uid == target_uid))
@@ -2118,6 +2143,7 @@ def parse_darwin_ps_output(
                 write_bytes=write_bytes,
                 state=state,
                 start_lstart=start_lstart,
+                args_known=args_known,
             )
         )
     return processes

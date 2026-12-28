@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -138,5 +139,55 @@ func TestRestorePointsCLI(t *testing.T) {
 	re := runCLIWithOpts(Options{}, "restore-points", "--journal", t.TempDir())
 	if re.err != nil || !strings.Contains(re.stdout, "No restore points") {
 		t.Fatalf("empty restore-points = (err=%v, stdout=%q)", re.err, re.stdout)
+	}
+
+	// Without HOME and without an answer of the system, XDG_STATE_HOME alone does
+	// not name the folder.
+	rx := runCLIWithOpts(Options{
+		Getenv: func(k string) string {
+			if k == xdgStateHomeEnv {
+				return filepath.Dir(filepath.Dir(journal))
+			}
+			return ""
+		},
+		AgentPlacement: &AgentPlacementHooks{LookupUID: func(string) (*user.User, error) { return nil, user.UnknownUserIdError(0) }},
+	}, "restore-points")
+	if rx.err == nil || !strings.Contains(rx.err.Error(), "the state folder of this account cannot be found") {
+		t.Fatalf("restore-points without HOME and account = (err=%v, stdout=%q)", rx.err, rx.stdout)
+	}
+}
+
+// The account home is looked up once: a second lookup that fails must not let
+// XDG_STATE_HOME name the folder after the first one gave the home.
+func TestDefaultJournalDirLooksUpTheHomeOnce(t *testing.T) {
+	t.Parallel()
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := t.TempDir()
+	lookups := 0
+	opts := Options{
+		Getenv: func(k string) string {
+			if k == xdgStateHomeEnv {
+				return elsewhere
+			}
+			return ""
+		},
+		AgentPlacement: &AgentPlacementHooks{LookupUID: func(id string) (*user.User, error) {
+			lookups++
+			if lookups > 1 {
+				return nil, user.UnknownUserIdError(0)
+			}
+			return &user.User{Uid: id, HomeDir: home}, nil
+		}},
+	}
+	got, err := defaultJournalDir(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(home, ".local", "state", kitFolderName, defaultJournal)
+	if got != want || lookups != 1 {
+		t.Fatalf("defaultJournalDir = %q after %d lookups, want %q after one", got, lookups, want)
 	}
 }

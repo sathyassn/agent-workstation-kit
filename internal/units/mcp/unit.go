@@ -38,16 +38,25 @@ const (
 	byChoice      = "as you chose"
 )
 
+// LoginState says what the kit knows about who uses this login.
+type LoginState int
+
+// Known states of the stored login answer.
+const (
+	LoginUnknown LoginState = iota
+	LoginPerson
+	LoginAgents
+)
+
 // Options say which account the unit serves.
 type Options struct {
 	// Home is the home folder, and StateDir the state folder of the kit.
 	Home, StateDir string
 	Catalog        *Catalog
 	Replace        Replace
-	// AgentsOnly says whether only agents use the login. Without it, or in doubt, the
-	// login belongs to a person.
-	AgentsOnly func(ctx context.Context) bool
-	Getenv     func(string) string
+	// LoginStatus returns who uses this login and any read problem when unknown.
+	LoginStatus func(ctx context.Context) (LoginState, string)
+	Getenv      func(string) string
 }
 
 // Unit gives every agent program of one account the same MCP servers.
@@ -149,14 +158,15 @@ type step struct {
 }
 
 type plan struct {
-	choice  choice
-	before  string // the value of the record, or empty
-	want    string
-	steps   []step
-	notes   []string
-	signIns []string
-	chosen  []contract.ConfigKey
-	blocked []string
+	choice           choice
+	before           string // the value of the record, or empty
+	want             string
+	steps            []step
+	notes            []string
+	signIns          []string
+	chosen           []contract.ConfigKey
+	blocked          []string
+	connectorBlocked []string
 }
 
 func (b *plan) block(format string, args ...any) {
@@ -253,6 +263,14 @@ func (u *Unit) addProgram(ctx context.Context, b *plan, p program) (there bool, 
 		return false, nil
 	}
 	if state != folderValue && state != valueNone {
+		if p.connectors != "" {
+			if off, keepUnknown, _, _ := u.connectorsWant(ctx, b, filepath.Join(u.o.Home, p.connectors)); off || keepUnknown {
+				msg := fmt.Sprintf("%s is a link or not a folder, so wskit leaves %s alone and the connectors of the claude.ai account cannot be turned off. Replace %s with a regular folder, or set allow_chat_connectors = true under [mcp]", folder.path, p.name, folder.path)
+				b.block("%s", msg)
+				b.connectorBlocked = append(b.connectorBlocked, msg)
+				return true, nil
+			}
+		}
 		b.note("%s is a link or not a folder, so wskit leaves %s alone.", folder.path, p.name)
 		return true, nil
 	}
@@ -262,7 +280,15 @@ func (u *Unit) addProgram(ctx context.Context, b *plan, p program) (there bool, 
 	if err := u.addServers(ctx, b, p, file, hasFile); err != nil {
 		return true, err
 	}
-	if p.connectors == "" || state == valueNone {
+	if p.connectors == "" {
+		return true, nil
+	}
+	if state == valueNone {
+		if off, keepUnknown, _, _ := u.connectorsWant(ctx, b, filepath.Join(u.o.Home, p.connectors)); off || keepUnknown {
+			msg := fmt.Sprintf("%s is missing, so the connectors of the claude.ai account cannot be turned off. Create %s, or set allow_chat_connectors = true under [mcp]", folder.path, folder.path)
+			b.block("%s", msg)
+			b.connectorBlocked = append(b.connectorBlocked, msg)
+		}
 		return true, nil
 	}
 	return true, u.addConnectors(ctx, b, filepath.Join(u.o.Home, p.connectors))
@@ -293,6 +319,12 @@ func (u *Unit) addServers(ctx context.Context, b *plan, p program, file place, h
 		b.block("%s is a link, or not a regular file of this account, so wskit does not change it", file.path)
 		return nil
 	}
+	if leftovers, err := findUnfinished(file.path); err != nil {
+		return err
+	} else if len(leftovers) > 0 {
+		b.block("%s", unfinishedCopySentence(strings.Join(leftovers, ", "), file.path))
+		return nil
+	}
 	var steps []step
 	adds := false
 	for _, id := range u.o.Catalog.Names() {
@@ -317,6 +349,14 @@ func (u *Unit) addServers(ctx context.Context, b *plan, p program, file place, h
 				b.signIns = append(b.signIns, u.signIn(p, server))
 			}
 		case ours || (wrote != "" && now != valueNone): // an edited one stops the apply; see StatusWithReceipt
+			keys, err := u.settings.extraKeys(ctx, s.place)
+			if err != nil {
+				return err
+			}
+			if len(keys) > 0 {
+				b.block("%s: the server %s holds your own settings (%s), so wskit does not remove it. Remove those settings there first, or remove the server by hand", file.path, id, strings.Join(keys, ", "))
+				continue
+			}
 		default:
 			continue
 		}
@@ -366,19 +406,39 @@ func (u *Unit) signIn(p program, server Server) string {
 	return text
 }
 
+func (u *Unit) connectorsWant(ctx context.Context, b *plan, path string) (off, keepUnknown bool, wrote contract.Digest, loginProblem string) {
+	login := LoginUnknown
+	if u.o.LoginStatus != nil {
+		login, loginProblem = u.o.LoginStatus(ctx)
+	}
+	wrote = u.left(label(place{kind: placeConnectors, path: path}.key()))
+	if allow := b.choice.AllowChatConnectors; allow != nil {
+		off = !*allow
+		return off, false, wrote, loginProblem
+	}
+	switch login {
+	case LoginAgents:
+		off = true
+	case LoginPerson:
+		off = false
+	default:
+		keepUnknown = wrote != ""
+	}
+	return off, keepUnknown, wrote, loginProblem
+}
+
 // addConnectors plans the switch that keeps Claude Code from loading the connectors
 // of a claude.ai account.
 func (u *Unit) addConnectors(ctx context.Context, b *plan, path string) error {
-	agents := u.o.AgentsOnly != nil && u.o.AgentsOnly(ctx)
-	off := agents
-	if allow := b.choice.AllowChatConnectors; allow != nil {
-		off = !*allow
-	}
 	s := step{place: place{kind: placeConnectors, path: path}}
-	wrote := u.left(label(s.place.key()))
-	if !off && wrote == "" {
+	off, keepUnknown, wrote, loginProblem := u.connectorsWant(ctx, b, path)
+	if !off && !keepUnknown && wrote == "" {
 		if b.choice.AllowChatConnectors == nil {
-			b.note("The connectors of the claude.ai account stay as they are in Claude Code, because this login counts as the login of a person. To turn them off here, set allow_chat_connectors = false under [mcp].")
+			if loginProblem != "" {
+				b.note("wskit could not read who uses this login (%s), so the connectors of the claude.ai account stay as they are. To turn them off here, set allow_chat_connectors = false under [mcp].", loginProblem)
+			} else {
+				b.note("The connectors of the claude.ai account stay as they are in Claude Code, because this login counts as the login of a person. To turn them off here, set allow_chat_connectors = false under [mcp].")
+			}
 		}
 		return nil
 	}
@@ -388,7 +448,23 @@ func (u *Unit) addConnectors(ctx context.Context, b *plan, path string) error {
 		return err
 	}
 	if isOther(hasFile) {
+		if off || keepUnknown {
+			msg := fmt.Sprintf("%s is a link, or not a regular file of this account. So wskit leaves it alone, and the connectors of the claude.ai account cannot be turned off. Replace it with a regular file, or set allow_chat_connectors = true under [mcp]", path)
+			b.block("%s", msg)
+			b.connectorBlocked = append(b.connectorBlocked, msg)
+			return nil
+		}
 		b.note("%s is a link, or not a regular file of this account. So wskit leaves it alone, and the connectors of the claude.ai account stay as they are.", path)
+		return nil
+	}
+	if leftovers, err := findUnfinished(path); err != nil {
+		return err
+	} else if len(leftovers) > 0 {
+		msg := unfinishedCopySentence(strings.Join(leftovers, ", "), path)
+		b.block("%s", msg)
+		if off || keepUnknown {
+			b.connectorBlocked = append(b.connectorBlocked, msg)
+		}
 		return nil
 	}
 	now, ok, err := u.at(ctx, b, s.place)
@@ -396,6 +472,22 @@ func (u *Unit) addConnectors(ctx context.Context, b *plan, path string) error {
 		return err
 	}
 	s.now = now
+	if keepUnknown {
+		why := "no stored answer to who uses this login was found"
+		if loginProblem != "" {
+			why = loginProblem
+		}
+		if now == valueOn {
+			s.want = valueOn
+			b.steps = append(b.steps, s)
+			b.note("wskit keeps the connectors of the claude.ai account off in Claude Code, because who uses this login is not known (%s). To turn them on again, answer `wskit agent-settings apply --login-used-by person --apply` or set allow_chat_connectors = true under [mcp].", why)
+		} else {
+			msg := fmt.Sprintf("%s: wskit previously turned off the connectors of the claude.ai account, who uses this login is not known (%s), and %s is no longer true. Answer `wskit agent-settings apply --login-used-by person --apply` or set allow_chat_connectors under [mcp]", path, why, connectorsOff)
+			b.block("%s", msg)
+			b.connectorBlocked = append(b.connectorBlocked, msg)
+		}
+		return nil
+	}
 	switch {
 	case off && now == valueNone:
 		if hasFile == valueNone {
@@ -412,7 +504,9 @@ func (u *Unit) addConnectors(ctx context.Context, b *plan, path string) error {
 		s.want = valueOn
 		b.steps = append(b.steps, s)
 	case off:
-		b.note("%s already sets %s to something else. wskit did not write it, so it stays.", path, connectorsOff)
+		msg := fmt.Sprintf("%s already sets %s to something else. wskit did not write it, so it stays. Remove it there, or set allow_chat_connectors = true under [mcp]", path, connectorsOff)
+		b.block("%s", msg)
+		b.connectorBlocked = append(b.connectorBlocked, msg)
 	case now != valueNone: // the kit wrote it, or the check for edits stops the apply
 		b.steps = append(b.steps, s)
 		why, more := "because this login counts as the login of a person now", " To keep them off, set allow_chat_connectors = false under [mcp]."
@@ -571,7 +665,12 @@ func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, er
 }
 
 func (u *Unit) check(ctx context.Context, b *plan) (contract.Result, error) {
-	record := slices.Clone(b.blocked)
+	var record []string
+	for _, msg := range b.blocked {
+		if !slices.Contains(b.connectorBlocked, msg) {
+			record = append(record, msg)
+		}
+	}
 	if len(record) == 0 {
 		data, value, err := readFile(u.record)
 		if err != nil {
@@ -584,7 +683,8 @@ func (u *Unit) check(ctx context.Context, b *plan) (contract.Result, error) {
 			record = append(record, u.record+" was changed, or names other servers")
 		}
 	}
-	var servers, connectors []string
+	var servers []string
+	connectors := slices.Clone(b.connectorBlocked)
 	for _, s := range b.steps {
 		now, err := u.settings.look(ctx, s.place.key())
 		if err != nil {

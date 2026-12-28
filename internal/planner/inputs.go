@@ -306,9 +306,12 @@ type Accounts struct {
 	Protected        []string         `json:"protected"`
 }
 
+// DefaultSetupAccount is the name of the setup account when the inputs name none.
+const DefaultSetupAccount = "setup-user"
+
 func (n AccountNames) resolve(topology contract.Topology, ssh bool) (Accounts, error) {
 	if n.Setup == "" {
-		n.Setup = "setup-user"
+		n.Setup = DefaultSetupAccount
 	}
 	a := Accounts{
 		Admin: n.Setup, People: []string{n.Setup}, Agent: n.Setup, PackageOwner: n.Setup,

@@ -4,8 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -15,86 +13,32 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
 )
 
-// These tests cover the command that the kit shows for a file that it leaves.
+// These tests cover what the kit says about a file that it leaves. It shows no command,
+// because the file can change before somebody types it: it says in words which copy goes
+// where, with which owner and mode, and names the way back of wskit.
 
-// commandFor returns the command that err shows for name.
-func (w *placementWorld) commandFor(t *testing.T, err error, name string) string {
+// wordsFor returns what err says a person does for name.
+func (w *placementWorld) wordsFor(t *testing.T, err error, name string) string {
 	t.Helper()
 	var changed *engine.ChangedError
 	if !errors.As(err, &changed) {
 		t.Fatalf("err = %v, want the changed files named", err)
 	}
 	for _, target := range changed.Targets {
-		if target.Target == w.path(name) && target.Command != "" && strings.Contains(err.Error(), target.Command) {
-			return target.Command
+		if target.Target == w.path(name) && target.ByHand != "" && strings.Contains(err.Error(), target.ByHand) {
+			if target.Command != "" {
+				t.Errorf("a command is shown for %s: %s", name, target.Command)
+			}
+			return target.ByHand
 		}
 	}
-	t.Fatalf("no command is shown for %s: %v", name, err)
+	t.Fatalf("no words are shown for %s: %v", name, err)
 	return ""
 }
 
-// replacedDuringUndo undoes an apply while somebody replaces name directly
-// before its turn, and returns the command that is shown for it.
-func replacedDuringUndo(t *testing.T, w *placementWorld, name string, replace func(path string) error) string {
-	t.Helper()
-	w.mustApply(t, true)
-	done := false
-	w.fault = func(engine.Point) {
-		if !done && w.noted(name) {
-			done = true
-			if err := errors.Join(os.Remove(w.path(name)), replace(w.path(name))); err != nil {
-				t.Error(err)
-			}
-		}
-	}
-	_, err := w.undo(t)
-	w.fault = nil
-	if !done {
-		t.Fatal("nobody replaced the file")
-	}
-	assertExit(t, "undo", err, contract.ExitDriftFound)
-	return w.commandFor(t, err, name)
-}
-
-// A folder that appeared at the place of a file stops the command. It must not
-// write the saved file into the folder.
-func TestShownCommandStopsAtAFolder(t *testing.T) {
-	requireFaultInjection(t)
-	t.Parallel()
-	const name = ".zshrc"
-	w := newPlacementWorld(t)
-	line := replacedDuringUndo(t, w, name, func(path string) error { return os.Mkdir(path, 0o700) })
-	out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", line).CombinedOutput() //nolint:gosec // the command under test
-	if err == nil {
-		t.Errorf("%s succeeded: %s", line, out)
-	}
-	if inside, err := os.ReadDir(w.path(name)); err != nil || len(inside) > 0 {
-		t.Errorf("the folder holds %v (%v), want it empty", inside, err)
-	}
-}
-
-// A link to a folder is replaced, and the folder stays as it is.
-func TestShownCommandReplacesALinkToAFolder(t *testing.T) {
-	requireFaultInjection(t)
-	t.Parallel()
-	const name = ".zshrc"
-	w := newPlacementWorld(t)
-	before := w.live(t)[name]
-	folder := filepath.Join(w.dir, "folder")
-	if err := os.Mkdir(folder, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	runShown(t, replacedDuringUndo(t, w, name, func(path string) error { return os.Symlink(folder, path) }))
-	if got := w.live(t)[name]; got != before {
-		t.Errorf("%s = %q, want %q", name, got, before)
-	}
-	if inside, err := os.ReadDir(folder); err != nil || len(inside) > 0 {
-		t.Errorf("the folder holds %v (%v), want it empty", inside, err)
-	}
-}
-
-// The command gives the file back its owner, its group and all its mode bits.
-func TestShownCommandRestoresOwnerAndMode(t *testing.T) {
+// The words give the file back its owner, its group and all its mode bits, and a person
+// who follows them gets the file from before.
+func TestShownWordsRestoreOwnerAndMode(t *testing.T) {
 	t.Parallel()
 	const name = ".bashrc"
 	w := newPlacementWorld(t)
@@ -109,34 +53,18 @@ func TestShownCommandRestoresOwnerAndMode(t *testing.T) {
 	w.edit(t, name)
 	_, err := w.undo(t)
 	assertExit(t, "undo", err, contract.ExitDriftFound)
-	line := w.commandFor(t, err, name)
-	if owner := fmt.Sprintf("-o %d -g %d -m 4640 ", was.Uid, was.Gid); !strings.Contains(line, owner) {
-		t.Errorf("command = %s, want %q in it", line, owner)
+	words := w.wordsFor(t, err, name)
+	if owner := fmt.Sprintf(" to %s, with the owner %d:%d and the mode 4640.", w.path(name), was.Uid, was.Gid); !strings.Contains(words, owner) {
+		t.Errorf("words = %s, want %q in them", words, owner)
 	}
-	runShown(t, line)
+	if !strings.HasPrefix(words, "look first whether "+w.path(name)+" is a link or a folder. If it is, stop and copy nothing.") || strings.Contains(err.Error(), "run: ") {
+		t.Errorf("the words do not say to look for a link first, or a command is shown: %v", err)
+	}
+	doByHand(t, words, "")
 	if got := w.live(t)[name]; got != before {
 		t.Errorf("%s = %q, want %q", name, got, before)
 	}
 	if now := stat(t, w.path(name)); now.Uid != was.Uid || now.Gid != was.Gid || now.Mode != was.Mode {
 		t.Errorf("owner %d, group %d, mode %o; want %d, %d, %o", now.Uid, now.Gid, now.Mode, was.Uid, was.Gid, was.Mode)
 	}
-}
-
-// Without the saved copy the command removes nothing.
-func TestShownCommandNeedsTheSavedCopy(t *testing.T) {
-	t.Parallel()
-	const name = ".bashrc"
-	w := newPlacementWorld(t)
-	w.mustApply(t, true)
-	w.edit(t, name)
-	_, err := w.undo(t)
-	line := w.commandFor(t, err, name)
-	if err := os.RemoveAll(filepath.Join(w.journal, "backups")); err != nil {
-		t.Fatal(err)
-	}
-	was := w.live(t)
-	if out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", line).CombinedOutput(); err == nil { //nolint:gosec // the command under test
-		t.Errorf("%s succeeded without the saved copy: %s", line, out)
-	}
-	assertFiles(t, "after the command", w.live(t), was)
 }

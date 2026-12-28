@@ -22,6 +22,24 @@ type Login struct {
 	// Local is the end of the connection on this machine. It is not valid at the
 	// machine itself. Never print its address.
 	Local netip.AddrPort
+	// RemoteControl names a program for remote control that runs while the login is
+	// at the screen. wskit cannot tell whether the person came through it.
+	RemoteControl string
+}
+
+// atTheMachine is the one sentence for a login at the machine itself. While a known
+// program for remote control runs, it says only that the Kit cannot tell (A04).
+func (l Login) atTheMachine() string {
+	if l.RemoteControl != "" {
+		return RemoteControlWarning(l.RemoteControl)
+	}
+	return consoleLogin
+}
+
+// RemoteControlWarning is what a person reads when a program for remote control runs
+// while they are at the screen: wskit cannot tell whether they came through it.
+func RemoteControlWarning(program string) string {
+	return program + " is running. The Kit cannot tell whether somebody is connected through it. If you are, do not go on."
 }
 
 // network reports a login that comes over a network.

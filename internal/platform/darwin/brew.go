@@ -17,7 +17,10 @@ import (
 const (
 	envTool       = "/usr/bin/env"
 	brewInstall   = "install"
+	brewReinstall = "reinstall"
+	brewCaskFlag  = "--cask"
 	appsFolder    = "/Applications"
+	appInfoPlist  = "Contents/Info.plist"
 	brewCellar    = "Cellar"
 	brewCaskroom  = "Caskroom"
 	caskEntryMark = "cask/"
@@ -114,47 +117,102 @@ func (b Brew) Ready() error {
 	return nil
 }
 
-// Missing returns the programs of want that are not installed. It reads folders
-// and needs neither Homebrew nor its owner.
-func (b Brew) Missing(ctx context.Context, want ...BrewPackage) ([]BrewPackage, error) {
+func (b Brew) hasApp(app string) (bool, error) {
+	appPath := b.Host.Path(filepath.Join(appsFolder, app))
+	info, err := os.Stat(appPath)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("look for %s: %w", app, err)
+	}
+	if !info.IsDir() {
+		return false, nil
+	}
+	pinfo, err := os.Stat(filepath.Join(appPath, appInfoPlist))
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("look for %s: %w", app, err)
+	}
+	return pinfo.Mode().IsRegular(), nil
+}
+
+// Plan splits the missing programs of want into those that need `brew install`
+// and casks already recorded in Caskroom whose app bundle is missing and need
+// `brew reinstall`. It reads folders and needs neither Homebrew nor its owner.
+func (b Brew) Plan(ctx context.Context, want ...BrewPackage) (install, reinstall []BrewPackage, err error) {
 	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("read Homebrew: %w", err)
+		return nil, nil, fmt.Errorf("read Homebrew: %w", err)
 	}
 	entries, err := readHomebrew(b.Host)
 	if err != nil {
+		return nil, nil, err
+	}
+	recorded := map[string]bool{}
+	for _, e := range entries {
+		recorded[e.Name] = true
+	}
+	for _, p := range want {
+		if err := p.check(); err != nil {
+			return nil, nil, err
+		}
+		if p.App != "" {
+			ok, err := b.hasApp(p.App)
+			if err != nil {
+				return nil, nil, err
+			}
+			if ok {
+				continue
+			}
+			if p.Cask && recorded[p.entry()] {
+				reinstall = append(reinstall, p)
+			} else {
+				install = append(install, p)
+			}
+			continue
+		}
+		if recorded[p.entry()] {
+			continue
+		}
+		install = append(install, p)
+	}
+	return install, reinstall, nil
+}
+
+// Missing returns the programs of want that are not installed. It reads folders
+// and needs neither Homebrew nor its owner.
+func (b Brew) Missing(ctx context.Context, want ...BrewPackage) ([]BrewPackage, error) {
+	install, reinstall, err := b.Plan(ctx, want...)
+	if err != nil {
 		return nil, err
 	}
-	installed := map[string]bool{}
-	for _, e := range entries {
-		installed[e.Name] = true
+	if len(install) == 0 && len(reinstall) == 0 {
+		return nil, nil
+	}
+	need := make(map[BrewPackage]bool, len(install)+len(reinstall))
+	for _, p := range install {
+		need[p] = true
+	}
+	for _, p := range reinstall {
+		need[p] = true
 	}
 	var missing []BrewPackage
 	for _, p := range want {
-		if err := p.check(); err != nil {
-			return nil, err
+		if need[p] {
+			missing = append(missing, p)
 		}
-		if installed[p.entry()] {
-			continue
-		}
-		if p.App != "" {
-			_, err := os.Lstat(b.Host.Path(filepath.Join(appsFolder, p.App)))
-			if err == nil {
-				continue
-			}
-			if !errors.Is(err, fs.ErrNotExist) {
-				return nil, fmt.Errorf("look for %s: %w", p.App, err)
-			}
-		}
-		missing = append(missing, p)
 	}
 	return missing, nil
 }
 
 // Install installs what is missing of want: first the command line programs, then
-// those with a window. A second call with nothing missing does nothing.
+// those with a window. A cask still listed in Caskroom whose app bundle is gone is
+// reinstalled. A second call with nothing missing does nothing.
 func (b Brew) Install(ctx context.Context, tx contract.Tx, want ...BrewPackage) error {
-	missing, err := b.Missing(ctx, want...)
-	if err != nil || len(missing) == 0 {
+	install, reinstall, err := b.Plan(ctx, want...)
+	if err != nil || (len(install) == 0 && len(reinstall) == 0) {
 		return err
 	}
 	if err := b.Ready(); err != nil {
@@ -165,29 +223,36 @@ func (b Brew) Install(ctx context.Context, tx contract.Tx, want ...BrewPackage) 
 		return err
 	}
 	var runErrs []error
-	for _, kind := range []struct {
+	for _, step := range []struct {
+		verb string
 		flag string
 		cask bool
-	}{{"--formula", false}, {"--cask", true}} {
+		list []BrewPackage
+	}{
+		{brewInstall, "--formula", false, install},
+		{brewInstall, brewCaskFlag, true, install},
+		{brewReinstall, brewCaskFlag, true, reinstall},
+	} {
 		var names []string
-		for _, p := range missing {
-			if p.Cask == kind.cask {
+		for _, p := range step.list {
+			if p.Cask == step.cask {
 				names = append(names, p.Name)
 			}
 		}
 		if len(names) == 0 {
 			continue
 		}
-		argv := append(append(brewSettings(), brewProgram(prefix), brewInstall, kind.flag), names...)
+		argv := append(append(brewSettings(), brewProgram(prefix), step.verb, step.flag), names...)
 		// Homebrew downloads and unpacks for minutes. It is waited for, not killed.
 		res, err := tx.Run(ctx, contract.Command{Argv: argv, EnvKeys: []string{}, Dir: "/", PackageTransaction: true})
 		switch {
 		case err != nil:
 			runErrs = append(runErrs, fmt.Errorf("run %s: %w", brewProgram(prefix), err))
 		case res.ExitCode != 0:
-			runErrs = append(runErrs, fmt.Errorf("%w: brew %s %s ended with %d", platform.ErrProviderCommandFailed, brewInstall, kind.flag, res.ExitCode))
+			runErrs = append(runErrs, fmt.Errorf("%w: brew %s %s ended with %d", platform.ErrProviderCommandFailed, step.verb, step.flag, res.ExitCode))
 		}
 	}
+	missing := append(append([]BrewPackage{}, install...), reinstall...)
 	left, err := b.Missing(ctx, missing...)
 	if err != nil {
 		return errors.Join(append(runErrs, err)...)

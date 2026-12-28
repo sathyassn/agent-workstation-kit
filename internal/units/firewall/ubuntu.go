@@ -123,7 +123,7 @@ func (u *ubuntu) privateNetwork(ctx context.Context) (missing string, err error)
 
 // others are the rules that the kit did not write.
 func (u *ubuntu) others() []linux.UFWRule {
-	return slices.DeleteFunc(slices.Clone(u.now.Rules), func(r linux.UFWRule) bool { return r.ByKit })
+	return slices.DeleteFunc(slices.Clone(u.now.Rules), linux.UFWRule.OfKit)
 }
 
 // closes reports whether the change stops something that gets in now.
@@ -135,7 +135,7 @@ func (u *ubuntu) loginFirst() {
 	case !u.you.known:
 		return // keepsYouOut decides
 	case !u.you.network():
-		u.note(consoleLogin)
+		u.note(u.you.atTheMachine())
 		return
 	case !u.c.remoteAccess:
 		u.block(noAccessWanted(u.you))
@@ -150,10 +150,10 @@ func (u *ubuntu) loginFirst() {
 	}
 	// A local network stays closed, except while somebody needs it to work here.
 	where += "the network of " + o.Interface
-	mine := slices.ContainsFunc(u.now.Rules, func(r linux.UFWRule) bool { return r.ByKit && r.Same(o) })
+	mine := slices.ContainsFunc(u.now.Rules, func(r linux.UFWRule) bool { return r.OfKit() && r.Same(o) })
 	rule, found := linux.FirstRule(u.others(), o)
 	switch {
-	case found && rule.LetsIn():
+	case found && rule.LetsIn() && u.now.OthersLetIn(o): // in each address family
 		u.note(where + ". Your own rule lets that in and stays: " + rule.Text())
 	case !mine && !u.closes():
 		u.note(where + ". UFW is on already, and the kit closes nothing that is open now")
@@ -172,18 +172,13 @@ func (u *ubuntu) open(o linux.UFWOpening, label string) {
 		return
 	}
 	u.asked = append(u.asked, o)
-	i := slices.IndexFunc(u.now.Rules, func(r linux.UFWRule) bool { return r.Same(o) && !r.ByKit })
-	if i < 0 {
-		u.wanted = append(u.wanted, o)
-		if rule, found := linux.KeptOut(u.others(), o); found {
-			if first, _ := linux.FirstRule(u.now.Rules, o); first.ByKit {
-				u.note(label + ": your rule `" + rule.Text() + "` comes after the rule of the kit, so it keeps nothing out here")
-			} else {
-				u.block(label + ": your rule `" + rule.Text() + "` keeps some or all of this out, and the rule of the kit would come before it. " +
-					"Take your rule away first, or let this in yourself: " + o.AllowFirst())
-			}
-		}
-		u.set(o.Key(), linux.RuleOfKit, fmt.Sprintf("%s: rule of UFW for port %d/%s on %s", label, o.Port, o.Protocol, o.Interface))
+	// The way that the plan took is in the rules: a rule of the kit for o means that
+	// the kit added its own. Verify and a later plan keep that way and do not decide
+	// anew, also when a rule of the person now stands beside it (A12).
+	mine := slices.ContainsFunc(u.now.Rules, func(r linux.UFWRule) bool { return r.Same(o) && r.OfKit() })
+	i := slices.IndexFunc(u.now.Rules, func(r linux.UFWRule) bool { return r.Same(o) && !r.OfKit() })
+	if i < 0 || mine {
+		u.addRule(o, label)
 		return
 	}
 	own := u.now.Rules[i]
@@ -191,12 +186,89 @@ func (u *ubuntu) open(o linux.UFWOpening, label string) {
 		u.block(label + ": your rule keeps it out. Take the rule away first: sudo ufw delete " + own.Text())
 		return
 	}
-	if first, _ := linux.FirstRule(u.now.Rules, o); !first.LetsIn() {
-		u.block(label + ": your rule `" + own.Text() + "` lets it in, but an earlier one can stop it: " + first.Text() + ". Put them in the right order first")
-		return
+	// In each address family. Your own rule is your choice, also a limit.
+	proof := u.now.Own(o)
+	switch {
+	case proof.HasStopped:
+		u.block(label + ": your rule `" + own.Text() + "` lets it in, but an earlier one can stop it: " + proof.Stopped.Text() + ". Put them in the right order first")
+	case proof.Unknown && u.stoppedUnknown(o, label):
+	case proof.Unknown:
+		// UFW would not add the rule of the kit where yours is, so the kit counts on
+		// yours and says what it cannot see.
+		u.note(label+": your own rule lets it in: "+own.Text(),
+			label+": wskit "+u.whyUnknown()+", so it cannot tell whether your rule holds for IPv4 and IPv6. wskit firewall verify checks each of them after the change")
+		u.relied = append(u.relied, string(o.Key())+" "+own.Text())
+	case !proof.Proven && own.Action == linux.UFWLimit:
+		// The rule of the kit would take the place of your limit, because UFW keeps
+		// one rule of that kind.
+		u.block(label + ": " + u.notProven() + " The rule of the kit for it would take the place of your limit `" + own.Text() +
+			"`. Take your limit away first, or add it again so that IPv4 and IPv6 both have it: sudo ufw " + own.Text())
+	case !proof.Proven:
+		u.note(label + ": " + u.notProven() + " The kit adds its own rule for it, as for a port without your rule")
+		u.addRule(o, label)
+	default:
+		u.note(label + ": your own rule lets it in already: " + own.Text())
+		if proof.HasLimit {
+			u.note(label + ": " + LimitBefore(proof.Limit))
+		}
+		u.relied = append(u.relied, string(o.Key())+" "+own.Text())
 	}
-	u.note(label + ": your own rule lets it in already: " + own.Text())
-	u.relied = append(u.relied, string(o.Key())+" "+own.Text())
+}
+
+// addRule wants the rule of the kit for o, before all others. A rule of a person that
+// keeps some of o out, a deny or a limit, stops the change and is named.
+func (u *ubuntu) addRule(o linux.UFWOpening, label string) {
+	u.wanted = append(u.wanted, o)
+	// For each address family, because a rule can be there for one of them only.
+	if rule, kitFirst, found := u.now.KeptOut(o); found {
+		switch {
+		case !u.now.OrderKnown():
+			u.block(label + ": " + u.unknownOrder(rule))
+		case kitFirst:
+			u.note(label + ": your rule `" + rule.Text() + "` comes after the rule of the kit, so it keeps nothing out here")
+		default:
+			u.block(label + ": your rule `" + rule.Text() + "` keeps some or all of this out, and the rule of the kit would come before it. " +
+				"Take your rule away first, or let this in yourself: " + o.AllowFirst())
+		}
+	}
+	u.set(o.Key(), linux.RuleOfKit, fmt.Sprintf("%s: rule of UFW for port %d/%s on %s", label, o.Port, o.Protocol, o.Interface))
+}
+
+// LimitBefore is the sentence for a limit of a person that comes before their own
+// rule for a port. The limit is their choice, and it keeps counting.
+func LimitBefore(limit linux.UFWRule) string {
+	return "your limit `" + limit.Text() + "` comes before it and keeps counting"
+}
+
+// notProven says why the kit does not count on a rule of a person.
+func (u *ubuntu) notProven() string {
+	return "Your rule for it does not hold for both IPv4 and IPv6."
+}
+
+// stoppedUnknown blocks when wskit cannot read the order of each address family and
+// another rule of a person can keep some of o out. It names that rule.
+func (u *ubuntu) stoppedUnknown(o linux.UFWOpening, label string) bool {
+	rule, _, found := u.now.KeptOut(o)
+	if !found || rule.Same(o) {
+		return false
+	}
+	u.block(label + ": " + u.unknownOrder(rule))
+	return true
+}
+
+// whyUnknown says why wskit cannot read the rules of each address family.
+func (u *ubuntu) whyUnknown() string {
+	if u.now.Loaded {
+		return "cannot read the rule table of UFW"
+	}
+	return "cannot read the order of the rules for IPv6 while UFW is not active"
+}
+
+// unknownOrder says why a rule of a person stops the change while wskit cannot read
+// the rules of each address family.
+func (u *ubuntu) unknownOrder(rule linux.UFWRule) string {
+	return "wskit " + u.whyUnknown() + ", so it cannot tell whether your rule `" + rule.Text() +
+		"` keeps some or all of this out. Take it away first, make the change, and add it again afterwards if you still want it"
 }
 
 // relies writes down which rules of a person take the place of one of the kit, so the
@@ -229,7 +301,7 @@ func (u *ubuntu) keepsYouOut() {
 	}
 	drops := slices.ContainsFunc(u.now.Rules, func(r linux.UFWRule) bool {
 		o, ok := r.Opening()
-		return ok && r.ByKit && o.Protocol == protocolTCP && !slices.Contains(u.wanted, o)
+		return ok && r.OfKit() && o.Protocol == protocolTCP && !slices.Contains(u.wanted, o)
 	})
 	if u.closes() || drops {
 		u.block(unknownLogin)
@@ -373,6 +445,56 @@ func (p *part) reliedOn() (map[linux.UFWOpening]string, error) {
 	return out, nil
 }
 
+// checkPolicies fails when UFW lets in what no rule lets in. The apply sets both
+// policies to deny, unless they were reject, so somebody changed them later.
+func checkPolicies(now linux.UFWState) contract.CheckResult {
+	var open []string
+	if now.Incoming == linux.UFWAllow {
+		open = append(open, "incoming")
+	}
+	if now.Routed == linux.UFWAllow {
+		open = append(open, "routed")
+	}
+	wrong := ""
+	if len(open) > 0 {
+		wrong = "UFW lets in what no rule lets in (default " + strings.Join(open, " and ") + " policy allow). Make the change again, or set it yourself: " +
+			"sudo ufw default deny " + strings.Join(open, " && sudo ufw default deny ")
+	}
+	return result("What no rule lets in", wrong, "it stays out")
+}
+
+// checkLoaded fails when the system lets in now what no rule lets in, incoming or
+// routed, and when nobody can say (A09). Only when the file of UFW says otherwise does
+// it name a reload.
+func (p *part) checkLoaded(ctx context.Context, now linux.UFWState) contract.CheckResult {
+	const name = "What no rule lets in now"
+	if !now.Installed || !now.On || !now.Loaded {
+		return result(name, "not checked: UFW is not active", "")
+	}
+	var open, differ []string
+	for _, chain := range []struct{ name, word, file string }{{"INPUT", "incoming", now.Incoming}, {"FORWARD", "routed", now.Routed}} {
+		loaded, err := p.ufw.LoadedPolicy(ctx, chain.name, now.IPv6)
+		switch {
+		case ctx.Err() != nil:
+			return result(name, "not checked: "+ctx.Err().Error(), "")
+		case err != nil:
+			return result(name, "cannot tell: wskit could not read what the system lets in now: "+err.Error(), "")
+		case loaded != linux.UFWAllow:
+		case chain.file == linux.UFWAllow:
+			open = append(open, chain.word)
+		default:
+			differ = append(differ, chain.word)
+		}
+	}
+	switch {
+	case len(differ) > 0:
+		return result(name, "the system lets in "+strings.Join(differ, " and ")+" traffic that no rule lets in, although the settings of UFW say otherwise. Load them: sudo ufw reload", "")
+	case len(open) > 0:
+		return result(name, "the system lets in "+strings.Join(open, " and ")+" traffic that no rule lets in", "")
+	}
+	return result(name, "", "it stays out")
+}
+
 func (p *part) checkUbuntu(ctx context.Context, c config) ([]contract.CheckResult, error) {
 	now, err := p.ufw.Look(ctx)
 	if err != nil {
@@ -382,7 +504,7 @@ func (p *part) checkUbuntu(ctx context.Context, c config) ([]contract.CheckResul
 	if !now.Installed || !now.On || !now.Loaded {
 		active = "UFW is not active"
 	}
-	out := []contract.CheckResult{result("UFW now", active, "it is active")}
+	out := []contract.CheckResult{result("UFW now", active, "it is active"), checkPolicies(now), p.checkLoaded(ctx, now)}
 	switch {
 	case !now.WithoutIPv6:
 	case now.HasIPv6:
@@ -425,7 +547,7 @@ func (p *part) checkUbuntu(ctx context.Context, c config) ([]contract.CheckResul
 		}
 	}
 	for _, r := range now.Rules {
-		if o, ok := r.Opening(); ok && r.ByKit {
+		if o, ok := r.Opening(); ok && r.OfKit() {
 			check(named(o), o)
 		}
 	}

@@ -189,6 +189,9 @@ func New(o Options) (*Unit, error) {
 	return u, nil
 }
 
+// StartAtLogin reports whether this unit is configured to start Orca at sign-in.
+func (u *Unit) StartAtLogin() bool { return u.start }
+
 func (u *Unit) userFolder() string  { return filepath.Join(u.home, "Applications") }
 func (u *Unit) userApp() string     { return filepath.Join(u.userFolder(), appName) }
 func (u *Unit) startEntry() string  { return filepath.Join(u.startEntries(), startLabel+plistExt) }

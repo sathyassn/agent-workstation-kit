@@ -81,6 +81,7 @@ func (fx *repositoryTestFixture) run(t *testing.T, args ...string) result {
 	var out, errOut bytes.Buffer
 	err := Execute(t.Context(), append([]string{cmdRepositoryTest}, args...), Options{
 		Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errOut, Version: testVersion,
+		accountHome: filepath.Dir(fx.folder),
 		Getenv: func(name string) string {
 			switch name {
 			case "XDG_STATE_HOME":

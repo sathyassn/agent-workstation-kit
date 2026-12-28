@@ -7,6 +7,7 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"strings"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 )
@@ -44,8 +45,18 @@ func isSSH(p platform.RunningProcess) bool {
 	return p.UID == 0 && slices.Contains([]string{"sshd", "sshd-session", "sshd-auth"}, p.Name)
 }
 
-// isRemoteDesktop does not go by the name, because everybody can choose that.
-func isRemoteDesktop(p platform.RunningProcess) bool { return p.NoMachineServer }
+// isRemoteDesktop does not go by the name, because everybody can choose that. It is
+// a process of a NoMachine server, or the Screen Sharing server of macOS.
+func isRemoteDesktop(p platform.RunningProcess) bool {
+	return p.NoMachineServer || p.ScreenSharingServer
+}
+
+// desktopConnection reports whether c is a connection that p takes from another
+// machine. The Screen Sharing server takes them on its own port only; it also holds
+// connections that it makes itself.
+func desktopConnection(p platform.RunningProcess, c platform.NetworkConnection) bool {
+	return !p.ScreenSharingServer || c.Local.Port() == platform.ScreenSharingPort
+}
 
 // isTextLogin is a login on a text console of Linux. macOS runs the same program
 // for each window with a terminal.
@@ -92,6 +103,9 @@ type Login struct {
 	// login at the machine itself, and also when the system does not show the
 	// connection or shows several that it could be. Do not print it.
 	Local netip.AddrPort
+	// RemoteControl names a program for remote control that runs while the login
+	// is at the screen. See Session.
+	RemoteControl string
 }
 
 // OwnLogin finds the login that this program belongs to, as r reads the machine. It
@@ -105,7 +119,7 @@ func (s systemSessions) login(ctx context.Context) (Login, error) {
 	if err != nil {
 		return Login{}, err
 	}
-	return Login{Way: own.Way, Local: local}, nil
+	return Login{Way: own.Way, Local: local, RemoteControl: own.RemoteControl}, nil
 }
 
 // Own finds the connection by the programs that started this one.
@@ -146,7 +160,9 @@ func (s systemSessions) find(ctx context.Context) (own Session, local netip.Addr
 		if remote, end, ok := v.newestDesktop(); ok {
 			return Session{Connection: remote.ProcessIdentity, Way: WayRemoteDesktop}, end, nil
 		}
-		return Session{Connection: login.ProcessIdentity, Way: WayConsole}, local, nil
+		// Somebody may see this screen from far away, over a connection that the
+		// system did not show. wskit cannot tell, so it names the program.
+		return Session{Connection: login.ProcessIdentity, Way: WayConsole, RemoteControl: v.remoteScreen()}, local, nil
 	}
 	return Session{}, local, ErrNoConnection
 }
@@ -241,7 +257,7 @@ func (v machineView) newestDesktop() (newest platform.RunningProcess, local neti
 		}
 		for _, pid := range c.PIDs {
 			p, ok := v.byPID[pid]
-			if !ok || !isRemoteDesktop(p) {
+			if !ok || !isRemoteDesktop(p) || !desktopConnection(p, c) {
 				continue
 			}
 			p = v.outermost(p, c, isRemoteDesktop)
@@ -263,6 +279,33 @@ func (v machineView) fromHere(c platform.NetworkConnection) bool {
 	return c.Remote.Addr() == c.Local.Addr() || slices.ContainsFunc(v.network, func(o platform.NetworkConnection) bool {
 		return hereOf(o) == c.Remote && o.Remote == hereOf(c)
 	})
+}
+
+// remoteScreen names a program that runs and can show this screen at another place:
+// the Screen Sharing server of macOS, which launchd starts for a connection, or a
+// program with the name of another such server. It is "" when none runs. A program
+// that wskit does not know stays a limit that the preview names.
+func (v machineView) remoteScreen() string {
+	for _, p := range v.all {
+		name := strings.ToLower(p.Name)
+		if p.ScreenSharingServer || slices.ContainsFunc(remoteScreenStems(), func(stem string) bool { return strings.HasPrefix(name, stem) }) {
+			return p.Name
+		}
+	}
+	return ""
+}
+
+// remoteScreenStems begin the names of programs that show the screen at another
+// place. The system cuts a long name off, so no stem is longer than 15 letters.
+func remoteScreenStems() []string {
+	return []string{
+		// macOS: Screen Sharing and Remote Management
+		"screensharingd", "ardagent", "applevncserver",
+		// Linux desktops
+		"gnome-remote-de", "xrdp", "x11vnc", "vino-server", "krfb", "wayvnc",
+		// others for both
+		"teamviewer", "anydesk", "rustdesk", "remoting_", "chrome-remote-d", "parsecd", "splashtop",
+	}
 }
 
 // screenLogin is the login of the account uid at the screen.

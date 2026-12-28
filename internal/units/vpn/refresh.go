@@ -2,6 +2,8 @@ package vpn
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,10 +48,23 @@ var (
 
 // Status is what the job found. It holds names and counts, so everybody may read it.
 type Status struct {
+	// Started is when the job last began. It writes that first, so a run that ends
+	// without its result leaves Updated before Started.
+	Started      time.Time           `json:"started,omitzero"`
 	Updated      time.Time           `json:"updated"`
 	Tunnel       bool                `json:"tunnel"`
 	Problem      string              `json:"problem,omitempty"`
 	Destinations []DestinationStatus `json:"destinations"`
+	// For is the digest of the list of hosts that the job read, or empty when it read
+	// none. The check compares it with the list of the last apply, so the status of an
+	// earlier list never counts for a host that was added later.
+	For string `json:"for,omitempty"`
+}
+
+// listDigest is the digest of the file with the list of hosts.
+func listDigest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 // DestinationStatus is one name behind the VPN.
@@ -79,6 +94,17 @@ func (j Job) Refresh(ctx context.Context) error {
 	if j.Now == nil {
 		j.Now = time.Now
 	}
+	// The start comes first, so a run that is stopped before its end does not leave
+	// an earlier result that counts (A42).
+	started := j.Now().UTC()
+	before, err := readStatus(j.Host)
+	if err != nil {
+		before = Status{Destinations: []DestinationStatus{}}
+	}
+	before.Started = started
+	if err := writeRun(j.Host, statusFile, before, statusMode); err != nil {
+		return err
+	}
 	s, routesErr := j.look(ctx)
 	var tunnelErr error
 	if !s.Tunnel && !errors.Is(routesErr, ErrNoGateway) && !errors.Is(routesErr, ErrPeer) {
@@ -86,10 +112,16 @@ func (j Job) Refresh(ctx context.Context) error {
 			// strongSwan looked the gateway up itself, and may have found another
 			// address than this job.
 			s, routesErr = j.look(ctx)
-			s.Tunnel = true
+			if !s.Tunnel {
+				tunnelErr = fmt.Errorf("%w: the tunnel disappeared before verification", ErrTunnel)
+				if s.Problem == "" {
+					s.Problem = oneLine(tunnelErr)
+				}
+			}
 		}
 	}
-	s.Updated = j.Now().UTC()
+	// Each look makes a new status, so the start is set once, on the last one.
+	s.Started, s.Updated = started, j.Now().UTC()
 	return errors.Join(routesErr, tunnelErr, writeRun(j.Host, statusFile, s, statusMode))
 }
 
@@ -126,6 +158,7 @@ func (j Job) refreshRoutes(ctx context.Context, s *Status, peers []netip.Prefix)
 	if err != nil {
 		return err
 	}
+	s.For = listDigest([]byte(text))
 	table := routes{j.Host}
 	own, others, err := table.look(ctx)
 	if err != nil {

@@ -16,6 +16,7 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/guard"
 	"github.com/sathyassn/agent-workstation-kit/internal/safetytimer"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/doctor"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/firewall"
 )
 
 const (
@@ -159,8 +160,8 @@ func TimerResult(r safetytimer.Result) string {
 	}
 	for _, l := range r.Left {
 		b.WriteString("\n  " + l.Target + ": " + l.Reason)
-		if l.Command != "" {
-			b.WriteString("\n    To put it back, run: " + l.Command)
+		if l.ByHand != "" {
+			b.WriteString("\n    To put it back, " + l.ByHand)
 		}
 	}
 	for _, c := range r.Copies {
@@ -236,7 +237,13 @@ func (d disarm) confirm(ctx context.Context, s safetytimer.State, left time.Dura
 	case !errors.Is(err, safetytimer.ErrWrongCode):
 		return refusedAnswer(err)
 	}
-	d.say(text + "\nThis connection shows that you get in.\n")
+	// While a program for remote control runs, the Kit cannot tell what kind of
+	// connection this is, so it does not say that the connection proves access (A04).
+	if program := d.timer.RemoteControl(ctx); program != "" {
+		d.say(text + "\n" + firewall.RemoteControlWarning(program) + "\n")
+	} else {
+		d.say(text + "\nThis connection shows that you get in.\n")
+	}
 	in := bufio.NewReader(d.opts.Stdin)
 	for try := 1; ; try++ {
 		d.say("Type the code from the terminal where you made the change: ")

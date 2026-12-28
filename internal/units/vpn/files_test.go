@@ -85,8 +85,9 @@ func TestConnectionCommandsInTheRealShell(t *testing.T) {
 		"restart, not installed":     {restart(daemonUnit), "4", "1", 0, ""},
 		"restart, no answer":         {restart(daemonUnit), "1", "0", 1, ""},
 		"job, with the interface":    {runJob(), "0", "0", 0, starts},
-		"job, it fails":              {runJob(), "0", "1", 0, starts},
+		"job, it fails":              {runJob(), "0", "1", 1, starts}, // A42
 		"job, without the interface": {runJob(), "3", "0", 0, ""},
+		"job, no answer":             {runJob(), "1", "0", 1, ""},
 	} {
 		dir := t.TempDir()
 		tool, note := filepath.Join(dir, "systemctl"), filepath.Join(dir, "calls")

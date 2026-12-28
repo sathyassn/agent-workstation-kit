@@ -18,6 +18,8 @@ const (
 	plutilTool        = "/usr/bin/plutil"
 	binaryPlistPrefix = "bplist"
 	plistKeyDisabled  = "Disabled"
+	plistKeyProgram   = "Program"
+	plistKeyProgArgs  = "ProgramArguments"
 	// disabledHeading is in every answer of print-disabled, also without a job.
 	disabledHeading = "disabled services"
 
@@ -151,24 +153,90 @@ func (m systemJobs) Look(ctx context.Context, label string) (platform.ServiceSta
 // when nobody turned it on or off.
 func (m systemJobs) definition(ctx context.Context, path string) (installed, on bool, err error) {
 	host := m.host.Within(ctx)
-	text, err := host.Text(path)
+	text, err := host.TextOfSystem(path)
 	if err != nil {
 		return false, false, fmt.Errorf("read the definition: %w", err)
 	}
 	if text == "" {
 		return false, false, nil
 	}
+	dict, err := parseDefinition(ctx, host, path, text)
+	if err != nil {
+		return false, false, err
+	}
+	off, _ := dict[plistKeyDisabled].(bool)
+	return true, !off, nil
+}
+
+func parseDefinition(ctx context.Context, host platform.HostReader, path, text string) (map[string]any, error) {
 	if strings.HasPrefix(text, binaryPlistPrefix) {
+		var err error
 		if text, err = host.Tool(ctx, plutilTool, "-convert", "xml1", "-o", "-", host.Path(path)); err != nil {
-			return false, false, fmt.Errorf("read the definition: %w", err)
+			return nil, fmt.Errorf("read the definition: %w", err)
 		}
 	}
 	dict, err := parsePlistXML([]byte(text))
 	if err != nil {
-		return false, false, fmt.Errorf("read the definition %s: %w", path, err)
+		return nil, fmt.Errorf("read the definition %s: %w", path, err)
 	}
-	off, _ := dict[plistKeyDisabled].(bool)
-	return true, !off, nil
+	return dict, nil
+}
+
+// daemonExecutable returns the absolute executable path that launchd starts for
+// dict, preferring Program over ProgramArguments[0] as launchd.plist(5) does.
+func daemonExecutable(dict map[string]any, plist string) (string, error) {
+	if raw, ok := dict[plistKeyProgram]; ok {
+		prog, ok := raw.(string)
+		if !ok || !filepath.IsAbs(prog) {
+			return "", fmt.Errorf("%w: definition %s has an invalid %s", platform.ErrUntrustedBinary, plist, plistKeyProgram)
+		}
+		return prog, nil
+	}
+	if raw, ok := dict[plistKeyProgArgs]; ok {
+		args, ok := raw.([]any)
+		if ok && len(args) > 0 {
+			if prog, ok := args[0].(string); ok && filepath.IsAbs(prog) {
+				return prog, nil
+			}
+		}
+		return "", fmt.Errorf("%w: definition %s has an invalid %s", platform.ErrUntrustedBinary, plist, plistKeyProgArgs)
+	}
+	return "", fmt.Errorf("%w: definition %s names no executable", platform.ErrUntrustedBinary, plist)
+}
+
+// CheckDaemon validates the plist file and the executable it names before
+// launchd enables or starts the job, checking root ownership and write
+// permissions along the full symlink path of both.
+func CheckDaemon(ctx context.Context, host platform.HostReader, plist string) error {
+	realPlist, err := host.CheckTrustedFile(plist)
+	if err != nil {
+		return fmt.Errorf("validate daemon definition %s: %w", plist, err)
+	}
+	text, err := host.Text(realPlist)
+	if err != nil {
+		return fmt.Errorf("read the definition: %w", err)
+	}
+	if text == "" {
+		return fmt.Errorf("%w: definition %s is empty", platform.ErrUntrustedBinary, plist)
+	}
+	dict, err := parseDefinition(ctx, host, realPlist, text)
+	if err != nil {
+		return err
+	}
+	exe, err := daemonExecutable(dict, plist)
+	if err != nil {
+		return err
+	}
+	if host.CheckTool != nil {
+		if err := host.CheckTool(exe); err != nil {
+			return fmt.Errorf("validate daemon executable %s: %w", exe, err)
+		}
+		return nil
+	}
+	if err := host.CheckTrustedBinary(exe); err != nil {
+		return fmt.Errorf("validate daemon executable %s: %w", exe, err)
+	}
+	return nil
 }
 
 func (m systemJobs) SetBoot(ctx context.Context, label string, now platform.ServiceState, want string) error {
@@ -176,6 +244,9 @@ func (m systemJobs) SetBoot(ctx context.Context, label string, now platform.Serv
 	if want == platform.ServiceOn {
 		if !now.Installed {
 			return fmt.Errorf("%w: %s", platform.ErrServiceMissing, label)
+		}
+		if err := CheckDaemon(ctx, m.host.Within(ctx), m.plists[label]); err != nil {
+			return err
 		}
 		verb = "enable"
 	}
@@ -195,6 +266,9 @@ func (m systemJobs) SetRunning(ctx context.Context, label string, now platform.S
 			return fmt.Errorf("%w: %s", platform.ErrServiceMissing, label)
 		case now.Boot != platform.ServiceOn:
 			return fmt.Errorf("%w: %s", ErrDaemonOff, label)
+		}
+		if err := CheckDaemon(ctx, m.host.Within(ctx), m.plists[label]); err != nil {
+			return err
 		}
 		args = []string{launchctlBootstrap, domainSystem, m.plists[label]}
 	}
@@ -254,6 +328,9 @@ func (m systemJobs) Reload(ctx context.Context, label string) error {
 		return fmt.Errorf("%w: %s", platform.ErrServiceMissing, label)
 	case now.Boot != platform.ServiceOn:
 		return fmt.Errorf("%w: %s", ErrDaemonOff, label)
+	}
+	if err := CheckDaemon(ctx, m.host.Within(ctx), m.plists[label]); err != nil {
+		return err
 	}
 	if err := m.SetRunning(ctx, label, now, false); err != nil {
 		return err

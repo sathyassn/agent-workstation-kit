@@ -65,9 +65,37 @@ part cannot read which of the two counts, the preview stops. The parts `ssh`, `f
 and `remote-desktop` read the answer in the same way.
 
 Ubuntu starts the login service as soon as `openssh-server` is installed, before a
-firewall is there. So the part first blocks `ssh.service` and `ssh.socket` with
-`systemctl mask`. The part `ssh` turns them on later, after the firewall. If
-`openssh-server` was there before, the part leaves it and its services alone.
+firewall is there. So when the part installs `openssh-server` new, it first blocks
+`ssh.service` and `ssh.socket` with a mask, a link to `/dev/null` in
+`/etc/systemd/system`, and for strongSwan `strongswan.service`. Before each mask takes its
+place, the part writes a file in `/var/lib/agent-workstation-kit/masks` with the inode
+number of the link and brings it to the disk; after the mask is in place, the file gets
+the change time of the link to the nanosecond, on a second line. The part `ssh` takes
+away only a mask that is that very link, when it turns the server on after the firewall.
+A record without both lines, such as one that a cut left or that an earlier version wrote,
+proves nothing: that mask counts as a person's. A unit that is masked already, also
+only until the next start in `/run/systemd/system`, gets no mask of the part. A mask that
+was there before, or that differs from the record, stops the part `ssh`: the Kit cannot
+tell who placed it. If `openssh-server` was there
+before, also when `apt` updates it or finishes an update that was cut off, the part
+leaves it and its services alone.
+
+**A program that brings the SSH server or strongSwan with it is refused.** Some programs
+need another one, such as the package `ssh`, which needs `openssh-server`. If a program
+under `add` would bring `openssh-server` or `charon-systemd` new, the preview stops and
+names it. Name `openssh-server` (with `remote_access = true`) or `charon-systemd` yourself
+under `add`, or leave the program out. If the preview could not ask, because the machine
+has no package lists yet, the apply asks `apt` again after it loads them, and installs
+nothing if such a program would come.
+
+After the installation the apply looks once more, also when `apt` failed. If the SSH
+server or strongSwan is installed now and was not directly before, the apply ends with an
+error. It names the program and says whether its service runs now; the firewall may still
+keep it out. A
+service of the SSH server or of strongSwan that runs now and did not run directly before
+ends it the same way, whatever state its package has. The part
+changes nothing there, because it does not know who brought the program: check it and stop
+it yourself if nobody needs it.
 
 ## Only for a VPN
 

@@ -39,13 +39,29 @@ func execute(t *testing.T, args ...string) result {
 	t.Helper()
 	var out, errOut bytes.Buffer
 	err := Execute(context.Background(), args, Options{
-		Stdin:   strings.NewReader(""),
-		Stdout:  &out,
-		Stderr:  &errOut,
-		Getenv:  func(string) string { return "" },
-		Version: testVersion,
+		Stdin:       strings.NewReader(""),
+		Stdout:      &out,
+		Stderr:      &errOut,
+		Getenv:      func(string) string { return "" },
+		Version:     testVersion,
+		accountHome: testHome(t),
 	})
 	return result{err: err, stdout: out.String(), stderr: errOut.String()}
+}
+
+// testHome is the home of the account for the commands of one test. Without HOME a
+// command reads the home of the account; a test gives it its own, the same for
+// every command of the test, so that nothing reads or writes the real one.
+func testHome(t *testing.T) string {
+	t.Helper()
+	home := filepath.Join(os.TempDir(), "wskit-test-home", strings.NewReplacer("/", "_", " ", "_").Replace(t.Name()))
+	if _, err := os.Stat(home); errors.Is(err, fs.ErrNotExist) {
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(home) })
+	}
+	return home
 }
 
 func checkGolden(t *testing.T, name, got string) {

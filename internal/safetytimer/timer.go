@@ -67,6 +67,10 @@ type Session struct {
 	// several shells can share one connection that was opened long ago.
 	Connection platform.ProcessIdentity
 	Way        Way
+	// RemoteControl names a program for remote control that runs while the login is
+	// at the screen, without a connection that the system shows. wskit cannot tell
+	// whether the person came through it, so it names it and lets them decide.
+	RemoteControl string
 }
 
 // Sessions reads the connections to the machine from the system. Nothing here
@@ -491,6 +495,17 @@ func (t *Timer) Remaining(ctx context.Context, s State) (time.Duration, error) {
 		return 0, nil
 	}
 	return s.Deadline - now, nil
+}
+
+// RemoteControl names a program for remote control that runs while this program's
+// login is at the screen, or is "". wskit cannot tell whether the person came through
+// it, so the question to confirm names it.
+func (t *Timer) RemoteControl(ctx context.Context) string {
+	own, err := t.o.Sessions.Own(ctx)
+	if err != nil || own.Way != WayConsole {
+		return ""
+	}
+	return own.RemoteControl
 }
 
 // Confirm keeps the change that waits. It must run in a connection that was

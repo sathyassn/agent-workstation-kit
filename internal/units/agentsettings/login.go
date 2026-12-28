@@ -286,7 +286,10 @@ func personCodex(base []byte) ([]byte, error) {
 // somebody changed since. Everything else stays, and so does a mode that is not
 // the one that wskit wrote: somebody chose it later.
 func putBackModes(kind string, live, earlier []byte) ([]byte, error) {
-	kit := agentsOnlyModes()
+	return putBackModesWith(kind, live, earlier, agentsOnlyModes())
+}
+
+func putBackModesWith(kind string, live, earlier []byte, kit Config) ([]byte, error) {
 	switch kind {
 	case kindClaude:
 		orig, err := parseJSONObject(earlier)
@@ -311,7 +314,7 @@ func putBackModes(kind string, live, earlier []byte) ([]byte, error) {
 			return nil, fmt.Errorf("parse the earlier agy settings: %w", err)
 		}
 		return editJSON(live, func(root map[string]any) {
-			if _, ok := root[agyModeKey]; !ok {
+			if _, ok := root[agyModeKey]; !ok && kit.AgyMode == agyModeAuto {
 				root[agyModeKey] = kit.AgyMode // agy drops the key itself and stays in this mode
 			}
 			putBackKey(root, orig, agyModeKey, kit.AgyMode)
@@ -322,6 +325,22 @@ func putBackModes(kind string, live, earlier []byte) ([]byte, error) {
 		return putBackGrok(live, earlier, kit)
 	default:
 		return nil, fmt.Errorf("%w: unknown target kind %q", ErrInvalidConfig, kind)
+	}
+}
+
+func restoreCheckModes(kind string) []Config {
+	base := agentsOnlyModes()
+	switch kind {
+	case kindGrok:
+		alt := base
+		alt.GrokMode = grokModeAlwaysApprove
+		return []Config{base, alt}
+	case kindAgy:
+		alt := base
+		alt.AgyMode = agyModeAcceptEdits
+		return []Config{base, alt}
+	default:
+		return []Config{base}
 	}
 }
 
@@ -342,12 +361,17 @@ func StandsAgainst(answer []byte, path string, before, content []byte) bool {
 	if err != nil {
 		return true
 	}
-	without, err := putBackModes(kind, content, before)
-	if err != nil {
-		return true
+	for _, kit := range restoreCheckModes(kind) {
+		without, err := putBackModesWith(kind, content, before, kit)
+		if err != nil {
+			return true
+		}
+		back, err := readMode(kind, without)
+		if err != nil || now.text != back.text {
+			return true
+		}
 	}
-	back, err := readMode(kind, without)
-	return err != nil || now.text != back.text
+	return false
 }
 
 // NeedsAnswer reports whether a run with this answer set the program whose file is
@@ -355,6 +379,57 @@ func StandsAgainst(answer []byte, path string, before, content []byte) bool {
 func NeedsAnswer(answer []byte, path string) bool {
 	l, err := ReadLoginFile(answer)
 	return err == nil && l == LoginAgentsOnly && kindAt(path) != ""
+}
+
+// grokAlwaysApprove reports whether the Grok settings in data set the mode in which
+// agents run commands without asking. The mode text of readMode names the key too,
+// so the value is read here.
+func grokAlwaysApprove(data []byte) bool {
+	root, err := decodeSettings(data)
+	if err != nil {
+		return false
+	}
+	table, _ := root[grokTable].(map[string]any)
+	for _, key := range []string{grokModeKey, grokOldModeKey} {
+		if mode, _ := table[key].(string); mode != "" {
+			return mode == grokModeAlwaysApprove
+		}
+	}
+	return false
+}
+
+// HeldReason explains why saved at path is not restored when no stored
+// "agents-only" answer allows it. For Grok's always-approve it names the mode
+// and explains why it is held back.
+func HeldReason(path string, saved []byte) string {
+	if kindAt(path) != kindGrok || len(saved) == 0 {
+		return ""
+	}
+	if grokAlwaysApprove(saved) {
+		return `nothing was restored: its saved copy holds Grok permission_mode = "always-approve", which is not restored because no stored "agents-only" answer allows agents to run commands without asking in this login`
+	}
+	return ""
+}
+
+// HeldAnswerReason explains why both a saved "agents-only" answer file and
+// Grok's always-approve file are withheld in manual recovery, printing settle
+// (for the saved answer) above the two earlier values and noting that the
+// person has to choose Grok's mode.
+func HeldAnswerReason(settle string, answerSaved []byte, heldPath string, heldSaved []byte) string {
+	ans, err := ReadLoginFile(answerSaved)
+	if err != nil || ans != LoginAgentsOnly {
+		return ""
+	}
+	if kindAt(heldPath) != kindGrok || len(heldSaved) == 0 {
+		return ""
+	}
+	if !grokAlwaysApprove(heldSaved) {
+		return ""
+	}
+	return fmt.Sprintf(
+		"nothing was restored, because live login_used_by is not %q and restoring the saved answer while withholding Grok's mode would leave inconsistent settings. %s\n    Earlier values: login_used_by = %q and %s permission_mode = %q. Grok's mode is not restored automatically and has to be chosen by the person.",
+		LoginAgentsOnly, settle, LoginAgentsOnly, heldPath, grokModeAlwaysApprove,
+	)
 }
 
 // kindAt is the kind of the settings file at path. It is empty for another file.

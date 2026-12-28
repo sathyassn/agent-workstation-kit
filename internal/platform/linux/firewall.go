@@ -9,7 +9,6 @@ import (
 	"maps"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
@@ -98,14 +97,39 @@ var (
 //
 // `ufw reload` is not used. It writes "off" into that file and then "on", so a cut
 // between the two would leave the machine without a firewall.
+//
+// It reads ENABLED as UFW.Read does: the last line that starts with it after blanks,
+// without quotes around the value, in any case. It stops UFW only for an explicit
+// no. A file that it cannot read, or another value, ends it with an error and UFW as
+// it is.
 const settleScript = `init=$1 file=$2 tables=$3
 [ -x "$init" ] || exit 0
-if grep -Eqi '^ENABLED="?yes"?$' "$file"; then exec "$init" force-reload; fi
+exec 3<"$file" || exit 1
+value=
+while IFS= read -r line <&3 || [ -n "$line" ]; do
+	line=${line#"${line%%[![:space:]]*}"}
+	line=${line%"${line##*[![:space:]]}"}
+	case $line in ENABLED=*) value=${line#ENABLED=} ;; esac
+done
+while :; do
+	case $value in
+	[\"\']*) value=${value#?} ;;
+	*[\"\']) value=${value%?} ;;
+	*) break ;;
+	esac
+done
+case $value in
+[Yy][Ee][Ss]) exec "$init" force-reload ;;
+[Nn][Oo]) ;;
+*) echo "ENABLED in $file is neither yes nor no, so UFW stays as it is" >&2; exit 1 ;;
+esac
 "$tables" -n -L ufw-user-input >/dev/null 2>&1 || exit 0
 exec "$init" force-stop`
 
-// restartScript restarts a unit that runs. $1 is systemctl.
-const restartScript = `if "$1" is-active --quiet "$2"; then exec "$1" --no-ask-password restart "$2"; fi`
+// restartScript restarts a unit that runs. $1 is systemctl. Status 3 is a unit that
+// does not run, and 4 one that is not there. Any other status says nothing, such as
+// when systemctl cannot reach systemd, so the script fails then.
+const restartScript = `"$1" is-active --quiet "$2"; case $? in 0) exec "$1" --no-ask-password restart "$2";; 3|4) exit 0;; esac; exit 1`
 
 // SettleUFW is the command that loads the rules again. Connections that are open stay
 // open. It can run twice.
@@ -130,6 +154,7 @@ type UFW struct {
 var (
 	_ contract.StateProvider = UFW{}
 	_ platform.Unsetter      = UFW{}
+	_ platform.Remover       = UFW{}
 )
 
 // Name returns contract.ProviderUFW.
@@ -209,6 +234,50 @@ func (u UFW) Look(ctx context.Context) (UFWState, error) {
 	return s, nil
 }
 
+// The programs that show what the system does with a packet now, for IPv4 and IPv6.
+const (
+	IPTables  = "/usr/sbin/iptables"
+	IP6Tables = "/usr/sbin/ip6tables"
+)
+
+// LoadedIncoming reads what the system does now with an incoming packet that no rule
+// lets in, for IPv4 and, with ipv6, for IPv6 too. The file of UFW can say otherwise
+// until UFW loads it. It returns UFWAllow when one of them lets such a packet in, and
+// UFWDeny when none does. It needs administrator rights.
+func (u UFW) LoadedIncoming(ctx context.Context, ipv6 bool) (string, error) {
+	return u.LoadedPolicy(ctx, "INPUT", ipv6)
+}
+
+// LoadedPolicy is LoadedIncoming for the chain INPUT or FORWARD, the packets that are
+// routed through this machine.
+func (u UFW) LoadedPolicy(ctx context.Context, chain string, ipv6 bool) (string, error) {
+	tools := []string{IPTables}
+	if ipv6 {
+		tools = append(tools, IP6Tables)
+	}
+	for _, tool := range tools {
+		out, err := u.ask(ctx, tool, "-S", chain)
+		if err != nil {
+			return "", err
+		}
+		policy := ""
+		for line := range strings.Lines(out) {
+			if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "-P "+chain+" "); ok {
+				policy = strings.TrimSpace(rest)
+				break
+			}
+		}
+		switch policy {
+		case "ACCEPT":
+			return UFWAllow, nil
+		case "DROP", targetReject:
+		default:
+			return "", fmt.Errorf("%w: %s does not say what happens to a packet of %s", ErrUFWOutput, tool, chain)
+		}
+	}
+	return UFWDeny, nil
+}
+
 // Avahi reads how the service of Avahi is.
 func (u UFW) Avahi(ctx context.Context) (AvahiState, error) {
 	a := AvahiState{Running: AvahiStopped, Boot: FirewallOff}
@@ -272,34 +341,199 @@ func (u UFW) LocalNetworks() ([]string, error) {
 	return cards, nil
 }
 
-// Works reports what is missing for o in the firewall that is loaded now. It is empty
-// when everything that o opens gets in.
-func (s UFWState) Works(o UFWOpening) string {
-	switch rule, found := FirstRule(s.Rules, o); {
-	case found && !rule.LetsIn():
-		return "an earlier rule can stop it: " + rule.Text()
-	case !found && s.Incoming != UFWAllow:
-		return "no rule lets it in"
-	case !s.Loaded:
-		return "UFW is not active"
-	case found && rule.Same(o) && s.IPv6 && !s.lists(o, "(v6)"):
-		return "UFW has the rule only for IPv4"
-	case found && rule.Same(o) && !s.lists(o, ""):
-		return "UFW has the rule only for IPv6"
+// families are the lists of rules that can decide about a connection: those that
+// `ufw show added` lists, and, while UFW is loaded, those that it loaded for each
+// address family that it looks at. A rule that somebody added while UFW left IPv6
+// out is only in the list for IPv4, so the first list alone can hide a rule for IPv6.
+// The rules of the kit are known by their comment in the first list.
+//
+// sure is false when UFW looks at IPv6 but the lists of each family cannot be read,
+// because UFW is not loaded or its status is not clear. The order of the first list
+// then says nothing about IPv6.
+func (s UFWState) families() (lists [][]UFWRule, sure bool) {
+	lists = [][]UFWRule{s.Rules}
+	v4, v6, ok := parseUFWStatus(s.status)
+	if !s.Loaded || !ok {
+		return lists, !s.IPv6
 	}
-	return ""
+	lists = append(lists, s.markKit(v4))
+	if s.IPv6 {
+		lists = append(lists, s.markKit(v6))
+	}
+	return lists, true
 }
 
-// lists looks for o in the table of `ufw status`, which shows the rules for IPv4 and
-// IPv6 apart. `ufw show added` does not.
-func (s UFWState) lists(o UFWOpening, family string) bool {
-	begin := strings.Fields(strconv.Itoa(int(o.Port)) + "/" + o.Protocol + " " + family + " on " + o.Interface)
-	for line := range strings.Lines(s.status) {
-		if words := strings.Fields(line); len(words) > len(begin) && slices.Equal(words[:len(begin)], begin) {
-			return true
+// OrderKnown reports whether wskit knows the order of the rules in each address
+// family: UFW leaves IPv6 alone, or it is loaded and its status is clear.
+func (s UFWState) OrderKnown() bool {
+	_, sure := s.families()
+	return sure
+}
+
+// stops reports whether r can keep some of o out: it does not let in, or it is a
+// limit.
+func (r UFWRule) stops(o UFWOpening) bool {
+	return r.touches(o) && (!r.LetsIn() || r.Action == UFWLimit)
+}
+
+// anyStops returns a rule of rules that can keep some of o out, wherever it stands. It
+// is the answer when the order of each address family is not known.
+func anyStops(rules []UFWRule, o UFWOpening, skip func(UFWRule) bool) (UFWRule, bool) {
+	i := slices.IndexFunc(rules, func(r UFWRule) bool { return !skip(r) && r.stops(o) })
+	if i < 0 {
+		return UFWRule{}, false
+	}
+	return rules[i], true
+}
+
+// OthersLetIn reports whether the first rule of others that decides about o lets it
+// in, in each address family. When the order of a family is not known, nothing is
+// proven, and it reports false.
+func (s UFWState) OthersLetIn(o UFWOpening) bool {
+	ofKit := UFWRule.OfKit
+	lists, sure := s.families()
+	if !sure {
+		return false // not proven for IPv6
+	}
+	for _, rules := range lists {
+		first, ok := FirstRule(slices.DeleteFunc(slices.Clone(rules), ofKit), o)
+		if !ok || !first.LetsIn() {
+			return false
 		}
 	}
-	return false
+	return true
+}
+
+// OwnProof says how far the rules prove that a rule of a person for exactly o lets
+// o in.
+type OwnProof struct {
+	// Proven: in each address family that UFW uses, the rules let o in, also with
+	// the default that holds after the kit closed what no rule lets in.
+	Proven bool
+	// Stopped names an earlier rule that does not let in and can stop some of o.
+	Stopped    UFWRule
+	HasStopped bool
+	// Limit names an earlier limit that counts before the rule. That is the person's
+	// choice; the kit only says so.
+	Limit    UFWRule
+	HasLimit bool
+	// Unknown says that the rule table of each family cannot be read, so wskit
+	// cannot tell.
+	Unknown bool
+}
+
+// Own looks at the rules for o, which a rule of a person for exactly o lets in. The
+// rule itself is the person's choice, also when it is a limit, so it never counts
+// against o. A family without a rule that lets o in leaves Proven false.
+func (s UFWState) Own(o UFWOpening) OwnProof {
+	isOwn := func(r UFWRule) bool { return r.Same(o) && r.LetsIn() && !r.OfKit() }
+	lists, sure := s.families()
+	if !sure {
+		return OwnProof{Unknown: true}
+	}
+	p := OwnProof{Proven: true}
+	for _, rules := range lists {
+		before := rules
+		i := slices.IndexFunc(rules, isOwn)
+		if i >= 0 {
+			before = rules[:i]
+		}
+		if first, ok := FirstRule(before, o); ok && !first.LetsIn() {
+			return OwnProof{Stopped: first, HasStopped: true}
+		}
+		if j := slices.IndexFunc(before, func(r UFWRule) bool { return r.Action == UFWLimit && r.touches(o) }); j >= 0 && !p.HasLimit {
+			p.Limit, p.HasLimit = before[j], true
+		}
+		// After the change, what no rule lets in stays out.
+		if first, ok := FirstRule(rules, o); i < 0 && (!ok || !first.LetsIn()) {
+			p.Proven = false
+		}
+	}
+	return p
+}
+
+// markKit marks the loaded rules that are the kit's. `ufw status` leaves the comment
+// out in some versions, and UFW keeps only one rule of the same kind.
+func (s UFWState) markKit(rules []UFWRule) []UFWRule {
+	for i, r := range rules {
+		o, ok := r.Opening()
+		rules[i].ByKit = ok && slices.ContainsFunc(s.Rules, func(k UFWRule) bool { return k.OfKit() && k.Same(o) })
+	}
+	return rules
+}
+
+// KeptOut is KeptOut over the rules of others, for each list of families. It
+// returns a rule that keeps something of o out in one of them. kitFirst says that the
+// rule of the kit stands before that rule already, in every list that has one. When
+// the order of a family is not known, every rule of others that can keep some of o
+// out counts, and the kit is not first.
+func (s UFWState) KeptOut(o UFWOpening) (rule UFWRule, kitFirst, found bool) {
+	lists, sure := s.families()
+	if !sure {
+		if r, ok := anyStops(s.Rules, o, UFWRule.OfKit); ok {
+			return r, false, true
+		}
+	}
+	for _, rules := range lists {
+		others := slices.DeleteFunc(slices.Clone(rules), UFWRule.OfKit)
+		r, ok := KeptOut(others, o)
+		if !ok {
+			continue
+		}
+		if first, _ := FirstRule(rules, o); !first.OfKit() {
+			return r, false, true
+		}
+		if !found {
+			rule, kitFirst, found = r, true, true
+		}
+	}
+	return rule, kitFirst, found
+}
+
+// Works reports what is missing for o in the firewall that is loaded now. It is empty
+// when everything that o opens gets in for every enabled address family.
+func (s UFWState) Works(o UFWOpening) string {
+	if !s.Loaded {
+		return "UFW is not active"
+	}
+	v4, v6, ok := parseUFWStatus(s.status)
+	if !ok {
+		return "UFW status could not be read"
+	}
+	check := func(rules []UFWRule) (reason string, blocked bool) {
+		switch rule, found := FirstRule(rules, o); {
+		case found && !rule.LetsIn():
+			return "an earlier rule can stop it: " + rule.Text(), true
+		case !found && s.Incoming != UFWAllow:
+			return "no rule lets it in", false
+		}
+		return "", false
+	}
+	err4, blocked4 := check(v4)
+	if !s.IPv6 {
+		return err4
+	}
+	err6, blocked6 := check(v6)
+	switch {
+	case err4 == "" && err6 == "":
+		return ""
+	case err4 == "" && err6 != "":
+		if blocked6 {
+			return "UFW lets it in only for IPv4; for IPv6, " + err6
+		}
+		return "UFW has the rule only for IPv4"
+	case err4 != "" && err6 == "":
+		if blocked4 {
+			return "UFW lets it in only for IPv6; for IPv4, " + err4
+		}
+		return "UFW has the rule only for IPv6"
+	case blocked4:
+		return err4
+	case blocked6:
+		return err6
+	default:
+		return err4
+	}
 }
 
 func (u UFW) there(path string) (bool, error) {
@@ -488,15 +722,53 @@ func (u UFW) read(ctx context.Context, key contract.StateKey) (string, error) {
 			return "", err
 		}
 	}
-	i := slices.IndexFunc(rules, func(r UFWRule) bool { return r.Same(o) })
+	// The kit can add its rule beside an allow of a person that only one address
+	// family has (A12). That allow alone is no value of the kit: UFW does not put the
+	// rule of the kit in its place, it adds it for the other family.
+	mine := slices.ContainsFunc(rules, func(r UFWRule) bool { return r.Same(o) && r.OfKit() })
+	i := slices.IndexFunc(rules, func(r UFWRule) bool { return r.Same(o) && !r.OfKit() })
 	switch {
-	case i < 0:
-		return "", fmt.Errorf("%s: %w", key, platform.ErrStateNotSet)
-	case rules[i].ByKit && rules[i].Action == UFWAllow:
+	case mine:
 		return RuleOfKit, nil
+	case i < 0, rules[i].Action == UFWAllow:
+		return "", fmt.Errorf("%s: %w", key, platform.ErrStateNotSet)
 	default:
 		return RuleOfOthers, nil
 	}
+}
+
+// yoursBeside reports whether a rule of a person for exactly what key opens stands
+// beside the one that the kit added.
+func (u UFW) yoursBeside(ctx context.Context, key contract.StateKey) (bool, error) {
+	o, err := parseOpening(key)
+	if err != nil {
+		return false, nil //nolint:nilerr // not a rule
+	}
+	rules, err := u.rules(ctx)
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(rules, func(r UFWRule) bool { return r.Same(o) && !r.OfKit() }), nil
+}
+
+// keptBeside says that the rule of the kit stays, because UFW would take the rule of
+// the person away with it.
+func keptBeside(o UFWOpening) string {
+	return fmt.Sprintf("A rule of yours for port %d was there before, so this rule stays. Remove it yourself if you do not need it.", o.Port)
+}
+
+// CanGo keeps a rule of the kit that stands beside a rule of a person for the same:
+// deleting the one deletes the other.
+func (u UFW) CanGo(ctx context.Context, key contract.StateKey, _ []contract.StateKey) (stays, first string, err error) {
+	if !IsUFWRuleKey(key) {
+		return "", "", nil
+	}
+	beside, err := u.yoursBeside(ctx, key)
+	if err != nil || !beside {
+		return "", "", err
+	}
+	o, _ := parseOpening(key)
+	return keptBeside(o), "", nil
 }
 
 func onOff(on bool) string {
@@ -522,9 +794,9 @@ func firewallCommands(key contract.StateKey, value string) [][]string {
 	case UFWKeyBoot:
 		switch value {
 		case FirewallOn:
-			return [][]string{ctl("enable", ufwUnit)}
+			return [][]string{ctl(cmdEnable, ufwUnit)}
 		case FirewallOff:
-			return [][]string{ctl("disable", ufwUnit)}
+			return [][]string{ctl(cmdDisable, ufwUnit)}
 		}
 	case UFWKeyIncoming, UFWKeyRouted:
 		if value == UFWAllow || value == UFWDeny || value == UFWReject {
@@ -543,9 +815,9 @@ func firewallCommands(key contract.StateKey, value string) [][]string {
 	case AvahiKeyBoot:
 		switch value {
 		case FirewallOn:
-			return [][]string{ctl("enable", avahiService, avahiSocket)}
+			return [][]string{ctl(cmdEnable, avahiService, avahiSocket)}
 		case FirewallOff:
-			return [][]string{ctl("disable", avahiService, avahiSocket)}
+			return [][]string{ctl(cmdDisable, avahiService, avahiSocket)}
 		}
 	default:
 		if o, err := parseOpening(key); err == nil && value == RuleOfKit {
@@ -591,6 +863,15 @@ func (u UFW) Unset(ctx context.Context, key contract.StateKey) error {
 		return err
 	case now != RuleOfKit:
 		return fmt.Errorf("%w: %s", ErrRuleOfOthers, key)
+	}
+	// UFW would delete the rule of a person for the same with it.
+	beside, err := u.yoursBeside(ctx, key)
+	if err != nil {
+		return err
+	}
+	if beside {
+		// It stays, and that is settled: an undo or a take-back closes the run.
+		return &platform.KeptError{Kept: []string{keptBeside(o)}}
 	}
 	return u.carryOut(ctx, key, "", [][]string{append([]string{ufwTool, "delete", UFWAllow}, o.words()...)})
 }
@@ -647,7 +928,7 @@ func (u UFW) openings(ctx context.Context) ([]contract.StateKey, error) {
 	}
 	var keys []contract.StateKey
 	for _, r := range rules {
-		if o, ok := r.Opening(); ok && r.ByKit {
+		if o, ok := r.Opening(); ok && r.OfKit() {
 			keys = append(keys, o.Key())
 		}
 	}
@@ -679,10 +960,20 @@ func (u UFW) Restore(ctx context.Context, snap contract.Snapshot) error {
 	}
 	now, err := u.openings(ctx)
 	failed = append(failed, err)
+	var kept []string
 	for _, key := range now {
 		if _, before := values[key]; !before {
-			failed = append(failed, u.Unset(ctx, key))
+			err := u.Unset(ctx, key)
+			if stays, ok := err.(*platform.KeptError); ok { //nolint:errorlint // Unset returns it as it is
+				kept = append(kept, stays.Kept...)
+				continue
+			}
+			failed = append(failed, err)
 		}
 	}
-	return errors.Join(failed...)
+	if err := errors.Join(failed...); err != nil || len(kept) == 0 {
+		return err
+	}
+	// Everything else is as in snap.
+	return &platform.KeptError{Kept: kept}
 }

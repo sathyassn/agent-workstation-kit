@@ -77,22 +77,22 @@ func (p part) want(ctx context.Context, _ contract.Inputs) (managed.Want, error)
 	case n.State == NotInstalled:
 		return managed.Want{Blocked: []string{p.install()}}, nil
 	}
-	if p.reader.os() == platform.Darwin {
-		check := p.reader.Host.CheckTool
-		if check == nil {
-			check = platform.CheckTrustedBinary
-		}
-		if check(darwinDaemon) != nil {
-			return managed.Want{Blocked: []string{darwinDaemon + " is missing, or an account that is no administrator can change it. " +
-				"It would run as administrator, so wskit does not turn it on"}}, nil
-		}
-	}
 	now, err := p.service.Look(ctx, p.name)
 	if err != nil {
+		if p.reader.os() == platform.Darwin && (errors.Is(err, platform.ErrUnsafeLink) || errors.Is(err, platform.ErrUntrustedBinary)) {
+			return managed.Want{Blocked: []string{darwinPlist + " or the program it starts is missing, or an account that is no administrator can change it. " +
+				"It would run as administrator, so wskit does not turn it on"}}, nil
+		}
 		return managed.Want{}, fmt.Errorf("look at the service of Tailscale: %w", err)
 	}
 	if !now.Installed {
 		return managed.Want{Blocked: []string{p.withoutService()}}, nil
+	}
+	if p.reader.os() == platform.Darwin {
+		if err := darwin.CheckDaemon(ctx, p.reader.Host, darwinPlist); err != nil {
+			return managed.Want{Blocked: []string{darwinPlist + " or the program it starts is missing, or an account that is no administrator can change it. " +
+				"It would run as administrator, so wskit does not turn it on"}}, nil
+		}
 	}
 	w := managed.Want{
 		Settings: []managed.Setting{
@@ -146,7 +146,8 @@ func (p part) notes(n Network) []string {
 func Connected(ctx context.Context, r Reader) contract.CheckResult {
 	c := contract.CheckResult{Name: "private-network"}
 	if app, err := r.app(); err == nil && app {
-		c.OK, c.Detail = true, "not checked, because the app of Tailscale runs it. Look at the app"
+		// Not checked is not good: the check does not pass.
+		c.Detail = "not checked, because the app of Tailscale runs it. Look at the app"
 		return c
 	}
 	n, err := r.Look(ctx)
@@ -219,13 +220,38 @@ func (c *connection) CanGo(ctx context.Context, key contract.StateKey, _ []contr
 	n, err := c.look(ctx)
 	switch {
 	case errors.Is(err, ErrCannotAsk):
-		return "", "The undo stops the service of Tailscale, and wskit cannot tell whether somebody is connected. " +
-			"Stop it yourself when nobody needs it.", nil
+		return "", cannotTell, nil
 	case err != nil:
 		return "", "", err
 	case n.Up(), n.State == NoInterface:
 		return "", "The private network is in use, and the undo stops it. Everybody who is connected over it is cut off, also you. " +
 			"When nobody needs it, run `" + Disconnect + "` at the machine itself.", nil
 	}
+	// ServiceStopped comes only from the service manager: on Ubuntu from the states
+	// inactive and failed of systemd, and Look cannot tell for any other state.
 	return "", "", nil
 }
+
+// cannotTell is what a person does first when wskit cannot tell whether somebody is connected.
+const cannotTell = "The undo stops the service of Tailscale, and wskit cannot tell whether somebody is connected. " +
+	"Stop it yourself when nobody needs it."
+
+var _ platform.Keeper = (*connection)(nil)
+
+// Keeps leaves the service running after an interrupted apply when the undo would ask a
+// person first: somebody can be connected over it, the person who runs this too. The
+// service does not start with the machine afterwards, as before the apply.
+func (c *connection) Keeps(ctx context.Context, key contract.StateKey, _ error) (platform.Kept, error) {
+	_, first, err := c.CanGo(ctx, key, nil)
+	if err != nil || first == "" {
+		return platform.Kept{}, err
+	}
+	return platform.Kept{
+		Stays: "Tailscale keeps running, because stopping it can cut off whoever is connected over it. " +
+			"wskit does not stop it later.",
+		Instead: "When nobody needs the private network, run `" + Disconnect + "` at the machine itself.",
+	}, nil
+}
+
+// HalfMade is false: a cut-off write leaves no value of its own.
+func (*connection) HalfMade(string) bool { return false }

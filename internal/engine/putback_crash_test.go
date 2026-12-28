@@ -6,11 +6,12 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
@@ -63,11 +64,65 @@ func appliedHome(t *testing.T) func(w *placementWorld) map[string]string {
 	}
 }
 
-// runShown runs a command that the kit shows to a person.
-func runShown(t *testing.T, line string) {
+func isLink(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode()&os.ModeSymlink != 0
+}
+
+// doByHand does what the kit tells a person in words for a file that it leaves: copy the
+// saved version into place with its owner and mode, or remove a file that was not there.
+// root is put before the path of the target, or is empty.
+//
+//nolint:unparam // faultkill_test.go, built only with -tags faultinject, passes a root
+func doByHand(t *testing.T, words, root string) {
 	t.Helper()
-	if out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", line).CombinedOutput(); err != nil { //nolint:gosec // the command under test
-		t.Fatalf("%s: %v\n%s", line, err, out)
+	if rest, ok := strings.CutPrefix(words, "remove "); ok {
+		path, _, found := strings.Cut(rest, ", which was not there before.")
+		if !found {
+			t.Fatalf("cannot read %q", words)
+		}
+		if err := os.Remove(filepath.Join(root, path)); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	// The words say to look first whether the target is a link, and to stop if it is.
+	look, rest, ok := strings.Cut(words, " is a link or a folder. If it is, stop and copy nothing. Otherwise copy ")
+	if target, found := strings.CutPrefix(look, "look first whether "); !found || isLink(filepath.Join(root, target)) {
+		t.Fatalf("the words %q, and the target is a link: %t", words, found && isLink(filepath.Join(root, target)))
+	}
+	saved, rest, ok2 := strings.Cut(rest, " to ")
+	path, rest, ok3 := strings.Cut(rest, ", with the owner ")
+	var uid, gid int
+	var mode uint32
+	if _, err := fmt.Sscanf(rest, "%d:%d and the mode %o", &uid, &gid, &mode); !ok || !ok2 || !ok3 || err != nil {
+		t.Fatalf("cannot read %q: %v", words, err)
+	}
+	data, err := os.ReadFile(saved) //nolint:gosec // the copy that the kit names
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, path)
+	next := filepath.Join(filepath.Dir(target), ".by-hand")
+	if err := os.WriteFile(next, data, 0o600); err != nil { //nolint:gosec // beside the target that the kit names, in the test's own folder
+		t.Fatal(err)
+	}
+	// A new file takes the group of its folder on a Mac, so the owner is
+	// compared with the file, not with this process.
+	var st unix.Stat_t
+	if err := unix.Lstat(next, &st); err != nil {
+		t.Fatal(err)
+	}
+	if int(st.Uid) != uid || int(st.Gid) != gid {
+		if err := os.Lchown(next, uid, gid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := unix.Chmod(next, mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(next, target); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -89,10 +144,10 @@ func (w *placementWorld) putBackByHand(t *testing.T, edited string) {
 		if edited != "" && target.Target == w.path(edited) {
 			continue
 		}
-		if commands++; commands > 1 || target.Command == "" || !strings.Contains(err.Error(), target.Command) {
-			t.Fatalf("put-back: %v; want one file and its command", err)
+		if commands++; commands > 1 || target.ByHand == "" || target.Command != "" || !strings.Contains(err.Error(), target.ByHand) {
+			t.Fatalf("put-back: %v; want one file and what a person does, without a command", err)
 		}
-		runShown(t, target.Command)
+		doByHand(t, target.ByHand, "")
 	}
 }
 

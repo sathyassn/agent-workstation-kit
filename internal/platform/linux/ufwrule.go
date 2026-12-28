@@ -3,6 +3,7 @@ package linux
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,6 +27,13 @@ const (
 
 	ufwRulePrefix = "ufw.rule:"
 	ufwAny        = "any"
+	// ufwAnywhere is how `ufw status` writes any address.
+	ufwAnywhere = "Anywhere"
+	// targetReject is the word for reject in `ufw status` and in iptables.
+	targetReject = "REJECT"
+
+	protoTCP = "tcp"
+	protoUDP = "udp"
 
 	wordRoute   = "route"
 	wordComment = "comment"
@@ -74,7 +82,7 @@ func parseOpening(key contract.StateKey) (UFWOpening, error) {
 	number, protocol, _ := strings.Cut(end, "/")
 	port, err := strconv.ParseUint(number, 10, 16)
 	o := UFWOpening{Interface: name, Port: uint16(port), Protocol: protocol}
-	if err != nil || port == 0 || !ValidInterface(name) || (protocol != "tcp" && protocol != "udp") || o.Key() != key {
+	if err != nil || port == 0 || !ValidInterface(name) || (protocol != protoTCP && protocol != protoUDP) || o.Key() != key {
 		return UFWOpening{}, bad
 	}
 	return o, nil
@@ -117,6 +125,11 @@ type UFWRule struct {
 
 	words []string
 }
+
+// OfKit reports whether the rule is the kit's: an allow with the comment of the kit.
+// The kit writes only allow rules, so another action with its comment is somebody
+// else's. Plan, verify and undo all decide by it.
+func (r UFWRule) OfKit() bool { return r.ByKit && r.Action == UFWAllow }
 
 // parseUFWRules reads the output of `ufw show added`. The rules stand in the order
 // in which UFW looks at them.
@@ -285,9 +298,22 @@ func (o UFWOpening) AllowFirst() string {
 // KeptOut returns the rule of a person that keeps something of o out and that a rule of
 // the kit would get ahead of. rules are those of others. It compares what the rules
 // cover. A rule that the person put behind one that lets all of o in keeps nothing out.
+//
+// A limit lets connections in until one address opens too many, and then keeps that
+// address out. An allow of the kit before it would take that limit away, so it counts
+// as a rule that keeps something out.
 func KeptOut(rules []UFWRule, o UFWOpening) (rule UFWRule, found bool) {
-	rule, found = FirstRule(rules, o)
-	return rule, found && !rule.LetsIn()
+	for _, r := range rules {
+		switch {
+		case r.Action == UFWLimit && r.touches(o):
+			return r, true
+		case r.LetsIn() && r.covers(o):
+			return r, false
+		case !r.LetsIn() && r.touches(o):
+			return r, true
+		}
+	}
+	return UFWRule{}, false
 }
 
 // Opening returns what the rule opens, when it is of the kind that the kit writes.
@@ -351,4 +377,209 @@ func FirstRule(rules []UFWRule, o UFWOpening) (rule UFWRule, found bool) {
 		}
 	}
 	return UFWRule{}, false
+}
+
+// parseUFWStatus parses the table of `ufw status` into separate ordered IPv4 and
+// IPv6 rule slices. ok is false if any rule row cannot be parsed.
+func parseUFWStatus(status string) (v4, v6 []UFWRule, ok bool) {
+	inTable := false
+	for line := range strings.Lines(status) {
+		trimmed := strings.TrimSpace(line)
+		if !inTable {
+			if strings.HasPrefix(trimmed, "--") {
+				inTable = true
+			}
+			continue
+		}
+		if trimmed == "" {
+			continue
+		}
+		rule, isV6, parsed := parseUFWStatusRow(trimmed)
+		if !parsed {
+			return nil, nil, false
+		}
+		if isV6 {
+			v6 = append(v6, rule)
+		} else {
+			v4 = append(v4, rule)
+		}
+	}
+	return v4, v6, true
+}
+
+func parseUFWStatusRow(line string) (r UFWRule, isV6, ok bool) {
+	line, _, _ = strings.Cut(line, "#")
+	words := strings.Fields(line)
+	for len(words) > 0 && (words[len(words)-1] == "(log)" || words[len(words)-1] == "(log-all)") {
+		words = words[:len(words)-1]
+	}
+	actionIdx := -1
+	for i, w := range words {
+		switch w {
+		case "ALLOW", "DENY", targetReject, "LIMIT":
+			actionIdx = i
+		}
+		if actionIdx >= 0 {
+			break
+		}
+	}
+	if actionIdx <= 0 || actionIdx >= len(words)-1 {
+		return UFWRule{}, false, false
+	}
+	r.Action = strings.ToLower(words[actionIdx])
+	next := actionIdx + 1
+	if next < len(words) {
+		switch words[next] {
+		case "IN":
+			next++
+		case "OUT":
+			r.Out = true
+			next++
+		case "FWD":
+			r.Route = true
+			next++
+		}
+	}
+	if next >= len(words) {
+		return UFWRule{}, false, false
+	}
+	toWords := slices.Clone(words[:actionIdx])
+	fromWords := slices.Clone(words[next:])
+
+	stripV6 := func(ws []string) ([]string, bool) {
+		found := false
+		out := make([]string, 0, len(ws))
+		for _, w := range ws {
+			if w == "(v6)" {
+				found = true
+				continue
+			}
+			if isIPv6Token(w) {
+				found = true
+			}
+			out = append(out, w)
+		}
+		return out, found
+	}
+	toWords, v6To := stripV6(toWords)
+	fromWords, v6From := stripV6(fromWords)
+	isV6 = v6To || v6From
+
+	if len(toWords) >= 2 && toWords[len(toWords)-2] == wordOn {
+		if !r.Out && !r.Route {
+			r.InterfaceIn = toWords[len(toWords)-1]
+		}
+		toWords = toWords[:len(toWords)-2]
+	}
+	if len(toWords) == 1 && toWords[0] == ufwAnywhere {
+		toWords = nil
+	}
+	if len(toWords) > 0 && isIPToken(toWords[0]) {
+		r.To = toWords[0]
+		toWords = toWords[1:]
+	}
+	if len(toWords) == 1 && isPortSpecToken(toWords[0]) {
+		r.ToPort, r.Protocol, _ = strings.Cut(toWords[0], "/")
+	} else if len(toWords) > 0 {
+		r.ToApp = strings.Join(toWords, " ")
+	}
+
+	if len(fromWords) == 0 {
+		return UFWRule{}, false, false
+	}
+	if len(fromWords) == 1 && fromWords[0] == ufwAnywhere {
+		// Unrestricted source scope.
+	} else if fromWords[0] == ufwAnywhere {
+		r.FromPort = strings.Join(fromWords[1:], " ")
+	} else {
+		r.From = fromWords[0]
+		if len(fromWords) > 1 {
+			r.FromPort = strings.Join(fromWords[1:], " ")
+		}
+	}
+
+	r.words = statusRuleWords(r)
+	return r, isV6, true
+}
+
+func isIPToken(s string) bool {
+	if _, err := netip.ParseAddr(s); err == nil {
+		return true
+	}
+	if _, err := netip.ParsePrefix(s); err == nil {
+		return true
+	}
+	return false
+}
+
+func isIPv6Token(s string) bool {
+	if a, err := netip.ParseAddr(s); err == nil {
+		return a.Is6()
+	}
+	if p, err := netip.ParsePrefix(s); err == nil {
+		return p.Addr().Is6()
+	}
+	return false
+}
+
+func isPortSpecToken(s string) bool {
+	if s == "" || s[0] < '0' || s[0] > '9' || strings.Contains(s, ".") {
+		return false
+	}
+	ports, proto, hasProto := strings.Cut(s, "/")
+	if hasProto && proto != protoTCP && proto != protoUDP {
+		return false
+	}
+	for part := range strings.SplitSeq(ports, ",") {
+		first, last, isRange := strings.Cut(part, ":")
+		if !isRange {
+			last = first
+		}
+		if _, err := strconv.ParseUint(first, 10, 16); err != nil {
+			return false
+		}
+		if _, err := strconv.ParseUint(last, 10, 16); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func statusRuleWords(r UFWRule) []string {
+	var words []string
+	if r.Route {
+		words = append(words, wordRoute)
+	}
+	words = append(words, r.Action)
+	if r.Out {
+		words = append(words, wordOut)
+	}
+	if r.InterfaceIn != "" {
+		words = append(words, wordIn, wordOn, r.InterfaceIn)
+	}
+	if r.From != "" {
+		words = append(words, wordFrom, r.From)
+	}
+	if r.To != "" {
+		words = append(words, wordTo, r.To)
+	}
+	switch {
+	case r.ToPort != "" && r.InterfaceIn == "" && r.From == "" && r.To == "":
+		spec := r.ToPort
+		if r.Protocol != "" {
+			spec += "/" + r.Protocol
+		}
+		words = append(words, spec)
+	case r.ToPort != "":
+		if r.To == "" {
+			words = append(words, wordTo, ufwAny)
+		}
+		words = append(words, wordPort, r.ToPort)
+		if r.Protocol != "" {
+			words = append(words, wordProto, r.Protocol)
+		}
+	case r.ToApp != "":
+		words = append(words, r.ToApp)
+	}
+	return words
 }

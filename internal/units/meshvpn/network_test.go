@@ -77,8 +77,10 @@ func TestLook(t *testing.T) {
 		"not admitted":     {os: platform.Linux, file: linux, res: platform.ExecResult{Stdout: said("NeedsMachineAuth")}, want: meshvpn.Network{State: meshvpn.NeedsApproval}},
 		"turned off":       {os: platform.Linux, file: linux, res: platform.ExecResult{Stdout: said("Stopped")}, want: meshvpn.Network{State: meshvpn.Disconnected}},
 		"starting":         {os: platform.Linux, file: linux, res: platform.ExecResult{Stdout: said("Starting")}, want: meshvpn.Network{State: meshvpn.Starting}},
-		"no service":       {os: platform.Linux, file: linux, res: platform.ExecResult{ExitCode: 1, Stderr: address}, want: meshvpn.Network{State: meshvpn.ServiceStopped}},
-		"not installed":    {os: platform.Linux, file: "/usr/bin/other", want: meshvpn.Network{State: meshvpn.NotInstalled}},
+		"not installed": {
+			os: platform.Linux, file: "/usr/bin/other", res: platform.ExecResult{Stdout: "LoadState=not-found\nActiveState=inactive\n"},
+			want: meshvpn.Network{State: meshvpn.NotInstalled},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -99,7 +101,7 @@ func TestLook(t *testing.T) {
 			if got.Up() != (got.Reason() == "") {
 				t.Errorf("up = %t, but the reason is %q", got.Up(), got.Reason())
 			}
-			if tool.argv != nil && strings.Join(tool.argv[1:], " ") != "status --json --peers=false" {
+			if tool.argv != nil && filepath.Base(tool.argv[0]) == "tailscale" && strings.Join(tool.argv[1:], " ") != "status --json --peers=false" {
 				t.Errorf("the reader ran %q", tool.argv)
 			}
 		})

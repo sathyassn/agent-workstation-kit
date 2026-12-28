@@ -41,7 +41,12 @@ const (
 	sshProtector = "fail2ban"
 
 	systemctlTool = "/usr/bin/systemctl"
+	aptGetTool    = "/usr/bin/apt-get"
+	dpkgQueryTool = "/usr/bin/dpkg-query"
+	shellTool     = "/bin/sh"
 	maskTimeout   = time.Minute
+	// checkTimeout is for the simulation of apt.
+	checkTimeout = 5 * time.Minute
 
 	checkProgram = "apt:" // and the name of the program
 
@@ -63,6 +68,15 @@ type blocked struct {
 	// off is what stays off, by is the part that turns it on, and undo is why the
 	// block stays after an undo. choose is how a plan gets the program.
 	off, by, undo, choose string
+	// what is the program in words for a person.
+	what string
+}
+
+// refusal says that one of names brings b with it, and what a person can do.
+func (b blocked) refusal(names []string) string {
+	return "One of these programs brings " + b.what + " (" + b.program + ") with it: " + strings.Join(names, ", ") +
+		". Its service would start at once, so nothing is installed. Name " + b.program +
+		" yourself under `add` in `[packages]`, or leave the program out."
 }
 
 func blockedServices() []blocked {
@@ -70,12 +84,12 @@ func blockedServices() []blocked {
 		{
 			program: sshServer, services: "ssh.service ssh.socket", off: "Remote login",
 			by: "The part ssh turns them on, after the firewall.", undo: "the undo does not open remote login",
-			choose: "write remote_access = true into the file of the machine",
+			choose: "write remote_access = true into the file of the machine", what: "the SSH server",
 		},
 		{
 			program: "charon-systemd", services: "strongswan.service", off: "The VPN",
 			by: "The part vpn turns it on.", undo: "the undo does not start the VPN",
-			choose: "write add = [\"vpn\"] into the file of the machine",
+			choose: "write add = [\"vpn\"] into the file of the machine", what: "strongSwan",
 		},
 	}
 }
@@ -261,25 +275,203 @@ func (p *part) want(ctx context.Context, in contract.Inputs) (managed.Want, erro
 		w.Blocked = append(w.Blocked, "Ubuntu offers no program with this name here: "+strings.Join(none, ", ")+
 			". Check the name under `add` in `[packages]`, or whether the section of Ubuntu that has it, such as universe, is on. After you turn one on, run `sudo apt-get update`.")
 	}
+	// A program can need another one, which apt then installs too, such as the SSH server
+	// for the package ssh. Its services start as soon as it is there.
+	var pulled []string
+	if known && len(none) == 0 {
+		var sure bool
+		if pulled, sure, err = p.apt.WouldInstall(ctx, missing...); err != nil {
+			return managed.Want{}, fmt.Errorf("plan the installation: %w", err)
+		} else if !sure {
+			known = false
+		}
+	}
 	stays := "An undo removes no program. These stay installed: " + strings.Join(names, ", ") + ". An administrator can remove one with `sudo apt-get remove NAME`."
-	var units []string
+	var masks []string
+	var refused []blocked // must not come as a program that another one needs
 	for _, b := range blockedServices() {
-		if !slices.ContainsFunc(names, func(name string) bool { return base(name) == b.program }) {
+		is := func(name string) bool { return base(name) == b.program }
+		switch {
+		case s.Version(b.program) != "":
+			continue // installed: an update touches no unit
+		case slices.ContainsFunc(names, is) && slices.ContainsFunc(s.Unfinished, is):
+			// An update that was cut off brings back what ran before; a new installation
+			// that was cut off would start the service at once.
+			update, err := p.apt.ConfiguredBefore(ctx, b.program)
+			if err != nil {
+				w.Blocked = append(w.Blocked, "dpkg does not say whether the half done "+b.program+" is an update or a new installation, so wskit does not finish it: "+err.Error())
+				continue
+			}
+			if update {
+				w.Notes = append(w.Notes, "  The update of "+b.program+" was cut off. Finishing it touches none of its services: "+b.services+".")
+				continue
+			}
+		case slices.ContainsFunc(names, is):
+		default:
+			refused = append(refused, b)
+			if slices.ContainsFunc(pulled, is) {
+				w.Blocked = append(w.Blocked, b.refusal(names))
+			}
 			continue
 		}
-		units = append(units, strings.Fields(b.services)...)
+		masks = append(masks, strings.Fields(b.services)...)
 		w.Notes = append(w.Notes, "  "+b.off+" stays off, because this is blocked before "+b.program+" is installed: "+b.services+". "+b.by)
 		stays += " Still blocked, so " + b.undo + ": " + b.services + ". To allow it by hand: `sudo systemctl unmask " + b.services + "`."
 	}
-	if len(units) > 0 {
-		commands = slices.Insert(commands, 0, contract.Command{
-			Argv: append([]string{systemctlTool, "mask"}, units...), Dir: "/", EnvKeys: []string{}, Timeout: maskTimeout,
-		})
+	if len(refused) > 0 {
+		if !known {
+			w.Notes = append(w.Notes, "  Nobody checked yet which other programs these need. After it loads the package lists the apply asks apt again, "+
+				"and installs nothing if one of them would bring the SSH server or strongSwan with it.")
+		}
+		commands = withLook(commands, checkCommand(refused, missing), refused)
+	}
+	if len(masks) > 0 {
+		argv := append([]string{shellTool, "-c", maskScript, "sh", systemctlTool, linux.KitMaskDir, linux.UnitFolder, linux.RuntimeUnitFolder}, masks...)
+		commands = slices.Insert(commands, 0, contract.Command{Argv: argv, Dir: "/", EnvKeys: []string{}, Timeout: maskTimeout})
 	}
 	w.Work = append(w.Work, managed.Work{
 		Target: "apt:install " + strings.Join(names, " "), Needed: true, Commands: commands, Stays: stays, IfItFails: failed,
 	})
 	return w, nil
+}
+
+// checkScript runs after `apt-get update` and before the installation. It asks apt what
+// the installation installs new, now that the lists are loaded. $1 is apt-get, $2 the
+// programs that must not come as a program that another one needs, with spaces between
+// them, and after "--" come the packages to install. Such a program stops it before
+// anything is installed. An update of an installed program ("Inst NAME [OLD] ...") does
+// not count. When apt fails, its status is the status of the script: 100 when Ubuntu
+// does not offer a program. Every tool is named by its full path, because it runs as root.
+const checkScript = `aptget=$1 refuse=$2
+shift 2
+[ "$1" = -- ] && shift
+said=$("$aptget" -q -o Dpkg::Use-Pty=0 --simulate install --no-remove -- "$@")
+status=$?
+if [ "$status" -ne 0 ]; then echo "apt-get cannot say what it would install" >&2; exit "$status"; fi
+new=$(printf '%s\n' "$said" | /usr/bin/awk '$1 == "Inst" && $3 !~ /^\[/ { sub(/:.*/, "", $2); print $2 }')
+for program in $refuse; do
+	if printf '%s\n' "$new" | /usr/bin/grep -qx -- "$program"; then
+		echo "one of the programs brings $program with it, whose service would start at once. Name $program yourself under add in [packages], or leave the program out. Nothing is installed" >&2
+		exit 3
+	fi
+done`
+
+// lookScript runs the installation and then looks once, also when the installation
+// failed. It asks dpkg about each program that must not come, and systemd about each of
+// its services, before and after. A program that is installed afterwards but was not
+// directly before, or a service that runs afterwards but did not directly before, ends it
+// with an error that names it: the service also when its package was there before or is
+// not fully installed, such as a package that the installation only configured. wskit
+// stops and changes nothing there: it does not know who brought it. $1 is dpkg-query, $2
+// systemctl, then come rules PROGRAM=UNIT,UNIT, then "--" and the command of the
+// installation. Its status stays the status of the script when it failed.
+const lookScript = `dpkgq=$1 ctl=$2
+shift 2
+rules=
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do rules="$rules $1"; shift; done
+[ "$1" = -- ] && shift
+there() { [ "$("$dpkgq" -W -f='${db:Status-Status}' "$1" 2>/dev/null)" = installed ]; }
+units() { printf '%s' "${1#*=}" | /usr/bin/tr , ' '; }
+before= ran=
+for rule in $rules; do
+	program=${rule%%=*}
+	if there "$program"; then before="$before $program "; fi
+	for unit in $(units "$rule"); do
+		if "$ctl" is-active --quiet "$unit"; then ran="$ran $unit "; fi
+	done
+done
+"$@"
+status=$?
+came=
+for rule in $rules; do
+	program=${rule%%=*}
+	running= started=
+	for unit in $(units "$rule"); do
+		"$ctl" is-active --quiet "$unit" || continue
+		running="$running $unit"
+		case "$ran" in *" $unit "*) ;; *) started="$started $unit" ;; esac
+	done
+	case "$before" in *" $program "*) new= ;; *) if there "$program"; then new=yes; else new=; fi ;; esac
+	if [ -n "$new" ] && [ -n "$running" ]; then
+		echo "$program is installed now and was not before the installation. Its service runs now:$running. wskit does not know who brought it and changed nothing there" >&2
+	elif [ -n "$new" ]; then
+		echo "$program is installed now and was not before the installation. Its services do not run now. wskit does not know who brought it and changed nothing there" >&2
+	elif [ -n "$started" ]; then
+		echo "A service of $program runs now and did not run before the installation:$started. wskit does not know who started it and changed nothing there" >&2
+	else
+		continue
+	fi
+	came=yes
+done
+if [ "$status" -ne 0 ]; then exit "$status"; fi
+[ -z "$came" ]`
+
+// maskScript blocks units with a mask, a link to /dev/null in $3, as `systemctl mask`
+// does. $1 is systemctl, $2 the folder of the record and $4 the folder of masks that last
+// until the next start of the machine (/run/systemd/system).
+//
+// The record of a unit names its link by its inode number (first line) and its change
+// time to the nanosecond, as `stat -c %z` gives it (second line). The inode alone is on
+// the disk (sync of the file and the folder) before the link takes its place. The rename
+// changes the change time of the link, so the second line comes afterwards. A record
+// without both lines proves nothing (linux.KitMasked), and the script never completes an
+// old one: that mask then counts as a person's.
+//
+// A unit that is masked already, in either folder, gets no mask and no new record. Anything
+// else at the place of the link stops it.
+const maskScript = `ctl=$1 marks=$2 units=$3 runtime=$4
+shift 4
+ismask() { [ -L "$1" ] && [ "$(/usr/bin/readlink "$1")" = /dev/null ]; }
+record() {
+	{ /usr/bin/stat -c %i "$1" && if [ "$2" = full ]; then /usr/bin/stat -c %z "$1"; fi; } > "$marks/.$unit.next" &&
+	/bin/sync "$marks/.$unit.next" &&
+	/bin/mv -f "$marks/.$unit.next" "$marks/$unit" &&
+	/bin/sync "$marks"
+}
+/bin/mkdir -p -m 0700 "$marks" && /bin/sync "${marks%/*}" || exit 1
+for unit; do
+	link="$units/$unit"
+	next="$units/.$unit.wskit-mask"
+	if ismask "$link" || ismask "$runtime/$unit"; then continue; fi
+	if [ -e "$link" ] || [ -L "$link" ]; then echo "$link is there and is no mask, so wskit cannot block $unit" >&2; exit 1; fi
+	/bin/rm -f "$next" && /bin/ln -s /dev/null "$next" || exit 1
+	record "$next" inode || exit 1
+	/bin/mv -n -T "$next" "$link"
+	if [ -e "$next" ] || [ -L "$next" ]; then /bin/rm -f "$next" "$marks/$unit"; echo "$link came meanwhile, so wskit cannot block $unit" >&2; exit 1; fi
+	record "$link" full || exit 1
+done
+exec "$ctl" daemon-reload`
+
+// checkCommand is checkScript for the programs of refused and the packages to install.
+func checkCommand(refused []blocked, install []linux.AptPackage) contract.Command {
+	programs := make([]string, 0, len(refused))
+	for _, b := range refused {
+		programs = append(programs, b.program)
+	}
+	argv := []string{shellTool, "-c", checkScript, "sh", aptGetTool, strings.Join(programs, " "), "--"}
+	for _, p := range install {
+		argv = append(argv, p.String())
+	}
+	return contract.Command{Argv: argv, Dir: "/", EnvKeys: []string{}, Timeout: checkTimeout}
+}
+
+// withLook puts check directly before the installation of commands, after the package
+// lists are loaded, and runs the installation inside lookScript for the programs of
+// refused. The installation keeps its other fields, so it stays a package transaction.
+func withLook(commands []contract.Command, check contract.Command, refused []blocked) []contract.Command {
+	i := slices.IndexFunc(commands, func(c contract.Command) bool { return c.PackageTransaction && slices.Contains(c.Argv, "install") })
+	if i < 0 {
+		return commands
+	}
+	out := slices.Clone(commands)
+	install := out[i]
+	argv := []string{shellTool, "-c", lookScript, "sh", dpkgQueryTool, systemctlTool}
+	for _, b := range refused {
+		argv = append(argv, b.program+"="+strings.Join(strings.Fields(b.services), ","))
+	}
+	install.Argv = append(append(argv, "--"), install.Argv...)
+	out[i] = install
+	return slices.Insert(out, i, check)
 }
 
 func nonEmpty(text string) []string {

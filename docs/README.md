@@ -160,6 +160,7 @@ restating changing product choices, field definitions, or operating rules.
 | Task | Page |
 |---|---|
 | Prepare and publish a release | [Releasing](maintenance/releasing.md) |
+| Know which tool versions GitHub's runners use | [Runner tools](maintenance/hosted-runner-tools.md) |
 | Work in this repository as an agent | [Agent operating manual](../AGENTS.md) |
 | Write a new decision record | [Decision template](decisions/template.md) |
 | Meet the engineering standard for a pull request | [Engineering standard](standards/engineering.md) |

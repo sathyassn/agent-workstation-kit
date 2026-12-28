@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -111,8 +112,63 @@ func (m systemd) Look(ctx context.Context, unit string) (platform.ServiceState, 
 	return state, nil
 }
 
+// UnderMaskDir holds one file for each unit whose mask SetBoot took away, named after the
+// unit. It says "masked" before the mask goes, and then how the unit was below the mask,
+// "on" or "off", so that a mask that comes back has the same state below it. With
+// "masked", the state that a cut left is the one below the mask. The file goes when the
+// mask is back.
+const UnderMaskDir = "/var/lib/agent-workstation-kit/under-mask"
+
+// noteScript writes ($3 set) or removes ($3 empty) the note of unit $2 in the folder $1,
+// and brings it to the disk.
+const noteScript = `dir=$1 unit=$2 value=$3
+if [ -z "$value" ]; then /bin/rm -f "$dir/$unit" && exec /bin/sync "$dir"; fi
+/bin/mkdir -p -m 0700 "$dir" &&
+printf '%s\n' "$value" > "$dir/.$unit.next" &&
+/bin/sync "$dir/.$unit.next" &&
+/bin/mv -f "$dir/.$unit.next" "$dir/$unit" &&
+/bin/sync "$dir"`
+
+// readNoteScript prints the note of unit $2 in the folder $1, or nothing.
+const readNoteScript = `/bin/cat "$1/$2" 2>/dev/null; exit 0`
+
+func (m systemd) note(ctx context.Context, unit, value string) error {
+	if _, err := m.host.Within(ctx).Tool(ctx, shellBin, "-c", noteScript, "sh", UnderMaskDir, unit, value); err != nil {
+		return fmt.Errorf("note how %s is below its mask: %w", unit, err)
+	}
+	return nil
+}
+
+func (m systemd) under(ctx context.Context, unit string) (string, error) {
+	out, err := m.host.Within(ctx).Tool(ctx, shellBin, "-c", readNoteScript, "sh", UnderMaskDir, unit)
+	if err != nil {
+		return "", fmt.Errorf("read how %s was below its mask: %w", unit, err)
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// BootBetween are the boot values that a cut of SetBoot can leave between from and to.
+// Without its mask, a unit is first as it was below the mask (on, off or static) and
+// only then gets to. A mask that comes back first gets the state below it.
+func (systemd) BootBetween(from, to string) []string {
+	var between []string
+	switch {
+	case from == platform.ServiceMasked:
+		between = []string{platform.ServiceOn, platform.ServiceOff, platform.ServiceStatic}
+	case to == platform.ServiceMasked && (from == platform.ServiceOn || from == platform.ServiceOff):
+		between = []string{platform.ServiceOn, platform.ServiceOff}
+	}
+	return slices.DeleteFunc(between, func(v string) bool { return v == from || v == to })
+}
+
 func (m systemd) SetBoot(ctx context.Context, unit string, now platform.ServiceState, want string) (err error) {
 	if now.Boot == platform.ServiceMasked {
+		// The note says that the unit was masked before the mask goes, so that a cut
+		// between the steps leaves a note: the mask that comes back then gets the
+		// state that was below it.
+		if err := m.note(ctx, unit, platform.ServiceMasked); err != nil {
+			return err
+		}
 		// What was there before the mask appears again.
 		if _, err := m.systemctl(ctx, "unmask", unit); err != nil {
 			return err
@@ -123,18 +179,42 @@ func (m systemd) SetBoot(ctx context.Context, unit string, now platform.ServiceS
 				err = errors.Join(err, again)
 			}
 		}()
-		if now, err = m.Look(ctx, unit); err != nil || now.Boot == want {
+		if now, err = m.Look(ctx, unit); err != nil {
 			return err
 		}
+		if now.Boot == platform.ServiceOn || now.Boot == platform.ServiceOff {
+			if err := m.note(ctx, unit, now.Boot); err != nil {
+				return err
+			}
+		}
+		if now.Boot == want {
+			return nil
+		}
+	}
+	if want == platform.ServiceMasked && now.Installed {
+		// A mask that comes back gets the state below it that it had before.
+		under, err := m.under(ctx, unit)
+		if err != nil {
+			return err
+		}
+		if (under == platform.ServiceOn || under == platform.ServiceOff) && under != now.Boot && now.Boot != platform.ServiceStatic {
+			if _, err := m.systemctl(ctx, map[string]string{platform.ServiceOn: cmdEnable, platform.ServiceOff: cmdDisable}[under], unit); err != nil {
+				return err
+			}
+		}
+		if _, err := m.systemctl(ctx, "mask", unit); err != nil {
+			return err
+		}
+		return m.note(ctx, unit, "")
 	}
 	verb := ""
 	switch want {
 	case platform.ServiceMasked:
 		verb = "mask"
 	case platform.ServiceOn:
-		verb = "enable"
+		verb = cmdEnable
 	case platform.ServiceOff:
-		verb = "disable"
+		verb = cmdDisable
 	}
 	switch {
 	case want != platform.ServiceMasked && !now.Installed:
@@ -176,9 +256,9 @@ func (systemd) Command(unit, value string) string {
 	}
 	switch value {
 	case platform.ServiceOn:
-		return line("unmask", "enable")
+		return line("unmask", cmdEnable)
 	case platform.ServiceOff:
-		return line("unmask", "disable")
+		return line("unmask", cmdDisable)
 	case platform.ServiceMasked:
 		return line("mask")
 	case platform.ServiceStatic:

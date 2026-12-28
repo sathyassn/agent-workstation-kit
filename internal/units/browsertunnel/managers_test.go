@@ -491,3 +491,29 @@ func TestTheRealSSHShowsAForwardOfThePerson(t *testing.T) {
 		}
 	}
 }
+
+// launchctl runs out of time for both questions while a person closes a tunnel. Nothing
+// says that the job is gone, so the stop fails and the definition stays.
+func TestLaunchdStopKeepsTheJobWithoutAnAnswer(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "run")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l := browsertunnel.Launchd{UID: 501, Command: []string{"/opt/wskit", "tunnel", "run-job"}, Dir: dir, StopWait: 50 * time.Millisecond, Poll: time.Millisecond}
+	name := l.JobName(8400)
+	definition := filepath.Join(dir, name+".plist")
+	if err := os.WriteFile(definition, []byte("a job\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l.Runner = answers(platform.ExecResult{ExitCode: 143}, nil)
+	if err := l.Stop(t.Context(), name); err == nil {
+		t.Error("the stop reports success without an answer")
+	}
+	if !exists(definition) {
+		t.Error("the definition is gone")
+	}
+	if _, err := l.Alive(t.Context(), name); err == nil {
+		t.Error("alive gives an answer without one of launchd")
+	}
+}

@@ -125,6 +125,23 @@ func NewServices(provider contract.StateProviderName, manager ServiceManager, na
 // Name returns the name of the provider.
 func (s *Services) Name() contract.StateProviderName { return s.provider }
 
+// bootSteps is a ServiceManager whose SetBoot takes more than one step, so that a
+// cut can leave a boot value between from and to.
+type bootSteps interface {
+	BootBetween(from, to string) []string
+}
+
+// IntermediateStates are the boot values that a cut can leave between from and to,
+// such as a unit without its mask that is not yet enabled. The recovery of a run
+// counts them as the kit's own, and its take-back writes from back.
+func (s *Services) IntermediateStates(key contract.StateKey, from, to string) []string {
+	m, ok := s.manager.(bootSteps)
+	if _, boot, err := s.split(key); err != nil || !boot || !ok || from == to {
+		return nil
+	}
+	return m.BootBetween(from, to)
+}
+
 // Keys are the keys of all services.
 func (s *Services) Keys() []contract.StateKey {
 	keys := make([]contract.StateKey, 0, 2*len(s.names))

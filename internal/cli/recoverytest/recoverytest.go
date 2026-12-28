@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -34,6 +35,8 @@ const (
 	laterLine = "export ADDED_LATER=1\n"
 	// behindLink is in the file that a person's link points to.
 	behindLink = "my own\n"
+	// linkedZshrc is the file, beside ~/.zshrc, that a person's link points to.
+	linkedZshrc = "dotfiles-zshrc"
 	// absent is what read returns for a missing file.
 	absent = "(absent)"
 
@@ -348,6 +351,10 @@ func (h *home) settle() {
 var (
 	shownCommand = regexp.MustCompile(`what is there now, run: (.+)`)
 	shownStatus  = regexp.MustCompile(`in (\S+), change the status from "(\w+)" to "idle"`)
+	// The words for a file that the kit leaves.
+	shownCopy   = regexp.MustCompile(`To go back to how it was before, look first whether (.+) is a link\. If it is, stop and copy nothing\. Otherwise copy (.+) to (.+), with the owner (\d+):(\d+) and the mode ([0-7]+)\.`)
+	shownRemove = regexp.MustCompile(`To go back to how it was before, remove (.+), which was not there before\.`)
+	shownLink   = regexp.MustCompile(`To go back to how it was before, (.+) is a link to (.+) now\. wskit gives no step to copy or change anything through it\.`)
 )
 
 // settleByHand does what resume says after an interruption, while the program
@@ -367,7 +374,7 @@ func (h *home) settleByHand() {
 			h.run(exitRefused, line, putsNothingBack)
 		}
 	})
-	files := len(shownCommand.FindAllString(out, -1))
+	files := len(shownCopy.FindAllString(out, -1)) + len(shownRemove.FindAllString(out, -1)) + len(shownLink.FindAllString(out, -1))
 	if files > 0 && !strings.Contains(out, "Its saved copies are in "+h.path(journal+"/backups/")) {
 		h.Fatalf("the folder of the saved copies is not named:\n%s", out)
 	}
@@ -385,18 +392,54 @@ func (h *home) settleByHand() {
 	h.unchanged(func() { h.run(exitRefused, putBack, nothingInterrupted) })
 }
 
-// byHand runs the commands that out shows for the files that stayed.
+// byHand does what out tells a person in words for the files that stayed. No command
+// is shown for a file. Each saved copy must be there. A target that is a link stops the
+// copy, as the words say, and stays as it is.
 func (h *home) byHand(out string, files int) {
 	h.Helper()
-	shown := shownCommand.FindAllStringSubmatch(out, -1)
-	if len(shown) != files {
-		h.Fatalf("%d commands are shown, want %d:\n%s", len(shown), files, out)
+	copies, removals := shownCopy.FindAllStringSubmatch(out, -1), shownRemove.FindAllStringSubmatch(out, -1)
+	links := shownLink.FindAllStringSubmatch(out, -1)
+	if len(copies)+len(removals)+len(links) != files {
+		h.Fatalf("%d files have words, want %d:\n%s", len(copies)+len(removals)+len(links), files, out)
 	}
-	for _, m := range shown {
-		cmd := exec.CommandContext(h.Context(), "/bin/sh", "-c", m[1]) //nolint:gosec // the command under test
-		cmd.Env = []string{"PATH=/usr/bin:/bin"}
-		if text, err := cmd.CombinedOutput(); err != nil {
-			h.Fatalf("%s: %v\n%s", m[1], err, text)
+	for _, m := range links {
+		// A link gets no step: only its name and its target. The person decides.
+		if to, err := os.Readlink(m[1]); err != nil || !strings.HasSuffix(m[2], to) {
+			h.Fatalf("the words name the link %s to %s, but it is %q (%v)", m[1], m[2], to, err)
+		}
+	}
+	for _, m := range shownCommand.FindAllStringSubmatch(out, -1) {
+		if strings.HasPrefix(m[1], "rm ") || strings.Contains(m[1], "install ") {
+			h.Fatalf("a command for a file is shown: %s", m[1])
+		}
+	}
+	for _, m := range copies {
+		target, saved := m[3], m[2]
+		if m[1] != target {
+			h.Fatalf("the words look at %s and copy to %s", m[1], target)
+		}
+		data, err := os.ReadFile(saved) //nolint:gosec // the saved copy that the message names
+		if err != nil {
+			h.Fatalf("the saved copy of %s: %v", target, err)
+		}
+		if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			continue // the words say: stop and copy nothing
+		}
+		mode, err := strconv.ParseUint(m[6], 8, 32)
+		if err != nil {
+			h.Fatal(err)
+		}
+		next := filepath.Join(filepath.Dir(target), ".by-hand")
+		if err := os.WriteFile(next, data, 0o600); err != nil { //nolint:gosec // below the home of the test
+			h.Fatal(err)
+		}
+		if err := errors.Join(os.Chmod(next, os.FileMode(mode).Perm()), os.Rename(next, target)); err != nil {
+			h.Fatal(err)
+		}
+	}
+	for _, m := range removals {
+		if err := os.Remove(m[1]); err != nil && !errors.Is(err, os.ErrNotExist) {
+			h.Fatal(err)
 		}
 	}
 }
@@ -482,11 +525,11 @@ func undoWithEdit(h *home) {
 // link replaces .zshrc with a link to a file of the person.
 func (h *home) link() {
 	h.Helper()
-	h.write("dotfiles-zshrc", behindLink)
+	h.write(linkedZshrc, behindLink)
 	if err := os.Remove(h.path(zshrc)); err != nil {
 		h.Fatal(err)
 	}
-	if err := os.Symlink("dotfiles-zshrc", h.path(zshrc)); err != nil {
+	if err := os.Symlink(linkedZshrc, h.path(zshrc)); err != nil {
 		h.Fatal(err)
 	}
 }
@@ -525,11 +568,11 @@ func putBackWithLink(h *home) {
 	h.kill(changed, apply)
 	h.link()
 	out := h.run(exitDrift, h.approved(putBack), "left      "+h.path(zshrc))
-	if to, err := os.Readlink(h.path(zshrc)); err != nil || to != "dotfiles-zshrc" || h.read("dotfiles-zshrc") != behindLink {
+	if to, err := os.Readlink(h.path(zshrc)); err != nil || to != linkedZshrc || h.read(linkedZshrc) != behindLink {
 		h.Fatalf("the link or the file behind it changed: %q, %v", to, err)
 	}
 	h.byHand(out, 1)
-	h.linkReplaced()
+	h.linkStays()
 }
 
 // byHandWithEdit: the person added a line since the interruption, and adds it
@@ -551,15 +594,15 @@ func byHandWithLink(h *home) {
 	h.kill(changed, apply)
 	h.link()
 	h.settle()
-	h.linkReplaced()
+	h.linkStays()
 }
 
-// linkReplaced proves that a shown command replaced the link and not the file
-// behind it.
-func (h *home) linkReplaced() {
+// linkStays: the words say to stop at a link and copy nothing, so the link and the file
+// behind it are as they were.
+func (h *home) linkStays() {
 	h.Helper()
-	if info, err := os.Lstat(h.path(zshrc)); err != nil || !info.Mode().IsRegular() || h.read(zshrc) != ownZshrc || h.read("dotfiles-zshrc") != behindLink {
-		h.Fatalf("after the shown command: %v, %s = %q, the file behind the link = %q", err, zshrc, h.read(zshrc), h.read("dotfiles-zshrc"))
+	if to, err := os.Readlink(h.path(zshrc)); err != nil || to != linkedZshrc || h.read(linkedZshrc) != behindLink {
+		h.Fatalf("after the words: the link %q, %v, the file behind the link = %q", to, err, h.read(linkedZshrc))
 	}
 }
 

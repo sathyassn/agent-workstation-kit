@@ -307,6 +307,14 @@ func (p prepared) result() contract.Result {
 		file.Detail = p.file.Target + " is missing or is not as wskit writes it"
 	}
 	res := contract.Result{Unit: p.plan.Unit, Outcome: contract.OutcomeVerified, Checks: append([]contract.CheckResult{file}, p.want.Checks...)}
+	for _, reason := range p.plan.BlockedBy {
+		alreadyFailed := slices.ContainsFunc(res.Checks, func(c contract.CheckResult) bool {
+			return !c.OK && c.Detail == reason
+		})
+		if !alreadyFailed {
+			res.Checks = append(res.Checks, contract.CheckResult{Name: "blocked", OK: false, Detail: reason})
+		}
+	}
 	for _, c := range res.Checks {
 		if !c.OK {
 			res.Outcome = contract.OutcomeFailed

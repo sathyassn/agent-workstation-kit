@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"unicode"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
@@ -30,6 +31,8 @@ const (
 	CheckLastApply contract.CheckName = "last-apply"
 	// CheckNotChecked names the parts that this version does not have.
 	CheckNotChecked contract.CheckName = "not-checked"
+	// CheckRecord compares the record, after an apply, with what that apply wrote.
+	CheckRecord contract.CheckName = "record"
 
 	recordVersion = 1
 	recordPerm    = fs.FileMode(0o600)
@@ -58,6 +61,8 @@ type Unit struct {
 	left contract.Digest
 	// stayed says that an undo left the record, because somebody had changed it.
 	stayed bool
+	// applied is set by an apply of this process, for the check after it.
+	applied *applied
 }
 
 var _ contract.Unit = (*Unit)(nil)
@@ -261,16 +266,106 @@ func digest(data []byte) contract.Digest {
 	return contract.Digest(hex.EncodeToString(sum[:]))
 }
 
-// ownerOnly writes files that no other account can read.
-type ownerOnly struct{ contract.Tx }
-
-func (tx ownerOnly) WriteFile(ctx context.Context, path string, data []byte, _ fs.FileMode, owner contract.Owner) error {
-	return tx.Tx.WriteFile(ctx, path, data, recordPerm, owner) //nolint:wrapcheck // ownfile names the file
+// ownerOnly writes files that no other account can read, and notes what it handed
+// over for the record.
+type ownerOnly struct {
+	contract.Tx
+	record string
+	handed *handed
 }
 
-// Apply asks the parts once more and writes the record.
+// handed is what an apply gave the transaction for the record.
+type handed struct {
+	data  []byte
+	owner contract.Owner
+	done  bool
+}
+
+func (tx ownerOnly) WriteFile(ctx context.Context, path string, data []byte, _ fs.FileMode, owner contract.Owner) error {
+	if err := tx.Tx.WriteFile(ctx, path, data, recordPerm, owner); err != nil {
+		return err //nolint:wrapcheck // ownfile names the file
+	}
+	if path == tx.record {
+		*tx.handed = handed{data: slices.Clone(data), owner: owner, done: true}
+	}
+	return nil
+}
+
+// applied is what the record must be after an apply of this process: its content and
+// its owner. The mode is always recordPerm.
+type applied struct {
+	digest contract.Digest
+	owner  contract.Owner
+}
+
+// Apply asks the parts once more and writes the record. Afterwards the record that this
+// apply handed to the transaction is the one that it leaves, so that the check inside
+// the same run knows it before the journal stores it. Verify, which the engine calls
+// after the apply, then checks content, owner and mode of the file against exactly
+// that, also when this apply wrote nothing. A person's verify reads the last apply from
+// the journal (SetLast) and stays as strict as before.
 func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error {
-	return u.Unit.Apply(ctx, ownerOnly{tx}, p) //nolint:wrapcheck // it names the part already
+	var h handed
+	if err := u.Unit.Apply(ctx, ownerOnly{Tx: tx, record: u.path, handed: &h}, p); err != nil {
+		return err //nolint:wrapcheck // it names the part already
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if h.done {
+		u.left, u.stayed = digest(h.data), false
+		u.applied = &applied{digest: u.left, owner: h.owner}
+		return nil
+	}
+	// Nothing to write: the record is the one of the last apply, with the owner that
+	// ownfile gives it.
+	u.applied = &applied{digest: u.left, owner: contract.Owner{UID: os.Getuid(), GID: os.Getgid()}}
+	return nil
+}
+
+// Verify is the check of ownfile. After an apply of this process it also checks that
+// the record is an ordinary file with the content, the owner and the mode that the apply
+// gave it.
+func (u *Unit) Verify(ctx context.Context, p contract.Plan) (contract.Result, error) {
+	res, err := u.Unit.Verify(ctx, p)
+	if err != nil {
+		return res, err //nolint:wrapcheck // it names the part already
+	}
+	u.mu.Lock()
+	want := u.applied
+	u.mu.Unlock()
+	if want == nil {
+		return res, nil
+	}
+	check := contract.CheckResult{Name: CheckRecord, OK: true, Detail: detailOK}
+	if wrong := u.notAsApplied(*want); wrong != "" {
+		check.OK, check.Detail, res.Outcome = false, wrong, contract.OutcomeFailed
+	}
+	res.Checks = append(res.Checks, check)
+	return res, nil
+}
+
+// notAsApplied says how the record differs from want. It is empty when it does not.
+func (u *Unit) notAsApplied(want applied) string {
+	info, err := os.Lstat(u.path)
+	switch {
+	case err != nil:
+		return u.path + " cannot be read after the apply: " + err.Error()
+	case !info.Mode().IsRegular():
+		return u.path + " is no ordinary file after the apply"
+	case info.Mode()&(fs.ModePerm|fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky) != recordPerm:
+		return fmt.Sprintf("%s has the mode %04o after the apply, not %04o", u.path, info.Mode().Perm(), recordPerm)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != want.owner.UID || int(st.Gid) != want.owner.GID {
+		return fmt.Sprintf("%s does not have the owner %d:%d after the apply", u.path, want.owner.UID, want.owner.GID)
+	}
+	data, err := os.ReadFile(u.path)
+	switch {
+	case err != nil:
+		return u.path + " cannot be read after the apply: " + err.Error()
+	case want.digest == "" || digest(data) != want.digest:
+		return u.path + " is not what the apply wrote"
+	}
+	return ""
 }
 
 // look returns the digest of the record. other says after the path what stands there

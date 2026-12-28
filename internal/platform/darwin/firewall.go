@@ -23,6 +23,10 @@ const (
 const (
 	FirewallOn  = "on"
 	FirewallOff = "off"
+	// FirewallBlockAll is the value of AppFirewallKeyOn while the firewall blocks all
+	// incoming connections (State 2). It is a value of its own, so an undo of on sees
+	// that somebody chose it later. The kit never sets it.
+	FirewallBlockAll = "block-all"
 )
 
 const (
@@ -200,7 +204,9 @@ func appFirewallOptions(key contract.StateKey) (get, set string, err error) {
 	return "", "", fmt.Errorf("%w: %q", platform.ErrStateKeyNotFound, key)
 }
 
-// Read returns on or off.
+// Read returns on or off, and FirewallBlockAll for the firewall while it blocks all.
+// Some versions of macOS say that only in the separate switch for Block All, so Read
+// asks it too while the firewall is on. Without an answer there, Read fails.
 func (f AppFirewall) Read(ctx context.Context, key contract.StateKey) (contract.State, error) {
 	get, _, err := appFirewallOptions(key)
 	if err != nil {
@@ -210,14 +216,38 @@ func (f AppFirewall) Read(ctx context.Context, key contract.StateKey) (contract.
 	if err != nil {
 		return contract.State{}, err
 	}
+	if key == AppFirewallKeyOn && firewallBlocksAll(out) {
+		return contract.State{Value: FirewallBlockAll}, nil
+	}
 	on, err := firewallSwitch(out)
 	if err != nil {
 		return contract.State{}, err
 	}
-	if on {
-		return contract.State{Value: FirewallOn}, nil
+	if !on {
+		return contract.State{Value: FirewallOff}, nil
 	}
-	return contract.State{Value: FirewallOff}, nil
+	if key == AppFirewallKeyOn {
+		all, err := f.blockAll(ctx)
+		if err != nil {
+			return contract.State{}, err
+		}
+		if all {
+			return contract.State{Value: FirewallBlockAll}, nil
+		}
+	}
+	return contract.State{Value: FirewallOn}, nil
+}
+
+// blockAll reads the separate switch for Block All.
+func (f AppFirewall) blockAll(ctx context.Context) (bool, error) {
+	out, err := f.ask(ctx, askBlockAll)
+	if err == nil {
+		var all bool
+		if all, err = firewallSwitch(out); err == nil {
+			return all, nil
+		}
+	}
+	return false, fmt.Errorf("%s: %w", askBlockAll, err)
 }
 
 // Write changes key and looks again, because macOS can refuse a change without an
@@ -227,10 +257,23 @@ func (f AppFirewall) Write(ctx context.Context, key contract.StateKey, want cont
 	if err != nil {
 		return err
 	}
-	if want.Value != FirewallOn && want.Value != FirewallOff {
+	value := want.Value
+	if want.Value == FirewallBlockAll && key == AppFirewallKeyOn {
+		// The kit only turns on a firewall for which a person set Block All.
+		all, err := f.blockAll(ctx)
+		if err != nil {
+			return fmt.Errorf("write %s: %w", key, err)
+		}
+		if !all {
+			return fmt.Errorf("%w: wskit does not block all incoming connections. A person sets that: sudo %s --setblockall on",
+				platform.ErrInvalidStateValue, socketFilter)
+		}
+		value = FirewallOn
+	}
+	if value != FirewallOn && value != FirewallOff {
 		return fmt.Errorf("%w: %s cannot be %q", platform.ErrInvalidStateValue, key, want.Value)
 	}
-	if _, err := f.ask(ctx, set, want.Value); err != nil {
+	if _, err := f.ask(ctx, set, value); err != nil {
 		return fmt.Errorf("write %s: %w", key, err)
 	}
 	now, err := f.Read(ctx, key)
@@ -271,9 +314,16 @@ func (f AppFirewall) Restore(ctx context.Context, snap contract.Snapshot) error 
 	}
 	var failed []error
 	for _, key := range f.Keys() {
-		if value, ok := values[key]; ok {
-			failed = append(failed, f.Write(ctx, key, contract.State{Value: value}))
+		value, ok := values[key]
+		if !ok {
+			continue
 		}
+		// A key that has its value already is not written, such as Block All, which
+		// the kit cannot set.
+		if now, err := f.Read(ctx, key); err == nil && now.Value == value {
+			continue
+		}
+		failed = append(failed, f.Write(ctx, key, contract.State{Value: value}))
 	}
 	return errors.Join(failed...)
 }

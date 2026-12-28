@@ -1501,6 +1501,53 @@ class TestLinuxProcFixtureAndTemplates(unittest.TestCase):
         self.assertEqual(parsed["Nice"], 5)
         self.assertTrue(parsed["LowPriorityIO"])
 
+    def test_darwin_failed_vm_stat_never_triggers_free_memory_stop(self) -> None:
+        cfg = _darwin_config()
+        engine = wd.WatchdogEngine(cfg)
+        avail_empty, pin, pout = wd.parse_macos_vm_stat("")
+        self.assertIsNone(avail_empty)
+        self.assertEqual((pin, pout), (0, 0))
+        avail_header_only, _, _ = wd.parse_macos_vm_stat(
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+        )
+        self.assertIsNone(avail_header_only)
+
+        worker = _mac_proc(600, "cargo", rss_bytes=2 * GIB)
+        # First tick: genuinely low memory (1 tick, below threshold of 2).
+        low1 = wd.HostMetrics(
+            platform="darwin", timestamp=10.0, mem_total_bytes=32 * GIB, mem_available_bytes=2 * GIB
+        )
+        self.assertEqual(engine.evaluate(wd.Snapshot(host=low1, processes=[worker])), [])
+        # Two ticks with failed vm_stat: must plan no action and reset the low-memory count.
+        for ts in (13.0, 16.0):
+            unknown = wd.HostMetrics(
+                platform="darwin",
+                timestamp=ts,
+                mem_total_bytes=32 * GIB,
+                mem_available_bytes=avail_empty,
+            )
+            self.assertEqual(engine.evaluate(wd.Snapshot(host=unknown, processes=[worker])), [])
+        # A single low tick afterwards must still be tick 1 (reset held), so no action yet.
+        low2 = wd.HostMetrics(
+            platform="darwin", timestamp=19.0, mem_total_bytes=32 * GIB, mem_available_bytes=2 * GIB
+        )
+        self.assertEqual(engine.evaluate(wd.Snapshot(host=low2, processes=[worker])), [])
+
+    def test_darwin_missing_args_keeps_interpreter_protected(self) -> None:
+        cfg = _darwin_config()
+        ps_comm = (
+            "  700     1   700   501 7000000 10.0 R    Fri Dec 18 21:51:54 2026 /opt/homebrew/bin/node\n"
+            "  701   700   700   501 7000000 10.0 R    Fri Dec 18 21:51:54 2026 /opt/homebrew/bin/cargo\n"
+        )
+        procs = wd.parse_darwin_ps_output(ps_comm, "", target_uid=501)
+        by_pid = {p.pid: p for p in procs}
+        self.assertFalse(by_pid[700].args_known)
+        self.assertTrue(wd.is_protected_process(by_pid[700], cfg))
+        self.assertFalse(wd.is_eligible_worker(by_pid[700], cfg, by_pid))
+        # A non-interpreter worker sharing the process group must fall back to pid scope.
+        self.assertTrue(wd.is_eligible_worker(by_pid[701], cfg, by_pid))
+        self.assertEqual(wd.resolve_target_scope(by_pid[701], procs, cfg, by_pid), "pid")
+
 
 if __name__ == "__main__":
     unittest.main()

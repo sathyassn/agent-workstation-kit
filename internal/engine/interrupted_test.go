@@ -34,10 +34,10 @@ func (w *placementWorld) goBackByHand(t *testing.T) {
 		t.Fatalf("run = %+v, finished %t", run, w.finished(t))
 	}
 	for _, target := range run.Targets {
-		if target.Command == "" || target.Reason == "" || target.Saved != "" && !strings.HasPrefix(target.Saved, run.Backups+"/") {
-			t.Fatalf("target = %+v, want a reason, a command and a copy in %s", target, run.Backups)
+		if target.ByHand == "" || target.Command != "" || target.Reason == "" || target.Saved != "" && !strings.HasPrefix(target.Saved, run.Backups+"/") {
+			t.Fatalf("target = %+v, want a reason, words without a command and a copy in %s", target, run.Backups)
 		}
-		runShown(t, target.Command)
+		doByHand(t, target.ByHand, "")
 	}
 	change(t, run.Record, func(doc map[string]any) {
 		if doc["status"] != string(run.Status) {

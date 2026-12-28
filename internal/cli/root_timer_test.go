@@ -18,6 +18,7 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/planner"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/safetytimer"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/firewall"
 )
 
 // labTimer is what the safety timer sees of the made-up machine: its job, its
@@ -235,6 +236,34 @@ func guardedLab(t *testing.T) (lab *partsLab, ways *[]guard.Way, machine func() 
 	return lab, ways, func() map[string]string { return j.machine(t, lab) }, func(verb string) []string {
 		return []string{id.String(), verb, "--apply", "--approve-plan", lab.preview(t, id.String(), verb).ApprovalPhrase}
 	}
+}
+
+// A04: a person at the screen confirms while a program for remote control runs. The
+// Kit cannot tell what kind of connection it is, so the question does not say that the
+// connection shows access; it gives the sentence of the preview. The right to confirm
+// stays, and the undo goes the same way.
+func TestConfirmWhileRemoteControlRuns(t *testing.T) {
+	t.Parallel()
+	lab, ways, machine, approved := guardedLab(t)
+	*ways = []guard.Way{guard.Console}
+	before := machine()
+	for _, verb := range []string{"apply", "revert"} {
+		lab.want(t, contract.ExitPersonMustAct, "waits for you", approved(verb)...)
+		s := lab.state(t)
+		lab.timer.here = safetytimer.Session{Connection: lab.table.Spawn(), Way: guard.Console, RemoteControl: "ARDAgent"}
+		lab.timer.open = append(lab.timer.open, lab.timer.here)
+		code, shown := lab.disarm(t, strings.ToLower(s.Code)+"\n", "--run", string(s.Run))
+		if code != contract.ExitDone || !strings.Contains(shown, "is confirmed and stays") {
+			t.Fatalf("%s: disarm = %d %q", verb, code, shown)
+		}
+		if !strings.Contains(shown, firewall.RemoteControlWarning("ARDAgent")) || strings.Contains(shown, "shows that you get in") {
+			t.Errorf("%s: the question says\n%s\nwant only the sentence about ARDAgent", verb, shown)
+		}
+		if verb == "apply" {
+			lab.want(t, contract.ExitDone, "verified", "ssh", "verify")
+		}
+	}
+	assertMachine(t, "after the undo", machine(), before)
 }
 
 // Nobody confirms: files, the service, the record of the part and the journal are

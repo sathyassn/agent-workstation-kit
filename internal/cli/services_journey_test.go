@@ -51,7 +51,7 @@ func TestAPartThatTurnsAServiceOn(t *testing.T) {
 		unit  = "demo.service"
 		label = "com.example.demo"
 		plist = "/Library/LaunchDaemons/com.example.demo.plist"
-		off   = `<plist version="1.0"><dict><key>Disabled</key><true/></dict></plist>`
+		off   = `<plist version="1.0"><dict><key>ProgramArguments</key><array><string>/usr/local/bin/demo</string></array><key>Disabled</key><true/></dict></plist>`
 	)
 	systemd := func(before platformtest.Unit) func() journey {
 		return func() journey {

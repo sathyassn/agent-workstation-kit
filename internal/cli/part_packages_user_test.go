@@ -41,7 +41,17 @@ func newBrewHome(t *testing.T, installed ...string) *brewHome {
 		h.all = append(h.all, "cask/"+name)
 	}
 	slices.Sort(h.all)
-	h.brew = &platformtest.Brew{Root: t.TempDir(), Offers: h.all}
+	programs, err := packagesuser.Programs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	apps := map[string]string{}
+	for _, p := range programs {
+		if p.Cask && p.App != "" {
+			apps[p.Name] = p.App
+		}
+	}
+	h.brew = &platformtest.Brew{Root: t.TempDir(), Offers: h.all, Apps: apps}
 	if err := h.brew.Setup(installed...); err != nil {
 		t.Fatal(err)
 	}
@@ -125,6 +135,26 @@ func TestPackagesUserInstallsARemovedProgramAgain(t *testing.T) {
 	if got := h.installed(t); !slices.Equal(got, h.all) || h.read(t, brewRecord) != record {
 		t.Fatalf("installed = %q, record:\n%s", got, h.read(t, brewRecord))
 	}
+}
+
+func TestPackagesUserReinstallsTrashedCaskApp(t *testing.T) {
+	h := newBrewHome(t)
+	h.ok(t, applyPackagesUser...)
+	appPath := filepath.Join(h.brew.Root, "Applications", "Ghostty.app")
+	if err := os.RemoveAll(appPath); err != nil {
+		t.Fatal(err)
+	}
+	h.fails(t, contract.ExitFailed, nil, "packages-user", "verify")
+	planOut := h.ok(t, "packages-user", "plan")
+	says(t, planOut, "set brew:reinstall ghostty\n")
+	if strings.Contains(planOut, "brew:install ghostty") {
+		t.Fatalf("plan advertised brew:install instead of brew:reinstall:\n%s", planOut)
+	}
+	h.ok(t, applyPackagesUser...)
+	if _, err := os.Stat(filepath.Join(appPath, "Contents", "Info.plist")); err != nil {
+		t.Fatalf("Ghostty.app bundle not restored: %v", err)
+	}
+	says(t, h.ok(t, "packages-user", "verify"), "packages-user: verified")
 }
 
 // After a failure of brew the record goes and what was installed stays. The same

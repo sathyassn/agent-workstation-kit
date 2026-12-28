@@ -14,6 +14,39 @@ import (
 // a time. It knows no step of the run, so Write would refuse it. The engine uses
 // these two methods of a provider that has them.
 
+// intermediateProvider is an optional provider interface for writes that pass
+// through known intermediate live states between two values.
+type intermediateProvider interface {
+	IntermediateStates(key contract.StateKey, from, to string) []string
+}
+
+// IntermediateStates forwards intermediate states declared by the wrapped
+// provider, decoding from/to and re-encoding each returned state in the
+// store's own representation so engine take-back recognises in-flight cuts.
+func (s *store) IntermediateStates(key contract.StateKey, from, to string) []string {
+	m, ok := s.inner.(intermediateProvider)
+	if !ok || !s.owns(key) {
+		return nil
+	}
+	fromVal, err := decodeValue(from)
+	if err != nil {
+		return nil
+	}
+	toVal, err := decodeValue(to)
+	if err != nil {
+		return nil
+	}
+	raw := m.IntermediateStates(key, fromVal.text, toVal.text)
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, st := range raw {
+		out = append(out, (value{set: true, text: st}).encode())
+	}
+	return out
+}
+
 // WriteFrom sets key to next, if it still has the value was directly before the
 // write.
 func (s *store) WriteFrom(ctx context.Context, key contract.StateKey, was, next contract.State) error {

@@ -477,7 +477,7 @@ func (t *Timer) resultOf(s State, back engine.TakenBack) Result {
 		r.Unit = back.Unit
 	}
 	for _, l := range back.Left {
-		r.Left = append(r.Left, Left{Target: l.Target, Reason: l.Reason, Saved: l.Saved, Command: l.Command, Kept: l.Kept})
+		r.Left = append(r.Left, Left{Target: l.Target, Reason: l.Reason, Saved: l.Saved, ByHand: l.ByHand, Kept: l.Kept})
 	}
 	for _, c := range back.Copies {
 		r.Copies = append(r.Copies, Copy{Target: c.Target, Copy: c.Copy})

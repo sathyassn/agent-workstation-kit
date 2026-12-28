@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -58,6 +59,7 @@ func newLoginAccount(t *testing.T, desktop bool) *loginAccount {
 	}
 	account := &settingsAccount{runner: runner, opts: Options{
 		Getenv:          func(k string) string { return env[k] },
+		accountHome:     home,
 		AgentSettingsOS: system,
 		AgentSettingsProvider: &linux.GSettingsProvider{
 			Runner:       runner,
@@ -223,6 +225,92 @@ func ownFiles() map[string]string {
 		loginGrok:   "[ui]\npermission_mode = \"ask\"\n",
 		loginAgy:    "{\"agentMode\": \"plan\"}\n",
 	}
+}
+
+// agent-settings changes files in the home of the account. With HOME pointing
+// elsewhere its apply stops and changes nothing; its status goes on with the home
+// of the account and says so.
+func TestLoginWithAnotherHome(t *testing.T) {
+	a := newLoginAccount(t, false)
+	a.programs(t, ownFiles())
+	other, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	getenv := a.opts.Getenv
+	a.opts.Getenv = func(k string) string {
+		if k == homeEnv {
+			return other
+		}
+		return getenv(k)
+	}
+	before := a.files(t)
+	a.fails(t, contract.ExitRefused, []string{"HOME points to " + other + ", but the home of this account is " + a.home}, answerArgs("agents-only")...)
+	a.wantFiles(t, "after the refused apply", before)
+	if _, err := os.Stat(a.loginFile()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("an answer was stored: %v", err)
+	}
+	r := a.run(t, settingsStatus...)
+	if r.err != nil {
+		t.Fatalf("status with another HOME: %v\n%s", r.err, r.stderr)
+	}
+	says(t, r.stderr, "Note: HOME points to "+other+", but the home of this account is "+a.home)
+}
+
+// Without HOME, a command that only reads takes the home of the account from the
+// system, reads the stored answer in the account's own state folder, and says so.
+// An XDG_STATE_HOME of that moment does not lead it elsewhere.
+func TestLoginReadWithoutHOME(t *testing.T) {
+	a := newLoginAccount(t, true)
+	getenv := a.opts.Getenv
+	ownHome := func(k string) string {
+		if k == xdgStateHomeEnv {
+			return "" // the answer goes into ~/.local/state
+		}
+		return getenv(k)
+	}
+	a.opts.Getenv = ownHome
+	a.programs(t, ownFiles())
+	a.ok(t, answerArgs("agents-only")...)
+	elsewhere := t.TempDir()
+	a.opts.Getenv = func(k string) string {
+		switch k {
+		case homeEnv:
+			return ""
+		case xdgStateHomeEnv:
+			return elsewhere
+		}
+		return getenv(k)
+	}
+	// The home comes from the account database, as on a real machine.
+	a.opts.accountHome = ""
+	a.opts.AgentPlacement = &AgentPlacementHooks{LookupUID: func(id string) (*user.User, error) {
+		return &user.User{Uid: id, HomeDir: a.home}, nil
+	}}
+	r := a.run(t, settingsStatus...)
+	if r.err != nil {
+		t.Fatalf("status without HOME: %v\n%s", r.err, r.stderr)
+	}
+	says(t, r.stdout, "only agents use it")
+	says(t, r.stderr, "Note: HOME is not set. wskit reads the home of this account, "+a.home)
+
+	// The preview of the undo finds the same records: the files and the desktop
+	// settings of the account, not an empty folder named by XDG_STATE_HOME.
+	r = a.run(t, settingsRevert...)
+	if r.err != nil {
+		t.Fatalf("revert preview without HOME: %v\n%s", r.err, r.stderr)
+	}
+	says(t, r.stdout, filepath.Join(a.home, ".claude", "settings.json"))
+	if strings.Contains(r.stdout, "nothing to revert") {
+		t.Fatalf("revert preview without HOME found nothing:\n%s", r.stdout)
+	}
+	// A change needs HOME. With HOME set the undo takes everything back.
+	a.opts.Getenv = ownHome
+	if r := a.approve(t, settingsRevert); r.err != nil {
+		t.Fatalf("revert with HOME: %v\n%s", r.err, r.stderr)
+	}
+	a.wantFiles(t, "after the undo", ownFiles())
+	a.assertSettings(t, "true", "true")
 }
 
 // Agents only: the modes without questions, on a Mac and on a Linux desktop. One
@@ -711,4 +799,38 @@ func TestLoginQuestionForm(t *testing.T) {
 			t.Errorf("%q = %v, %v, want %s", keys, answers, err, want)
 		}
 	}
+}
+
+// Ordinary lifecycle for agent-settings (preview -> apply -> verify -> undo)
+// and verification that the settle command for a saved login answer names that
+// saved answer rather than forcing person mode.
+func TestAgentSettingsOrdinaryLifecycleAndSettleForSavedAnswer(t *testing.T) {
+	a := newLoginAccount(t, false)
+	orig := map[string]string{
+		loginClaude: "{}\n",
+		loginCodex:  "",
+		loginGrok:   "",
+		loginAgy:    "{}\n",
+	}
+	a.programs(t, orig)
+
+	// Preview -> apply -> verify -> undo. The plain output names the modes, not the
+	// word of the answer.
+	preview := a.ok(t, "agent-settings", "apply", "--login-used-by", "agents-only")
+	says(t, preview, "With it, Claude Code runs commands without a question first")
+	a.wantFiles(t, "after the preview", orig)
+	a.ok(t, answerArgs("agents-only")...)
+	a.ok(t, "agent-settings", "verify")
+	says(t, a.ok(t, settingsStatus...), "Claude Code: runs commands without a question first")
+
+	// Settle helper for a saved agents-only answer asks for agents-only, not person.
+	if got := settleCommandFor("agents-only"); !strings.Contains(got, "--login-used-by agents-only --apply") || strings.Contains(got, "person") {
+		t.Fatalf("settleCommandFor(agents-only) = %q", got)
+	}
+
+	// Undo back to original state, with the approval words of its preview.
+	if r := a.approve(t, settingsRevert); r.err != nil {
+		t.Fatal(r.err)
+	}
+	a.wantFiles(t, "after undo", orig)
 }

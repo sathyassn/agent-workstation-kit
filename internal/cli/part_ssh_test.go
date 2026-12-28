@@ -69,7 +69,135 @@ func sshOn() map[string]platformtest.Unit {
 }
 
 func sshNeverOn() map[string]platformtest.Unit {
-	return map[string]platformtest.Unit{"ssh.service": {File: "masked", Under: "disabled"}, "ssh.socket": {File: "masked", Under: "enabled"}}
+	return map[string]platformtest.Unit{"ssh.service": {File: "disabled"}, "ssh.socket": {File: "disabled"}}
+}
+
+// opsAccounts has a second administrator, _ops, a person whose name begins with "_".
+type opsAccounts struct{ sshAccounts }
+
+const opsName = "_ops"
+
+func (a opsAccounts) Account(ctx context.Context, name string) (contract.AccountEntry, bool, error) {
+	if name == opsName {
+		return contract.AccountEntry{Name: name, UID: os.Getuid(), Home: sshHomes + name, Shell: "/bin/bash"}, true, nil
+	}
+	return a.sshAccounts.Account(ctx, name)
+}
+
+func (a opsAccounts) Group(ctx context.Context, name string) (contract.GroupEntry, bool, error) {
+	g, found, err := a.sshAccounts.Group(ctx, name)
+	if name == "sudo" {
+		g.Members = append(slices.Clone(g.Members), opsName)
+	}
+	return g, found, err
+}
+
+func (a opsAccounts) InGroup(ctx context.Context, group, user string) (in, known bool, err error) {
+	g, _, err := a.Group(ctx, group)
+	return slices.Contains(g.Members, user), true, err
+}
+
+func (a opsAccounts) Names(ctx context.Context) ([]string, error) {
+	names, err := a.sshAccounts.Names(ctx)
+	return append(names, opsName), err
+}
+
+// TestSSHKeepsAnUnderscoreAdministrator: on Ubuntu an administrator named _ops with a key
+// is a person, and the preview stops before the change leaves the account out.
+func TestSSHKeepsAnUnderscoreAdministrator(t *testing.T) {
+	t.Parallel()
+	j, server := sshJourney(false, sshOn())
+	server.accounts = opsAccounts{}
+	lab, _ := j.lab(t)
+	writeLabFile(t, filepath.Join(lab.root, sshHomes+opsName+sshKeys), sshPublicKey())
+	file := filepath.Join(t.TempDir(), "config.toml")
+	writeLabFile(t, file, sshLabConfig)
+	doc := lab.preview(t, "ssh", "apply", "--config", file)
+	if !strings.Contains(strings.Join(doc.BlockedBy, "\n"), opsName+" is an administrator, has a key and could no longer come in") {
+		t.Errorf("blocked by %q, want %s named", doc.BlockedBy, opsName)
+	}
+}
+
+// kitMask gives unit in the lab the mask of the part packages: its link to /dev/null and
+// its record.
+func kitMask(t *testing.T, lab *partsLab, unit string) {
+	t.Helper()
+	link := filepath.Join(lab.root, "/etc/systemd/system", unit)
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil { //nolint:gosec // the mode of the systemd folder in the lab
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/dev/null", link); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMaskRecord(lab.root, unit); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSSHTakesAwayTheMasksOfPackages: on Ubuntu the part packages masks the SSH server that
+// it installs, and keeps a record of it. The part ssh then turns the server on without a
+// question, and its undo puts the masks back.
+// The undo puts each unit back exactly as before, also below the mask: a socket that was
+// disabled there stays disabled.
+func TestSSHTakesAwayTheMasksOfPackages(t *testing.T) {
+	t.Parallel()
+	for _, under := range []string{"enabled", "disabled"} {
+		t.Run("socket "+under+" below the mask", func(t *testing.T) {
+			t.Parallel()
+			j, server := sshJourney(false, map[string]platformtest.Unit{
+				"ssh.service": {File: "masked", Under: "disabled"}, "ssh.socket": {File: "masked", Under: under},
+			})
+			lab, _ := j.lab(t)
+			kitMask(t, lab, "ssh.service")
+			kitMask(t, lab, "ssh.socket")
+			before := j.machine(t, lab)
+			applySSH(t, lab, j.withConfig(t)...)
+			if socket := server.systemd.Unit("ssh.socket"); socket.File != "enabled" || socket.Active != "active" {
+				t.Errorf("after the apply the socket is %+v", socket)
+			}
+			lab.want(t, contract.ExitDone, "it does not let agent-01 in", "ssh", "verify")
+			undo := lab.preview(t, "ssh", "revert")
+			lab.approved(t, []guard.Way{guard.Console}, "", "ssh", "revert", "--apply", "--approve-plan", undo.ApprovalPhrase)
+			assertMachine(t, "after the undo", j.machine(t, lab), before)
+			for unit, want := range map[string]string{"ssh.service": "disabled", "ssh.socket": under} {
+				if u := server.systemd.Unit(unit); u.File != "masked" || u.Under != want {
+					t.Errorf("after the undo %s is %+v, want masked over %s", unit, u, want)
+				}
+				if note := server.systemd.Note(unit); note != "" {
+					t.Errorf("the note of %s stays: %q", unit, note)
+				}
+			}
+		})
+	}
+}
+
+// TestTurnOnBlocksMaskedSocket: a person masked a unit of the SSH server. The mask hides
+// whether it starts with the machine, which an undo could not bring back, so the preview
+// stops and changes nothing.
+func TestTurnOnBlocksMaskedSocket(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		units  map[string]platformtest.Unit
+		unmask string
+	}{
+		"the socket":  {map[string]platformtest.Unit{"ssh.service": {File: "disabled"}, "ssh.socket": {File: "masked", Under: "enabled"}}, "ssh.socket"},
+		"the service": {map[string]platformtest.Unit{"ssh.service": {File: "masked", Under: "enabled"}, "ssh.socket": {File: "enabled", Active: "active"}}, "ssh.service"},
+		"both":        {map[string]platformtest.Unit{"ssh.service": {File: "masked", Under: "disabled"}, "ssh.socket": {File: "masked", Under: "enabled"}}, "ssh.service ssh.socket"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			j, _ := sshJourney(false, tc.units)
+			lab, _ := j.lab(t)
+			file := filepath.Join(t.TempDir(), "config.toml")
+			writeLabFile(t, file, sshLabConfig)
+			before := j.machine(t, lab)
+			doc := lab.preview(t, "ssh", "apply", "--config", file)
+			if text := strings.Join(doc.BlockedBy, "\n"); !strings.Contains(text, "the Kit cannot tell who placed the mask") || !strings.Contains(text, "systemctl unmask "+tc.unmask+"`") {
+				t.Errorf("blocked by %q, want only %s named", doc.BlockedBy, tc.unmask)
+			}
+			assertMachine(t, "after the preview", j.machine(t, lab), before)
+		})
+	}
 }
 
 // sshServer answers for sshd, systemctl and launchctl.
@@ -82,6 +210,11 @@ type sshServer struct {
 	broken bool
 	// more is what sshd says besides for one connection, such as "user=lab,addr=...".
 	more func(about string) string
+	// accounts are the accounts of the machine. nil is sshAccounts.
+	accounts ssh.Accounts
+	// socketNoted is the note of the reload that ssh.socket was active before it
+	// restarted it.
+	socketNoted bool
 }
 
 func (s *sshServer) Run(ctx context.Context, spec platform.LaunchSpec) (contract.CommandResult, error) {
@@ -103,7 +236,7 @@ func (s *sshServer) Run(ctx context.Context, spec platform.LaunchSpec) (contract
 	if s.launchd != nil {
 		return s.launchd.Command(ctx, spec)
 	}
-	if len(argv) == 5 && argv[4] == "/usr/bin/systemctl" { // the reload of the part
+	if len(argv) == 6 && argv[4] == "/usr/bin/systemctl" { // the reload of the part
 		return s.reload(ctx, spec)
 	}
 	return s.systemd.Command(ctx, spec)
@@ -120,20 +253,21 @@ func (s *sshServer) answer() string {
 func (s *sshServer) reload(ctx context.Context, spec platform.LaunchSpec) (contract.CommandResult, error) {
 	do := [][]string{{"daemon-reload"}}
 	active := func(name string) bool { return s.systemd.Unit(name).Active == "active" }
-	socket := s.systemd.Unit("ssh.socket")
+	restart := false
 	switch {
 	case s.systemd.Unit("ssh.service").File == "masked":
 		if active("ssh.service") {
 			do = append(do, []string{"stop", "ssh.service"})
 		}
-	case active("ssh.socket") || socket.File == "enabled":
+	case active("ssh.socket"):
+		s.socketNoted, restart = true, true
 		if active("ssh.service") {
 			do = append(do, []string{"stop", "ssh.service"})
 		}
-		if active("ssh.socket") {
-			do = append(do, []string{"stop", "ssh.socket"})
-		}
-		do = append(do, []string{"start", "ssh.socket"})
+		do = append(do, []string{"stop", "ssh.socket"}, []string{"start", "ssh.socket"})
+	case s.socketNoted && !active("ssh.service"):
+		restart = true
+		do = append(do, []string{"stop", "ssh.socket"}, []string{"start", "ssh.socket"})
 	}
 	for _, args := range do {
 		one := spec
@@ -141,6 +275,12 @@ func (s *sshServer) reload(ctx context.Context, spec platform.LaunchSpec) (contr
 		if res, err := s.systemd.Command(ctx, one); err != nil || res.ExitCode != 0 {
 			return res, err
 		}
+	}
+	if restart {
+		if !active("ssh.socket") {
+			return contract.CommandResult{ExitCode: 1}, nil
+		}
+		s.socketNoted = false // seen active again
 	}
 	return contract.CommandResult{}, nil
 }
@@ -159,7 +299,7 @@ func sshJourney(mac bool, units map[string]platformtest.Unit) (journey, *sshServ
 			sshHomes + "admin" + sshKeys:            sshPublicKey(),
 			"/usr/sbin/sshd":                        "a program\n",
 			"/bin/sh":                               "a shell\n",
-			sshPlist:                                `<plist version="1.0"><dict><key>Disabled</key><true/></dict></plist>`,
+			sshPlist:                                `<plist version="1.0"><dict><key>ProgramArguments</key><array><string>/usr/sbin/sshd</string></array><key>Disabled</key><true/></dict></plist>`,
 		},
 		config: sshLabConfig,
 		after: map[string]string{server.own: `# Written by the Agent Workstation Kit. To take it out, run: wskit ssh revert
@@ -195,8 +335,12 @@ DenyUsers agent-01
 		} else {
 			server.systemd = platformtest.NewSystemctl(units)
 		}
+		var accounts ssh.Accounts = sshAccounts{}
+		if server.accounts != nil {
+			accounts = server.accounts
+		}
 		return newSSHPart(ssh.Options{
-			Accounts: sshAccounts{}, Guard: l.guard, Host: labHost(l), OS: goos, Dir: "/var/lib/agent-workstation-kit/parts/ssh",
+			Accounts: accounts, Guard: l.guard, Host: labHost(l), OS: goos, Dir: "/var/lib/agent-workstation-kit/parts/ssh",
 			PrivateNetwork: func(context.Context) (meshvpn.Network, error) {
 				return meshvpn.Network{State: meshvpn.Up, Interface: "tailscale0"}, nil
 			},

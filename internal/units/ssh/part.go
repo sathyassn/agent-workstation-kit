@@ -220,6 +220,16 @@ func (p *part) turnOn(now serverNow, w *managed.Want) {
 	switch {
 	case !service.Installed:
 		w.Blocked = append(w.Blocked, "The SSH server has no "+serviceUnit+", so wskit cannot turn it on")
+	case len(p.personMasks(service, socket)) > 0:
+		// systemd keeps the setting for the start of the machine under the mask, and the
+		// mask hides it. The undo would mask again over another setting, so the server would
+		// start with the machine where it did not, or not where it did. The masks of the
+		// part packages hide no choice of a person, so they go without a question.
+		units := p.personMasks(service, socket)
+		is := map[bool]string{true: " is masked", false: " are masked"}[len(units) == 1]
+		w.Blocked = append(w.Blocked, strings.Join(units, " and ")+is+", and the Kit cannot tell who placed the mask, so the SSH server stays off. "+
+			"wskit cannot see whether it starts with the machine under the mask, so an undo could not bring that back. "+
+			"To turn the server on, an administrator runs `sudo systemctl unmask "+strings.Join(units, " ")+"`, and then makes this preview again")
 	case masked && running && !listens:
 		w.Blocked = append(w.Blocked, serviceUnit+" is masked and still runs, so an undo could not bring it back. Stop it or unmask it first")
 	case !socket.Installed || (!listens && !masked && (running || service.Boot == platform.ServiceOn)):
@@ -229,7 +239,25 @@ func (p *part) turnOn(now serverNow, w *managed.Want) {
 		if masked {
 			boot = platform.ServiceOff // the socket starts it
 		}
+		if masked || socket.Boot == platform.ServiceMasked {
+			w.Notes = append(w.Notes, "The part packages blocked the SSH server until now, with systemctl mask. This takes that block away, and an undo puts it back")
+		}
 		set(platform.ServiceBootKey(serviceUnit), boot, "The SSH server without its socket ("+serviceUnit+")")
 		on(socketUnit)
 	}
+}
+
+// personMasks names the units of the SSH server that are masked, and not by the part
+// packages.
+func (p *part) personMasks(service, socket platform.ServiceState) []string {
+	var names []string
+	for _, u := range []struct {
+		name  string
+		state platform.ServiceState
+	}{{serviceUnit, service}, {socketUnit, socket}} {
+		if u.state.Boot == platform.ServiceMasked && !linux.KitMasked(p.o.Host, u.name) {
+			names = append(names, u.name)
+		}
+	}
+	return names
 }

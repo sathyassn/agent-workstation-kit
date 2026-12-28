@@ -51,7 +51,7 @@ func NewOn(m Machine) (*managed.Unit, error) {
 		Unit: contract.UnitMachineIdentity, DependsOn: []contract.UnitID{contract.UnitPackages},
 		Providers: []contract.StateProvider{m.Names},
 		Keys:      []contract.StateKey{platform.HostnameKeyStatic, platform.HostnameKeyPretty},
-		Want:      m.want, Host: m.Host, Dir: m.Dir,
+		Want:      m.want, Host: m.Host, Dir: m.Dir, BlockedFails: true,
 	}
 	if m.OS == OSMacOS {
 		o.Keys = append(o.Keys, platform.HostnameKeyLocal)

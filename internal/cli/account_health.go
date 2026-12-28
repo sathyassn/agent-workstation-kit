@@ -13,6 +13,7 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/health"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/agentplacement"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/agentsettings"
+	"github.com/sathyassn/agent-workstation-kit/internal/units/orca"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/runawaywatch"
 )
 
@@ -22,6 +23,8 @@ type openedPart struct {
 	// verify can be nil. Then what the part should hold depends on options that no
 	// journal keeps, and only the comparison with the last apply counts.
 	verify func(ctx context.Context) (contract.Result, error)
+	// personStep returns an open step for a person when nothing failed or drifted.
+	personStep func(ctx context.Context) (string, error)
 	// notKnown says what the comparison leaves out. It is empty when that is nothing.
 	notKnown string
 }
@@ -69,11 +72,98 @@ func accountPartOpener(opts Options, id contract.UnitID) func(ctx context.Contex
 		}
 	case contract.UnitOrca:
 		return func(context.Context) (openedPart, error) {
-			r, err := resolveOrca(opts, &sharedFlags{}, "")
-			return openedPart{unit: r.unit}, err
+			return openOrcaPart(opts)
 		}
 	}
 	return nil
+}
+
+func openOrcaPart(opts Options) (openedPart, error) {
+	base, err := resolveOrca(opts, &sharedFlags{}, "")
+	if err != nil {
+		return openedPart{}, err
+	}
+	choice, state, err := readOrcaChoice(base.stateDir)
+	if err != nil {
+		return openedPart{}, err
+	}
+	last, _, err := partRun{opts: opts, flags: &sharedFlags{}, part: accountPart{id: contract.UnitOrca}}.lastApply()
+	if err != nil {
+		return openedPart{}, err
+	}
+	// The saved choice counts only while it matches the latest apply receipt; a
+	// cut after changing Orca's sign-in setting and before updating orca.json
+	// (or an older choice without a run ID) makes doctor report it as not checked
+	// until the next apply instead of failing.
+	hasChoice := state == orcaChoiceOK && last != nil && choice.RunID == last.RunID
+	r := base
+	if hasChoice {
+		r, err = resolveOrcaWithStart(opts, &sharedFlags{}, "", &choice.StartAtLogin)
+		if err != nil {
+			return openedPart{}, err
+		}
+	}
+	startNotKnown := "wskit cannot tell whether Orca was asked to start at sign-in until the next apply; run wskit orca apply --config FILE --apply or wskit orca verify --config FILE"
+	if state == orcaChoiceNoRunID {
+		startNotKnown = "wskit cannot tell whether Orca was asked to start at sign-in until the next apply (the saved choice from an earlier version has no run ID); run wskit orca apply --config FILE --apply or wskit orca verify --config FILE"
+	}
+	return openedPart{
+		unit: r.unit,
+		verify: func(ctx context.Context) (contract.Result, error) {
+			rep, err := r.unit.Check(ctx)
+			if err != nil {
+				return contract.Result{}, orcaError(err)
+			}
+			res := contract.Result{Unit: contract.UnitOrca, Outcome: contract.OutcomeVerified}
+			for _, c := range rep.Checks {
+				switch {
+				case !hasChoice && c.Name == orca.CheckStart:
+					res.Checks = append(res.Checks, contract.CheckResult{Name: c.Name, OK: false, Detail: "not checked: " + startNotKnown})
+					if res.Outcome == contract.OutcomeVerified {
+						res.Outcome = contract.OutcomeDeferred
+					}
+				case c.State == orca.StatePass:
+					res.Checks = append(res.Checks, contract.CheckResult{Name: c.Name, OK: true, Detail: c.Detail})
+				case c.State == orca.StateUnknown:
+					res.Checks = append(res.Checks, contract.CheckResult{Name: c.Name, OK: false, Detail: "not checked: " + c.Detail})
+					if res.Outcome == contract.OutcomeVerified {
+						res.Outcome = contract.OutcomeDeferred
+					}
+				default:
+					res.Checks = append(res.Checks, contract.CheckResult{Name: c.Name, OK: false, Detail: c.Detail})
+					res.Outcome = contract.OutcomeFailed
+				}
+			}
+			return res, nil
+		},
+		personStep: func(ctx context.Context) (string, error) {
+			rep, err := r.unit.Check(ctx)
+			if err != nil {
+				return "", orcaError(err)
+			}
+			var notChecked []string
+			if !hasChoice {
+				notChecked = append(notChecked, string(orca.CheckStart)+": "+startNotKnown)
+			}
+			for _, c := range rep.Checks {
+				if !hasChoice && c.Name == orca.CheckStart {
+					continue
+				}
+				switch c.State {
+				case orca.StateFail:
+					// A concrete failure wins over unchecked process checks.
+					return "", nil
+				case orca.StateUnknown:
+					notChecked = append(notChecked, string(c.Name)+": "+c.Detail)
+				case orca.StatePass:
+				}
+			}
+			if len(notChecked) == 0 {
+				return "", nil
+			}
+			return "not checked: " + strings.Join(notChecked, "; "), nil
+		},
+	}, nil
 }
 
 // checkPlacementFiles compares the files with the options of the last apply, as verify
@@ -221,17 +311,24 @@ func (a accountPartAnswer) VerifyCurrent(ctx context.Context) (contract.Result, 
 }
 
 // PersonStep asks for the options of agent-placement when nothing says which ones the
-// last apply had. A file that somebody changed comes first: Status names that.
+// last apply had, or reports unchecked live checks for orca. A file that somebody
+// changed comes first: Status names that.
 func (a accountPartAnswer) PersonStep(ctx context.Context) (string, error) {
-	if a.id != contract.UnitAgentPlacement {
+	if a.id != contract.UnitAgentPlacement && a.id != contract.UnitOrca {
 		return "", nil
 	}
 	p, err := a.open(ctx)
-	if err != nil || p.notKnown == "" {
+	if err != nil {
 		return "", err
+	}
+	if p.notKnown == "" && p.personStep == nil {
+		return "", nil
 	}
 	if st, err := a.Status(ctx); err != nil || len(st.Drift) > 0 {
 		return "", err
+	}
+	if p.personStep != nil {
+		return p.personStep(ctx)
 	}
 	return p.notKnown, nil
 }

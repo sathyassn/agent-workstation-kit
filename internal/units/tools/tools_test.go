@@ -1,9 +1,14 @@
 package tools
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 )
 
 func TestReadList(t *testing.T) {
@@ -66,5 +71,38 @@ func TestOlder(t *testing.T) {
 		if got, err := older(tc.have, tc.need); err != nil || got != tc.want {
 			t.Errorf("older(%s, %s) = %t, %v", tc.have, tc.need, got, err)
 		}
+	}
+}
+
+func TestToolsVerifyFailsWithoutMise(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	list, err := ReadList()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(home, ConfigFilename)
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, append([]byte(fileHead), list.Text...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	u := New("linux", home, func(context.Context) (string, error) { return "", nil }, func() Git { return Git{} }, nil)
+	p, err := u.Plan(t.Context(), contract.Inputs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := u.Verify(t.Context(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != contract.OutcomeFailed {
+		t.Fatalf("outcome = %q, want %q (checks: %+v)", res.Outcome, contract.OutcomeFailed, res.Checks)
+	}
+	if !slices.ContainsFunc(res.Checks, func(c contract.CheckResult) bool {
+		return !c.OK && strings.Contains(c.Detail, "mise is not installed")
+	}) {
+		t.Fatalf("checks do not name missing mise: %+v", res.Checks)
 	}
 }

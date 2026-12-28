@@ -106,7 +106,16 @@ sudo /opt/agent-workstation-kit/bin/wskit mesh-vpn revert --apply --approve-plan
 - **It never cuts a connection off.** If it would stop the service while the network is up,
   it changes nothing, ends with status 3 and names the step: when nobody needs the
   connection, run `sudo tailscale down` at the machine itself. Then start the undo again.
-  `wskit` looks once more directly before it stops the service.
+  `wskit` looks once more directly before it stops the service. If `tailscale status`
+  fails, `wskit` counts the service as stopped only when systemd says `inactive` or
+  `failed`. In any other state, such as `activating`, `deactivating` or `reloading`, it
+  cannot tell who is connected, and asks the same way. If the command `tailscale` is gone
+  while systemd still knows `tailscaled.service`, wherever its file lies, it cannot tell
+  either.
+- **An interrupted apply does not cut anybody off either.** If the apply started the
+  service and was cut off, the way back leaves the service running while the network is
+  up, or while `wskit` cannot tell, and says so. It then no longer starts with the
+  machine, as before the apply.
 - **After the undo, check `firewall` and `ssh`** if you applied them:
   `sudo /opt/agent-workstation-kit/bin/wskit firewall verify` and
   `sudo /opt/agent-workstation-kit/bin/wskit ssh verify`.

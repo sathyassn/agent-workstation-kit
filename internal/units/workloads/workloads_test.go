@@ -259,3 +259,32 @@ func TestTheStartFileOnAMac(t *testing.T) {
 		t.Errorf("a folder with a line break: %v", err)
 	}
 }
+
+func TestMacWorkloadsVerifyFailsWithBrewColimaStartFile(t *testing.T) {
+	t.Parallel()
+	root, home := t.TempDir(), t.TempDir()
+	for _, tool := range []string{"colima", "docker"} {
+		write(t, filepath.Join(root, "/opt/homebrew/bin", tool), "a program\n")
+	}
+	data, err := workloads.StartFile(home, "/opt/homebrew/bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(home, workloads.StartFilename), string(data))
+	write(t, filepath.Join(home, "Library/LaunchAgents/homebrew.mxcl.colima.plist"), "<plist/>\n")
+	u := workloads.NewOnMac(home, platform.HostReader{Root: root})
+	p, err := u.Plan(t.Context(), contract.Inputs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := u.Verify(t.Context(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != contract.OutcomeFailed {
+		t.Fatalf("outcome = %q, want %q (checks: %+v)", res.Outcome, contract.OutcomeFailed, res.Checks)
+	}
+	if !strings.Contains(strings.Join(p.BlockedBy, "\n"), "brew services stop colima") {
+		t.Fatalf("blocked = %q", p.BlockedBy)
+	}
+}

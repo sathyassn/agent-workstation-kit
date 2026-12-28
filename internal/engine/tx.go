@@ -33,6 +33,9 @@ const (
 	stateOpPrefix = "state-op-"
 	newFileMode   = fs.FileMode(0o600)
 	systemPath    = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	// rootPath leaves out /usr/local: on an Intel Mac Homebrew's account owns
+	// /usr/local/bin, so a tool found there would run that account's program as root.
+	rootPath = "/usr/sbin:/usr/bin:/sbin:/bin"
 )
 
 // passEnv is the tool environment allowlist (SPC-001 "Interfaces and
@@ -261,6 +264,20 @@ func noValue(err error) bool {
 	return errors.Is(err, platform.ErrStateKeyNotFound) || errors.Is(err, fs.ErrNotExist)
 }
 
+// intermediateStates is an optional provider interface for writes that pass
+// through intermediate live states (such as enabling a service before starting
+// it), so recovery recognises a cut between steps as the kit's own write.
+type intermediateStates interface {
+	IntermediateStates(key contract.StateKey, from, to string) []string
+}
+
+func intermediateOf(p contract.StateProvider, key contract.StateKey, from, to string) []string {
+	if m, ok := p.(intermediateStates); ok {
+		return m.IntermediateStates(key, from, to)
+	}
+	return nil
+}
+
 // recordSetting makes the next value of a key durable and then compares the
 // key with now, the value that was just read.
 func (t *tx) recordSetting(ctx context.Context, p contract.StateProvider, key contract.StateKey, now, next string) error {
@@ -274,7 +291,7 @@ func (t *tx) recordSetting(ctx context.Context, p contract.StateProvider, key co
 	if last, ok := t.after.lastSetting(label); ok && last != now {
 		return fmt.Errorf("%w: %s", errEditedMeanwhile, label)
 	}
-	if err := t.after.addSetting(p.Name(), key, now, next); err != nil {
+	if err := t.after.addSetting(p.Name(), key, now, next, intermediateOf(p, key, now, next)); err != nil {
 		return err
 	}
 	live, err := t.e.readSetting(ctx, p, key)
@@ -289,16 +306,18 @@ func (t *tx) recordSetting(ctx context.Context, p contract.StateProvider, key co
 
 // takeBack gives key its earlier value now again after the write of failed did
 // not succeed. It writes only this key, and only while the key has the value
-// failed. Any other value, and every other setting of the provider, can be a
-// person's and stays.
+// failed or a declared intermediate state of that write. Any other value, and
+// every other setting of the provider, can be a person's and stays.
 func (t *tx) takeBack(ctx context.Context, p contract.StateProvider, key contract.StateKey, now, failed string) error {
 	label := settingAfter{Provider: p.Name(), Key: key}.label()
 	live, err := t.e.readSetting(ctx, p, key)
-	if err == nil && live == failed && failed != now {
+	inter := intermediateOf(p, key, now, failed)
+	isOwn := live == failed || slices.Contains(inter, live)
+	if err == nil && isOwn && live != now {
 		// The value afterwards decides: a write that reports a failure can
 		// still have changed the setting.
-		writeErr := t.e.writeBack(ctx, p, key, failed, now)
-		if live, err = t.e.readSetting(ctx, p, key); err != nil || live == failed {
+		writeErr := t.e.writeBack(ctx, p, key, live, now)
+		if live, err = t.e.readSetting(ctx, p, key); err != nil || live == failed || slices.Contains(inter, live) {
 			err = errors.Join(errNotTaken, writeErr, err)
 		}
 	}
@@ -1014,7 +1033,11 @@ func (t *tx) fail(err error) {
 }
 
 func (t *tx) toolEnv(keys []string) []string {
-	env := []string{"PATH=" + systemPath}
+	path := systemPath
+	if t.desc.Scope == contract.ScopeRoot || (t.e.opts.isRoot != nil && t.e.opts.isRoot()) {
+		path = rootPath
+	}
+	env := []string{"PATH=" + path}
 	if runtime.GOOS == "linux" {
 		env = append(env, "DEBIAN_FRONTEND=noninteractive")
 	}

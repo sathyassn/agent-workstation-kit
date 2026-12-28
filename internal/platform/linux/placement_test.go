@@ -484,3 +484,29 @@ func writeExec(t *testing.T, path, data string) {
 		t.Fatal(err)
 	}
 }
+
+func TestRenderDesktopOverrideSpacedDBus(t *testing.T) {
+	t.Parallel()
+	src := "[Desktop Entry]\nName=App\nExec = /usr/bin/app %U\nDBusActivatable = true \n# DBusActivatable = true\n"
+	got, err := linux.RenderDesktopOverride([]byte(src), "/usr/bin/systemd-run")
+	if err != nil {
+		t.Fatalf("RenderDesktopOverride: %v", err)
+	}
+	text := string(got)
+	if !strings.Contains(text, "\nDBusActivatable=false\n") {
+		t.Fatalf("expected DBusActivatable=false in:\n%s", text)
+	}
+	if strings.Contains(text, "\nDBusActivatable = true") {
+		t.Fatalf("spaced DBusActivatable=true remained:\n%s", text)
+	}
+	if !strings.Contains(text, "\nExec=/usr/bin/systemd-run --user --scope --quiet --slice=agent-work.slice -- /usr/bin/app %U\n") {
+		t.Fatalf("spaced Exec line was not wrapped:\n%s", text)
+	}
+	if !strings.Contains(text, "\n# DBusActivatable = true\n") {
+		t.Fatalf("comment line was modified:\n%s", text)
+	}
+	again, err := linux.RenderDesktopOverride(got, "/usr/bin/systemd-run")
+	if err != nil || string(again) != text {
+		t.Fatalf("re-render not idempotent: err=%v\n%s", err, again)
+	}
+}

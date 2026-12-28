@@ -5,11 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -126,13 +126,17 @@ func (h *recoveryHome) options(self platform.ProcessIdentity) Options {
 		checkPin = func(context.Context, runtimes.RuntimePin) error { return nil }
 	}
 	opts := Options{
-		Getenv: func(k string) string { return env[k] },
-		AgentPlacement: &AgentPlacementHooks{Processes: func(context.Context) ([]agentplacement.Process, error) {
-			if h.onVerify != nil {
-				h.onVerify()
-			}
-			return nil, nil
-		}},
+		Getenv:      func(k string) string { return env[k] },
+		accountHome: h.home,
+		AgentPlacement: &AgentPlacementHooks{
+			Home: h.home,
+			Processes: func(context.Context) ([]agentplacement.Process, error) {
+				if h.onVerify != nil {
+					h.onVerify()
+				}
+				return nil, nil
+			},
+		},
 		userEngine: &userEngineParts{inspector: h.table.Inspector(self), containment: containment, provider: h.changeProvider},
 		geteuid:    func() int { return 1000 },
 		pinChecker: checkPin, runtimesWatch: h.watch,
@@ -264,6 +268,58 @@ func needsNoPutBack(t *testing.T) {
 
 var shownCommand = regexp.MustCompile(`what is there now, run: (.+)`)
 
+// The words for a file that the kit leaves: copy the saved version back, or remove what
+// was not there.
+var (
+	shownCopy   = regexp.MustCompile(`To go back to how it was before, look first whether (.+) is a link or a folder\. If it is, stop and copy nothing\. Otherwise copy (.+) to (.+), with the owner (\d+):(\d+) and the mode ([0-7]+)\.`)
+	shownRemove = regexp.MustCompile(`To go back to how it was before, remove (.+), which was not there before\.`)
+)
+
+// followWords does for each file what the message tells a person in words. It checks
+// that each saved copy is there and that the target is no link, and returns the files.
+// The caller checks the content afterwards, which shows that the saved copy is unchanged.
+func followWords(t *testing.T, message string) []string {
+	t.Helper()
+	var files []string
+	for _, m := range shownCopy.FindAllStringSubmatch(message, -1) {
+		target, saved := m[3], m[2]
+		if m[1] != target {
+			t.Fatalf("the words look at %s and copy to %s", m[1], target)
+		}
+		if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			t.Fatalf("%s is a link, and the words say to stop", target)
+		}
+		data, err := os.ReadFile(saved) //nolint:gosec // the saved copy that the message names
+		if err != nil {
+			t.Fatalf("the saved copy of %s: %v", target, err)
+		}
+		mode, err := strconv.ParseUint(m[6], 8, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next := filepath.Join(filepath.Dir(target), ".by-hand")
+		if err := os.WriteFile(next, data, 0o600); err != nil { //nolint:gosec // below the test's own home
+			t.Fatal(err)
+		}
+		if err := errors.Join(os.Chmod(next, os.FileMode(mode).Perm()), os.Rename(next, target)); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, target)
+	}
+	for _, m := range shownRemove.FindAllStringSubmatch(message, -1) {
+		if err := os.Remove(m[1]); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		files = append(files, m[1])
+	}
+	for _, m := range shownCommand.FindAllStringSubmatch(message, -1) {
+		if strings.HasPrefix(m[1], "rm ") || strings.Contains(m[1], "install ") {
+			t.Errorf("a command for a file is shown: %s", m[1])
+		}
+	}
+	return files
+}
+
 // closeByHand changes the status of the open run in the journal, as the
 // message of resume says.
 func closeByHand(t *testing.T, message string) {
@@ -306,10 +362,8 @@ func TestResumeNamesTheSavedCopies(t *testing.T) {
 		h.fails(t, contract.ExitRecoveryBlocks, []string{"wskit resume --restore-only", "by hand"}, undoArgs...)
 		h.fails(t, contract.ExitRecoveryBlocks, nil, applyPlacement...)
 	})
-	for _, m := range shownCommand.FindAllStringSubmatch(message, -1) {
-		if out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", m[1]).CombinedOutput(); err != nil { //nolint:gosec // the command under test
-			t.Fatalf("%s: %v\n%s", m[1], err, out)
-		}
+	if files := followWords(t, message); len(files) == 0 {
+		t.Fatalf("the message names no file to put back:\n%s", message)
 	}
 	if h.read(t, ".zshrc") != recoveryZshrc || h.read(t, wrapperFile) != "(absent)" {
 		t.Fatalf("not as before the run: %q, wrapper %q", h.read(t, ".zshrc"), h.read(t, wrapperFile))
@@ -591,6 +645,7 @@ func newSettingsAccount(t *testing.T) *settingsAccount {
 		}
 		return fixture(k)
 	}
+	opts.accountHome = home
 	opts.geteuid = func() int { return 1000 }
 	a.opts = opts
 	return a

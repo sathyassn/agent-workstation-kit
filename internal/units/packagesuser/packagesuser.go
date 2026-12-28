@@ -81,19 +81,28 @@ func (p part) want(ctx context.Context, _ contract.Inputs, now []byte) (ownfile.
 	if err != nil {
 		return ownfile.Want{}, err
 	}
-	missing, err := p.brew.Missing(ctx, programs...)
+	install, reinstall, err := p.brew.Plan(ctx, programs...)
 	if err != nil {
 		return ownfile.Want{}, fmt.Errorf("look at the installed programs: %w", err)
 	}
 	record := recorded(now)
 	var w ownfile.Want
-	var names []string
+	var installNames, reinstallNames []string
+	var missing []darwin.BrewPackage
 	for _, one := range programs {
-		ok := !slices.Contains(missing, one)
+		inInstall := slices.Contains(install, one)
+		inReinstall := slices.Contains(reinstall, one)
+		ok := !inInstall && !inReinstall
 		check := contract.CheckResult{Name: contract.CheckName("brew:" + one.Name), OK: ok, Detail: "installed"}
 		if !ok {
-			check.Detail = "not installed"
-			names = append(names, one.Name)
+			if inReinstall {
+				check.Detail = "app bundle missing (reinstall needed)"
+				reinstallNames = append(reinstallNames, one.Name)
+			} else {
+				check.Detail = "not installed"
+				installNames = append(installNames, one.Name)
+			}
+			missing = append(missing, one)
 			if entry := entryOf(one); !slices.Contains(record, entry) {
 				record = append(record, entry)
 			}
@@ -113,7 +122,14 @@ func (p part) want(ctx context.Context, _ contract.Inputs, now []byte) (ownfile.
 	if len(missing) == 0 {
 		return w, nil
 	}
-	w.Install = "brew:install " + strings.Join(names, " ")
+	var actions []string
+	if len(installNames) > 0 {
+		actions = append(actions, "brew:install "+strings.Join(installNames, " "))
+	}
+	if len(reinstallNames) > 0 {
+		actions = append(actions, "brew:reinstall "+strings.Join(reinstallNames, " "))
+	}
+	w.Install = strings.Join(actions, "; ")
 	w.Do = func(ctx context.Context, tx contract.Tx) error { return p.brew.Install(ctx, tx, missing...) }
 	switch err := p.brew.Ready(); {
 	case errors.Is(err, darwin.ErrBrewMissing), errors.Is(err, darwin.ErrBrewOwner):

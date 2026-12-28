@@ -59,6 +59,60 @@ func TestAppFirewallThatBlocksAll(t *testing.T) {
 	}
 }
 
+// A person sets Block All after the kit turned the firewall on. The value is not on, so
+// an undo of on sees that it changed meanwhile and leaves it. The kit never sets it.
+func TestReadBlockAllIsNotOn(t *testing.T) {
+	t.Parallel()
+	m := platformtest.NewAppFirewall(true)
+	f := darwin.AppFirewall{Host: m.Host(t.TempDir())}
+	if err := f.Write(t.Context(), darwin.AppFirewallKeyOn, contract.State{Value: darwin.FirewallOn}); err != nil {
+		t.Fatal(err)
+	}
+	// The kit never sets Block All itself.
+	before := len(m.Changes())
+	if err := f.Write(t.Context(), darwin.AppFirewallKeyOn, contract.State{Value: darwin.FirewallBlockAll}); !errors.Is(err, platform.ErrInvalidStateValue) || !strings.Contains(err.Error(), "--setblockall on") {
+		t.Errorf("write = %v", err)
+	}
+	if len(m.Changes()) != before {
+		t.Errorf("the write ran %q", m.Changes()[before:])
+	}
+	m.Set("blockall", true)
+	got, err := f.Read(t.Context(), darwin.AppFirewallKeyOn)
+	if err != nil || got.Value != darwin.FirewallBlockAll {
+		t.Fatalf("read = %q, %v, want %q", got.Value, err, darwin.FirewallBlockAll)
+	}
+	if stealth, err := f.Read(t.Context(), darwin.AppFirewallKeyStealth); err != nil || stealth.Value != darwin.FirewallOff {
+		t.Errorf("stealth = %q, %v", stealth.Value, err)
+	}
+}
+
+// An earlier macOS says Block All only in its own switch (A16). Without an answer
+// there, the firewall that is on reads as nothing.
+func TestReadTheSeparateBlockAll(t *testing.T) {
+	t.Parallel()
+	m := platformtest.NewAppFirewall(true)
+	m.SeparateBlockAll = true
+	f := darwin.AppFirewall{Host: m.Host(t.TempDir())}
+	m.Set("blockall", true)
+	if got, err := f.Read(t.Context(), darwin.AppFirewallKeyOn); err != nil || got.Value != darwin.FirewallOff {
+		t.Errorf("off with Block All set: read = %q, %v", got.Value, err)
+	}
+	// A person set Block All, so the kit may turn the firewall on as it is.
+	if err := f.Write(t.Context(), darwin.AppFirewallKeyOn, contract.State{Value: darwin.FirewallBlockAll}); err != nil {
+		t.Fatalf("write = %v", err)
+	}
+	if got, err := f.Read(t.Context(), darwin.AppFirewallKeyOn); err != nil || got.Value != darwin.FirewallBlockAll {
+		t.Errorf("on: read = %q, %v, want %q", got.Value, err, darwin.FirewallBlockAll)
+	}
+	if err := f.Write(t.Context(), darwin.AppFirewallKeyOn, contract.State{Value: darwin.FirewallOn}); !errors.Is(err, darwin.ErrFirewallNotChanged) {
+		t.Errorf("on is not block all: write = %v", err)
+	}
+	m.BlockAllFails = true
+	if got, err := f.Read(t.Context(), darwin.AppFirewallKeyOn); err == nil {
+		t.Errorf("without an answer for Block All: read = %q", got.Value)
+	}
+}
+
 func TestAppFirewallThatMayNotChange(t *testing.T) {
 	t.Parallel()
 	m := platformtest.NewAppFirewall(false)
@@ -111,9 +165,14 @@ func TestSSHServerWithAnUnclearAnswer(t *testing.T) {
 	}
 }
 
+// says answers every question of the firewall with its text. The question for the Block
+// All switch, which Read asks only when the firewall is on, gets "Block all DISABLED!".
 type says string
 
-func (s says) Run(context.Context, platform.ExecSpec) (platform.ExecResult, error) {
+func (s says) Run(_ context.Context, spec platform.ExecSpec) (platform.ExecResult, error) {
+	if slices.Contains(spec.Argv, "--getblockall") {
+		return platform.ExecResult{Stdout: "Block all DISABLED! \n"}, nil
+	}
 	return platform.ExecResult{Stdout: string(s)}, nil
 }
 
@@ -128,7 +187,7 @@ func TestWordsOfTheAppFirewall(t *testing.T) {
 		"": "", "Something else\n": "",
 
 		// macOS 26.5.2 after --setblockall on.
-		"Firewall is blocking all non-essential incoming connections. (State = 2)\n": "on",
+		"Firewall is blocking all non-essential incoming connections. (State = 2)\n": darwin.FirewallBlockAll,
 	} {
 		f := darwin.AppFirewall{Host: platform.HostReader{Runner: says(text), CheckTool: func(string) error { return nil }}}
 		got, err := f.Read(t.Context(), darwin.AppFirewallKeyOn)

@@ -32,10 +32,14 @@ type names struct {
 	inside map[string][]string
 	// unclear are the accounts that the system gives no clear answer for.
 	unclear []string
+	// main is the main group of an account, which the list of the group leaves out.
+	main map[string]string
+	// system are accounts of programs of Ubuntu: a low number and no login.
+	system []string
 }
 
 func (n names) InGroup(_ context.Context, group, user string) (in, known bool, err error) {
-	in = slices.Contains(n.groups[group], user) ||
+	in = slices.Contains(n.groups[group], user) || n.main[user] == group ||
 		slices.ContainsFunc(n.inside[group], func(inner string) bool { return slices.Contains(n.groups[inner], user) })
 	known = !slices.Contains(n.unclear, user)
 	return in && known, known, nil
@@ -48,7 +52,11 @@ func (n names) Account(_ context.Context, name string) (contract.AccountEntry, b
 	if n.foreign && name == adminName {
 		uid++
 	}
-	return contract.AccountEntry{Name: name, UID: uid, Home: "/home/" + name}, slices.Contains(n.accounts, name), nil
+	entry := contract.AccountEntry{Name: name, UID: uid, Home: "/home/" + name, Shell: "/bin/bash"}
+	if slices.Contains(n.system, name) {
+		entry.UID, entry.Shell = 105, "/usr/sbin/nologin"
+	}
+	return entry, slices.Contains(n.accounts, name), nil
 }
 
 func (n names) Group(_ context.Context, name string) (contract.GroupEntry, bool, error) {
@@ -166,6 +174,83 @@ func TestNoAdministratorLosesTheWayIn(t *testing.T) {
 				t.Errorf("notes = %q, want one with %q", w.Notes, tc.note)
 			}
 		})
+	}
+}
+
+// TestAdministratorsMainGroupSudo: on Ubuntu a second administrator whose main group is
+// sudo is not on the list of the group, and still loses the way in when the change
+// leaves the account out.
+func TestAdministratorsMainGroupSudo(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	write(t, filepath.Join(root, linuxMain), "Include /etc/ssh/sshd_config.d/*.conf\n", 0o600)
+	for _, who := range []string{adminName, labName, otherName} {
+		write(t, filepath.Join(root, "/home", who, ".ssh/authorized_keys"), edKey()+device+"\n", 0o600)
+	}
+	host := platform.HostReader{Root: root}
+	p := &part{folder: "/etc/ssh", o: Options{Host: host, OS: platform.Linux, Accounts: names{
+		accounts: []string{adminName, labName, agentName, otherName},
+		groups:   map[string][]string{"sudo": {adminName}},
+		main:     map[string]string{otherName: "sudo"},
+	}}}
+	c, err := parseConfig(platform.Linux, separate(map[contract.ConfigKey]string{KeyAllowUsers: "admin,lab", accounts.ConfigKeyAgent: agentName}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now, err := readSettings(host, linuxMain, linuxOwn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var w managed.Want
+	if err := p.people(t.Context(), c, now, true, &w); err != nil {
+		t.Fatal(err)
+	}
+	if text := strings.Join(w.Blocked, "|"); !strings.Contains(text, "Add "+otherName+" to ssh.allow_users") {
+		t.Errorf("blocked = %q, want one that names %s", w.Blocked, otherName)
+	}
+}
+
+// TestAdministratorsUnderscoreNameOnUbuntu: on Ubuntu a name that begins with "_" can be a
+// person. Only an account with a low number and no login is one of a program. The preview
+// names each such account in the group, also by its main group, and says why it does not
+// count.
+func TestAdministratorsUnderscoreNameOnUbuntu(t *testing.T) {
+	t.Parallel()
+	const person, program, daemon = "_ops", "_apt", "backupd"
+	root := t.TempDir()
+	write(t, filepath.Join(root, linuxMain), "Include /etc/ssh/sshd_config.d/*.conf\n", 0o600)
+	for _, who := range []string{adminName, labName, person, program, daemon} {
+		write(t, filepath.Join(root, "/home", who, ".ssh/authorized_keys"), edKey()+device+"\n", 0o600)
+	}
+	host := platform.HostReader{Root: root}
+	p := &part{folder: "/etc/ssh", o: Options{Host: host, OS: platform.Linux, Accounts: names{
+		accounts: []string{adminName, labName, agentName, person, program, daemon},
+		groups:   map[string][]string{"sudo": {adminName, person, program}},
+		main:     map[string]string{daemon: "sudo"},
+		system:   []string{program, daemon},
+	}}}
+	c, err := parseConfig(platform.Linux, separate(map[contract.ConfigKey]string{KeyAllowUsers: "admin,lab", accounts.ConfigKeyAgent: agentName}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now, err := readSettings(host, linuxMain, linuxOwn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var w managed.Want
+	if err := p.people(t.Context(), c, now, true, &w); err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Join(w.Blocked, "|")
+	if !strings.Contains(text, "Add "+person+" to ssh.allow_users") || strings.Contains(text, program) || strings.Contains(text, daemon) {
+		t.Errorf("blocked = %q, want one for %s and none for %s or %s", w.Blocked, person, program, daemon)
+	}
+	notes := strings.Join(w.Notes, "|")
+	for _, name := range []string{program, daemon} {
+		if !strings.Contains(notes, name+" is in a group of the administrators and is not counted, because it looks like an account of the system: number 105") ||
+			!strings.Contains(notes, "SFTP or forwarding, that ends. To keep it, add "+name+" to ssh.allow_users") || strings.Contains(notes, "nobody can sign in") {
+			t.Errorf("the preview does not name %s and why it does not count: %q", name, w.Notes)
+		}
 	}
 }
 

@@ -4,10 +4,8 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 
@@ -18,7 +16,24 @@ import (
 func contractKey(text string) contract.StateKey { return contract.StateKey(text) }
 
 // replaceForTest stands in for the shared way to write a file.
-func replaceForTest(path string, data []byte, perm fs.FileMode) error {
+func replaceForTest(path string, before contract.Digest, data []byte, perm fs.FileMode) error {
+	live, err := os.ReadFile(path) //nolint:gosec // test helper
+	switch {
+	case before == "" && err == nil:
+		return ErrPlanDrifted
+	case before == "" && !errors.Is(err, fs.ErrNotExist):
+		return err
+	case before != "" && err != nil:
+		if errors.Is(err, fs.ErrNotExist) {
+			return ErrPlanDrifted
+		}
+		return err
+	case before != "" && digestOf(string(live)) != before:
+		return ErrPlanDrifted
+	}
+	if data == nil {
+		return os.Remove(path)
+	}
 	if info, err := os.Lstat(path); err == nil {
 		perm = info.Mode().Perm()
 	}
@@ -207,61 +222,99 @@ func TestSettingsLeaveALink(t *testing.T) {
 	}
 }
 
-// A write that was cut off leaves a copy next to the file. The next one removes it,
-// and nothing that only looks like it.
-func TestAnUnfinishedCopyGoes(t *testing.T) {
+// A write that was cut off after an atomic swap can leave the person's own save
+// under a temporary name. The next write never deletes it: it stops and names
+// the file and its place so a person can inspect it.
+func TestUnfinishedCopyIsKeptAndNamed(t *testing.T) {
 	t.Parallel()
 	l := newSettingsLab(t)
 	path := l.write(t, ".claude.json", "{}\n")
-	l.write(t, "..claude.json"+unfinishedMark+"0123456789abcdef", "{")
+	tempFile := l.write(t, "..claude.json"+unfinishedMark+"0123456789abcdef", `{"savedByPerson":true}`)
 	other := l.write(t, "..claude.json"+unfinishedMark+"notes", "mine")
-	l.set(t, place{kind: placeGroup, path: path}, valueThere)
-	entries, err := os.ReadDir(l.dir)
-	if err != nil || len(entries) != 2 || text(t, other) != "mine" {
-		t.Fatalf("the folder holds %v, %v", entries, err)
+	err := l.Write(t.Context(), place{kind: placeGroup, path: path}.key(), contract.State{Value: valueThere})
+	if !errors.Is(err, ErrPlanDrifted) || !strings.Contains(err.Error(), tempFile) {
+		t.Fatalf("Write = %v, want ErrPlanDrifted naming %s", err, tempFile)
+	}
+	if text(t, tempFile) != `{"savedByPerson":true}` || text(t, other) != "mine" {
+		t.Fatalf("temp files were modified or deleted: temp=%q other=%q", text(t, tempFile), text(t, other))
 	}
 }
 
-// After an interruption a person runs these commands.
-func TestCommandsByHand(t *testing.T) {
+// Settings files never get a shell command in manual recovery; ByHand names the
+// file, entry and exact kit values so a person's edits and concurrent saves stay.
+func TestByHandNamesExactKitValuesForJSON(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("jq"); err != nil {
-		t.Skip("jq is not here")
-	}
 	l := newSettingsLab(t)
-	const before = "{\n  \"a\": 1\n}\n"
-	path := l.write(t, "it's.json", before)
-	places := []place{{kind: placeGroup, path: path}, {kind: placeServer, path: path, id: "docs"}}
-	l.set(t, places[0], valueThere)
-	l.set(t, places[1], wanted(t, l.cat, "docs"))
-	for _, p := range slices.Backward(places) {
-		command := l.SetCommand(p.key(), contract.State{})
-		if out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", command).CombinedOutput(); err != nil { //nolint:gosec // the command under test
-			t.Fatalf("%s: %v\n%s", command, err, out)
+	path := l.write(t, "it's.json", "{\n  \"a\": 1\n}\n")
+	docs := wanted(t, l.cat, "docs")
+	for _, tc := range []struct {
+		p     place
+		want  string
+		parts []string
+	}{
+		{
+			place{kind: placeServer, path: path, id: "docs"}, valueNone,
+			[]string{
+				"change " + path + " in an editor",
+				"In mcpServers.docs, the settings of wskit are:",
+				`"command": "npx"`,
+				`(only if it still reads "npx"; otherwise it is yours, leave it)`,
+				`"args": ["-y","@example/docs@2.0.0"]`,
+				`(only if it still reads ["-y","@example/docs@2.0.0"]; otherwise it is yours, leave it)`,
+				"Remove mcpServers.docs whole only when all its values are wskit's values above",
+				"If you changed any of them, leave the whole entry as it is",
+			},
+		},
+		{
+			place{kind: placeServer, path: path, id: "docs"}, docs,
+			[]string{
+				"change " + path + " in an editor",
+				"If mcpServers.docs is already there and is not exactly wskit's entry below, leave it whole; add nothing to it.",
+				`Only if mcpServers.docs is gone, add it under "mcpServers" with these lines of wskit:`,
+				`"command": "npx"`,
+				"Everything else stays",
+			},
+		},
+		{
+			place{kind: placeGroup, path: path}, valueNone,
+			[]string{"change " + path + " in an editor", `Take out "mcpServers" only if it is empty ({})`},
+		},
+		{
+			place{kind: placeConnectors, path: path}, valueNone,
+			[]string{"change " + path + " in an editor", `Take out "disableClaudeAiConnectors": true (only if it still reads true; otherwise it is yours, leave it).`},
+		},
+		{
+			place{kind: placeFile, path: path}, valueNone,
+			[]string{"remove " + path + " only if it is empty ({})"},
+		},
+	} {
+		if cmd := l.SetCommand(tc.p.key(), contract.State{Value: tc.want}); cmd != "" {
+			t.Errorf("SetCommand(%s, %q) = %q, want empty", tc.p.key(), tc.want, cmd)
 		}
-		if got, err := l.Read(t.Context(), p.key()); err != nil || got.Value != valueNone {
-			t.Fatalf("after %s: %q, %v", command, got.Value, err)
+		step := l.ByHand(tc.p.key(), contract.State{Value: tc.want})
+		for _, part := range tc.parts {
+			if !strings.Contains(step, part) {
+				t.Errorf("ByHand(%s, %q) missing %q:\n%s", tc.p.key(), tc.want, part, step)
+			}
+		}
+		for _, forbidden := range []string{" jq ", " mv ", " rm ", " > "} {
+			if strings.Contains(" "+step, forbidden) {
+				t.Errorf("ByHand(%s, %q) contains shell command %q:\n%s", tc.p.key(), tc.want, forbidden, step)
+			}
 		}
 	}
-	if now, want := mustParse(t, path, text(t, path)).tree, mustParse(t, path, before).tree; !reflect.DeepEqual(now, want) {
-		t.Errorf("the file holds %v, want %v", now, want)
+	if got := l.ByHand(place{kind: placeServer, path: path, id: "docs"}.key(), contract.State{Value: valueOther + "00"}); got != "" {
+		t.Errorf("ByHand for unknown server = %q, want empty", got)
 	}
-	if info, err := os.Lstat(path); err != nil || info.Mode().Perm() != 0o600 {
-		t.Errorf("the file: %v, %v", info, err)
+	folder := filepath.Join(l.dir, "it's")
+	if cmd := l.SetCommand(place{kind: placeFolder, path: folder}.key(), contract.State{Value: folderValue}); cmd != "" {
+		t.Errorf("SetCommand for folder = %q, want empty", cmd)
 	}
-
-	// The program can have written into a file that was new. Then the file stays.
-	file := place{kind: placeFile, path: path}
-	command := l.SetCommand(file.key(), contract.State{})
-	if out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", command).CombinedOutput(); err == nil { //nolint:gosec // the command under test
-		t.Errorf("%s ended without an error: %s", command, out)
+	if step := l.ByHand(place{kind: placeFolder, path: folder}.key(), contract.State{Value: folderValue}); !strings.Contains(step, "create the folder "+folder) {
+		t.Errorf("ByHand for folder create = %q", step)
 	}
-	if got := mustParse(t, path, text(t, path)).tree; len(got) != 1 {
-		t.Errorf("the file with settings in it holds %v afterwards", got)
-	}
-	l.write(t, "it's.json", "{ }\n")
-	if out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", command).CombinedOutput(); err != nil || text(t, path) != "(absent)" { //nolint:gosec // the command under test
-		t.Errorf("%s: %v\n%s\n%s", command, err, out, text(t, path))
+	if step := l.ByHand(place{kind: placeFolder, path: folder}.key(), contract.State{Value: valueNone}); !strings.Contains(step, "remove the folder "+folder+" only if it is empty") {
+		t.Errorf("ByHand for folder remove = %q", step)
 	}
 }
 
@@ -280,7 +333,7 @@ func TestATOMLFileIsChangedInAnEditor(t *testing.T) {
 			p    place
 			want string
 		}{{place{kind: placeFile, path: path}, valueThere}, {place{kind: placeFile, path: path}, valueNone}}
-		for id, out := range map[string]string{"docs": "url, serverUrl, type", "forge": "command, args, serverUrl, type"} {
+		for _, id := range []string{"docs", "forge"} {
 			p := place{kind: placeServer, path: path, id: id}
 			want := wanted(t, l.cat, id)
 			all = append(all, struct {
@@ -293,11 +346,18 @@ func TestATOMLFileIsChangedInAnEditor(t *testing.T) {
 
 			step := l.ByHand(p.key(), contract.State{Value: want})
 			for _, part := range []string{
-				"change " + path + " in an editor", "directly below the line [mcp_servers." + id + "]", "if they are there: " + out + ".",
-				"such as enabled or a time limit", "its tool tables", "that of the next server", "`wskit mcp verify`",
+				"change " + path + " in an editor",
+				"If [mcp_servers." + id + "] is already there and is not exactly wskit's entry below, leave it whole; add nothing to it.",
+				"Only if [mcp_servers." + id + "] is gone, add it with these lines of wskit",
+				"its tool tables", "that of the next server", "`wskit mcp verify`",
 			} {
 				if !strings.Contains(step, part) {
 					t.Errorf("the step does not say %q:\n%s", part, step)
+				}
+			}
+			for _, forbidden := range []string{"add if missing", "Take these"} {
+				if strings.Contains(step, forbidden) {
+					t.Errorf("restore step must not say %q:\n%s", forbidden, step)
 				}
 			}
 			// The lines are what an apply writes, for the reader of TOML too.
@@ -318,10 +378,20 @@ func TestATOMLFileIsChangedInAnEditor(t *testing.T) {
 			l.set(t, p, valueNone)
 
 			step = l.ByHand(p.key(), contract.State{})
-			for _, part := range []string{"change " + path + " in an editor", "Take out the table [mcp_servers." + id + "]", "starts with [mcp_servers." + id + ".", "Every other table stays, such as that of the next server"} {
+			for _, part := range []string{
+				"change " + path + " in an editor",
+				"In [mcp_servers." + id + "], the settings of wskit are:",
+				"Remove [mcp_servers." + id + "] whole only when all its values are wskit's values above and nothing of yours remains",
+				"no [mcp_servers." + id + ". table remains",
+				"If you changed any of them, leave the whole entry as it is",
+				"Leave every other table",
+			} {
 				if !strings.Contains(step, part) {
 					t.Errorf("the step does not say %q:\n%s", part, step)
 				}
+			}
+			if strings.Contains(step, "with everything in it") {
+				t.Errorf("the step tells the person to delete everything in the table:\n%s", step)
 			}
 		}
 		for _, one := range all {
@@ -339,89 +409,8 @@ func TestATOMLFileIsChangedInAnEditor(t *testing.T) {
 			}
 		}
 	}
-	if got := l.ByHand(place{kind: placeServer, path: filepath.Join(l.dir, "a.json"), id: "docs"}.key(), contract.State{}); got != "" {
-		t.Errorf("a JSON file has a command, and also the step %q", got)
-	}
 	if got := l.ByHand(place{kind: placeServer, path: filepath.Join(l.dir, "a.toml"), id: "docs"}.key(), contract.State{Value: valueOther + "00"}); got != "" {
 		t.Errorf("the step for a server that the kit does not know is %q", got)
-	}
-}
-
-// After an undo that was cut, the commands put back what it took out, in the order
-// of the message: what is in a file comes before the file and its folder.
-func TestCommandsByHandPutBack(t *testing.T) {
-	t.Parallel()
-	if _, err := exec.LookPath("jq"); err != nil {
-		t.Skip("jq is not here")
-	}
-	l := newSettingsLab(t)
-	docs := wanted(t, l.cat, "docs")
-	folder := filepath.Join(l.dir, "it's")
-	js := filepath.Join(folder, "a.json")
-	for _, want := range []struct {
-		p     place
-		value string
-	}{
-		{place{kind: placeConnectors, path: js}, valueOn}, {place{kind: placeServer, path: js, id: "docs"}, docs},
-		{place{kind: placeGroup, path: js}, valueThere}, {place{kind: placeFile, path: js}, valueThere},
-		{place{kind: placeFolder, path: folder}, folderValue},
-	} {
-		for range 2 { // a second time changes nothing
-			command := l.SetCommand(want.p.key(), contract.State{Value: want.value})
-			if command == "" || strings.Contains(command, "\n") {
-				t.Fatalf("the command for %s is %q, want one line", want.p.key(), command)
-			}
-			if out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", command).CombinedOutput(); err != nil { //nolint:gosec // the command under test
-				t.Fatalf("%s: %v\n%s", command, err, out)
-			}
-		}
-	}
-	for key, want := range map[contract.StateKey]string{
-		place{kind: placeServer, path: js, id: "docs"}.key(): docs,
-		place{kind: placeConnectors, path: js}.key():         valueOn,
-		place{kind: placeFolder, path: folder}.key():         folderValue,
-	} {
-		if got, err := l.Read(t.Context(), key); err != nil || got.Value != want {
-			t.Errorf("%s = %q, %v, want %q", key, got.Value, err, want)
-		}
-	}
-	if info, err := os.Lstat(js); err != nil || info.Mode().Perm() != 0o600 {
-		t.Errorf("%s: %v, %v", js, info, err)
-	}
-	if got := l.SetCommand(place{kind: placeServer, path: js, id: "docs"}.key(), contract.State{Value: valueOther + "00"}); got != "" {
-		t.Errorf("the command for a server that the kit does not know is %q", got)
-	}
-}
-
-// The command that puts a server back sets only what the kit writes. What a person
-// added to the server stays, and so does the rest of the file.
-func TestCommandsByHandKeepWhatAPersonAdded(t *testing.T) {
-	t.Parallel()
-	if _, err := exec.LookPath("jq"); err != nil {
-		t.Skip("jq is not here")
-	}
-	l := newSettingsLab(t)
-	for name, tc := range map[string]struct{ before, want string }{
-		".claude.json": {
-			`{"mcpServers":{"docs":{"type":"stdio","command":"npx","args":["-y","@example/docs@1.0.0"],"env":{},"timeout":5},"mine":{"command":"x"}},"a":1}`,
-			`{"mcpServers":{"docs":{"command":"npx","args":["-y","@example/docs@2.0.0"],"env":{},"timeout":5},"mine":{"command":"x"}},"a":1}`,
-		},
-		agyFile: {
-			`{"mcpServers":{"docs":{"serverUrl":"https://old.example.com","disabled":true}}}`,
-			`{"mcpServers":{"docs":{"command":"npx","args":["-y","@example/docs@2.0.0"],"disabled":true}}}`,
-		},
-	} {
-		path := l.write(t, name, tc.before)
-		p := place{kind: placeServer, path: path, id: "docs"}
-		for range 2 { // a second time changes nothing
-			command := l.SetCommand(p.key(), contract.State{Value: wanted(t, l.cat, "docs")})
-			if out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", command).CombinedOutput(); err != nil { //nolint:gosec // the command under test
-				t.Fatalf("%s: %v\n%s", command, err, out)
-			}
-			if now, want := mustParse(t, path, text(t, path)).tree, mustParse(t, path, tc.want).tree; !reflect.DeepEqual(now, want) {
-				t.Errorf("%s holds %v, want %v", name, now, want)
-			}
-		}
 	}
 }
 
@@ -445,5 +434,59 @@ func TestSavedValues(t *testing.T) {
 		if _, err := l.SavedValues([]byte(bad)); !errors.Is(err, platform.ErrCorruptSnapshot) {
 			t.Errorf("SavedValues(%q) = %v, want ErrCorruptSnapshot", bad, err)
 		}
+	}
+}
+
+func TestSettingsChangeStopsWhenFileChangedAfterRead(t *testing.T) {
+	t.Parallel()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := testCatalog(t)
+	path := filepath.Join(dir, ".claude.json")
+	if err := os.WriteFile(path, []byte("{\"numStartups\": 1, \"mcpServers\": {}}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	concurrent := "{\"numStartups\": 2, \"claudeSave\": \"keep\", \"mcpServers\": {}}\n"
+	s := NewSettings(cat, func(p string, before contract.Digest, data []byte, perm fs.FileMode) error {
+		// Simulate Claude Code saving another key between read and rename.
+		if werr := os.WriteFile(p, []byte(concurrent), 0o600); werr != nil {
+			t.Fatalf("concurrent write: %v", werr)
+		}
+		return replaceForTest(p, before, data, perm)
+	})
+	docs := place{kind: placeServer, path: path, id: "docs"}
+	err = s.Write(t.Context(), docs.key(), contract.State{Value: wanted(t, cat, "docs")})
+	if !errors.Is(err, ErrPlanDrifted) {
+		t.Fatalf("Write = %v, want ErrPlanDrifted", err)
+	}
+	if got := text(t, path); got != concurrent {
+		t.Fatalf("file = %q, want concurrent write %q", got, concurrent)
+	}
+}
+
+func TestSettingsRefusesDeleteWhenServerHasUserChoices(t *testing.T) {
+	t.Parallel()
+	l := newSettingsLab(t)
+	codexDir := filepath.Join(l.dir, ".codex")
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initial := "[mcp_servers.docs]\ncommand = \"npx\"\nargs = [\"-y\", \"@example/docs@2.0.0\"]\nenabled = false\n"
+	path := filepath.Join(codexDir, "config.toml")
+	if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := place{kind: placeServer, path: path, id: "docs"}
+	reason, err := l.KeepReason(t.Context(), p.key(), contract.State{}, nil)
+	if err != nil || !strings.Contains(reason, "enabled") {
+		t.Fatalf("KeepReason = (%q, %v), want reason naming enabled", reason, err)
+	}
+	if err := l.Write(t.Context(), p.key(), contract.State{}); !errors.Is(err, ErrPlanDrifted) {
+		t.Fatalf("Write remove = %v, want ErrPlanDrifted", err)
+	}
+	if got := text(t, path); got != initial {
+		t.Fatalf("file changed on refused delete:\n%s", got)
 	}
 }

@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"path"
+	"slices"
 	"testing"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform/linux"
 )
 
 // Another process puts a file back that it knows no step of, but only over the
@@ -143,5 +145,31 @@ func TestRemoveUnfinishedRefusesASnapshotItCannotRead(t *testing.T) {
 		if err := s.RemoveUnfinished(c.from); !errors.Is(err, c.want) {
 			t.Errorf("RemoveUnfinished(%s) = %v, want %v", c.from.Data, err, c.want)
 		}
+	}
+}
+
+func TestStoreForwardsOomdIntermediateStates(t *testing.T) {
+	t.Parallel()
+	prov := linux.NewOomdServiceProvider(nil, "")
+	s := newStore(prov, func(k contract.StateKey) bool { return k == linux.OomdServiceStateKey })
+	from := (value{set: true, text: linux.OomdStateEnabledRuntimeInactive}).encode()
+	to := (value{set: true, text: linux.OomdStateEnabledActive}).encode()
+	wantMid := (value{set: true, text: linux.OomdStateEnabledInactive}).encode()
+
+	got := s.IntermediateStates(linux.OomdServiceStateKey, from, to)
+	if !slices.Contains(got, wantMid) {
+		t.Fatalf("store.IntermediateStates = %q, want encoded %q", got, wantMid)
+	}
+	if unowned := s.IntermediateStates("other.service", from, to); len(unowned) != 0 {
+		t.Fatalf("unowned key returned intermediate states: %q", unowned)
+	}
+	s.begin([]step{{
+		store: s,
+		key:   linux.OomdServiceStateKey,
+		from:  value{set: true, text: linux.OomdStateEnabledRuntimeInactive},
+		to:    value{set: true, text: linux.OomdStateEnabledActive},
+	}})
+	if len(s.planned) != 1 || !slices.Contains(s.planned[0].Writes, (value{set: true, text: linux.OomdStateEnabledInactive}).digest()) {
+		t.Fatalf("planned writes missing intermediate digest: %+v", s.planned)
 	}
 }

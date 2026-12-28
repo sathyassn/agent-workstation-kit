@@ -1,6 +1,7 @@
 package machineidentity_test
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
+	"github.com/sathyassn/agent-workstation-kit/internal/managed"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/linux"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
@@ -147,5 +149,90 @@ func TestWhatThePreviewSays(t *testing.T) {
 				t.Errorf("notes = %q, want %q and not %q", notes, tc.says, tc.saysNot)
 			}
 		})
+	}
+}
+
+type directTx struct{ contract.Tx }
+
+func (directTx) SetState(ctx context.Context, p contract.StateProvider, key contract.StateKey, want contract.State) error {
+	return p.Write(ctx, key, want)
+}
+
+func TestMachineIdentityVerifyFailsOnConflict(t *testing.T) {
+	t.Parallel()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "etc"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hostsFile := filepath.Join(root, "etc/hosts")
+	if err := os.WriteFile(hostsFile, []byte("127.0.0.1 localhost\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unit, err := machineidentity.NewOn(machineidentity.Machine{
+		OS:    machineidentity.OSLinux,
+		Names: &linux.HostnameProvider{Runner: platformtest.NewHostnameRunner(platformtest.HostnameState{Static: "earlier", Pretty: "earlier"})},
+		Host:  platform.HostReader{Root: root},
+		Dir:   "/var/lib/lab",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := contract.Inputs{Platform: contract.PlatformFacts{OS: machineidentity.OSLinux}, Config: options("lab-ws-01", "", "")}
+	p, err := unit.Plan(t.Context(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.BlockedBy) != 0 {
+		t.Fatalf("clean plan blocked by %q", p.BlockedBy)
+	}
+	if err := unit.Apply(t.Context(), directTx{}, p); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if res, err := unit.Verify(t.Context(), p); err != nil || res.Outcome != contract.OutcomeVerified {
+		t.Fatalf("clean Verify = %+v, %v, want verified", res, err)
+	}
+	if res, err := unit.VerifyCurrent(t.Context()); err != nil || res.Outcome != contract.OutcomeVerified {
+		t.Fatalf("clean VerifyCurrent = %+v, %v, want verified", res, err)
+	}
+	// Add a conflicting /etc/hosts entry outside the managed block.
+	applied, err := os.ReadFile(hostsFile) //nolint:gosec // test fixture path
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hostsFile, append(applied, "198.51.100.10 lab-ws-01\n"...), 0o600); err != nil { //nolint:gosec // test fixture path
+		t.Fatal(err)
+	}
+	res, err := unit.Verify(t.Context(), p)
+	if !errors.Is(err, managed.ErrNotInPlace) {
+		t.Fatalf("Verify error = %v, want ErrNotInPlace", err)
+	}
+	if res.Outcome != contract.OutcomeFailed {
+		t.Fatalf("Verify with conflicting hosts = %+v, want failed", res)
+	}
+	found := false
+	for _, c := range res.Checks {
+		if !c.OK && strings.Contains(c.Detail, "198.51.100.10") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("Verify checks do not name the conflicting address: %+v", res.Checks)
+	}
+	cur, err := unit.VerifyCurrent(t.Context())
+	if err != nil {
+		t.Fatalf("VerifyCurrent: %v", err)
+	}
+	if cur.Outcome != contract.OutcomeFailed {
+		t.Fatalf("VerifyCurrent with conflicting hosts = %+v, want failed", cur)
+	}
+	st, err := unit.Status(t.Context())
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if !strings.Contains(strings.Join(st.Drift, "\n"), "198.51.100.10") {
+		t.Fatalf("Status drift does not name conflicting address: %+v", st.Drift)
 	}
 }

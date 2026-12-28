@@ -403,30 +403,55 @@ func TestTheCheckOnAMac(t *testing.T) {
 
 func TestReloadOnUbuntu(t *testing.T) {
 	t.Parallel()
+	// The socket is active after a start or restart that does not fail.
 	const systemd = `case "$*" in
 "show"*) echo "$BOOT" ;;
-"is-active --quiet ssh.socket") [ "$SOCKET" = active ] ;;
+"is-active --quiet ssh.socket") [ "$SOCKET" = active ] || [ -e "$0.started" ] ;;
+"is-failed --quiet ssh.socket") [ "$SOCKET" = failed ] && [ ! -e "$0.started" ] ;;
 "is-enabled --quiet ssh.socket") [ "$SOCKET" != off ] ;;
 "is-active --quiet ssh.service") [ "$SERVICE" = active ] ;;
 "stop ssh.service") [ "$STOP" != fails ] ;;
+"start ssh.socket"|"restart ssh.socket") [ "$START" != fails ] && : > "$0.started" ;;
 esac`
 	for name, c := range map[string]struct {
-		env  string
-		want []string // the changes after daemon-reload
-		ok   bool
+		env    string
+		want   []string // the changes after daemon-reload
+		ok     bool
+		noted  bool // the note says that the socket was active before
+		leaves bool // the note is there afterwards
 	}{
-		"the socket listens":         {"BOOT=disabled SOCKET=active", []string{"stop ssh.service", "restart ssh.socket"}, true},
-		"cut before it listens":      {"BOOT=disabled SOCKET=enabled", []string{"stop ssh.service", "restart ssh.socket"}, true},
-		"the service does not stop":  {"BOOT=disabled SOCKET=active STOP=fails", []string{"stop ssh.service"}, false},
-		"the server alone":           {"BOOT=enabled SOCKET=off SERVICE=active", []string{"reload-or-restart ssh.service"}, true},
-		"nothing runs":               {"BOOT=disabled SOCKET=off", nil, true},
-		"the undo masked it again":   {"BOOT=masked SOCKET=off SERVICE=active", []string{"stop ssh.service"}, true},
-		"masked, and it is stopped":  {"BOOT=masked SOCKET=off", []string{"stop ssh.service"}, true},
-		"masked with an open socket": {"BOOT=masked SOCKET=active", []string{"stop ssh.service"}, true},
+		// The note goes once the socket is seen active again.
+		"the socket listens": {"BOOT=disabled SOCKET=active", []string{"stop ssh.service", "restart ssh.socket"}, true, false, false},
+		"the restart fails":  {"BOOT=disabled SOCKET=active START=fails", []string{"stop ssh.service", "restart ssh.socket"}, false, false, true},
+		// A cut between the reset and the start left the socket stopped with the note: a
+		// second try starts it.
+		"cut before the start":       {"BOOT=disabled SOCKET=enabled", []string{"start ssh.socket"}, true, true, false},
+		"stopped by a person":        {"BOOT=disabled SOCKET=enabled", nil, true, false, false},
+		"enabled, stopped, a server": {"BOOT=disabled SOCKET=enabled SERVICE=active", []string{"reload-or-restart ssh.service"}, true, false, false},
+		// A restart that failed, such as with a port that the timer then took back: it was
+		// active before, so it is active again, whatever the settings are.
+		"the restart failed":    {"BOOT=disabled SOCKET=failed", []string{"reset-failed ssh.socket", "start ssh.socket"}, true, true, false},
+		"the start fails again": {"BOOT=disabled SOCKET=failed START=fails", []string{"reset-failed ssh.socket", "start ssh.socket"}, false, true, true},
+		// Failed, and nobody noted it active: it stays as it is.
+		"failed, not noted":          {"BOOT=disabled SOCKET=failed", nil, true, false, false},
+		"failed, a server alone":     {"BOOT=enabled SOCKET=failed SERVICE=active", []string{"reload-or-restart ssh.service"}, true, true, true},
+		"the service does not stop":  {"BOOT=disabled SOCKET=active STOP=fails", []string{"stop ssh.service"}, false, false, true},
+		"the server alone":           {"BOOT=enabled SOCKET=off SERVICE=active", []string{"reload-or-restart ssh.service"}, true, false, false},
+		"nothing runs":               {"BOOT=disabled SOCKET=off", nil, true, false, false},
+		"the undo masked it again":   {"BOOT=masked SOCKET=off SERVICE=active", []string{"stop ssh.service"}, true, false, false},
+		"masked, and it is stopped":  {"BOOT=masked SOCKET=off", []string{"stop ssh.service"}, true, false, false},
+		"masked with an open socket": {"BOOT=masked SOCKET=active", []string{"stop ssh.service"}, true, false, false},
 	} {
 		dir, calls := tools(t, map[string]string{"systemctl": c.env + "\n" + systemd})
-		if err := shell(t, reloadScript, filepath.Join(dir, "systemctl")); (err == nil) != c.ok {
+		note := filepath.Join(dir, "run", "ssh-socket-was-active")
+		if c.noted {
+			write(t, note, "", 0o600)
+		}
+		if err := shell(t, reloadScript, filepath.Join(dir, "systemctl"), note); (err == nil) != c.ok {
 			t.Errorf("%s: %v", name, err)
+		}
+		if _, err := os.Stat(note); (err == nil) != c.leaves {
+			t.Errorf("%s: the note is there: %v, want %t", name, err, c.leaves)
 		}
 		var changes []string
 		for line := range strings.Lines(calls()) {

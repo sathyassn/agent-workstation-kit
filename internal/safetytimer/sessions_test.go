@@ -185,6 +185,45 @@ func TestOwnConnection(t *testing.T) {
 			h.add(203, 202, 0, "wskit")
 			return 203
 		}, 100, WayConsole},
+		"Screen Sharing to a Mac": {func(h *host) int {
+			self := h.macWindow()
+			h.addScreenSharing(300, 0)
+			h.linkPort(here(), elsewhere(), platform.ScreenSharingPort, 300)
+			return self
+		}, 300, WayRemoteDesktop},
+		"Screen Sharing to a Mac that does not show the connection": {func(h *host) int {
+			self := h.macWindow()
+			h.addScreenSharing(300, 0)
+			return self
+		}, 100, WayConsole},
+		"Screen Sharing from a Mac to another": {func(h *host) int {
+			self := h.macWindow()
+			h.addScreenSharing(300, 0)
+			h.linkPort(here(), elsewhere(), 50000, 300)
+			return self
+		}, 100, WayConsole},
+		// A name proves no server. The program is named, and the person decides.
+		"a window on a Mac, and a program that calls itself screensharingd": {func(h *host) int {
+			self := h.macWindow()
+			h.add(300, 1, 501, platform.ScreenSharingName)
+			h.linkPort(here(), elsewhere(), platform.ScreenSharingPort, 300)
+			return self
+		}, 100, WayConsole},
+		"Remote Management of a Mac without a connection shown": {func(h *host) int {
+			self := h.macWindow()
+			h.add(300, 1, 501, "ARDAgent")
+			return self
+		}, 100, WayConsole},
+		"another remote desktop program on a Mac": {func(h *host) int {
+			self := h.macWindow()
+			h.add(300, 1, 0, "TeamViewer_Deskt")
+			return self
+		}, 100, WayConsole},
+		"GNOME Remote Desktop at a window": {func(h *host) int {
+			self := h.desktop()
+			h.add(300, 110, 1000, "gnome-remote-de")
+			return self
+		}, 101, WayConsole},
 		"a Mac where only somebody else is at the screen": {func(h *host) int {
 			h.add(100, 1, 502, "loginwindow")
 			h.add(201, 1, 501, "tmux")
@@ -206,6 +245,12 @@ func TestOwnConnection(t *testing.T) {
 			if err != nil || own.Connection.PID != tc.pid || own.Way != tc.way || !own.Connection.Valid() {
 				t.Fatalf("Own = %+v, %v, want process %d and %q", own, err, tc.pid, tc.way)
 			}
+			// At the screen, a program for remote control (here always process 300) is
+			// named, because wskit cannot tell whether the person came through it (A04).
+			remote := own.Way == WayConsole && slices.ContainsFunc(h.running, func(p platform.RunningProcess) bool { return p.PID == 300 && p.Name != "nc" })
+			if (own.RemoteControl != "") != remote {
+				t.Errorf("RemoteControl = %q, want one: %t", own.RemoteControl, remote)
+			}
 			// What a person confirms with must be on the list, or an old connection
 			// would count as a new one.
 			open, err := s.Open(t.Context())
@@ -216,7 +261,7 @@ func TestOwnConnection(t *testing.T) {
 			for _, o := range open {
 				listed = listed || o.Connection == own.Connection
 				if o.Way == WayRemoteDesktop && !slices.ContainsFunc(h.running, func(p platform.RunningProcess) bool {
-					return p.ProcessIdentity == o.Connection && p.NoMachineServer
+					return p.ProcessIdentity == o.Connection && (p.NoMachineServer || p.ScreenSharingServer)
 				}) {
 					t.Errorf("Open calls process %d a remote desktop", o.Connection.PID)
 				}
@@ -226,6 +271,22 @@ func TestOwnConnection(t *testing.T) {
 			}
 		})
 	}
+}
+
+// addScreenSharing starts the Screen Sharing server of macOS, as launchd does.
+func (h *host) addScreenSharing(pid, uid int) {
+	h.add(pid, 1, uid, platform.ScreenSharingName)
+	h.running[len(h.running)-1].ScreenSharingServer = uid == 0
+}
+
+// macWindow adds a person at the screen of a Mac with a window.
+func (h *host) macWindow() (self int) {
+	h.add(100, 1, 501, "loginwindow")
+	h.add(200, 1, 501, "Terminal")
+	h.add(201, 200, 0, "login")
+	h.add(202, 201, 501, "zsh")
+	h.add(203, 202, 0, "wskit")
+	return 203
 }
 
 // desktop adds a person at the screen with a window.

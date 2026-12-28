@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/guard"
@@ -239,7 +240,20 @@ func TestWhatStopsTheRemoteDesktop(t *testing.T) {
 		"every port of the machine":   {scene{rules: []string{"allow in on lo"}}, ""},
 		"every port of UDP elsewhere": {scene{rules: []string{"allow in on enp1s0 to any proto udp"}}, ""},
 		"your rule comes too late":    {scene{rules: []string{"deny 4000", own}}, "an earlier one can stop it: deny 4000"},
-		"your rule is enough":         {scene{rules: []string{own}}, ""},
+		"your limit":                  {scene{rules: []string{"limit in on tailscale0 to any port 4000"}}, "`limit in on tailscale0 to any port 4000` keeps some or all of the remote desktop out"},
+		// As in the part firewall: your limit is your choice and keeps counting (A11).
+		"your limit before your rule": {scene{rules: []string{"limit in on tailscale0 to any port 4000", own}}, ""},
+		// The allow came while UFW left IPv6 out, so only IPv4 has it.
+		"an IPv6 deny behind an IPv4 allow": {scene{change: func(_ *testing.T, m *platformtest.UFW) {
+			m.SetFamilyRules([]string{"allow in on tailscale0 to any port 4000", "deny 4000/tcp"}, []string{"deny 4000/tcp"})
+		}}, "`deny 4000/tcp` keeps some or all of the remote desktop out"},
+		"your rule is enough": {scene{rules: []string{own}}, ""},
+		// Your own limit for exactly this is your choice (A11).
+		"your own limit": {scene{rules: []string{"limit in on tailscale0 to any port 4000 proto tcp"}}, ""},
+		// Your rule came while UFW left IPv6 out, so only IPv4 has it (A12).
+		"your rule only for IPv4": {scene{change: func(_ *testing.T, m *platformtest.UFW) {
+			m.SetFamilyRules([]string{own}, nil)
+		}}, "for one address family only"},
 		"open for every network":      {scene{rules: []string{"allow 4000/tcp"}}, "sudo ufw delete allow 4000/tcp"},
 		"open for another network":    {scene{rules: []string{"allow in on enp1s0 to any port 4000 proto tcp"}}, "opens the remote desktop on other networks too"},
 		"open by the part firewall":   {scene{rules: []string{"allow in on enp1s0 to any port 4000 proto tcp comment 'agent-workstation-kit'"}}, "wskit firewall apply"},
@@ -273,7 +287,11 @@ func TestThePreviewShowsTheServer(t *testing.T) {
 			scene{change: replace(serverFile, "#NXTCPPort 4000", "NXTCPPort 4100")}, "ufw.rule:tailscale0:4100/tcp",
 			[]string{"port 4100, it runs"}, "",
 		},
-		"your own rule": {scene{rules: []string{"allow in on tailscale0 to any port 4000 proto tcp"}}, "", []string{"Your own rule lets the remote desktop in already"}, ""}} {
+		"your own rule": {scene{rules: []string{"allow in on tailscale0 to any port 4000 proto tcp"}}, "", []string{"Your own rule lets the remote desktop in already"}, ""},
+		"your rule behind your limit": {
+			scene{rules: []string{"limit in on tailscale0 to any port 4000", "allow in on tailscale0 to any port 4000 proto tcp"}}, "",
+			[]string{"Your own rule lets the remote desktop in already", "your limit `limit in on tailscale0 to any port 4000` comes before it and keeps counting"}, "right order",
+		}} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			plan, notes := tc.preview(t)
@@ -318,6 +336,74 @@ func TestTheCheckSeesTheOtherNetworks(t *testing.T) {
 	}
 }
 
+// The check looks at what the system does now with what no rule lets in (A09). Without
+// an answer it says so, and the firewall does not pass.
+func TestTheCheckReadsTheLoadedFirewall(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		loaded string
+		fail   bool
+		says   string // "" passes
+	}{
+		"as the file":           {},
+		"loaded allow":          {loaded: "ACCEPT", says: "sudo ufw reload"},
+		"iptables says nothing": {fail: true, says: "cannot tell"},
+	} {
+		_, m, o := scene{}.unit(t)
+		m.SetLoadedInput(tc.loaded, tc.fail)
+		p := &part{o: o}
+		p.ufw.Host, p.nx.Host = m.Host(), m.Host()
+		checks, err := p.check(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := slices.IndexFunc(checks, func(c contract.CheckResult) bool { return c.Name == "Firewall" })
+		if i < 0 || checks[i].OK != (tc.says == "") || !strings.Contains(checks[i].Detail, tc.says) {
+			t.Errorf("%s: checks = %+v, want %q", name, checks, tc.says)
+		}
+	}
+}
+
+// The check looks at whether the server that runs started after the last change of its
+// files (A32). When systemd does not say when it started, the check does not pass.
+func TestTheCheckSeesOldSettings(t *testing.T) {
+	t.Parallel()
+	second := time.Now().Add(-time.Minute).Truncate(time.Second)
+	for name, tc := range map[string]struct {
+		unit    platformtest.FakeUnit
+		changed time.Time // when the files changed last; zero is when the test wrote them
+		says    string    // "" passes
+	}{
+		"started after the change":  {platformtest.FakeUnit{File: "enabled", Active: true}, time.Time{}, ""},
+		"started before the change": {platformtest.FakeUnit{File: "enabled", Active: true, Started: time.Now().Add(-time.Hour)}, time.Time{}, "sudo systemctl restart nxserver.service"},
+		"systemd says no time":      {platformtest.FakeUnit{File: "enabled", Active: true, StartUnknown: true}, time.Time{}, "cannot tell"},
+		// A32: either can have come first, so it is no proof.
+		"changed in the second of the start": {
+			platformtest.FakeUnit{File: "enabled", Active: true, Started: second}, second.Add(500 * time.Millisecond), "cannot tell whether the server uses its settings",
+		},
+	} {
+		_, m, o := scene{}.unit(t)
+		m.SetUnit("nxserver.service", tc.unit)
+		if !tc.changed.IsZero() {
+			for _, file := range []string{"/usr/NX/etc/server.cfg", "/usr/NX/etc/node.cfg"} {
+				if err := os.Chtimes(filepath.Join(m.Root, file), tc.changed, tc.changed); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		p := &part{o: o}
+		p.ufw.Host, p.nx.Host = m.Host(), m.Host()
+		checks, err := p.check(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := slices.IndexFunc(checks, func(c contract.CheckResult) bool { return c.Name == "Settings of the server" })
+		if i < 0 || checks[i].OK != (tc.says == "") || !strings.Contains(checks[i].Detail, tc.says) {
+			t.Errorf("%s: checks = %+v, want %q", name, checks, tc.says)
+		}
+	}
+}
+
 // A port that is not a number stops the part with an error that does not quote the file.
 func TestAFileThatNobodyUnderstands(t *testing.T) {
 	t.Parallel()
@@ -345,6 +431,49 @@ func TestWaysOfTheUndo(t *testing.T) {
 		w, err := p.want(t.Context(), withAccess(nil))
 		if err != nil || !slices.Equal(w.UndoWays, tc.want) || !slices.Equal(w.Ways, []guard.Way{guard.RemoteDesktop}) {
 			t.Errorf("%s: ways %q, of the undo %q, %v, want %q", name, w.Ways, w.UndoWays, err, tc.want)
+		}
+	}
+}
+
+// UFW leaves IPv6 out on a machine with an address for IPv6. The server is then
+// reachable over IPv6 from every network, so the preview stops and the check fails.
+// Without such an address nothing changes. The case comes from the session of the
+// read points of TSK-1042.
+func TestRemoteDesktopIPv6Off(t *testing.T) {
+	t.Parallel()
+	const own = "allow in on tailscale0 to any port 4000 proto tcp"
+	withoutIPv6 := func(address bool) func(*testing.T, *platformtest.UFW) {
+		return func(t *testing.T, m *platformtest.UFW) {
+			t.Helper()
+			replace("/etc/default/ufw", "IPV6=yes", "IPV6=no")(t, m)
+			if !address {
+				return
+			}
+			inet6 := filepath.Join(m.Root, "/proc/net/if_inet6")
+			if err := os.MkdirAll(filepath.Dir(inet6), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(inet6, []byte("20010db8000000000000000000000007 02 40 00 80 eth0\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, address := range []bool{true, false} {
+		s := scene{rules: []string{own}, change: withoutIPv6(address)}
+		plan, _ := s.preview(t)
+		if blocked := strings.Contains(strings.Join(plan.BlockedBy, "\n"), "IPV6=yes"); blocked != address {
+			t.Errorf("with an address for IPv6 %t: blocked by %q", address, plan.BlockedBy)
+		}
+		_, m, o := s.unit(t)
+		p := &part{o: o}
+		p.ufw.Host, p.nx.Host = m.Host(), m.Host()
+		checks, err := p.check(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		failed := slices.ContainsFunc(checks, func(c contract.CheckResult) bool { return !c.OK && strings.Contains(c.Detail, "IPv6") })
+		if failed != address {
+			t.Errorf("with an address for IPv6 %t: checks %+v", address, checks)
 		}
 	}
 }

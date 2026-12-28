@@ -66,7 +66,7 @@ had_bin=no
 [ ! -d "$HOME/.local" ] || had_local=yes
 [ ! -d "$bin_dir" ] || had_bin=yes
 
-# shellcheck disable=SC2329 # the trap below calls it
+# shellcheck disable=SC2317,SC2329 # the trap below calls it
 cleanup() {
     [ "$locked" = no ] || rmdir "$lock" 2>/dev/null || :
     [ -z "$work" ] || rm -rf "$work"

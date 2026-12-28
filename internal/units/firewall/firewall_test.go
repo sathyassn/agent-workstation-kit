@@ -16,6 +16,7 @@ import (
 	"github.com/sathyassn/agent-workstation-kit/internal/guard/guardtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/managed"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform/darwin"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 	"github.com/sathyassn/agent-workstation-kit/internal/units/meshvpn"
 )
@@ -237,10 +238,12 @@ func TestThePreviewNamesYourConnection(t *testing.T) {
 		"over the private network": {scene{login: overPrivate}, []string{sshRule}, "over SSH, port 22, over the private network (tailscale0). The rule for this comes first", ssh},
 		"with a remote desktop":    {scene{login: overDesktop}, []string{desktopRule, sshRule}, "over the remote desktop, port 4000", ssh},
 		"over a local network":     {scene{login: overLocal}, []string{localRule, sshRule}, "over the network of enp1s0. The rule for this comes first", ssh},
-		"your own rule for it":     {scene{login: overLocal, rules: []string{"allow 22/tcp"}}, []string{sshRule}, "Your own rule lets that in and stays: allow 22/tcp", ssh},
-		"the firewall is on":       {scene{login: overLocal, on: true}, []string{sshRule}, "closes nothing that is open now", ssh},
-		"at the machine":           {scene{login: atMachine}, []string{sshRule}, "You are at the machine itself", ssh},
-		"another port":             {scene{login: overPrivate, in: map[contract.ConfigKey]string{KeySSHPort: "2222"}}, []string{sshRule, "ufw.rule:tailscale0:2222/tcp"}, "port 22", ssh},
+		// With UFW off the kit counts only on an exact rule of yours (A12): it adds its own
+		// rule for your connection, and yours stays.
+		"your own rule for it": {scene{login: overLocal, rules: []string{"allow 22/tcp"}}, []string{localRule, sshRule}, "allow 22/tcp (lets in from every network)", ssh},
+		"the firewall is on":   {scene{login: overLocal, on: true}, []string{sshRule}, "closes nothing that is open now", ssh},
+		"at the machine":       {scene{login: atMachine}, []string{sshRule}, "You are at the machine itself", ssh},
+		"another port":         {scene{login: overPrivate, in: map[contract.ConfigKey]string{KeySSHPort: "2222"}}, []string{sshRule, "ufw.rule:tailscale0:2222/tcp"}, "port 22", ssh},
 		"without the SSH server": {scene{login: atMachine, change: func(_ *testing.T, m *platformtest.UFW) {
 			m.SetUnit("ssh.socket", platformtest.FakeUnit{File: "disabled"})
 		}}, []string{sshRule}, "a new login at the machine itself", console},
@@ -314,9 +317,10 @@ func TestWhatStopsTheFirewall(t *testing.T) {
 		}
 	}
 	const (
-		getsAhead = "the rule of the kit would come before it"
-		loopback  = "00000000000000000000000000000001 01 80 10 80       lo\n"
-		onCard    = "20010db8000000000000000000000007 02 40 00 80   enp1s0\n"
+		getsAhead        = "the rule of the kit would come before it"
+		unknownOrderSays = "cannot read the order of the rules for IPv6 while UFW is not active, so it cannot tell"
+		loopback         = "00000000000000000000000000000001 01 80 10 80       lo\n"
+		onCard           = "20010db8000000000000000000000007 02 40 00 80   enp1s0\n"
 	)
 	for name, tc := range map[string]struct {
 		scene
@@ -334,15 +338,43 @@ func TestWhatStopsTheFirewall(t *testing.T) {
 		"ufw does not start": {scene{login: atMachine, change: func(_ *testing.T, m *platformtest.UFW) {
 			m.SetUnit("ufw.service", platformtest.FakeUnit{File: "masked"})
 		}}, "sudo systemctl unmask ufw"},
-		"your rule against it":        {scene{login: atMachine, rules: []string{"deny in on tailscale0 to any port 22 proto tcp"}}, "sudo ufw delete deny in on tailscale0 to any port 22 proto tcp"},
-		"your rule comes too late":    {scene{login: atMachine, rules: []string{"deny 22", own}}, "an earlier one can stop it: deny 22"},
-		"your rule is enough":         {scene{login: atMachine, rules: []string{own}}, ""},
-		"a wider rule against it":     {scene{login: atMachine, rules: []string{"deny 22"}}, "your rule `deny 22` keeps some or all of this out, and " + getsAhead},
-		"a range against it":          {scene{login: atMachine, rules: []string{"reject 20:30/tcp"}}, getsAhead},
-		"the whole network is out":    {scene{login: atMachine, rules: []string{"deny in on tailscale0"}}, "sudo ufw prepend allow in on tailscale0 to any port 22 proto tcp"},
-		"one address is out":          {scene{login: atMachine, rules: []string{"deny from 192.0.2.5"}}, "`deny from (an address)` keeps some"},
-		"a rule against mDNS":         {scene{login: atMachine, rules: []string{"deny 5353"}, in: mdns("on-interfaces", localName)}, getsAhead},
-		"let in before it is denied":  {scene{login: atMachine, rules: []string{"allow 22/tcp", "deny 22"}}, ""},
+		"your rule against it": {scene{login: atMachine, rules: []string{"deny in on tailscale0 to any port 22 proto tcp"}}, "sudo ufw delete deny in on tailscale0 to any port 22 proto tcp"},
+		// The kit writes only allow rules: a deny with its comment is somebody else's.
+		"a deny with the comment of the kit": {scene{login: atMachine, rules: []string{"deny in on tailscale0 to any port 22 proto tcp comment 'agent-workstation-kit'"}}, "your rule keeps it out. Take the rule away first: sudo ufw delete deny in on tailscale0 to any port 22 proto tcp"},
+		"your rule comes too late":           {scene{login: atMachine, on: true, rules: []string{"deny 22", own}}, "an earlier one can stop it: deny 22"},
+		"your rule is enough":                {scene{login: atMachine, on: true, rules: []string{own}}, ""},
+		"a wider rule against it":            {scene{login: atMachine, on: true, rules: []string{"deny 22"}}, "your rule `deny 22` keeps some or all of this out, and " + getsAhead},
+		"a range against it":                 {scene{login: atMachine, on: true, rules: []string{"reject 20:30/tcp"}}, getsAhead},
+		"the whole network is out":           {scene{login: atMachine, on: true, rules: []string{"deny in on tailscale0"}}, "sudo ufw prepend allow in on tailscale0 to any port 22 proto tcp"},
+		"one address is out":                 {scene{login: atMachine, on: true, rules: []string{"deny from 192.0.2.5"}}, "`deny from (an address)` keeps some"},
+		"a rule against mDNS":                {scene{login: atMachine, on: true, rules: []string{"deny 5353"}, in: mdns("on-interfaces", localName)}, getsAhead},
+		"let in before it is denied":         {scene{login: atMachine, on: true, rules: []string{"allow 22/tcp", "deny 22"}}, ""},
+		// The allow of the kit before it would take the limit away on that network.
+		"your limit":                {scene{login: atMachine, on: true, rules: []string{"limit 22/tcp"}}, "your rule `limit 22/tcp` keeps some or all of this out, and " + getsAhead},
+		"your limit on the network": {scene{login: atMachine, on: true, rules: []string{"limit in on tailscale0 to any port 22"}}, "sudo ufw prepend allow in on tailscale0 to any port 22 proto tcp"},
+		"your limit after an allow": {scene{login: atMachine, on: true, rules: []string{"allow 22/tcp", "limit 22/tcp"}}, ""},
+		"a limit of another port":   {scene{login: atMachine, rules: []string{"limit 2222/tcp"}}, ""},
+		// Your own limit for exactly this is your choice, and the kit counts on it (A11).
+		"your own limit": {scene{login: atMachine, on: true, rules: []string{"limit in on tailscale0 to any port 22 proto tcp"}}, ""},
+		// UFW is off, so wskit cannot read the order of the rules for IPv6 (A12).
+		"off: let in before it is denied": {scene{login: atMachine, rules: []string{"allow 22/tcp", "deny 22"}}, unknownOrderSays},
+		"off: your rule, then a deny":     {scene{login: atMachine, rules: []string{own, "deny 22"}}, unknownOrderSays},
+		"off: your limit":                 {scene{login: atMachine, rules: []string{"limit 22/tcp"}}, unknownOrderSays},
+		// The rule of a person came while UFW left IPv6 out, so only IPv4 has it. The
+		// kit counts only on what holds for both, and adds its own rule (A12).
+		"your rule only for IPv4": {scene{login: atMachine, on: true, change: func(_ *testing.T, m *platformtest.UFW) {
+			m.SetFamilyRules([]string{own}, nil)
+		}}, ""},
+		"your limit only for IPv4": {scene{login: atMachine, on: true, change: func(_ *testing.T, m *platformtest.UFW) {
+			m.SetFamilyRules([]string{"limit in on tailscale0 to any port 22 proto tcp"}, nil)
+		}}, "would take the place of your limit `limit in on tailscale0 to any port 22 proto tcp`"},
+		"off: your rule alone": {scene{login: atMachine, rules: []string{own}}, ""},
+		// An exact allow of a person behind a wider limit is accepted as before (A11).
+		"your rule behind a wider limit": {scene{login: atMachine, on: true, rules: []string{"limit 22/tcp", own}}, ""},
+		// The allow came while UFW left IPv6 out, so only IPv4 has it.
+		"an IPv6 deny behind an IPv4 allow": {scene{login: atMachine, on: true, change: func(_ *testing.T, m *platformtest.UFW) {
+			m.SetFamilyRules([]string{"allow 22/tcp", "deny 22/tcp"}, []string{"deny 22/tcp"})
+		}}, "your rule `deny 22/tcp` keeps some or all of this out, and " + getsAhead},
 		"another port is denied":      {scene{login: atMachine, rules: []string{"deny 25/tcp", "deny in on enp1s0", "route deny in on tailscale0", "deny out 22/tcp"}}, ""},
 		"denied behind the kit":       {scene{login: atMachine, on: true, rules: []string{own + " comment 'agent-workstation-kit'", "deny 22"}}, ""},
 		"IPv6 is left out":            {scene{login: atMachine, change: withoutIPv6(loopback + onCard)}, "Set IPV6=yes in that file first"},
@@ -363,13 +395,16 @@ func TestWhatStopsTheFirewall(t *testing.T) {
 			if (tc.blocks == "") != (text == "") || !strings.Contains(text, tc.blocks) || len(plan.BlockedBy) > 1 {
 				t.Errorf("blocked by %q, want one with %q; notes\n%s", plan.BlockedBy, tc.blocks, notes)
 			}
-			for only, says := range map[string]string{
-				"IPv6 without an address": "wskit cannot say what comes in over IPv6. This machine has no address",
-				"denied behind the kit":   "your rule `deny 22` comes after the rule of the kit",
-				"your rule is enough":     "The kit counts on your own rules above",
+			for says, only := range map[string][]string{
+				"wskit cannot say what comes in over IPv6. This machine has no address": {"IPv6 without an address"},
+				"your rule `deny 22` comes after the rule of the kit":                   {"denied behind the kit"},
+				"The kit counts on your own rules above":                                {"your rule is enough", "your own limit", "your rule behind a wider limit", "off: your rule alone"},
+				"so it cannot tell whether your rule holds for IPv4 and IPv6":           {"off: your rule alone"},
+				"comes before it and keeps counting":                                    {"your rule behind a wider limit"},
+				"does not hold for both IPv4 and IPv6. The kit adds its own rule":       {"your rule only for IPv4"},
 			} {
-				if strings.Contains(notes, says) != (name == only) {
-					t.Errorf("the notes say %q: %t\n%s", says, name != only, notes)
+				if strings.Contains(notes, says) != slices.Contains(only, name) {
+					t.Errorf("the notes say %q: %t\n%s", says, !slices.Contains(only, name), notes)
 				}
 			}
 		})
@@ -422,6 +457,10 @@ func TestWaysOfTheUndo(t *testing.T) {
 	}
 }
 
+// remoteControlSays is the one sentence for a known program for remote control without
+// a connection that the system shows (A04).
+const remoteControlSays = "ARDAgent is running. The Kit cannot tell whether somebody is connected through it. If you are, do not go on."
+
 func TestTheFirewallOfAMac(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
@@ -446,8 +485,14 @@ func TestTheFirewallOfAMac(t *testing.T) {
 		"over Screen Sharing, and on": {
 			login: overScreen, change: func(m *platformtest.AppFirewall) { m.Set("globalstate", true) }, says: "The firewall is on already",
 		},
-		"over SSH":               {login: overPrivate, says: "You are connected over SSH, port 22. The firewall lets that program in"},
-		"at the Mac":             {login: atMachine, says: "stays reachable from every network"},
+		"over SSH":   {login: overPrivate, says: "You are connected over SSH, port 22. The firewall lets that program in"},
+		"at the Mac": {login: atMachine, says: "stays reachable from every network"},
+		// A04: the program is named, also when the firewall is on already.
+		"at the Mac, Remote Management runs": {login: Login{Way: guard.Console, RemoteControl: "ARDAgent"}, off: true, says: remoteControlSays},
+		"at the Mac, on, Remote Management runs": {
+			login: Login{Way: guard.Console, RemoteControl: "ARDAgent"}, off: true, change: func(m *platformtest.AppFirewall) { m.Set("globalstate", true) },
+			says: remoteControlSays,
+		},
 		"unknown":                {lost: true, blocks: "cannot tell how you are connected"},
 		"unknown, and on":        {lost: true, change: func(m *platformtest.AppFirewall) { m.Set("globalstate", true) }},
 		"block all":              {login: atMachine, change: func(m *platformtest.AppFirewall) { m.Set("blockall", true) }, blocks: "--setblockall off"},
@@ -487,12 +532,159 @@ func TestTheFirewallOfAMac(t *testing.T) {
 			if (tc.blocks == "") != (text == "") || !strings.Contains(text, tc.blocks) || !strings.Contains(said, tc.says) || strings.Contains(said, "192.0.2") {
 				t.Errorf("blocked by %q, want one with %q; notes\n%s\nwant %q", text, tc.blocks, said, tc.says)
 			}
+			// A04: beside the sentence about the program, nothing says that no
+			// connection can be cut.
+			if tc.login.RemoteControl != "" && strings.Contains(said, "no connection of yours can be cut") {
+				t.Errorf("the notes promise that no connection can be cut:\n%s", said)
+			}
 			ways, err := u.Ways(t.Context(), in)
 			if want := map[bool]guard.Way{true: guard.Console, false: guard.PrivateNetworkSSH}[tc.off || tc.atMac]; err != nil || !slices.Equal(ways, []guard.Way{want}) {
 				t.Errorf("ways = %q, %v, want %q", ways, err, want)
 			}
 			if got := m.Changes(); len(got) != 0 {
 				t.Errorf("the preview ran %q", got)
+			}
+		})
+	}
+}
+
+// Somebody sets a default policy to allow after the apply. The check fails, because
+// what no rule lets in gets in then.
+func TestFirewallVerifyIncomingAllowed(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		incoming, routed string
+		fails            bool
+	}{
+		"deny":           {"DROP", "DROP", false},
+		"reject":         {"REJECT", "REJECT", false},
+		"incoming allow": {"ACCEPT", "DROP", true},
+		"routed allow":   {"DROP", "ACCEPT", true},
+		"both allow":     {"ACCEPT", "ACCEPT", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, m := scene{on: true, change: func(t *testing.T, m *platformtest.UFW) {
+				t.Helper()
+				text := "IPV6=yes\nDEFAULT_INPUT_POLICY=\"" + tc.incoming + "\"\nDEFAULT_OUTPUT_POLICY=\"ACCEPT\"\nDEFAULT_FORWARD_POLICY=\"" + tc.routed + "\"\n"
+				if err := os.WriteFile(filepath.Join(m.Root, "/etc/default/ufw"), []byte(text), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}}.unit(t)
+			p := &part{o: Options{Host: m.Host()}}
+			p.ufw.Host = m.Host()
+			checks, err := p.checkUbuntu(t.Context(), config{mdns: mdnsOff, sshPort: defaultSSHPort})
+			if err != nil {
+				t.Fatal(err)
+			}
+			i := slices.IndexFunc(checks, func(c contract.CheckResult) bool { return c.Name == "What no rule lets in" })
+			if i < 0 || checks[i].OK == tc.fails {
+				t.Fatalf("checks = %+v, want a failure: %t", checks, tc.fails)
+			}
+			if tc.fails && !strings.Contains(checks[i].Detail, "sudo ufw default deny") {
+				t.Errorf("the check names no way back: %s", checks[i].Detail)
+			}
+		})
+	}
+}
+
+// The verify looks at what the system does now, not only at the file of UFW (A09).
+// Without an answer it says so, and it does not pass.
+func TestFirewallVerifyLoadedPolicy(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		loaded, forward string
+		fileAllows      bool // the file of UFW lets incoming traffic in too
+		fail            bool
+		says            string // "" passes
+		not             string
+	}{
+		"as the file":           {},
+		"loaded allow":          {loaded: "ACCEPT", says: "sudo ufw reload"},
+		"loaded drop":           {loaded: "DROP"},
+		"routed loaded allow":   {forward: "ACCEPT", says: "routed traffic that no rule lets in, although the settings of UFW say otherwise"},
+		"file and system allow": {fileAllows: true, says: "lets in incoming traffic that no rule lets in", not: "reload"},
+		"iptables says nothing": {fail: true, says: "cannot tell"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, m := scene{on: true, change: func(t *testing.T, m *platformtest.UFW) {
+				t.Helper()
+				if tc.fileAllows {
+					text := "IPV6=yes\nDEFAULT_INPUT_POLICY=\"ACCEPT\"\nDEFAULT_OUTPUT_POLICY=\"ACCEPT\"\nDEFAULT_FORWARD_POLICY=\"DROP\"\n"
+					if err := os.WriteFile(filepath.Join(m.Root, "/etc/default/ufw"), []byte(text), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}}.unit(t)
+			m.SetLoadedInput(tc.loaded, tc.fail)
+			m.SetLoadedForward(tc.forward)
+			p := &part{o: Options{Host: m.Host()}}
+			p.ufw.Host = m.Host()
+			checks, err := p.checkUbuntu(t.Context(), config{mdns: mdnsOff, sshPort: defaultSSHPort})
+			if err != nil {
+				t.Fatal(err)
+			}
+			i := slices.IndexFunc(checks, func(c contract.CheckResult) bool { return c.Name == "What no rule lets in now" })
+			if i < 0 || checks[i].OK != (tc.says == "") || !strings.Contains(checks[i].Detail, tc.says) || (tc.not != "" && strings.Contains(checks[i].Detail, tc.not)) {
+				t.Fatalf("checks = %+v, want %q without %q", checks, tc.says, tc.not)
+			}
+		})
+	}
+}
+
+// A firewall of macOS that blocks all incoming connections is on, so the plan keeps it
+// as it is and never turns Block All off.
+func TestTheFirewallOfAMacKeepsBlockAll(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		separate, on bool // separate: an earlier macOS that says Block All only in its switch (A16)
+		changes      bool
+	}{
+		"on":                    {on: true},
+		"on, an earlier macOS":  {separate: true, on: true},
+		"off, an earlier macOS": {separate: true, changes: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			m := platformtest.NewAppFirewall(true)
+			m.SeparateBlockAll = tc.separate
+			m.Set("globalstate", tc.on)
+			m.Set("blockall", true)
+			u, err := New(Options{
+				OS: platform.Darwin, Host: m.Host(folder(t)), Dir: "/record", Guard: &guardtest.Timer{}, InterfaceOf: networkOf,
+				Login: func(context.Context) (Login, error) { return atMachine, nil },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := u.Plan(t.Context(), contract.Inputs{Config: map[contract.ConfigKey]string{KeyRemoteAccess: "off"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(plan.BlockedBy) != 0 {
+				t.Errorf("blocked by %q", plan.BlockedBy)
+			}
+			changes := false
+			for _, ch := range plan.Changes {
+				changes = changes || (strings.HasSuffix(ch.Target, string(darwin.AppFirewallKeyOn)) && ch.Action != contract.ActionNone)
+			}
+			if changes != tc.changes {
+				t.Errorf("the plan changes the switch: %t, want %t; %+v", changes, tc.changes, plan.Changes)
+			}
+			// What the plan wants is Block All, which the kit can only keep.
+			p := &part{o: Options{OS: platform.Darwin, Login: func(context.Context) (Login, error) { return atMachine, nil }}, mac: darwin.AppFirewall{Host: m.Host(folder(t))}}
+			w, err := p.want(t.Context(), contract.Inputs{Config: map[contract.ConfigKey]string{KeyRemoteAccess: "off"}})
+			if err != nil || len(w.Settings) == 0 || w.Settings[0].Value != darwin.FirewallBlockAll {
+				t.Errorf("want = %+v, %v", w.Settings, err)
+			}
+			if got := m.Changes(); len(got) != 0 {
+				t.Errorf("the preview ran %q", got)
+			}
+			// SSH would be kept out.
+			plan, err = u.Plan(t.Context(), contract.Inputs{Config: map[contract.ConfigKey]string{KeyRemoteAccess: "on"}})
+			if err != nil || !strings.Contains(strings.Join(plan.BlockedBy, "|"), "--setblockall off") {
+				t.Errorf("with remote access: blocked by %q, %v", plan.BlockedBy, err)
 			}
 		})
 	}

@@ -35,18 +35,10 @@ func (c placementChoice) config() planner.AgentPlacementConfig {
 	return planner.AgentPlacementConfig{ShellHook: c.ShellHook, Launchers: c.Launchers}
 }
 
-// placementHome is the home folder of the account, without links.
-func placementHome(opts Options) string {
-	home := resolveAccountHome(opts)
-	if opts.AgentPlacement != nil && opts.AgentPlacement.Home != "" {
-		home = opts.AgentPlacement.Home
-	}
-	if home != "" {
-		if resolved, err := filepath.EvalSymlinks(home); err == nil {
-			home = resolved
-		}
-	}
-	return home
+// placementHome is the home folder of the account from the system user
+// database, without links.
+func placementHome(opts Options) (string, error) {
+	return systemAccountHome(opts)
 }
 
 // errChoiceLost reports that the part is in place and nothing says with which options.

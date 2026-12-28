@@ -67,7 +67,7 @@ func newMeshMac(state string) *meshMachine {
 		os: platform.Darwin, state: state, services: services,
 		files: map[string]string{
 			"/usr/local/bin/tailscale": "a program\n",
-			plist:                      `<plist version="1.0"><dict><key>RunAtLoad</key><true/></dict></plist>`,
+			plist:                      `<plist version="1.0"><dict><key>ProgramArguments</key><array><string>/usr/local/bin/tailscaled</string></array><key>RunAtLoad</key><true/></dict></plist>`,
 		},
 		running: func() bool { return services.Job(label).Loaded },
 	}
@@ -158,6 +158,34 @@ func TestMeshVPNWithoutTheService(t *testing.T) {
 	lab := m.lab(t)
 	if doc := lab.preview(t, "mesh-vpn", "apply"); len(doc.BlockedBy) != 1 || !strings.Contains(doc.BlockedBy[0], "without its service") {
 		t.Errorf("preview = %+v", doc)
+	}
+}
+
+func TestMeshVPNBlocksMigratedWritableDaemon(t *testing.T) {
+	t.Parallel()
+	const (
+		plist    = "/Library/LaunchDaemons/com.tailscale.tailscaled.plist"
+		migrated = "/opt/migrated/tailscaled"
+	)
+	m := newMeshMac(meshSignedOut)
+	m.files[plist] = `<plist version="1.0"><dict><key>ProgramArguments</key><array><string>` + migrated + `</string></array><key>RunAtLoad</key><true/></dict></plist>`
+	m.files[migrated] = "#!/bin/sh\n"
+	j := m.journey()
+	lab, id := j.lab(t)
+	if err := os.Chmod(filepath.Join(lab.root, migrated), 0o775); err != nil { //nolint:gosec // the case is a program that its group may change, in the test's own folder
+		t.Fatal(err)
+	}
+	opts := m.options(lab)
+	opts.Reader.Host.CheckTool = func(path string) error {
+		if path == "/bin/launchctl" || path == "/usr/local/bin/tailscale" {
+			return nil
+		}
+		return (platform.HostReader{Root: lab.root, Owner: func(string) int { return 0 }}).CheckTrustedBinary(path)
+	}
+	lab.parts.Parts[id] = connectMeshVPN(meshVPNWith(opts), opts.Reader)
+	doc := lab.preview(t, "mesh-vpn", "apply")
+	if len(doc.BlockedBy) != 1 || !strings.Contains(doc.BlockedBy[0], "would run as administrator") {
+		t.Fatalf("preview = %+v, want blocked for untrusted migrated daemon", doc)
 	}
 }
 
@@ -261,6 +289,32 @@ func TestMeshVPNUndoWaitsForThePerson(t *testing.T) {
 	}
 }
 
+// TestRecoveryKeepsTailscaleWhenUp: the way back of an apply that was cut off after it
+// started the service leaves the network running while it is up, and says so, as the
+// undo would ask the person first.
+func TestRecoveryKeepsTailscaleWhenUp(t *testing.T) {
+	t.Parallel()
+	kept := false
+	for changes := 1; changes < mostCuts; changes++ {
+		m := newMeshMachine(meshRunning, false)
+		lab := m.lab(t)
+		approved := []string{"mesh-vpn", "apply", "--apply", "--approve-plan", lab.preview(t, "mesh-vpn", "apply").ApprovalPhrase}
+		if !lab.tryCutOff(t, changes, approved...) {
+			break
+		}
+		started := m.running()
+		lab.want(t, contract.ExitDone, "was interrupted", "mesh-vpn", "apply")
+		_, shown := lab.run(t, "mesh-vpn", "apply", "--apply", "--approve-plan", lab.preview(t, "mesh-vpn", "apply").ApprovalPhrase)
+		if started && (!m.running() || !strings.Contains(shown, "Tailscale keeps running")) {
+			t.Errorf("after cut %d the way back stopped a network in use, or did not say that it runs on: %q", changes, shown)
+		}
+		kept = kept || started
+	}
+	if !kept {
+		t.Error("no cut came after the start of the service")
+	}
+}
+
 // A service that ran before the kit is not stopped, so nobody has to disconnect.
 func TestMeshVPNLeavesAServiceThatRanBefore(t *testing.T) {
 	t.Parallel()
@@ -277,6 +331,7 @@ func TestMeshVPNLeavesAServiceThatRanBefore(t *testing.T) {
 func TestMeshVPNWithoutTheProgram(t *testing.T) {
 	t.Parallel()
 	m := newMeshMachine(meshRunning, false)
+	m.services = platformtest.NewSystemctl(map[string]platformtest.Unit{}) // systemd knows no tailscaled.service
 	j := m.journey()
 	j.before = nil
 	lab, _ := j.lab(t)

@@ -18,10 +18,33 @@ const (
 	kitFolderName = "agent-workstation-kit"
 )
 
+// planStateDir is the kit's state folder of the account, by the one rule of
+// accountStateDir: XDG_STATE_HOME counts only while HOME is the account's home.
+// It is empty when no folder can be named.
 func planStateDir(opts Options) string {
-	base := opts.Getenv("XDG_STATE_HOME")
+	home, err := systemAccountHome(opts)
+	if err != nil {
+		home = ""
+	}
+	return planStateDirOf(opts, home)
+}
+
+// planStateDirOf is planStateDir for an account home that the caller looked up
+// already ("" when the system gave none).
+func planStateDirOf(opts Options, home string) string {
+	dir, err := accountStateDir(opts, "", home, false)
+	if err != nil {
+		return ""
+	}
+	return dir
+}
+
+// envStateDir names the state folder from HOME and XDG_STATE_HOME alone. Only
+// accountStateDir uses it, when the account's home is not known.
+func envStateDir(opts Options) string {
+	base := opts.Getenv(xdgStateHomeEnv)
 	if base == "" {
-		home := opts.Getenv("HOME")
+		home := opts.Getenv(homeEnv)
 		if !filepath.IsAbs(home) {
 			return ""
 		}
@@ -81,40 +104,51 @@ func lastExport(opts Options) (string, error) {
 	return plan, nil
 }
 
-func exportPlan(opts Options, path string, p planner.Plan) error {
+// exportPointerStateDir returns the account's state folder for last-plan.json
+// only when the system names the account's home. When the system cannot name
+// it, no pointer is written and a one-sentence note explains why.
+func exportPointerStateDir(opts Options) (dir, note string) {
+	home, err := systemAccountHome(opts)
+	if err != nil {
+		return "", "Note: the system could not name the home of this account, so wskit exported the plan without writing last-plan.json."
+	}
+	return planStateDirOf(opts, home), ""
+}
+
+func exportPlan(opts Options, path string, p planner.Plan) (string, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
-		return fmt.Errorf("resolve export path: %w", err)
+		return "", fmt.Errorf("resolve export path: %w", err)
 	}
 	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
 	if err != nil {
-		return fmt.Errorf("resolve export folder: %w", err)
+		return "", fmt.Errorf("resolve export folder: %w", err)
 	}
 	path = filepath.Join(dir, filepath.Base(path))
 	if err := checkOutsideKit(dir); err != nil {
-		return err
+		return "", err
 	}
 	if err := platform.CheckTrustedAncestors(dir); err != nil {
-		return fmt.Errorf("check plan export folder: %w", err)
+		return "", fmt.Errorf("check plan export folder: %w", err)
 	}
-	state := planStateDir(opts)
+	state, note := exportPointerStateDir(opts)
 	if state != "" {
 		if state, err = resolveStateDir(state); err != nil {
-			return err
+			return "", err
 		}
 		if err := createStateDir(state); err != nil {
-			return err
+			return "", err
 		}
 	}
 	if err := writePlanFile(path, p, false); err != nil {
-		return fmt.Errorf("export plan: %w", err)
+		return "", fmt.Errorf("export plan: %w", err)
 	}
 	if state != "" {
 		if err := writePlanFile(filepath.Join(state, lastPlanFile), path, true); err != nil {
-			return fmt.Errorf("plan was exported, but recording its path failed: %w", err)
+			return "", fmt.Errorf("plan was exported, but recording its path failed: %w", err)
 		}
 	}
-	return nil
+	return note, nil
 }
 
 // resolveStateDir returns the real path of a state folder that may not exist

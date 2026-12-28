@@ -5,6 +5,7 @@ package recovery
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,17 +43,38 @@ func TestMain(m *testing.M) {
 }
 
 // TestRecoveryCommandsOfTheFinishedProgram runs every check against the
-// release build. The interruptions run in the same source built with
-// `-tags faultinject`, which kills itself at a named point.
+// recovery test build (`-tags wskit_testhome`, which lets the subprocesses use
+// their temporary HOME). The interruptions run in the same source built with
+// `-tags faultinject,wskit_testhome`. An ordinary untagged build is also
+// checked to verify that it refuses a mismatched HOME.
 func TestRecoveryCommandsOfTheFinishedProgram(t *testing.T) {
 	if os.Getenv(envRun) != "1" {
 		t.Skipf("set %s=1 and -count=1 to run; make go-recovery-check does", envRun)
 	}
 	bin := t.TempDir()
 	source := sourceTree(t)
+	ordinary := filepath.Join(bin, "wskit-ordinary")
 	release, tagged := filepath.Join(bin, "wskit"), filepath.Join(bin, "wskit-faultinject")
-	command(t, source, "go", "build", "-buildvcs=false", "-o", release, "./cmd/wskit")
-	command(t, source, "go", "build", "-buildvcs=false", "-tags", "faultinject", "-o", tagged, "./cmd/wskit")
+	command(t, source, "go", "build", "-buildvcs=false", "-o", ordinary, "./cmd/wskit")
+	command(t, source, "go", "build", "-buildvcs=false", "-tags", "wskit_testhome", "-o", release, "./cmd/wskit")
+	command(t, source, "go", "build", "-buildvcs=false", "-tags", "faultinject,wskit_testhome", "-o", tagged, "./cmd/wskit")
+
+	t.Run("ordinary build refuses mismatched HOME", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("account HOME check applies to non-root accounts")
+		}
+		tempHome := t.TempDir()
+		cmd := exec.CommandContext(t.Context(), ordinary, "resume", "--restore-only") //nolint:gosec // the ordinary binary built above
+		cmd.Env = []string{"HOME=" + tempHome, "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "WSKIT_PLAIN=1", "TMPDIR=" + os.TempDir()}
+		out, err := cmd.CombinedOutput()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 2 {
+			t.Fatalf("ordinary build exit = %v, want 2\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "HOME points to "+tempHome+", but the home of this account is ") {
+			t.Fatalf("ordinary build with mismatched HOME output:\n%s", out)
+		}
+	})
 
 	recoverytest.Run(t, func(ctx context.Context, killAt string, args ...string) *exec.Cmd {
 		program := release

@@ -32,6 +32,7 @@ import (
 // commands come from contract; these are the CLI's own words.
 const (
 	programName = "wskit"
+	helpCommand = "help"
 
 	flagJSON        = "json"
 	flagPlain       = "plain"
@@ -152,8 +153,9 @@ type Options struct {
 	// typedAtTerminal is set only by tests in this package. nil looks at the
 	// streams of this process.
 	typedAtTerminal func() bool
-	// The next five are set only by tests in this package. The shipped program
-	// cannot forget them: nil is the real host.
+	// The next fields are set only by tests in this package. The shipped program
+	// cannot populate them from flags or environment: zero values use the real host.
+	accountHome   string
 	userEngine    *userEngineParts
 	geteuid       func() int
 	pinChecker    runtimes.PinChecker
@@ -325,7 +327,7 @@ func Execute(ctx context.Context, args []string, opts Options) error {
 			helpErr = noJSONForm("help for " + cmd.CommandPath())
 		})
 		root.SetHelpCommand(&cobra.Command{
-			Use: "help",
+			Use: helpCommand,
 			RunE: func(cmd *cobra.Command, _ []string) error {
 				return noJSONForm(cmd.CommandPath())
 			},
@@ -402,7 +404,10 @@ func NewRootCommand(opts Options) *cobra.Command {
 
 	addSharedFlags(root, flags)
 	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
-		return checkPreviewSelectors(root, cmd, flags)
+		if err := checkPreviewSelectors(root, cmd, flags); err != nil {
+			return err
+		}
+		return checkAccountHome(cmd, opts, flags)
 	}
 	root.AddGroup(
 		&cobra.Group{ID: groupWorkflow, Title: "Commands:"},

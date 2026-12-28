@@ -73,8 +73,9 @@ func (m *orcaMachine) wskit(args ...string) result {
 
 func (m *orcaMachine) options(self platform.ProcessIdentity) Options {
 	return Options{
-		userEngine: &userEngineParts{inspector: m.table.Inspector(self), containment: platformtest.NewContainment(m.table)},
-		Stdin:      strings.NewReader(""), Version: testVersion,
+		accountHome: m.home,
+		userEngine:  &userEngineParts{inspector: m.table.Inspector(self), containment: platformtest.NewContainment(m.table)},
+		Stdin:       strings.NewReader(""), Version: testVersion,
 		Getenv: func(k string) string {
 			switch k {
 			case "HOME":

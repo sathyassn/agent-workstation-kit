@@ -65,12 +65,16 @@ func TestBrewInstallsOnlyWhatIsMissing(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			fake := &platformtest.Brew{Root: t.TempDir(), Offers: tc.offers, Status: tc.status}
+			fake := &platformtest.Brew{Root: t.TempDir(), Offers: tc.offers, Apps: map[string]string{"browser": "Browser.app"}, Status: tc.status}
 			if err := fake.Setup(tc.before...); err != nil {
 				t.Fatal(err)
 			}
 			if tc.app != "" {
-				if err := os.MkdirAll(filepath.Join(fake.Root, "Applications", tc.app), 0o750); err != nil {
+				plist := filepath.Join(fake.Root, "Applications", tc.app, "Contents", "Info.plist")
+				if err := os.MkdirAll(filepath.Dir(plist), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(plist, []byte("<plist/>\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -134,4 +138,89 @@ func TestBrewRefusesWhatIsNoName(t *testing.T) {
 			t.Errorf("%+v gives %v", p, err)
 		}
 	}
+}
+
+func TestMissingCaskWithRemovedApp(t *testing.T) {
+	t.Parallel()
+	pkg := darwin.BrewPackage{Name: "browser", Cask: true, App: "Browser.app"}
+	const reinstallCommand = "/usr/bin/env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 " +
+		"HOMEBREW_NO_AUTOREMOVE=1 HOMEBREW_NO_ENV_HINTS=1 NONINTERACTIVE=1 /opt/homebrew/bin/brew reinstall --cask browser"
+
+	for name, setupApp := range map[string]func(t *testing.T, root string){
+		"absent": func(t *testing.T, root string) {
+			t.Helper()
+			if err := os.RemoveAll(filepath.Join(root, "Applications", "Browser.app")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"dangling symlink": func(t *testing.T, root string) {
+			t.Helper()
+			app := filepath.Join(root, "Applications", "Browser.app")
+			if err := os.RemoveAll(app); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(root, "nowhere"), app); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"empty directory": func(t *testing.T, root string) {
+			t.Helper()
+			app := filepath.Join(root, "Applications", "Browser.app")
+			if err := os.RemoveAll(app); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(app, 0o750); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fake := &platformtest.Brew{Root: t.TempDir(), Offers: []string{"cask/browser"}, Apps: map[string]string{"browser": "Browser.app"}}
+			if err := fake.Setup("cask/browser"); err != nil {
+				t.Fatal(err)
+			}
+			setupApp(t, fake.Root)
+			brew := darwin.Brew{Host: platform.HostReader{Root: fake.Root}}
+			missing, err := brew.Missing(t.Context(), pkg)
+			if err != nil || !slices.Equal(missing, []darwin.BrewPackage{pkg}) {
+				t.Fatalf("Missing = (%v, %v), want [%v]", missing, err, pkg)
+			}
+			if name == "absent" {
+				tx := &brewTx{brew: fake}
+				if err := brew.Install(t.Context(), tx, pkg); err != nil {
+					t.Fatalf("Install reinstall: %v", err)
+				}
+				if got := fake.Changes(); !slices.Equal(got, []string{reinstallCommand}) {
+					t.Fatalf("commands = %q, want [%q]", got, reinstallCommand)
+				}
+				if missing, err := brew.Missing(t.Context(), pkg); err != nil || len(missing) != 0 {
+					t.Fatalf("Missing after reinstall = (%v, %v)", missing, err)
+				}
+			}
+		})
+	}
+
+	// Symlink to a real bundle with Contents/Info.plist counts as installed.
+	t.Run("symlink to real bundle", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		realApp := filepath.Join(root, "RealBrowser.app", "Contents", "Info.plist")
+		if err := os.MkdirAll(filepath.Dir(realApp), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(realApp, []byte("<plist/>\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, "Applications"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(root, "RealBrowser.app"), filepath.Join(root, "Applications", "Browser.app")); err != nil {
+			t.Fatal(err)
+		}
+		brew := darwin.Brew{Host: platform.HostReader{Root: root}}
+		if missing, err := brew.Missing(t.Context(), pkg); err != nil || len(missing) != 0 {
+			t.Fatalf("Missing for symlinked real bundle = (%v, %v)", missing, err)
+		}
+	})
 }

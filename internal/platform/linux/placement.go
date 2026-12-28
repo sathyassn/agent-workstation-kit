@@ -333,6 +333,9 @@ func RenderDesktopOverride(src []byte, systemdRun string) ([]byte, error) {
 	for _, raw := range lines {
 		line := strings.TrimRight(raw, "\r\n")
 		ending := raw[len(line):]
+		key, val, hasEq := strings.Cut(line, "=")
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
 		switch {
 		case line == desktopGroup && !sawGroup:
 			sawGroup = true
@@ -341,18 +344,17 @@ func RenderDesktopOverride(src []byte, systemdRun string) ([]byte, error) {
 				b.WriteString(DesktopMarker + "\n")
 			}
 			continue
-		case strings.HasPrefix(line, execKey):
-			value := strings.TrimPrefix(line, execKey)
-			if strings.TrimSpace(value) == "" {
+		case hasEq && key == "Exec":
+			if val == "" {
 				return nil, fmt.Errorf("%w: the desktop file has an empty Exec line", ErrPlacement)
 			}
 			sawExec = true
-			if !strings.HasPrefix(value, prefix) {
-				value = prefix + value
+			if !strings.HasPrefix(val, prefix) {
+				val = prefix + val
 			}
-			b.WriteString(execKey + value + ending)
+			b.WriteString(execKey + val + ending)
 			continue
-		case line == "DBusActivatable=true":
+		case hasEq && key == "DBusActivatable" && strings.EqualFold(val, "true"):
 			b.WriteString("DBusActivatable=false" + ending)
 			continue
 		}

@@ -155,7 +155,10 @@ func TestStandsAgainst(t *testing.T) {
 		"codex, for agents":         {codexName, "approval_policy = \"on-request\"\n", "approval_policy = \"never\"\nadded = 1\n", true},
 		"codex, asks":               {codexName, "", "approval_policy = \"on-request\"\n", false},
 		"grok, for agents":          {grokName, "[ui]\npermission_mode = \"ask\"\n", "[ui]\npermission_mode = \"auto\"\n", true},
+		"grok, always-approve":      {grokName, "[ui]\npermission_mode = \"ask\"\n", "[ui]\npermission_mode = \"always-approve\"\n", true},
+		"grok, always-approve both": {grokName, "[ui]\npermission_mode = \"always-approve\"\n", "[ui]\npermission_mode = \"always-approve\"\n", false},
 		"agy, for agents":           {agyName, `{"agentMode": ""}`, `{"agentMode": "auto"}`, true},
+		"agy, accept-edits":         {agyName, `{"agentMode": ""}`, `{"agentMode": "accept-edits"}`, true},
 		"agy, dropped the mode":     {agyName, `{"agentMode": ""}`, `{"added": 1}`, true},
 		"another file of the login": {"notes.txt", ``, `bypassPermissions`, false},
 	} {

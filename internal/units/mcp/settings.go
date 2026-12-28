@@ -28,8 +28,11 @@ const filePerm fs.FileMode = 0o600
 const snapshotVersion = 1
 
 // Replace writes a whole file in one step and keeps its owner, rights and
-// attributes. A new file gets perm.
-type Replace func(path string, data []byte, perm fs.FileMode) error
+// attributes. A new file gets perm. before is the SHA-256 hex digest of the
+// bytes read before editing, or empty when creating a missing file; nil data
+// removes the file if it still matches before. If the live file no longer
+// matches before, Replace stops with ErrPlanDrifted.
+type Replace func(path string, before contract.Digest, data []byte, perm fs.FileMode) error
 
 // Settings are the single settings of the part in the files of the agent programs.
 // The programs write these files themselves while they run. So the journal records
@@ -124,6 +127,26 @@ func (*Settings) turnedOff(p place) bool {
 	return err == nil && c.turnedOff(p.id)
 }
 
+// extraKeys returns the sorted names of settings on server p outside the
+// catalog entry.
+func (*Settings) extraKeys(ctx context.Context, p place) ([]string, error) {
+	if p.kind != placeServer {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("read %s: %w", p.path, err)
+	}
+	data, value, err := readFile(p.path)
+	if err != nil || value != valueThere {
+		return nil, err
+	}
+	c, err := parseConfig(p.path, data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", p.path, err)
+	}
+	return c.extraKeys(p.id), nil
+}
+
 // Read returns the value of a setting, and Snapshot saves it from then on.
 func (s *Settings) Read(ctx context.Context, key contract.StateKey) (contract.State, error) {
 	value, err := s.look(ctx, key)
@@ -165,15 +188,22 @@ func (s *Settings) changeNow(ctx context.Context, key contract.StateKey, was *st
 		}
 		return nil
 	}
-	if err := removeUnfinished(p.path); err != nil {
+	if leftovers, err := findUnfinished(p.path); err != nil {
 		return err
+	} else if len(leftovers) > 0 {
+		return fmt.Errorf("%w: %s", ErrPlanDrifted, unfinishedCopySentence(strings.Join(leftovers, ", "), p.path))
 	}
-	data, now, err := readFile(p.path)
+	data, fileState, err := readFile(p.path)
 	if err != nil {
 		return err
 	}
+	var beforeDigest contract.Digest
+	if fileState == valueThere {
+		beforeDigest = digestOf(string(data))
+	}
+	now := fileState
 	var c config
-	if p.kind != placeFile && now == valueThere {
+	if p.kind != placeFile && fileState == valueThere {
 		if c, err = parseConfig(p.path, data); err != nil {
 			return fmt.Errorf("%s: %w", p.path, err)
 		}
@@ -187,12 +217,17 @@ func (s *Settings) changeNow(ctx context.Context, key contract.StateKey, was *st
 	case p.kind != placeFile && c.path == "":
 		return fmt.Errorf("%w: %s is gone", ErrPlanDrifted, p.path)
 	case p.kind == placeFile:
-		return s.changeFile(p.path, data, want)
+		return s.changeFile(p.path, beforeDigest, data, want)
+	}
+	if p.kind == placeServer && want == valueNone {
+		if keys := c.extraKeys(p.id); len(keys) > 0 {
+			return fmt.Errorf("%w: %s holds your own settings (%s)", ErrPlanDrifted, key, strings.Join(keys, ", "))
+		}
 	}
 	if data, err = c.edit(p, want, s.cat); err != nil {
 		return err
 	}
-	if err := s.replace(p.path, data, filePerm); err != nil {
+	if err := s.replace(p.path, beforeDigest, data, filePerm); err != nil {
 		return fmt.Errorf("write %s: %w", p.path, err)
 	}
 	return nil
@@ -206,9 +241,9 @@ func emptyFile(path string) []byte {
 	return []byte("{}\n")
 }
 
-func (s *Settings) changeFile(path string, data []byte, want string) error {
+func (s *Settings) changeFile(path string, beforeDigest contract.Digest, data []byte, want string) error {
 	if want == valueThere {
-		if err := s.replace(path, emptyFile(path), filePerm); err != nil {
+		if err := s.replace(path, "", emptyFile(path), filePerm); err != nil {
 			return fmt.Errorf("make %s: %w", path, err)
 		}
 		return nil
@@ -216,15 +251,8 @@ func (s *Settings) changeFile(path string, data []byte, want string) error {
 	if !holdsNothing(path, data) {
 		return fmt.Errorf("%w: %s holds other settings", ErrPlanDrifted, path)
 	}
-	if err := os.Remove(path); err != nil {
+	if err := s.replace(path, beforeDigest, nil, filePerm); err != nil {
 		return fmt.Errorf("remove the empty settings file: %w", err)
-	}
-	dir, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return fmt.Errorf("open the settings folder to sync it: %w", err)
-	}
-	if err := errors.Join(dir.Sync(), dir.Close()); err != nil {
-		return fmt.Errorf("sync the settings folder: %w", err)
 	}
 	return nil
 }
@@ -235,28 +263,69 @@ func holdsNothing(path string, data []byte) bool {
 }
 
 // unfinishedMark is in the name of the copy that a cut write leaves next to a file.
-const unfinishedMark = ".wskit-tmp-"
+const (
+	unfinishedMark     = ".wskit-tmp-"
+	concurrentSaveMark = ".wskit-concurrent-save-"
+)
 
-// removeUnfinished removes the copies that a cut write of the kit left next to a
-// file. No other command of wskit writes at the same time.
-func removeUnfinished(path string) error {
-	entries, err := os.ReadDir(filepath.Dir(path))
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
+func unfinishedCopySentence(tempPath, targetPath string) string {
+	return fmt.Sprintf("an earlier write left %s next to %s; check whether it holds your own settings and move or remove it first", tempPath, targetPath)
+}
+
+// Leftovers reports temporary copies left next to the settings files of keys,
+// mapping each leftover file path to the same plain explanation used by apply.
+func (*Settings) Leftovers(ctx context.Context, keys []contract.StateKey) (map[string]string, error) {
+	seen := map[string]bool{}
+	out := map[string]string{}
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("look for unfinished copies: %w", err)
 		}
-		return fmt.Errorf("list the settings folder: %w", err)
-	}
-	for _, en := range entries {
-		rest, ours := strings.CutPrefix(en.Name(), "."+filepath.Base(path)+unfinishedMark)
-		if !ours || !en.Type().IsRegular() || strings.Trim(rest, "0123456789abcdef") != "" {
+		p, err := parsePlace(key)
+		if err != nil || p.kind == placeFolder || seen[p.path] {
 			continue
 		}
-		if err := os.Remove(filepath.Join(filepath.Dir(path), en.Name())); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("remove an unfinished copy: %w", err)
+		seen[p.path] = true
+		leftovers, err := findUnfinished(p.path)
+		if err != nil {
+			return nil, err
+		}
+		for _, tmp := range leftovers {
+			out[tmp] = unfinishedCopySentence(tmp, p.path)
 		}
 	}
-	return nil
+	return out, nil
+}
+
+// findUnfinished lists temporary copies that an earlier write left next to path.
+// Because a cut right after an atomic swap or move-aside can leave the person's
+// own save under such a name, wskit never deletes them automatically; the next
+// run names them and stops so a person can inspect them.
+func findUnfinished(path string) ([]string, error) {
+	dir := filepath.Dir(path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("list the settings folder: %w", err)
+	}
+	base := "." + filepath.Base(path)
+	var found []string
+	for _, en := range entries {
+		if !en.Type().IsRegular() {
+			continue
+		}
+		if rest, ours := strings.CutPrefix(en.Name(), base+unfinishedMark); ours && rest != "" && strings.Trim(rest, "0123456789abcdef") == "" {
+			found = append(found, filepath.Join(dir, en.Name()))
+			continue
+		}
+		if rest, ours := strings.CutPrefix(en.Name(), base+concurrentSaveMark); ours && rest != "" {
+			found = append(found, filepath.Join(dir, en.Name()))
+		}
+	}
+	slices.Sort(found)
+	return found, nil
 }
 
 // KeepReason says why an undo leaves something: a person changed it, or it holds
@@ -286,7 +355,16 @@ func (s *Settings) KeepReason(ctx context.Context, key contract.StateKey, want c
 		return "", nil
 	case isOther(now):
 		return "it is not as wskit wrote it, so it stays", nil
-	case want.Value != valueNone || (p.kind != placeFile && p.kind != placeGroup):
+	case want.Value != valueNone:
+		return "", nil
+	case p.kind == placeServer:
+		if keys, err := s.extraKeys(ctx, p); err != nil {
+			return "", err
+		} else if len(keys) > 0 {
+			return "it holds your own settings (" + strings.Join(keys, ", ") + "), so it stays", nil
+		}
+		return "", nil
+	case p.kind != placeFile && p.kind != placeGroup:
 		return "", nil
 	}
 	// What the same undo takes out first does not count.
@@ -393,21 +471,6 @@ func (s *Settings) Restore(ctx context.Context, snap contract.Snapshot) error {
 	return nil
 }
 
-func quote(text string) string { return "'" + strings.ReplaceAll(text, "'", `'\''`) + "'" }
-
-// throughCopy is a shell command that writes what filter makes of a file back into
-// it. The copy is private, because the file can hold secrets.
-func throughCopy(first, filter, path string) string {
-	copied := path + ".wskit-new"
-	return "(umask 077 && " + first + filter + " > " + quote(copied) + " && mv " + quote(copied) + " " + quote(path) + ")"
-}
-
-// makeFile is the start of a shell command that needs a JSON file. An undo that was
-// cut can have removed it.
-func makeFile(path string) string {
-	return "mkdir -p " + quote(filepath.Dir(path)) + " && { [ -e " + quote(path) + " ] || echo '{}' > " + quote(path) + "; }"
-}
-
 // backTo is the place of a setting and the server that it holds with the value want.
 // ok is false when the kit cannot say how a person gives it that value.
 func (s *Settings) backTo(key contract.StateKey, want contract.State) (p place, e entry, ok bool) {
@@ -423,79 +486,118 @@ func (s *Settings) backTo(key contract.StateKey, want contract.State) (p place, 
 	return p, e, ok
 }
 
-// ByHand says how a person gives a setting in a TOML file the value want in an
-// editor. It is empty for every other file. No command can do it with the tools of
-// the system: only a reader of TOML knows where a text or a table ends.
+func exactKitLines(file config, e entry, next string, withCondition bool) string {
+	var lines string
+	cond := func(val string) string {
+		if !withCondition {
+			return ""
+		}
+		return next + "(only if it still reads " + val + "; otherwise it is yours, leave it)"
+	}
+	if groupOf(file.path) == tomlGroup {
+		for _, one := range file.tomlSettings(e) {
+			lines += next + "  " + one[0] + " = " + one[1] + cond(one[1])
+		}
+		return lines
+	}
+	for _, one := range file.settings(e) {
+		val := string(encodeJSON(one.value))
+		lines += next + "  " + string(encodeJSON(one.name)) + ": " + val + cond(val)
+	}
+	return lines
+}
+
+// ByHand says in plain words how a person gives a settings file or folder the
+// value want, naming the file, the entry, and the exact values that belong to
+// wskit so everything else stays untouched. No shell command is printed for
+// MCP settings or folders because an external command cannot protect concurrent
+// saves or a person's edited values.
 func (s *Settings) ByHand(key contract.StateKey, want contract.State) string {
 	p, e, ok := s.backTo(key, want)
-	if !ok || p.kind == placeFolder || groupOf(p.path) != tomlGroup {
+	if !ok {
 		return ""
 	}
 	const next = "\n      "
-	table := "[" + tomlGroup + "." + p.id
+	isTOML := groupOf(p.path) == tomlGroup
 	inEditor := "change " + p.path + " in an editor:" + next
 	switch {
+	case p.kind == placeFolder && want.Value == valueNone:
+		return "remove the folder " + p.path + " only if it is empty."
+	case p.kind == placeFolder:
+		return "create the folder " + p.path + " if it is not there."
 	case p.kind == placeFile && want.Value == valueNone:
-		return "remove " + p.path + " if nothing is in it any more. If it holds other settings, it stays."
+		if isTOML {
+			return "remove " + p.path + " only if nothing is in it any more. If it holds other settings, it stays."
+		}
+		return "remove " + p.path + " only if it is empty ({}). If it holds other settings, it stays."
 	case p.kind == placeFile:
-		return "make " + p.path + " as an empty file if it is not there."
+		if isTOML {
+			return "make " + p.path + " as an empty file if it is not there."
+		}
+		return "make " + p.path + " containing {} if it is not there."
+	case p.kind == placeGroup && want.Value == valueNone:
+		return inEditor + "Take out \"" + jsonGroup + "\" only if it is empty ({})." +
+			next + "Everything else in the file stays."
+	case p.kind == placeGroup:
+		return inEditor + "Add \"" + jsonGroup + "\": {} if it is missing." +
+			next + "Everything else in the file stays."
+	case p.kind == placeConnectors && want.Value == valueNone:
+		return inEditor + "Take out \"" + connectorsOff + "\": true (only if it still reads true; otherwise it is yours, leave it)." +
+			next + "Everything else in the file stays."
+	case p.kind == placeConnectors:
+		return inEditor + "If \"" + connectorsOff + "\" is already there and is not true, leave it as it is. Only if it is gone, add \"" + connectorsOff + "\": true." +
+			next + "Everything else in the file stays."
 	case p.kind != placeServer:
 		return ""
-	case want.Value == valueNone:
-		return inEditor + "Take out the table " + table + "] with everything in it, and each table whose name starts with " + table + ". as well." +
-			next + "Every other table stays, such as that of the next server."
 	}
-	lines, out := "", managed()
-	for _, one := range (config{path: p.path}).tomlSettings(e) {
-		lines += next + "  " + one[0] + " = " + one[1]
-		out = slices.DeleteFunc(out, func(name string) bool { return name == one[0] })
+	file := config{path: p.path}
+	if want.Value == valueNone {
+		server, found := s.cat.Lookup(p.id)
+		var lines string
+		if found {
+			lines = exactKitLines(file, server.entry(), next, true)
+		}
+		if isTOML {
+			table := "[" + tomlGroup + "." + p.id
+			return inEditor + "In " + table + "], the settings of wskit are:" + lines +
+				next + "Remove " + table + "] whole only when all its values are wskit's values above and nothing of yours remains (such as enabled or a time limit) and no " + table + ". table remains." +
+				next + "If you changed any of them, leave the whole entry as it is so you do not break your own settings." +
+				next + "Leave every other table (such as that of the next server) as it is."
+		}
+		entryName := jsonGroup + "." + p.id
+		return inEditor + "In " + entryName + ", the settings of wskit are:" + lines +
+			next + "Remove " + entryName + " whole only when all its values are wskit's values above and nothing of yours remains (such as timeout, disabled, or disabledTools)." +
+			next + "If you changed any of them, leave the whole entry as it is so you do not break your own settings." +
+			next + "Leave every other server as it is."
 	}
-	return inEditor + "Write these lines directly below the line " + table + "], in place of those that set the same names there:" + lines +
-		next + "Take these settings out of that table, if they are there: " + strings.Join(out, ", ") + "." +
-		next + "Everything else stays: the other settings of that table, such as enabled or a time limit, its tool tables, and every other table, such as that of the next server." +
-		next + "If the table is not there, add it at the end of the file. If the file is not there, make it first." +
+	lines := exactKitLines(file, e, next, false)
+	if isTOML {
+		table := "[" + tomlGroup + "." + p.id + "]"
+		return inEditor + "If " + table + " is already there and is not exactly wskit's entry below, leave it whole; add nothing to it." +
+			next + "Only if " + table + " is gone, add it with these lines of wskit (if the file is not there, make it first):" + lines +
+			next + "Everything else stays: any other settings of your own, its tool tables, and every other table, such as that of the next server." +
+			next + "When the run is closed, check the result with `wskit mcp verify`."
+	}
+	entryName := jsonGroup + "." + p.id
+	return inEditor + "If " + entryName + " is already there and is not exactly wskit's entry below, leave it whole; add nothing to it." +
+		next + "Only if " + entryName + " is gone, add it under \"" + jsonGroup + "\" with these lines of wskit:" + lines +
+		next + "Everything else stays: your own settings and every other server." +
 		next + "When the run is closed, check the result with `wskit mcp verify`."
 }
 
-// SetCommand is the shell command with which a person gives a setting the value
-// want. It is empty when there is none, as for a TOML file: see ByHand. A server that
-// is there keeps what a person added to it, and a server that goes takes that along,
-// as in an undo: a program can refuse a server that has neither a command nor an
-// address.
-func (s *Settings) SetCommand(key contract.StateKey, want contract.State) string {
-	p, e, ok := s.backTo(key, want)
-	if !ok || (p.kind != placeFolder && groupOf(p.path) == tomlGroup) {
+// FileOf names the settings file or folder of key, so that the recovery gives no step
+// through a link there. It is empty for a key that names neither.
+func (*Settings) FileOf(key contract.StateKey) string {
+	p, err := parsePlace(key)
+	if err != nil {
 		return ""
 	}
-	file, first := config{path: p.path}, ""
-	if want.Value != valueNone {
-		first = makeFile(p.path) + " && "
-	}
-	switch {
-	case p.kind == placeFolder:
-		return s.folders.SetCommand(contract.StateKey(p.path), want)
-	case p.kind == placeFile && want.Value == valueNone:
-		// The program can have written into the file since. Then it stays.
-		return "jq -e '. == {}' " + quote(p.path) + " > /dev/null && rm " + quote(p.path)
-	case p.kind == placeFile:
-		return "(umask 077 && " + makeFile(p.path) + ")"
-	}
-	setting, value := "."+connectorsOff, valueOn
-	switch p.kind {
-	case placeGroup:
-		// The servers that are there stay.
-		setting, value = "."+jsonGroup, "(."+jsonGroup+" // {})"
-	case placeServer:
-		setting = "." + jsonGroup + "[" + string(encodeJSON(p.id)) + "]"
-		settings := map[string]any{}
-		for _, one := range file.settings(e) {
-			settings[one.name] = one.value
-		}
-		value = "((" + setting + " // {}) | del(." + strings.Join(managed(), ", .") + ") + " + string(encodeJSON(settings)) + ")"
-	}
-	program := setting + " = " + value
-	if want.Value == valueNone {
-		program = "del(" + setting + ")"
-	}
-	return throughCopy(first, "jq "+quote(program)+" "+quote(p.path), p.path)
+	return p.path
+}
+
+// SetCommand returns no shell command: every MCP settings file and folder is
+// described in plain words by ByHand so no printed command can overwrite a
+// person's concurrent save or edited values.
+func (*Settings) SetCommand(contract.StateKey, contract.State) string {
+	return ""
 }

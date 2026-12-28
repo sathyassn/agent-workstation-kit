@@ -142,13 +142,25 @@ func (u Unit) active() bool { return u.Active == unitActive || u.Active == "relo
 type Systemctl struct {
 	serviceTool
 	units map[string]Unit
+	// notes are the notes of linux.UnderMaskDir, by unit.
+	notes map[string]string
 }
 
 var _ platform.CommandRunner = (*Systemctl)(nil)
 
+// underMaskDir is linux.UnderMaskDir.
+const underMaskDir = "/var/lib/agent-workstation-kit/under-mask"
+
+// Note returns the note of how unit was below its mask, or empty.
+func (s *Systemctl) Note(unit string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.notes[unit]
+}
+
 // NewSystemctl returns a stand-in with units. Any other unit is not installed.
 func NewSystemctl(units map[string]Unit) *Systemctl {
-	s := &Systemctl{units: map[string]Unit{}}
+	s := &Systemctl{units: map[string]Unit{}, notes: map[string]string{}}
 	s.refuse, s.ignore = map[string]bool{}, map[string]bool{}
 	maps.Copy(s.units, units)
 	return s
@@ -200,6 +212,17 @@ func (s *Systemctl) Run(_ context.Context, spec platform.ExecSpec) (platform.Exe
 			return platform.ExecResult{}, nil
 		}
 		return s.do("try-reload-or-restart", argv[5]), nil
+	}
+	if len(argv) >= 6 && argv[0] == shellBin && argv[4] == underMaskDir { // the note of linux.systemd
+		switch {
+		case len(argv) == 6:
+			return platform.ExecResult{Stdout: s.notes[argv[5]]}, nil
+		case argv[6] == "":
+			delete(s.notes, argv[5])
+		default:
+			s.notes[argv[5]] = argv[6]
+		}
+		return platform.ExecResult{}, nil
 	}
 	if len(argv) < 2 || argv[0] != systemctlBin {
 		return failed(127, "unexpected program"), nil

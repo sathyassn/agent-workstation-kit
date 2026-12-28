@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -430,11 +429,7 @@ func TestRuntimesPartAfterAnInterruption(t *testing.T) {
 	if len(h.installs) != installs {
 		t.Fatalf("a refused command started %v", h.installs[installs:])
 	}
-	for _, m := range shownCommand.FindAllStringSubmatch(message, -1) {
-		if out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", m[1]).CombinedOutput(); err != nil { //nolint:gosec // the command under test
-			t.Fatalf("%s: %v\n%s", m[1], err, out)
-		}
-	}
+	followWords(t, message)
 	h.noFiles(t)
 	closeByHand(t, message)
 	h.ok(t, applyRuntimes...)

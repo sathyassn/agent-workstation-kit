@@ -197,7 +197,7 @@ func TestRefreshKeepsAnOldRoute(t *testing.T) {
 	}
 	step("the first time", nil, 0, pub4(1))
 	r.addrs[name] = []netip.Addr{pub4(9)}
-	m.refuse = "replace"
+	m.refuse = " add "
 	step("the system refuses the new route", ErrRoutes, 0, pub4(1))
 	step("it refuses it for days", ErrRoutes, 3*oldAfter, pub4(1))
 	m.refuse = ""
@@ -343,9 +343,64 @@ func TestRefreshInDoubt(t *testing.T) {
 	m.want(t, "a gateway that refuses", pub4(1))
 	// A route that the system refuses.
 	m = newMachine(t, name)
-	m.refuse = "replace"
+	m.refuse = " add "
 	if s, err := m.refresh(t, r); !errors.Is(err, ErrRoutes) || s.Problem == "" {
 		t.Errorf("a refused route = %+v, %v", s, err)
+	}
+}
+
+func TestRefreshAddsRouteWithoutReplacingConflict(t *testing.T) {
+	t.Parallel()
+	const name = "a.example.org"
+	r := names{addrs: map[string][]netip.Addr{name: {pub4(1)}}}
+	m := newMachine(t, name)
+	if _, err := m.refresh(t, r); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if !slices.Equal(m.changes, []string{"add"}) {
+		t.Fatalf("route verbs = %q, want [\"add\"] (must not use replace)", m.changes)
+	}
+	// If another route already exists when ip route add runs, report a conflict
+	// and do not record or replace it.
+	conflictHost := platform.HostReader{
+		Root:      m.host.Root,
+		Runner:    conflictRunner{base: m},
+		CheckTool: func(string) error { return nil },
+	}
+	m.routes = map[string]bool{}
+	m.changes = nil
+	err := Job{Host: conflictHost, Resolver: r, Now: m.now}.Refresh(t.Context())
+	if !errors.Is(err, ErrRoutes) || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("conflict refresh = %v, want ErrRoutes naming conflict", err)
+	}
+	if len(m.routes) != 0 {
+		t.Fatalf("conflicting route was added to kit routes: %v", m.routes)
+	}
+}
+
+type conflictRunner struct{ base *machine }
+
+func (c conflictRunner) Run(ctx context.Context, spec platform.ExecSpec) (platform.ExecResult, error) {
+	if strings.Contains(strings.Join(spec.Argv, " "), " route add ") {
+		return platform.ExecResult{ExitCode: 2, Stderr: "RTNETLINK answers: File exists\n"}, nil
+	}
+	return c.base.Run(ctx, spec)
+}
+
+func TestRefreshFailsWhenTunnelDisappearsBeforePostConnectCheck(t *testing.T) {
+	t.Parallel()
+	const name = "a.example.org"
+	r := names{addrs: map[string][]netip.Addr{name: {pub4(1)}}}
+	m := newMachine(t, name)
+	// Override --list-sas to stay empty even after --initiate succeeds, as for
+	// a tunnel that disappears before the post-connect check.
+	m.sas = " \n"
+	s, err := m.refresh(t, r)
+	if !errors.Is(err, ErrTunnel) {
+		t.Fatalf("refresh when tunnel disappears = %+v, %v; want ErrTunnel", s, err)
+	}
+	if s.Tunnel {
+		t.Fatalf("status.Tunnel = true when post-connect check saw no tunnel: %+v", s)
 	}
 }
 
@@ -383,5 +438,81 @@ func TestThroughTunnel(t *testing.T) {
 		if throughTunnel(answer) != want {
 			t.Errorf("throughTunnel(%q) = %t", answer, !want)
 		}
+	}
+}
+
+// A host was added, and the job failed or was stopped before it wrote a status for
+// the new list. The status of the earlier list does not count for it, so the check
+// fails and names the job.
+func TestCheckRefusesStatusOfOtherDestinations(t *testing.T) {
+	t.Parallel()
+	const a, b = "a.example.org", "b.example.org"
+	m := newMachine(t, a)
+	if _, err := m.refresh(t, names{addrs: map[string][]netip.Addr{a: {pub4(1)}}}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := readStatus(m.host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := func(hosts ...string) []byte {
+		t.Helper()
+		var all []Destination
+		for _, h := range hosts {
+			all = append(all, Destination{Name: h})
+		}
+		data, err := encodeDestinations(all)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	if one, counts := tunnelCheck(s, list(a), m.now()); !one.OK || !counts {
+		t.Errorf("the status of the same list = %+v, %t", one, counts)
+	}
+	one, counts := tunnelCheck(s, list(a, b), m.now())
+	if one.OK || counts || !strings.Contains(one.Detail, "did not look at the hosts of the last apply") {
+		t.Errorf("the status of an earlier list = %+v, %t", one, counts)
+	}
+	// A run that started after the result and wrote none, such as one that was
+	// stopped, leaves no success that counts (A42).
+	cut := s
+	cut.Started = s.Updated.Add(time.Minute)
+	if one, counts := tunnelCheck(cut, list(a), m.now()); one.OK || counts || !strings.Contains(one.Detail, "wrote no result") {
+		t.Errorf("a run without its result = %+v, %t", one, counts)
+	}
+	cut.Started = time.Time{}
+	if one, counts := tunnelCheck(cut, list(a), m.now()); one.OK || counts {
+		t.Errorf("a status without its start = %+v, %t", one, counts)
+	}
+	// A status from before the digest says nothing about any list.
+	s.For = ""
+	if one, counts := tunnelCheck(s, list(a), m.now()); one.OK || counts {
+		t.Errorf("a status without its list = %+v, %t", one, counts)
+	}
+}
+
+// The job writes its start before anything else, so a run that is stopped before it
+// ends leaves a status whose result is older than its start (A42).
+func TestTheJobWritesItsStartFirst(t *testing.T) {
+	t.Parallel()
+	const a = "a.example.org"
+	// The tunnel is down, so the job connects first and looks a second time, as on
+	// every first connection.
+	m := newMachine(t, a)
+	s, err := m.refresh(t, names{addrs: map[string][]netip.Addr{a: {pub4(1)}}})
+	if err != nil || m.tries != 1 {
+		t.Fatalf("the first connection = %v after %d tries", err, m.tries)
+	}
+	if s.Started.IsZero() || s.Updated.Before(s.Started) {
+		t.Errorf("a whole run: started %v, updated %v", s.Started, s.Updated)
+	}
+	// The fresh success counts.
+	data, err := encodeDestinations([]Destination{{Name: a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if one, counts := tunnelCheck(s, data, m.now()); !one.OK || !counts {
+		t.Errorf("the check of a fresh success = %+v, %t", one, counts)
 	}
 }

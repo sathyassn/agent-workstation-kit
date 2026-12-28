@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 
@@ -43,6 +45,12 @@ const (
 type savedSettings interface {
 	settingCommander
 	SavedValues(snapshot []byte) (map[contract.StateKey]string, error)
+}
+
+// settingLeftovers is an optional provider interface that reports temporary
+// files left next to its settings files (for example after a cut before a swap).
+type settingLeftovers interface {
+	Leftovers(ctx context.Context, keys []contract.StateKey) (map[string]string, error)
 }
 
 // ReadSavedCopy returns what path held before the verified run of unit, for a preview.
@@ -106,14 +114,30 @@ func (e *Engine) notAsBefore(ctx context.Context, rec *Record, m *Manifest) ([]R
 		}
 	}
 	r := &recovery{rec: rec}
-	for _, en := range m.Entries {
+	// At every step by hand the account has at most the rights of the stricter of
+	// the two states, before and after the run (stepOrder). When the saved answer
+	// has no way back, the files that need it stay too: they would stand beside the
+	// wrong answer.
+	entries := e.stepOrder(m)
+	answerStays := ""
+	for _, en := range entries {
+		beforeLeftovers := len(r.plan.Targets)
 		if err := e.planLeftovers(r, en.Path); err != nil {
 			return nil, err
+		}
+		if rec.Unit == contract.UnitMCP {
+			for i := beforeLeftovers; i < len(r.plan.Targets); i++ {
+				if r.plan.Targets[i].NoFolder == "" {
+					r.plan.Targets[i].Command = ""
+					r.plan.Targets[i].ByHand = "remove the unfinished copy " + r.plan.Targets[i].Target + "."
+				}
+			}
 		}
 		live, err := e.look(en.Path)
 		if err != nil {
 			return nil, fmt.Errorf("inspect %s: %w", en.Path, err)
 		}
+		// The words for every file, the MCP receipt included, come from byHandBack.
 		t := e.fileTarget(rec.RunID, live, en)
 		switch {
 		case t.Effect == EffectKeep:
@@ -126,6 +150,18 @@ func (e *Engine) notAsBefore(ctx context.Context, rec *Record, m *Manifest) ([]R
 			t.Reason = reasonGone
 		default:
 			t.Reason = reasonDifferent
+		}
+		why := e.heldBackLive(m, en)
+		if why == "" && answerStays != "" && e.needsSavedAnswer(m, en) {
+			why = answerStays
+		}
+		if why != "" {
+			t = hold(t, why)
+		}
+		// Anything at the answer that is not an ordinary file, such as a link or a
+		// folder, takes no copy: the answer has no way back.
+		if e.isAnswer(en.Path) && (why != "" || t.NoFolder != "" || (live.Kind != KindFile && live.Kind != KindAbsent)) {
+			answerStays = e.answerStays(m, en)
 		}
 		t.Kept = e.kept(a, en.Path)
 		r.plan.Targets = append(r.plan.Targets, t)
@@ -170,6 +206,29 @@ func (e *Engine) notedNotAsBefore(ctx context.Context, a *runAfter, m *Manifest)
 	return out, nil
 }
 
+// settingFile is a provider whose setting lives in a file or folder, such as the MCP
+// settings. FileOf names it, or is empty.
+type settingFile interface {
+	FileOf(key contract.StateKey) string
+}
+
+// linkedSetting gives the words of linkWords when the file or folder of key is a link
+// now, so that no step copies or edits through it. It is empty otherwise.
+func (e *Engine) linkedSetting(p contract.StateProvider, key contract.StateKey) string {
+	f, ok := p.(settingFile)
+	if !ok {
+		return ""
+	}
+	path := f.FileOf(key)
+	if path == "" {
+		return ""
+	}
+	if target, err := os.Readlink(e.real(path)); err == nil {
+		return linkWords(path, target)
+	}
+	return ""
+}
+
 func (e *Engine) settingsNotAsBefore(ctx context.Context, run contract.RunID, st ManifestState) ([]RecoveryTarget, error) {
 	saved := filepath.Join(e.backupDir(run), st.Data)
 	registered, _ := e.lookupProvider(st.Provider)
@@ -191,6 +250,9 @@ func (e *Engine) settingsNotAsBefore(ctx context.Context, run contract.RunID, st
 			Target: settingAfter{Provider: st.Provider, Key: key}.label(), Reason: reasonDifferent, Saved: saved,
 		}
 		t.Command, t.ByHand = settingBack(registered, key, want)
+		if words := e.linkedSetting(registered, key); words != "" {
+			t.Command, t.ByHand = "", words
+		}
 		// Without a desktop session nobody can read the present value. The
 		// saved one is still worth naming.
 		live, err := registered.Read(ctx, key)
@@ -205,6 +267,19 @@ func (e *Engine) settingsNotAsBefore(ctx context.Context, run contract.RunID, st
 			t.Reason = reasonGone
 		}
 		out = append(out, t)
+	}
+	if lp, ok := registered.(settingLeftovers); ok {
+		leftovers, err := lp.Leftovers(ctx, slices.Sorted(maps.Keys(values)))
+		if err != nil {
+			return nil, fmt.Errorf("look for unfinished copies of %s: %w", st.Provider, err)
+		}
+		for _, tmp := range slices.Sorted(maps.Keys(leftovers)) {
+			out = append(out, RecoveryTarget{
+				Target: tmp,
+				Effect: EffectLeave,
+				Reason: leftovers[tmp],
+			})
+		}
 	}
 	// Backwards, so that a person who follows the list removes what is in a folder
 	// before the folder.

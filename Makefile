@@ -30,8 +30,9 @@ public-draft-check:
 # Compiles and vets every package and its tests without a tag and with each test
 # tag, for macOS and Linux. A plain build leaves tagged files out, so without this
 # a tagged test that no longer compiles shows only in the full gate. The first step
-# fails for a tag that is not listed here.
-GO_TEST_TAGS := faultinject
+# fails for a tag that is not listed here. wskit_testhome may stand here, but never in a
+# target that builds a release (tests/release checks those).
+GO_TEST_TAGS := faultinject wskit_testhome
 go-vet:
 	@unknown="$$(git grep -hE '^//go:build ' -- '*.go' | tr -cs 'a-z0-9_' '\n' | sort -u | \
 		grep -vxF $(foreach tag,go build darwin linux unix $(GO_TEST_TAGS),-e $(tag)) | grep .)"; \

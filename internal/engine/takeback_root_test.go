@@ -37,11 +37,20 @@ type partSettings struct {
 	// after it.
 	writes, cutAt int
 	cutAfter      bool
+	// byCommand makes each write run a command first, as `ufw enable` does.
+	byCommand bool
+	// held makes every read fail, as while a command of UFW holds its lock.
+	held bool
 }
+
+var errPartHeld = errors.New("another command holds the setting")
 
 func (*partSettings) Name() contract.StateProviderName { return contract.ProviderSysctl }
 
 func (s *partSettings) Read(_ context.Context, key contract.StateKey) (contract.State, error) {
+	if s.held {
+		return contract.State{}, errPartHeld
+	}
 	v, ok := s.values[key]
 	if !ok {
 		return contract.State{}, platform.ErrStateNotSet
@@ -49,7 +58,12 @@ func (s *partSettings) Read(_ context.Context, key contract.StateKey) (contract.
 	return contract.State{Value: v}, nil
 }
 
-func (s *partSettings) Write(_ context.Context, key contract.StateKey, want contract.State) error {
+func (s *partSettings) Write(ctx context.Context, key contract.StateKey, want contract.State) error {
+	if s.byCommand {
+		if _, err := platform.CommandRunnerFromContext(ctx).Run(ctx, platform.ExecSpec{Argv: []string{"/usr/bin/lab", "set"}, Dir: "/"}); err != nil {
+			return err
+		}
+	}
 	return s.change(func() { s.values[key] = want.Value })
 }
 
@@ -96,6 +110,11 @@ type partLab struct {
 	around func(context.Context, func(context.Context) error) error
 	// changes counts the changes of the engine. At cutAt the program ends.
 	changes, cutAt int
+	// tool, when set, is every command of the next program.
+	tool platformtest.RunFunc
+	// leftBehind, when set, prepares the containment of the next program, as one
+	// that a program before it left.
+	leftBehind func(*platformtest.Containment)
 }
 
 func newPartLab(t *testing.T) *partLab {
@@ -196,6 +215,12 @@ func (l *partLab) program(t *testing.T, guarded bool, do func(*managed.Unit, *en
 	cont.SetRun(func(context.Context, platform.LaunchSpec) (contract.CommandResult, error) {
 		return contract.CommandResult{ExitCode: l.checkStatus}, nil
 	})
+	if l.tool != nil {
+		cont.SetRun(l.tool)
+	}
+	if l.leftBehind != nil {
+		l.leftBehind(cont)
+	}
 	self := l.table.Spawn()
 	defer l.table.Kill(self)
 	opts := engine.Options{

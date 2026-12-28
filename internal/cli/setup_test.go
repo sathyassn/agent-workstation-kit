@@ -549,3 +549,62 @@ func TestSetupNamesOnlyKnownStates(t *testing.T) {
 		}
 	}
 }
+
+// Without --unit, setup checks HOME only when the built plan holds work for
+// this account: a stage with no account work goes on with another HOME, while
+// a plan with account work is refused before anything is written.
+func TestSetupWithoutUnitChecksHOMEByPlannedWork(t *testing.T) {
+	h, l := newRecoveryHome(t), newSetupLab(t)
+	otherHome, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	self := h.table.Spawn()
+	t.Cleanup(func() { h.table.Kill(self) })
+	opts := h.options(self)
+	opts.MachineParts = l.parts.Parts
+	opts.setup = &setupHooks{account: "lab", sel: l.opts.setup.sel}
+	baseEnv := opts.Getenv
+	opts.Getenv = func(k string) string {
+		if k == homeEnv {
+			return otherHome
+		}
+		return baseEnv(k)
+	}
+
+	// (a) No --unit, a stage without account work, other HOME: goes on.
+	r := runCLIWithOpts(opts, "setup", "--stage", "baseline", "--apply")
+	if r.err != nil {
+		t.Fatalf("setup --stage baseline --apply with other HOME: %v (stderr=%q)", r.err, r.stderr)
+	}
+	if !strings.Contains(r.stdout, "Next, as root: sudo "+stagedExecutable+" setup --stage baseline --apply") {
+		t.Fatalf("setup --stage baseline --apply output = %q", r.stdout)
+	}
+	if r.stderr != "" {
+		t.Fatalf("setup --stage baseline --apply unexpected stderr: %q", r.stderr)
+	}
+
+	// (b) No --unit, with account work, other HOME: refused and nothing written.
+	wantMismatch := "HOME points to " + otherHome + ", but the home of this account is " + h.home + ". Start the command again with HOME set to " + h.home + "."
+	h.unchanged(t, func() {
+		for _, args := range [][]string{
+			{"setup", "--stage", "agent", "--apply", "--done", "recovery", "--done", stepOtherAccounts},
+			{"setup", "--apply", "--done", "recovery", "--done", stepOtherAccounts},
+		} {
+			r := runCLIWithOpts(opts, args...)
+			if ExitCodeFor(r.err) != contract.ExitRefused {
+				t.Fatalf("%v with other HOME exit = %d (%v), want %d", args, ExitCodeFor(r.err), r.err, contract.ExitRefused)
+			}
+			if !strings.Contains(r.stderr, wantMismatch) {
+				t.Fatalf("%v with other HOME stderr = %q, want %q", args, r.stderr, wantMismatch)
+			}
+		}
+	})
+	entries, err := os.ReadDir(otherHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("refused setup wrote into other HOME: %v", entries)
+	}
+}

@@ -151,6 +151,15 @@ func (e *Engine) TakeBack(ctx context.Context, run contract.RunID) (res TakenBac
 		return res, err
 	}
 	defer l.releaseHost()
+	// A command of the run can still work, such as one that turns the firewall on.
+	// A plan made before its end would keep what it changes after and take the way
+	// in away, and a reading during it can fail. So it ends before anything is read.
+	if err := e.commandFirst(ctx, l, true, func(rec *Record) bool {
+		confirmed, err := e.RunConfirmed(run)
+		return err == nil && !confirmed && rec.RunID == run && (rec.Op == OpApply || rec.rootUnitRevert()) && e.checkGuarded(run) == nil
+	}); err != nil {
+		return res, fmt.Errorf("take back run %s: nothing was changed: %w", run, err)
+	}
 	var r *recovery
 	if err := l.withJournal(ctx, func() error {
 		r, err = e.planTakeBack(ctx, run, &res)
@@ -175,6 +184,29 @@ func (e *Engine) TakeBack(ctx context.Context, run contract.RunID) (res TakenBac
 	}
 	res.Left, err = e.notAsBefore(ctx, &Record{RunID: run}, m)
 	return res, err
+}
+
+// commandFirst ends the command that the open run started last and that nothing
+// proves finished, before anything reads a target. Until it ends it can change a
+// target, or keep a reading from working. It looks only at the record, and only at a
+// run that goes on reports true for; for every other run, and for a record that
+// cannot be read, it does nothing, and the plan after it says why.
+func (e *Engine) commandFirst(ctx context.Context, l *locks, takeBack bool, goesOn func(*Record) bool) error {
+	var rec *Record
+	if err := l.withJournal(ctx, func() error {
+		r, err := e.readRecord()
+		if err == nil && r.unfinished() && r.Command != nil && !r.Command.Finished && goesOn(r) {
+			rec = r
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if rec == nil {
+		return nil
+	}
+	rec.TakeBack = takeBack
+	return e.drainCommand(context.WithoutCancel(ctx), rec)
 }
 
 // planTakeBack finds the run in the journal. The plan is nil when the run is not
@@ -313,7 +345,7 @@ func (r *recovery) owns(cur ManifestEntry) bool {
 }
 
 func (r *recovery) ownsSetting(s settingAfter, now string) bool {
-	return s.owns(now) || r.rec.TakeBack && r.after.rec.Guarded && slices.Contains(s.Values[1:], now)
+	return s.owns(now) || (r.rec.TakeBack && r.after.rec.Guarded && (slices.Contains(s.Values[1:], now) || (!s.Placed && slices.Contains(s.Intermediate, now))))
 }
 
 // noted reports whether cur is exactly a state that a run with a safety timer

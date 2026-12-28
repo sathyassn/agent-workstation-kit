@@ -214,11 +214,15 @@ func TestAgentSettingsCLILifecycle(t *testing.T) {
 
 	opts := Options{
 		Getenv: func(k string) string {
-			if k == "XDG_STATE_HOME" {
+			switch k {
+			case "XDG_STATE_HOME":
 				return stateHome
+			case homeEnv:
+				return tmp // the home of the account
 			}
 			return ""
 		},
+		accountHome:           tmp,
 		AgentSettingsOS:       "linux",
 		AgentSettingsProvider: prov,
 		AgentSettingsGeteuid:  func() int { return 1000 },
@@ -363,11 +367,15 @@ func newCLIAgentSettingsFixture(t *testing.T, initial platformtest.GSettingsStat
 	}
 	opts := Options{
 		Getenv: func(k string) string {
-			if k == "XDG_STATE_HOME" {
+			switch k {
+			case "XDG_STATE_HOME":
 				return stateHome
+			case homeEnv:
+				return tmp // the home of the account
 			}
 			return ""
 		},
+		accountHome:           tmp,
 		AgentSettingsOS:       "linux",
 		AgentSettingsProvider: prov,
 		AgentSettingsGeteuid:  func() int { return 1000 },
@@ -489,14 +497,15 @@ func TestAgentSettingsRevertHistoryHandling(t *testing.T) {
 			t.Fatalf("write corrupt receipt: %v", err)
 		}
 
+		// The undo of the files reads the same journal first and refuses it.
 		prevRes := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String())
-		if ExitCodeFor(prevRes.err) != contract.ExitRefused {
-			t.Fatalf("revert preview on corrupt receipt exit = %d (err=%v, stdout=%q), want 2",
+		if ExitCodeFor(prevRes.err) != contract.ExitRecoveryBlocks {
+			t.Fatalf("revert preview on corrupt receipt exit = %d (err=%v, stdout=%q), want 4",
 				ExitCodeFor(prevRes.err), prevRes.err, prevRes.stdout)
 		}
 		applyRes := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String(), "--apply")
-		if ExitCodeFor(applyRes.err) != contract.ExitRefused {
-			t.Fatalf("revert --apply on corrupt receipt exit = %d (err=%v), want 2",
+		if ExitCodeFor(applyRes.err) != contract.ExitRecoveryBlocks {
+			t.Fatalf("revert --apply on corrupt receipt exit = %d (err=%v), want 4",
 				ExitCodeFor(applyRes.err), applyRes.err)
 		}
 		if st := runner.State(); st.ShowInLockScreen != "false" || st.SettingsDaemonEnable != "false" {
@@ -533,7 +542,7 @@ func TestAgentSettingsRevertHistoryHandling(t *testing.T) {
 		}
 	})
 
-	t.Run("recorded change with missing prior value falls back to true for that key only", func(t *testing.T) {
+	t.Run("a receipt without the records of its run is refused", func(t *testing.T) {
 		t.Parallel()
 		opts, runner, journalDir, _, _ := newCLIAgentSettingsFixture(t, platformtest.GSettingsState{
 			ShowInLockScreen:     "false",
@@ -567,11 +576,12 @@ func TestAgentSettingsRevertHistoryHandling(t *testing.T) {
 			t.Fatalf("write receipt: %v", err)
 		}
 
-		if r := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String(), "--apply"); r.err != nil {
-			t.Fatalf("revert --apply missing-prior case: err=%v stderr=%q", r.err, r.stderr)
+		// The undo reads this journal and finds no backup and no record of the run.
+		if r := executeWithOpts(t, opts, contract.UnitAgentSettings.String(), contract.VerbRevert.String(), "--apply"); ExitCodeFor(r.err) != contract.ExitRecoveryBlocks {
+			t.Fatalf("revert --apply missing-prior case: exit %d, err=%v stderr=%q, want 4", ExitCodeFor(r.err), r.err, r.stderr)
 		}
-		if st := runner.State(); st.ShowInLockScreen != "false" || st.SettingsDaemonEnable != "true" {
-			t.Fatalf("state after missing-prior revert = %+v, want (false, true)", st)
+		if st := runner.State(); st.ShowInLockScreen != "false" || st.SettingsDaemonEnable != "false" {
+			t.Fatalf("state after the refused revert = %+v, want it unchanged (false, false)", st)
 		}
 	})
 

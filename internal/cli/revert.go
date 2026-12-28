@@ -174,8 +174,18 @@ func newResumeCommand(opts Options, f *sharedFlags) *cobra.Command {
 }
 
 func defaultJournalDir(opts Options) (string, error) {
-	if base := strings.TrimSpace(opts.Getenv(xdgStateHomeEnv)); base != "" {
-		return filepath.Join(base, stateDirName, defaultJournal), nil
+	// Without HOME only the system names the account's folder; XDG_STATE_HOME
+	// alone does not. The system is asked once, and its answer is passed on, so
+	// a second answer can never differ from the first.
+	accountHome, homeErr := systemAccountHome(opts)
+	if homeErr != nil {
+		if strings.TrimSpace(opts.Getenv(homeEnv)) == "" {
+			return "", fmt.Errorf("the state folder of this account cannot be found: HOME is not set: %w", homeErr)
+		}
+		accountHome = ""
+	}
+	if dir := planStateDirOf(opts, accountHome); dir != "" {
+		return filepath.Join(dir, defaultJournal), nil
 	}
 	home := strings.TrimSpace(opts.Getenv(homeEnv))
 	if home == "" {

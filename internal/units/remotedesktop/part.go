@@ -37,6 +37,10 @@ const (
 		"sudo systemctl unmask nxserver.service && sudo systemctl start nxserver.service"
 	stopped = "The NoMachine server does not run. Start it first: sudo systemctl start nxserver.service"
 	overIt  = "You are connected over the remote desktop, and the change ends that connection. Run the command over SSH or at the machine itself"
+	// ipv6Off is a firewall that does not look at IPv6 on a machine that has an
+	// address for it, so the server is reachable over IPv6 from every network.
+	ipv6Off = "UFW leaves IPv6 out (IPV6 in /etc/default/ufw is not yes), and this machine has an address for IPv6, so other networks can reach the server over IPv6. " +
+		"Set IPV6=yes in that file first, and apply the part firewall again"
 )
 
 // Options connect the part to a machine.
@@ -139,6 +143,10 @@ func (p *part) want(ctx context.Context, in contract.Inputs) (managed.Want, erro
 		w.Blocked = []string{needsFirewall}
 		return w, nil
 	}
+	if wall.WithoutIPv6 && wall.HasIPv6 {
+		w.Blocked = []string{ipv6Off}
+		return w, nil
+	}
 	switch access, err := managed.TakesAccess(in.Config, KeyRemoteAccess); {
 	case err != nil:
 		w.Blocked = []string{"The port of the remote desktop stays closed, because " + err.Error()}
@@ -213,7 +221,7 @@ func active(wall linux.UFWState) bool {
 // open wants the rule for the private network, and no way in over another one.
 func (p *part) open(w *managed.Want, wall linux.UFWState, o linux.UFWOpening) {
 	w.Ways = []guard.Way{guard.RemoteDesktop}
-	others := slices.DeleteFunc(slices.Clone(wall.Rules), func(r linux.UFWRule) bool { return r.ByKit })
+	others := slices.DeleteFunc(slices.Clone(wall.Rules), linux.UFWRule.OfKit)
 	i := slices.IndexFunc(others, func(r linux.UFWRule) bool { return r.Same(o) })
 	switch {
 	case i < 0:
@@ -221,9 +229,9 @@ func (p *part) open(w *managed.Want, wall linux.UFWState, o linux.UFWOpening) {
 			Provider: p.ufw, Key: o.Key(), Value: linux.RuleOfKit,
 			Label: fmt.Sprintf("Remote desktop: rule of UFW for port %d/%s on %s", o.Port, o.Protocol, o.Interface),
 		}}
-		// The rule of the kit comes before all others.
-		if rule, found := linux.KeptOut(others, o); found {
-			if first, _ := linux.FirstRule(wall.Rules, o); !first.ByKit {
+		// The rule of the kit comes before all others, in each address family.
+		if rule, kitFirst, found := wall.KeptOut(o); found {
+			if !kitFirst {
 				w.Blocked = append(w.Blocked, "Your rule `"+rule.Text()+"` keeps some or all of the remote desktop out, and the rule of the kit would come before it. "+
 					"Take your rule away first, or let it in yourself: "+o.AllowFirst())
 			}
@@ -231,11 +239,27 @@ func (p *part) open(w *managed.Want, wall linux.UFWState, o linux.UFWOpening) {
 	case !others[i].LetsIn():
 		w.Blocked = append(w.Blocked, "Your rule keeps the remote desktop out. Take it away first: sudo ufw delete "+others[i].Text())
 	default:
-		if rule, found := linux.KeptOut(others, o); found {
-			w.Blocked = append(w.Blocked, "Your rule `"+others[i].Text()+"` lets the remote desktop in, but an earlier one can stop it: "+rule.Text()+". Put them in the right order first")
+		// Your own rule is your choice, also a limit. What comes before it, in each
+		// address family, can still keep the remote desktop out.
+		// The same reading and the same words as the part firewall (A11).
+		proof := wall.Own(o)
+		if proof.HasStopped {
+			w.Blocked = append(w.Blocked, "Your rule `"+others[i].Text()+"` lets the remote desktop in, but an earlier one can stop it: "+proof.Stopped.Text()+". Put them in the right order first")
+			break
+		}
+		if proof.Unknown {
+			w.Blocked = append(w.Blocked, "wskit cannot read the rule table of UFW for each address family, so it cannot tell whether your rule `"+others[i].Text()+"` lets the remote desktop in")
+			break
+		}
+		if !proof.Proven {
+			w.Blocked = append(w.Blocked, "Your rule `"+others[i].Text()+"` lets the remote desktop in for one address family only. "+
+				"Add it again while UFW looks at IPv6, so that both have it: sudo ufw "+others[i].Text())
 			break
 		}
 		w.Notes = append(w.Notes, "Your own rule lets the remote desktop in already: "+others[i].Text())
+		if proof.HasLimit {
+			w.Notes = append(w.Notes, firewall.LimitBefore(proof.Limit))
+		}
 	}
 	if first, found := linux.FirstRule(others, o); !found || !first.LetsIn() {
 		// The undo closes the port again, so nobody could confirm it over the
@@ -243,7 +267,7 @@ func (p *part) open(w *managed.Want, wall linux.UFWState, o linux.UFWOpening) {
 		w.UndoWays = []guard.Way{guard.Console}
 	}
 	for _, r := range elsewhere(wall.Rules, o) {
-		if r.ByKit {
+		if r.OfKit() {
 			w.Blocked = append(w.Blocked, "The part firewall opened the port on another network for a connection of yours: "+r.Text()+
 				". Connect over the private network and run: sudo /opt/agent-workstation-kit/bin/wskit firewall apply")
 			continue
@@ -285,9 +309,37 @@ func (p *part) check(ctx context.Context) ([]contract.CheckResult, error) {
 		}
 		return contract.CheckResult{Name: contract.CheckName(name), Detail: wrong}
 	}
+	// What the system does now, not only what the file of UFW says (A09).
+	wallCheck := result("Firewall", active(wall), "it is active", "it is not active, so other networks can reach the server")
+	if wallCheck.OK {
+		loaded, err := p.ufw.LoadedIncoming(ctx, wall.IPv6)
+		switch {
+		case ctx.Err() != nil:
+			return nil, fmt.Errorf("read the firewall: %w", ctx.Err())
+		case err != nil:
+			wallCheck = result("Firewall", false, "", "cannot tell: wskit could not read what the system lets in now: "+err.Error())
+		case loaded == linux.UFWAllow:
+			wallCheck = result("Firewall", false, "", "the system lets in what no rule lets in, although the settings of UFW say otherwise. Load them: sudo ufw reload")
+		}
+	}
 	out := []contract.CheckResult{
 		result("NoMachine server", now.Installed && now.Running, "it runs", "it is not there or does not run"),
-		result("Firewall", active(wall), "it is active", "it is not active, so other networks can reach the server"),
+		wallCheck,
+	}
+	// The server uses its files only after a start (A32).
+	switch {
+	case !now.Running:
+	case !now.LoadedKnown:
+		out = append(out, result("Settings of the server", false, "", "cannot tell whether the server uses its settings: systemd does not say when it started, or its files changed in the same second. "+
+			"Restart it to be sure: sudo systemctl restart nxserver.service"))
+	case !now.Loaded:
+		out = append(out, result("Settings of the server", false, "",
+			"the server runs with settings from before the last change of its files. Restart it: sudo systemctl restart nxserver.service"))
+	default:
+		out = append(out, result("Settings of the server", true, "it started after the last change of its files", ""))
+	}
+	if wall.WithoutIPv6 && wall.HasIPv6 {
+		out = append(out, result("IPv6", false, "", ipv6Off))
 	}
 	if !now.Installed {
 		return out, nil

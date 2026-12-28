@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 )
@@ -48,6 +50,10 @@ type NoMachineState struct {
 	// Server and Node are the texts of the two files. Do not print them, because they
 	// can hold addresses.
 	Server, Node string
+	// Loaded says that the server that runs started after the last change of the two
+	// files, so it uses what they say. LoadedKnown is false when systemd did not say
+	// when it started, or when a file changed in the same second.
+	Loaded, LoadedKnown bool
 }
 
 // Look reads the server.
@@ -89,8 +95,42 @@ func (n NoMachine) Look(ctx context.Context) (NoMachineState, error) {
 			s.Running = true
 		}
 	}
+	if s.Running {
+		if err := n.loaded(ctx, &s); err != nil {
+			return s, err
+		}
+	}
 	s.Package, err = n.packageName(ctx)
 	return s, err
+}
+
+// loaded compares when the server started with when its files changed last. systemd
+// gives whole seconds, so a change in the second of the start leaves LoadedKnown
+// false, and so does a start that systemd does not say.
+func (n NoMachine) loaded(ctx context.Context, s *NoMachineState) error {
+	out, err := n.Host.Tool(ctx, systemctlTool, "--no-pager", cmdShow, "--timestamp=unix", "--property=ActiveEnterTimestamp", noMachineUnit)
+	if err != nil {
+		return fmt.Errorf("ask when the service of NoMachine started: %w", err)
+	}
+	value, _ := strings.CutPrefix(strings.TrimSpace(out), "ActiveEnterTimestamp=@")
+	started, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || started <= 0 {
+		return nil
+	}
+	var changed time.Time
+	for _, path := range []string{NoMachineServerConfig, NoMachineNodeConfig} {
+		info, err := os.Stat(n.Host.Path(path))
+		if err != nil {
+			return fmt.Errorf("read the settings of NoMachine: %w", err)
+		}
+		if info.ModTime().After(changed) {
+			changed = info.ModTime()
+		}
+	}
+	// In the same second, either can have come first: wskit cannot tell.
+	s.LoadedKnown = changed.Unix() != started
+	s.Loaded = changed.Unix() < started
+	return nil
 }
 
 // packageName asks dpkg. It ends with an error when it knows no such package, and that
@@ -122,6 +162,14 @@ func NoMachineValue(text, name string) string {
 
 // SettleNoMachine is the command that makes a running server read its files. It ends
 // the connections to the remote desktop. A server that is stopped stays so.
+//
+// It waits until the second of the last write of the files is over. systemd gives the
+// start in whole seconds, so only then does the start prove that the server read the
+// files (A32).
 func SettleNoMachine() []string {
-	return []string{firewallShell, "-c", restartScript, "sh", systemctlTool, noMachineUnit}
+	return []string{firewallShell, "-c", noMachineRestartScript, "sh", systemctlTool, noMachineUnit}
 }
+
+// noMachineRestartScript is restartScript with a wait of one second before the
+// restart.
+const noMachineRestartScript = `"$1" is-active --quiet "$2"; case $? in 0) /bin/sleep 1; exec "$1" --no-ask-password restart "$2";; 3|4) exit 0;; esac; exit 1`

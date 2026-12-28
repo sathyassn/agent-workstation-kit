@@ -354,12 +354,12 @@ func TestPutBackReadsTheRecordOfAlpha1(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, target := range changed.Targets {
-				if !strings.Contains(err.Error(), target.Command) {
-					t.Errorf("the message does not show %q: %v", target.Command, err)
+				if target.ByHand == "" || target.Command != "" || !strings.Contains(err.Error(), target.ByHand) {
+					t.Errorf("the message does not show %q, or shows a command: %v", target.ByHand, err)
 				}
-				runShown(t, target.Command)
+				doByHand(t, target.ByHand, "")
 			}
-			assertFiles(t, "after the shown commands", w.live(t), before)
+			assertFiles(t, "after what the message says", w.live(t), before)
 			if _, err := w.undo(t); err != nil {
 				t.Fatal(err)
 			}

@@ -7,8 +7,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
@@ -188,8 +190,8 @@ func TestUFWRuleOfSomebodyElse(t *testing.T) {
 	t.Parallel()
 	key := sshOn("tailscale0").Key()
 	for _, rule := range []string{
-		"allow in on tailscale0 to any port 22 proto tcp", "deny in on tailscale0 to any port 22 proto tcp",
-		"allow in on tailscale0 to any port 22 proto tcp comment 'mine'", "deny in on tailscale0 to any port 22 proto tcp comment 'agent-workstation-kit'",
+		"deny in on tailscale0 to any port 22 proto tcp", "deny in on tailscale0 to any port 22 proto tcp comment 'agent-workstation-kit'",
+		"limit in on tailscale0 to any port 22 proto tcp",
 	} {
 		u, m := newUFW(t, true, rule)
 		if got, err := u.Read(t.Context(), key); err != nil || got.Value != linux.RuleOfOthers {
@@ -201,9 +203,45 @@ func TestUFWRuleOfSomebodyElse(t *testing.T) {
 		if err := u.Unset(t.Context(), key); !errors.Is(err, linux.ErrRuleOfOthers) {
 			t.Errorf("%s: unset = %v", rule, err)
 		}
+		// The snapshot that an undo puts back holds no rule of the kit either.
+		if snap, err := u.Snapshot(t.Context()); err != nil || strings.Contains(string(snap.Data), linux.RuleOfKit) {
+			t.Errorf("%s: snapshot = %s, %v", rule, snap.Data, err)
+		}
 		if got := m.Changes(); len(got) != 0 {
 			t.Errorf("%s: commands = %q", rule, got)
 		}
+	}
+}
+
+// An allow of a person for the same is no value of the kit (A12). Where only IPv4 has
+// it, the kit adds its rule for IPv6 beside it, and that rule then stays: UFW would
+// delete the rule of the person with it.
+func TestUFWRuleBesideYours(t *testing.T) {
+	t.Parallel()
+	const yours = "allow in on tailscale0 to any port 22 proto tcp"
+	key := sshOn("tailscale0").Key()
+	u, m := newUFW(t, true)
+	m.SetFamilyRules([]string{yours}, nil)
+	if got, err := u.Read(t.Context(), key); !errors.Is(err, platform.ErrStateNotSet) {
+		t.Fatalf("your rule alone reads %q, %v", got.Value, err)
+	}
+	if err := u.Write(t.Context(), key, contract.State{Value: linux.RuleOfKit}); err != nil {
+		t.Fatalf("write beside your rule = %v", err)
+	}
+	if got, err := u.Read(t.Context(), key); err != nil || got.Value != linux.RuleOfKit {
+		t.Errorf("after the write: %q, %v", got.Value, err)
+	}
+	stays, _, err := u.CanGo(t.Context(), key, nil)
+	if err != nil || !strings.Contains(stays, "A rule of yours for port 22 was there before, so this rule stays") {
+		t.Errorf("CanGo = %q, %v", stays, err)
+	}
+	before := len(m.Changes())
+	var kept *platform.KeptError
+	if err := u.Unset(t.Context(), key); !errors.As(err, &kept) {
+		t.Errorf("unset = %v, want it kept", err)
+	}
+	if got := m.Changes()[before:]; len(got) != 0 {
+		t.Errorf("unset ran %q", got)
 	}
 }
 
@@ -291,6 +329,56 @@ func TestWhatIsMissingForAnOpening(t *testing.T) {
 	}
 }
 
+func TestUFWWorksChecksEachAddressFamily(t *testing.T) {
+	t.Parallel()
+	const (
+		allowExact = "allow in on tailscale0 to any port 22 proto tcp"
+		denyExact  = "deny in on tailscale0 to any port 22 proto tcp"
+		allowBroad = "allow in on tailscale0"
+		denyBroad  = "deny in on tailscale0"
+	)
+	for name, tc := range map[string]struct {
+		v4, v6 []string
+		wantOK bool
+	}{
+		"broader allow only for IPv4, IPv6 empty": {
+			v4: []string{allowBroad}, v6: nil, wantOK: false,
+		},
+		"broader allow only for IPv4, IPv6 denies": {
+			v4: []string{allowBroad}, v6: []string{denyBroad}, wantOK: false,
+		},
+		"exact allow for IPv4, exact deny for IPv6": {
+			v4: []string{allowExact}, v6: []string{denyExact}, wantOK: false,
+		},
+		"exact allow for IPv4, restricted source for IPv6": {
+			v4: []string{allowExact}, v6: []string{"allow in on tailscale0 from 2001:db8::7 to any port 22 proto tcp"}, wantOK: false,
+		},
+		"exact allow for IPv4, deny before allow for IPv6": {
+			v4: []string{allowExact}, v6: []string{"deny 22/tcp", allowExact}, wantOK: false,
+		},
+		"allow for IPv4, allow out only for IPv6": {
+			v4: []string{allowExact}, v6: []string{"allow out on tailscale0 to any port 22 proto tcp"}, wantOK: false,
+		},
+		"broader allow for both IPv4 and IPv6": {
+			v4: []string{allowBroad}, v6: []string{allowBroad}, wantOK: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			u, m := newUFW(t, true)
+			m.SetFamilyRules(tc.v4, tc.v6)
+			s, err := u.Look(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := s.Works(sshOn("tailscale0"))
+			if (got == "") != tc.wantOK {
+				t.Errorf("Works = %q, wantOK %t", got, tc.wantOK)
+			}
+		})
+	}
+}
+
 func TestLocalNetworks(t *testing.T) {
 	t.Parallel()
 	u, m := newUFW(t, false)
@@ -326,6 +414,71 @@ func TestUFWThatSomebodyRemoved(t *testing.T) {
 	}
 }
 
+// A unit is restarted only when it runs, and it stays as it is only when systemctl
+// says that it does not run or is not there. Any other answer fails, so a change of
+// the settings is never reported while the running server still uses the old ones.
+func TestRestartScriptFailsOnProbeError(t *testing.T) {
+	t.Parallel()
+	for name, settle := range map[string]func() []string{"NoMachine": linux.SettleNoMachine, "Avahi": linux.SettleAvahi} {
+		for status, want := range map[int]struct {
+			said  string
+			fails bool
+		}{
+			0: {"is-active restart", false},
+			1: {"is-active", true},
+			3: {"is-active", false},
+			4: {"is-active", false},
+			5: {"is-active", true},
+		} {
+			dir := t.TempDir()
+			said := filepath.Join(dir, "said")
+			systemctl := filepath.Join(dir, "systemctl")
+			script := "#!/bin/sh\nif [ \"$1\" = is-active ]; then echo is-active >> " + said + "; exit " + strconv.Itoa(status) +
+				"; fi\necho restart >> " + said + "\n"
+			if err := os.WriteFile(systemctl, []byte(script), 0o700); err != nil { //nolint:gosec // a program of the test
+				t.Fatal(err)
+			}
+			argv := slices.Clone(settle())
+			argv[len(argv)-2] = systemctl
+			out, err := exec.CommandContext(t.Context(), argv[0], argv[1:]...).CombinedOutput() //nolint:gosec // the command of the kit with a program of the test
+			if (err != nil) != want.fails {
+				t.Errorf("%s, status %d: %v: %s, want an error: %t", name, status, err, out, want.fails)
+			}
+			data, _ := os.ReadFile(said) //nolint:gosec // below the test's own folder
+			if got := strings.Join(strings.Fields(string(data)), " "); got != want.said {
+				t.Errorf("%s, status %d: systemctl was called for %q, want %q", name, status, got, want.said)
+			}
+		}
+	}
+}
+
+// The restart of NoMachine comes in a later second than the last write before it, so
+// the start time that systemd gives proves the order (A32).
+func TestNoMachineRestartsInALaterSecond(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	said := filepath.Join(dir, "said")
+	systemctl := filepath.Join(dir, "systemctl")
+	script := "#!/bin/sh\nif [ \"$1\" = is-active ]; then exit 0; fi\n/bin/date +%s > " + said + "\n"
+	if err := os.WriteFile(systemctl, []byte(script), 0o700); err != nil { //nolint:gosec // a program of the test
+		t.Fatal(err)
+	}
+	written := time.Now().Unix() // the last write of the files
+	argv := slices.Clone(linux.SettleNoMachine())
+	argv[len(argv)-2] = systemctl
+	if out, err := exec.CommandContext(t.Context(), argv[0], argv[1:]...).CombinedOutput(); err != nil { //nolint:gosec // the command of the kit with a program of the test
+		t.Fatalf("%v: %s", err, out)
+	}
+	data, err := os.ReadFile(said) //nolint:gosec // below the test's own folder
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+	if err != nil || restarted <= written {
+		t.Errorf("restarted in second %d, the last write was in second %d: %v", restarted, written, err)
+	}
+}
+
 // The script runs with a real shell and made-up programs of UFW.
 func TestSettleUFW(t *testing.T) {
 	t.Parallel()
@@ -333,11 +486,21 @@ func TestSettleUFW(t *testing.T) {
 		config string
 		loaded bool
 		want   string
+		// fails: the script ends with an error and leaves UFW as it is.
+		fails bool
 	}{
-		"on":                          {"ENABLED=yes\n", true, "force-reload"},
-		"on, and the rules are gone":  {"# comment\nENABLED=yes\n", false, "force-reload"},
-		"off":                         {"ENABLED=no\n", false, ""},
-		"off, and the rules are left": {"ENABLED=no\n", true, "force-stop"},
+		"on":                          {"ENABLED=yes\n", true, "force-reload", false},
+		"on, and the rules are gone":  {"# comment\nENABLED=yes\n", false, "force-reload", false},
+		"off":                         {"ENABLED=no\n", false, "", false},
+		"off, and the rules are left": {"ENABLED=no\n", true, "force-stop", false},
+		// As UFW.Read reads the file.
+		"on, quoted by hand":           {"ENABLED='yes'\n", true, "force-reload", false},
+		"on, with blanks and capitals": {"  ENABLED=\"YES\"  \r\n", true, "force-reload", false},
+		"on in the last line":          {"ENABLED=no\nENABLED=yes", true, "force-reload", false},
+		"off, quoted by hand":          {"ENABLED='no'\n", true, "force-stop", false},
+		"another value":                {"ENABLED=maybe\n", true, "", true},
+		"no value":                     {"# nothing\n", true, "", true},
+		"a file that cannot be read":   {"", true, "", true},
 	} {
 		dir := t.TempDir()
 		said := filepath.Join(dir, "said")
@@ -355,11 +518,14 @@ func TestSettleUFW(t *testing.T) {
 		argv[len(argv)-3] = program("ufw-init", "echo \"$1\" >> "+said+"\n")
 		argv[len(argv)-2] = filepath.Join(dir, "ufw.conf")
 		argv[len(argv)-1] = program("iptables", map[bool]string{true: "exit 0\n", false: "exit 1\n"}[tc.loaded])
-		if err := os.WriteFile(argv[len(argv)-2], []byte(tc.config), 0o600); err != nil {
-			t.Fatal(err)
+		if tc.config != "" {
+			if err := os.WriteFile(argv[len(argv)-2], []byte(tc.config), 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
-		if out, err := exec.CommandContext(context.WithoutCancel(t.Context()), argv[0], argv[1:]...).CombinedOutput(); err != nil { //nolint:gosec // the command of the kit with programs of the test
-			t.Errorf("%s: %v: %s", name, err, out)
+		out, err := exec.CommandContext(context.WithoutCancel(t.Context()), argv[0], argv[1:]...).CombinedOutput() //nolint:gosec // the command of the kit with programs of the test
+		if (err != nil) != tc.fails {
+			t.Errorf("%s: %v: %s, want an error: %t", name, err, out, tc.fails)
 		}
 		data, err := os.ReadFile(said) //nolint:gosec // below the test's own folder
 		if got := strings.TrimSpace(string(data)); got != tc.want || (err != nil && tc.want != "") {

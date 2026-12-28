@@ -48,9 +48,9 @@ func restart(unit string) []string {
 }
 
 // runScript runs a job once and waits for it, but only while another unit is active,
-// so it does nothing after an undo. How the job ended is in its status, which the
-// check of the part reads.
-const runScript = `"$1" is-active --quiet "$2" || exit 0; "$1" --no-ask-password start "$3"; exit 0`
+// so it does nothing after an undo. A job that fails fails the script, and so does a
+// question to systemd without an answer: nobody can say then that the job ran.
+const runScript = `"$1" is-active --quiet "$2"; case $? in 0) exec "$1" --no-ask-password start "$3";; 3|4) exit 0;; esac; exit 1`
 
 func runJob() []string {
 	return []string{shell, "-c", runScript, "sh", systemctl, interfaceUnit, refreshUnit}

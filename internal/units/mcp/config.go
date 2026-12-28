@@ -309,6 +309,33 @@ func (c config) turnedOff(id string) bool {
 	}
 }
 
+// extraKeys returns the sorted names of settings on server id outside the
+// catalog entry (such as enabled, disabled, timeouts or tool approvals).
+func (c config) extraKeys(id string) []string {
+	v, ok := c.server(id)
+	if !ok {
+		return nil
+	}
+	settings, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	var keys []string
+	for name, val := range settings {
+		switch {
+		case slices.Contains(managed(), name):
+		case name == keyEnv:
+			if env, ok := val.(map[string]any); !ok || len(env) > 0 {
+				keys = append(keys, name)
+			}
+		default:
+			keys = append(keys, name)
+		}
+	}
+	slices.Sort(keys)
+	return keys
+}
+
 // setting is one setting of a server as this program calls it.
 type setting struct {
 	name  string

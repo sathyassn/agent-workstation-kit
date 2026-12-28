@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -74,7 +75,7 @@ func TestNextNamesCommandsThatSetupTakes(t *testing.T) {
 				} else if !slices.Equal(n.ApplyArgv, append(slices.Clone(argv), "--"+flagApply)) {
 					t.Errorf("%s on %s: preview %q, apply %q", id, system, argv, n.ApplyArgv)
 				}
-				var out bytes.Buffer
+				var out lockedBuffer
 				opts.Stdout, opts.Stderr = &out, &out
 				err := Execute(ctx, argv[1:], opts)
 				var e *Error
@@ -98,11 +99,15 @@ func TestPlanningCommands(t *testing.T) {
 		errOut.Reset()
 		return Execute(t.Context(), args, Options{
 			Stdout: &out, Stderr: &errOut, Getenv: func(name string) string {
-				if name == "XDG_STATE_HOME" {
+				switch name {
+				case "XDG_STATE_HOME":
 					return dir
+				case homeEnv:
+					return dir // the home of the account
 				}
 				return ""
 			},
+			accountHome: dir,
 		})
 	}
 	freshCode := ExitCodeFor(run("next", "--json"))
@@ -197,5 +202,49 @@ func TestPlanConfigurationAndNamedUnits(t *testing.T) {
 		if u.ID == contract.UnitVPN && (u.Outcome == nil || !strings.Contains(u.Reason, "Removed")) {
 			t.Errorf("removal was ignored: %+v", u)
 		}
+	}
+}
+
+// When the system cannot name the account's home, plan --export-plan still
+// exports the plan, skips writing last-plan.json, and says so in one sentence.
+func TestPlanExportSkipsLastPlanPointerWithoutSystemHome(t *testing.T) {
+	t.Parallel()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	xdgState := filepath.Join(dir, "xdg-state")
+	exportPath := filepath.Join(dir, "exported-plan.json")
+	var out, errOut bytes.Buffer
+	err = Execute(t.Context(), []string{
+		"plan", "--platform", "ubuntu-24.04", "--export-plan", exportPath, "--json",
+	}, Options{
+		Stdout: &out,
+		Stderr: &errOut,
+		Getenv: func(k string) string {
+			if k == xdgStateHomeEnv {
+				return xdgState
+			}
+			return ""
+		},
+		AgentPlacement: &AgentPlacementHooks{
+			LookupUID: func(string) (*user.User, error) {
+				return nil, user.UnknownUserIdError(0)
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("plan --export-plan without system home: %v (stderr=%q)", err, errOut.String())
+	}
+	exported, err := os.ReadFile(exportPath) //nolint:gosec // test-owned temporary export
+	if err != nil || string(exported) != out.String() {
+		t.Fatalf("exported plan missing or differs from stdout: err=%v", err)
+	}
+	pointer := filepath.Join(xdgState, kitFolderName, lastPlanFile)
+	if _, err := os.Stat(pointer); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("last-plan pointer was written at %s: %v", pointer, err)
+	}
+	if !strings.Contains(errOut.String(), "without writing "+lastPlanFile) {
+		t.Fatalf("stderr did not note skipped pointer: %q", errOut.String())
 	}
 }

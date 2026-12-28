@@ -430,12 +430,23 @@ func TestShellPartRefusals(t *testing.T) {
 		opts := h.options(h.table.Spawn())
 		opts.Getenv = func(string) string { return "" }
 		h.unchanged(t, func() {
-			for _, args := range [][]string{applyShell, revertShell, {"shell", "status"}} {
+			// A change and an undo stop.
+			for _, args := range [][]string{applyShell, append(slices.Clone(revertShell), "--apply")} {
 				r := runCLIWithOpts(opts, args...)
 				var e *Error
 				if !errors.As(r.err, &e) || e.Rule != rulePartAccount {
 					t.Fatalf("%v without HOME: %v", args, r.err)
 				}
+			}
+			// A command that only reads, also the preview of an undo, goes on
+			// with the home of the account, says so, and ends as with HOME set.
+			for _, args := range [][]string{{"shell", "status"}, revertShell} {
+				want := runCLIWithOpts(h.options(h.table.Spawn()), args...)
+				r := runCLIWithOpts(opts, args...)
+				if got, code := ExitCodeFor(r.err), ExitCodeFor(want.err); got != contract.ExitDone || got != code || r.stdout != want.stdout {
+					t.Fatalf("%v without HOME = %d %v\n%s\nwith HOME = %d %v\n%s", args, got, r.err, r.stdout, code, want.err, want.stdout)
+				}
+				says(t, r.stderr, "Note: HOME is not set. wskit reads the home of this account")
 			}
 		})
 	})

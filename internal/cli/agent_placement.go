@@ -60,6 +60,8 @@ type AgentPlacementHooks struct {
 	MoveScope     func(context.Context, []int) error
 	MoveProcess   func(context.Context, int) error
 	CheckHost     func(context.Context, planner.Plan) error
+	LookupUser    func(string) (*user.User, error)
+	LookupUID     func(string) (*user.User, error)
 	JournalDir    string
 	HostLock      string
 	StateDir      string
@@ -126,7 +128,8 @@ type agentPlacementRevertDocument struct {
 	Targets       []string                    `json:"targets"`
 	Steps         []agentplacement.RevertStep `json:"steps,omitempty"`
 	// Digest starts with the approval value.
-	Digest contract.Digest `json:"digest,omitempty"`
+	Digest        contract.Digest `json:"digest,omitempty"`
+	OtherJournals []string        `json:"other_journals,omitempty"`
 }
 
 type resolvedAgentPlacement struct {
@@ -254,12 +257,22 @@ func resolveAgentPlacement(ctx context.Context, opts Options, flags *sharedFlags
 		}
 	}
 
+	var home string
+	if planData != nil {
+		home, err = placementPlanHome(opts, *planData, flags.apply)
+	} else {
+		home, err = placementHome(opts)
+	}
+	if err != nil {
+		return resolvedAgentPlacement{}, err
+	}
+
 	switch {
 	case planData != nil:
 		// A plan file excludes --config, so cfg holds nothing else.
 		cfg.Topology = planData.Topology
 	case flags.config == "" && topologyFlag == "":
-		last, err := rememberedPlacement(ctx, opts, placementHome(opts))
+		last, err := rememberedPlacement(ctx, opts, home)
 		if err != nil {
 			return resolvedAgentPlacement{}, err
 		}
@@ -282,7 +295,7 @@ func resolveAgentPlacement(ctx context.Context, opts Options, flags *sharedFlags
 	}
 
 	apOpts := agentplacement.Options{
-		Home:      placementHome(opts),
+		Home:      home,
 		OS:        osName,
 		Topology:  topology,
 		ShellHook: apCfg.ShellHook,
@@ -314,6 +327,311 @@ func resolveAgentPlacement(ctx context.Context, opts Options, flags *sharedFlags
 	}, nil
 }
 
+func cleanResolvedHome(home string) string {
+	if !filepath.IsAbs(home) || filepath.Clean(home) == "/" {
+		return ""
+	}
+	home = filepath.Clean(home)
+	if resolved, err := filepath.EvalSymlinks(home); err == nil {
+		return resolved
+	}
+	return home
+}
+
+// systemAccountHome returns the home folder of the current effective UID from
+// the system user database (ignoring HOME), resolving links. If the system
+// cannot return a usable home folder, it refuses rather than falling back to
+// HOME. Test-only fields (AgentPlacement.Home, accountHome) are never populated
+// by the shipped program from flags or environment variables.
+func systemAccountHome(opts Options) (string, error) {
+	if opts.AgentPlacement != nil && opts.AgentPlacement.Home != "" {
+		if home := cleanResolvedHome(opts.AgentPlacement.Home); home != "" {
+			return home, nil
+		}
+		return "", NewRefusal(rulePartAccount, fmt.Errorf("configured home folder %q cannot be used", opts.AgentPlacement.Home))
+	}
+	if opts.accountHome != "" {
+		if home := cleanResolvedHome(opts.accountHome); home != "" {
+			return home, nil
+		}
+		return "", NewRefusal(rulePartAccount, fmt.Errorf("account home folder %q cannot be used", opts.accountHome))
+	}
+	if home := testAccountHomeOverride(opts); home != "" {
+		return home, nil
+	}
+	curUID := opts.effectiveUID()
+	lookupID := user.LookupId
+	if opts.AgentPlacement != nil {
+		if opts.AgentPlacement.UID != nil {
+			curUID = *opts.AgentPlacement.UID
+		}
+		if opts.AgentPlacement.LookupUID != nil {
+			lookupID = opts.AgentPlacement.LookupUID
+		}
+	}
+	u, err := lookupID(strconv.Itoa(curUID))
+	if err != nil {
+		return "", NewRefusal(rulePartAccount, fmt.Errorf("cannot determine the home folder of UID %d from the system account database: %w", curUID, err))
+	}
+	home := cleanResolvedHome(u.HomeDir)
+	if home == "" {
+		return "", NewRefusal(rulePartAccount, fmt.Errorf("system account database gives an unusable home folder %q for UID %d", u.HomeDir, curUID))
+	}
+	return home, nil
+}
+
+// checkAccountHome enforces one rule at the start of every non-root command that
+// writes into, or decides by, the home of the account, so that no part writes into a
+// wrong home folder:
+//   - apply, undo, resume and settle stop before reading or writing anything when HOME
+//     is missing or disagrees with the system account home;
+//   - commands that only read go on with the system account home and say so in one
+//     line on stderr;
+//   - commands that do not use the home of the account, such as a machine part or a
+//     job that passes through, are not checked and print nothing.
+func checkAccountHome(cmd *cobra.Command, opts Options, flags *sharedFlags) error {
+	switch cmd.Name() {
+	case helpCommand, "version", "completion", cobra.ShellCompRequestCmd, cobra.ShellCompNoDescRequestCmd:
+		return nil
+	}
+	if opts.effectiveUID() == 0 || !needsAccountHome(cmd, opts) {
+		return nil
+	}
+	return enforceAccountHome(cmd, opts, mustMatchAccountHome(cmd, flags))
+}
+
+// enforceAccountHome checks HOME against the system account home. When mustMatch
+// is true, a missing or mismatched HOME stops the command before any I/O; when
+// false, it prints a one-line note on stderr and lets read-only work continue.
+func enforceAccountHome(cmd *cobra.Command, opts Options, mustMatch bool) error {
+	if opts.effectiveUID() == 0 {
+		return nil
+	}
+	sysHome, err := systemAccountHome(opts)
+	if err != nil {
+		if mustMatch {
+			return err
+		}
+		return nil
+	}
+	envHome := opts.Getenv(homeEnv)
+	if envHome != "" && cleanResolvedHome(envHome) == sysHome {
+		return nil
+	}
+	switch {
+	case mustMatch:
+		return NewRefusal(rulePartAccount, otherHomeError{env: envHome, home: sysHome})
+	case envHome == "":
+		cmd.PrintErrln(fmt.Sprintf("Note: HOME is not set. wskit reads the home of this account, %s, and changes nothing.", sysHome))
+	default:
+		cmd.PrintErrln(fmt.Sprintf("Note: HOME points to %s, but the home of this account is %s. wskit reads %s and changes nothing; set HOME to %s before changing or undoing anything.", envHome, sysHome, sysHome, sysHome))
+	}
+	return nil
+}
+
+// otherHomeError is the refusal of a change while HOME is not the home of the
+// account. Its text is a whole sentence for a person.
+type otherHomeError struct {
+	// env is HOME, or empty when it is not set. home is the home of the account.
+	env, home string
+}
+
+func (e otherHomeError) Error() string {
+	if e.env == "" {
+		return fmt.Sprintf("HOME is not set, but the home of this account is %s. Start the command again with HOME set to %s.", e.home, e.home)
+	}
+	return fmt.Sprintf("HOME points to %s, but the home of this account is %s. Start the command again with HOME set to %s.", e.env, e.home, e.home)
+}
+
+// mustMatchAccountHome reports whether cmd writes, undoes, or recovers.
+func mustMatchAccountHome(cmd *cobra.Command, flags *sharedFlags) bool {
+	if flags.apply {
+		return true
+	}
+	for c := cmd; c != nil; c = c.Parent() {
+		if c.Name() == contract.VerbResume.String() {
+			return true
+		}
+	}
+	return false
+}
+
+// needsAccountHome reports whether cmd acts on files under an account's home. The
+// commands of workloads do so only on a Mac; on Ubuntu workloads is a part of the
+// machine.
+func needsAccountHome(cmd *cobra.Command, opts Options) bool {
+	for c := cmd; c != nil; c = c.Parent() {
+		switch c.Name() {
+		case contract.VerbResume.String():
+			return true
+		case contract.VerbRevert.String():
+			if c.Parent() == c.Root() {
+				return true
+			}
+		case contract.CmdSetup.String():
+			return setupNeedsAccountHome(c, opts)
+		}
+		if unitNeedsAccountHome(contract.UnitID(c.Name()), opts) {
+			return true
+		}
+	}
+	return false
+}
+
+// setupNeedsAccountHome reports whether a setup command with --unit names a
+// unit that touches an account's home. Without --unit, runSetup decides from
+// the units that the built plan actually holds for this account.
+func setupNeedsAccountHome(cmd *cobra.Command, opts Options) bool {
+	f := cmd.Flags().Lookup(flagUnit)
+	if f == nil {
+		return false
+	}
+	v, ok := f.Value.(*unitListValue)
+	if !ok || len(v.units) == 0 {
+		return false
+	}
+	return slices.ContainsFunc(v.units, func(id contract.UnitID) bool {
+		return unitNeedsAccountHome(id, opts)
+	})
+}
+
+func unitNeedsAccountHome(id contract.UnitID, opts Options) bool {
+	switch id {
+	case contract.UnitAgentPlacement, contract.UnitOrca,
+		contract.UnitRunawayWatch, contract.UnitAgentSettings:
+		return true
+	}
+	if id != contract.UnitWorkloads || workloadsOfAccount(opts) {
+		if _, ok := findAccountPart(id); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// otherPlacementJournals returns any existing agent-placement journal folders
+// under another home (HOME when it differs from sysHome) or the default state
+// path under sysHome when currentJournalDir lives elsewhere. It only stats the
+// paths and never opens or uses them.
+func otherPlacementJournals(opts Options, sysHome, currentJournalDir string) []string {
+	current := cleanResolvedHome(currentJournalDir)
+	var candidates []string
+	if envHome := cleanResolvedHome(opts.Getenv(homeEnv)); envHome != "" && envHome != sysHome {
+		candidates = append(candidates, filepath.Join(envHome, ".local", "state", kitFolderName, apJournalDirName))
+	}
+	if sysHome != "" {
+		candidates = append(candidates, filepath.Join(sysHome, ".local", "state", kitFolderName, apJournalDirName))
+	}
+	seen := map[string]bool{}
+	var dirs []string
+	for _, cand := range candidates {
+		resolved := cleanResolvedHome(cand)
+		if resolved == "" || resolved == current || seen[resolved] {
+			continue
+		}
+		seen[resolved] = true
+		if _, err := os.Lstat(resolved); err == nil {
+			dirs = append(dirs, resolved)
+		}
+	}
+	slices.Sort(dirs)
+	return dirs
+}
+
+func formatOtherPlacementJournals(dirs []string) string {
+	if len(dirs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, dir := range dirs {
+		b.WriteString("Older agent-placement journal at " + dir + ": this version does not undo it; the version that wrote it can.\n")
+	}
+	return b.String()
+}
+
+// legacyHomeJournals checks whether HOME points to a different folder than the
+// system home and already contains one or more journals from an earlier version
+// (matching part when non-empty). It only stats the paths and never opens or
+// uses those journals.
+func legacyHomeJournals(opts Options, sysHome string, part contract.UnitID) (envHome string, dirs []string) {
+	envHome = cleanResolvedHome(opts.Getenv("HOME"))
+	if envHome == "" || envHome == sysHome {
+		return "", nil
+	}
+	_, _, sysState, err := resolveAgentPlacementStatePaths(opts, sysHome)
+	if err != nil {
+		return "", nil
+	}
+	legacyDir, legacyLock, legacyState, err := resolveAgentPlacementStatePaths(opts, envHome)
+	if err != nil || legacyState == sysState {
+		return "", nil
+	}
+	for _, j := range accountJournals(legacyDir, legacyLock, legacyState) {
+		if part != "" && j.unit != part {
+			continue
+		}
+		if _, err := os.Lstat(j.dir); err == nil {
+			dirs = append(dirs, j.dir)
+		}
+	}
+	slices.Sort(dirs)
+	return envHome, dirs
+}
+
+// placementPlanHome resolves the account and system home directory bound to an
+// exported plan. On apply it refuses any UID mismatch or unresolvable target
+// account; for both preview and apply it binds to the system account's home
+// rather than HOME.
+func placementPlanHome(opts Options, plan planner.Plan, apply bool) (string, error) {
+	agent := plan.Accounts.Agent
+	if agent == "" {
+		return systemAccountHome(opts)
+	}
+	curUID := opts.effectiveUID()
+	lookup := user.Lookup
+	if opts.AgentPlacement != nil {
+		if opts.AgentPlacement.UID != nil {
+			curUID = *opts.AgentPlacement.UID
+		}
+		if opts.AgentPlacement.LookupUser != nil {
+			lookup = opts.AgentPlacement.LookupUser
+		}
+	}
+	u, err := lookup(agent)
+	if apply {
+		if curUID == 0 {
+			return "", NewRefusal(rulePartAccount, fmt.Errorf("agent-placement runs as %s, not as root", agent))
+		}
+		if err != nil {
+			if plan.Topology == contract.TopologySingle && agent == planner.DefaultSetupAccount {
+				return systemAccountHome(opts)
+			}
+			return "", NewRefusal(rulePartAccount, fmt.Errorf("plan targets agent account %q, which cannot be resolved on this machine; run as %s", agent, agent))
+		}
+		agentUID, err := strconv.Atoi(u.Uid)
+		if err != nil {
+			return "", NewRefusal(rulePartAccount, fmt.Errorf("plan targets agent account %q with unreadable UID %q", agent, u.Uid))
+		}
+		if agentUID != curUID {
+			return "", NewRefusal(rulePartAccount, fmt.Errorf("plan targets agent account %q (UID %d), but this command runs as UID %d; run it as %s", agent, agentUID, curUID, agent))
+		}
+		home := cleanResolvedHome(u.HomeDir)
+		if home == "" {
+			return "", NewRefusal(rulePartAccount, fmt.Errorf("plan targets agent account %q with unusable home folder %q", agent, u.HomeDir))
+		}
+		return home, nil
+	}
+	if err == nil {
+		if home := cleanResolvedHome(u.HomeDir); home != "" {
+			return home, nil
+		}
+	}
+	if plan.Topology == contract.TopologySingle && agent == planner.DefaultSetupAccount {
+		return systemAccountHome(opts)
+	}
+	return filepath.Join("/srv/accounts", agent), nil
+}
+
 // accountTopology takes the topology from the flag, then the configuration,
 // then its purpose. Without any of them the account is the person's own.
 func accountTopology(cfg planner.Config, topologyFlag string) (contract.Topology, error) {
@@ -333,16 +651,6 @@ func accountTopology(cfg planner.Config, topologyFlag string) (contract.Topology
 	return topology, nil
 }
 
-func resolveAccountHome(opts Options) string {
-	if home := opts.Getenv("HOME"); filepath.IsAbs(home) {
-		return filepath.Clean(home)
-	}
-	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
-		return filepath.Clean(home)
-	}
-	return ""
-}
-
 func resolveAccountName(opts Options, cfg planner.Config, p *planner.Plan) string {
 	if p != nil && p.Accounts.Agent != "" {
 		return p.Accounts.Agent
@@ -359,17 +667,30 @@ func resolveAccountName(opts Options, cfg planner.Config, p *planner.Plan) strin
 	return apDefaultAccount
 }
 
-func previewAccountHome(p planner.Plan, opts Options) string {
+func previewAccountHome(p planner.Plan, opts Options) (string, error) {
+	account := p.Accounts.Agent
 	if !p.PreviewOnly {
-		if home := opts.Getenv("HOME"); filepath.IsAbs(home) && filepath.Clean(home) != "/" {
-			return filepath.Clean(home)
+		if account != "" {
+			lookup := user.Lookup
+			if opts.AgentPlacement != nil && opts.AgentPlacement.LookupUser != nil {
+				lookup = opts.AgentPlacement.LookupUser
+			}
+			if u, err := lookup(account); err == nil {
+				if home := cleanResolvedHome(u.HomeDir); home != "" {
+					return home, nil
+				}
+			}
+			if p.Topology == contract.TopologySingle && account == planner.DefaultSetupAccount {
+				return systemAccountHome(opts)
+			}
+		} else {
+			return systemAccountHome(opts)
 		}
 	}
-	account := p.Accounts.Agent
 	if account == "" {
 		account = apDefaultAccount
 	}
-	return filepath.Join("/srv/accounts", account)
+	return filepath.Join("/srv/accounts", account), nil
 }
 
 func renderWorkflowAgentPlacement(p planner.Plan, opts Options) (string, error) {
@@ -383,9 +704,13 @@ func renderWorkflowAgentPlacement(p planner.Plan, opts Options) (string, error) 
 	if !selected {
 		return "", nil
 	}
+	home, err := previewAccountHome(p, opts)
+	if err != nil {
+		return "", err
+	}
 	cfg := p.AgentPlacementConfig()
 	u, err := agentplacement.New(agentplacement.Options{
-		Home:      previewAccountHome(p, opts),
+		Home:      home,
 		OS:        p.Target.OS,
 		Topology:  p.Topology,
 		ShellHook: cfg.ShellHook,
@@ -566,14 +891,20 @@ func agentPlacementStatePaths(opts Options, home string, create bool) (journalDi
 
 // accountStateDir finds the kit's private state folder of the account and
 // resolves links in its path. It creates the folder only when create is set,
-// so a read-only command leaves nothing behind.
+// so a read-only command leaves nothing behind. XDG_STATE_HOME counts only while
+// HOME is the home of the account: with HOME missing or elsewhere, the command
+// reads the account's own folder, as its note says (checkAccountHome).
 func accountStateDir(opts Options, override, home string, create bool) (string, error) {
 	stateDir := override
 	if stateDir == "" {
-		stateDir = planStateDir(opts)
-	}
-	if stateDir == "" && home != "" {
-		stateDir = filepath.Join(home, ".local", "state", kitFolderName)
+		ownHome := home == "" || cleanResolvedHome(opts.Getenv(homeEnv)) == cleanResolvedHome(home)
+		if base := opts.Getenv(xdgStateHomeEnv); filepath.IsAbs(base) && ownHome {
+			stateDir = filepath.Join(base, kitFolderName)
+		} else if home != "" {
+			stateDir = filepath.Join(home, ".local", "state", kitFolderName)
+		} else {
+			stateDir = envStateDir(opts)
+		}
 	}
 	if stateDir == "" {
 		return "", fmt.Errorf("%w has no place, because the account has no home folder", errStateFolder)
@@ -1034,8 +1365,12 @@ func runAgentPlacementRevert(cmd *cobra.Command, opts Options, flags *sharedFlag
 	if err != nil {
 		return err
 	}
+	otherJournals := otherPlacementJournals(opts, r.home, journalDir)
 	active, steps := undo.active, undo.steps
 	if len(active) == 0 {
+		if len(otherJournals) > 0 {
+			return NewRefusal(ruleJournalFolder, fmt.Errorf("no changes of agent-placement are recorded under %s.\n%s", r.home, strings.TrimSuffix(formatOtherPlacementJournals(otherJournals), "\n")))
+		}
 		doc := agentPlacementRevertDocument{SchemaVersion: apSchemaVersion, Unit: contract.UnitAgentPlacement, Targets: []string{}}
 		nothing := strings.TrimSuffix(partUndoCommand(contract.UnitAgentPlacement).nothing, "\n")
 		if err := configRenderer(cmd, flags.json).WriteResult(doc, nothing); err != nil {
@@ -1050,11 +1385,13 @@ func runAgentPlacementRevert(cmd *cobra.Command, opts Options, flags *sharedFlag
 		Targets:       uniqueActiveRevertTargets(active),
 		Steps:         steps,
 		Digest:        undo.digest,
+		OtherJournals: otherJournals,
 	}
 	phrase := engine.ApprovalPhrase(doc.Digest)
 	if !flags.apply {
 		warnLooseFolders(cmd, journalDir)
 		text := formatPlacementUndo("Undo all changes of agent-placement:", steps, false) +
+			formatOtherPlacementJournals(otherJournals) +
 			"Nothing was changed yet. To do this, run:\n  " + programName + " " + partUndoCommand(contract.UnitAgentPlacement).args +
 			" " + strings.Join(approveArgs(phrase), " ")
 		if err := configRenderer(cmd, flags.json).WriteResult(doc, text); err != nil {
@@ -1098,7 +1435,7 @@ func runAgentPlacementRevert(cmd *cobra.Command, opts Options, flags *sharedFlag
 		return rootStepError(err)
 	}
 	doc.Applied = true
-	text := formatPlacementUndo("Reverted agent-placement:", steps, true)
+	text := formatPlacementUndo("Reverted agent-placement:", steps, true) + formatOtherPlacementJournals(otherJournals)
 	if err := configRenderer(cmd, flags.json).WriteResult(doc, strings.TrimSuffix(text, "\n")); err != nil {
 		return fmt.Errorf("write agent-placement revert result: %w", err)
 	}

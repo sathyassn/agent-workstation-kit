@@ -281,10 +281,22 @@ type startupFile struct {
 }
 
 // startupFiles are the files read by login and interactive non-login zsh and
-// bash. Bash reads the first of .bash_profile, .bash_login and .profile that
-// exists, so the hook goes there; with none, .profile is created because it
-// does not hide another file.
+// bash. When the hook is on, bash reads the first of .bash_profile, .bash_login
+// and .profile that exists, so the hook goes there; with none, .profile is
+// created because it does not hide another file. When the hook is off, all
+// three bash login files are planned and verified so no earlier block stays
+// behind after another login file appeared.
 func (u *Unit) startupFiles() []startupFile {
+	if !u.hook {
+		return []startupFile{
+			{filepath.Join(u.home, ".zprofile"), shellZsh},
+			{filepath.Join(u.home, ".zshrc"), shellZsh},
+			{filepath.Join(u.home, bashLogins[0]), shellBash},
+			{filepath.Join(u.home, bashLogins[1]), shellBash},
+			{filepath.Join(u.home, bashLogins[2]), shellBash},
+			{filepath.Join(u.home, ".bashrc"), shellBash},
+		}
+	}
 	login := filepath.Join(u.home, bashLogins[2])
 	for _, name := range bashLogins[:2] {
 		p := filepath.Join(u.home, name)

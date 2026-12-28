@@ -139,7 +139,8 @@ func (u *Unit) writeTicket() error {
 	return nil
 }
 
-// ticketFits reports whether app is the one Prepare checked for this request.
+// ticketFits reports whether app is the one Prepare checked for this request
+// and still passes signature and version verification.
 func (u *Unit) ticketFits(ctx context.Context, app string) bool {
 	data, err := readFile(ctx, u.ticketPath())
 	if err != nil || data == nil {
@@ -150,7 +151,18 @@ func (u *Unit) ticketFits(ctx context.Context, app string) bool {
 		return false
 	}
 	inode, ok := inodeOf(app)
-	return ok && inode == t.Inode
+	if !ok || inode != t.Inode {
+		return false
+	}
+	return u.verifyBundle(ctx, app)
+}
+
+func (u *Unit) verifyBundle(ctx context.Context, app string) bool {
+	if err := u.tools.CheckApp(ctx, app, BundleID, TeamID); err != nil {
+		return false
+	}
+	version, err := u.tools.AppVersion(ctx, app)
+	return err == nil && version == u.version
 }
 
 func inodeOf(dir string) (uint64, bool) {

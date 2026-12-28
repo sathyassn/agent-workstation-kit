@@ -297,6 +297,45 @@ func (r HostReader) onlyRootChanges(path string) (fs.FileInfo, error) {
 	return info, nil
 }
 
+// CheckTrustedFile checks that path is absolute and that every component along
+// the full symlink path, up to and including the resolved regular file, belongs
+// to root and cannot be written by group or others. It returns the resolved path.
+func (r HostReader) CheckTrustedFile(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("%w: %q is not absolute", ErrUntrustedBinary, path)
+	}
+	real, err := r.followSystemLink(path)
+	if err != nil {
+		return "", fmt.Errorf("%w: %q: %w", ErrUntrustedBinary, path, err)
+	}
+	info, err := os.Lstat(r.Path(real))
+	if err != nil {
+		return "", fmt.Errorf("%w: %q: %w", ErrUntrustedBinary, real, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: %q is not a regular file", ErrUntrustedBinary, real)
+	}
+	return real, nil
+}
+
+// CheckTrustedBinary checks that path is absolute and that every component
+// along the full symlink path, up to and including the resolved executable
+// regular file, belongs to root and cannot be written by group or others.
+func (r HostReader) CheckTrustedBinary(path string) error {
+	real, err := r.CheckTrustedFile(path)
+	if err != nil {
+		return err
+	}
+	info, err := os.Lstat(r.Path(real))
+	if err != nil {
+		return fmt.Errorf("%w: %q: %w", ErrUntrustedBinary, real, err)
+	}
+	if info.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("%w: %q is not an executable file", ErrUntrustedBinary, real)
+	}
+	return nil
+}
+
 // Names returns the sorted names in the folder path. A missing folder is empty.
 func (r HostReader) Names(path string) ([]string, error) {
 	entries, err := os.ReadDir(r.Path(path))

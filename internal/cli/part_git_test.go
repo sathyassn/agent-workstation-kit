@@ -382,11 +382,7 @@ func TestGitPartAfterAnInterruption(t *testing.T) {
 				h.fails(t, contract.ExitRecoveryBlocks, []string{"shell was not changed", "of git-identity was interrupted"}, applyShell...)
 				message = h.fails(t, contract.ExitRefused, wants, putBackArgs...).stderr
 			})
-			for _, m := range shownCommand.FindAllStringSubmatch(message, -1) {
-				if out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", m[1]).CombinedOutput(); err != nil { //nolint:gosec // the command under test
-					t.Fatalf("%s: %v\n%s", m[1], err, out)
-				}
-			}
+			followWords(t, message)
 			h.gitFiles(t, ownGitConfig, "(absent)")
 			closeByHand(t, message)
 			h.ok(t, h.withOptions(applyGitAgain...)...)

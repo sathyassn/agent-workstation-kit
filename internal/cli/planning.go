@@ -105,8 +105,12 @@ func newPlanCommand(opts Options, f *sharedFlags) *cobra.Command {
 			return err
 		}
 		if export != "" {
-			if err := exportPlan(opts, export, p); err != nil {
+			note, err := exportPlan(opts, export, p)
+			if err != nil {
 				return err
+			}
+			if note != "" {
+				cmd.PrintErrln(note)
 			}
 		}
 		return printPlan(configRenderer(cmd, f.json), p, opts)

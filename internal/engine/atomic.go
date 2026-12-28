@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -72,6 +73,323 @@ func (e *Engine) atomicWrite(path string, spec fileSpec) error {
 // refused. When path does not exist, defaultPerm is used.
 func ReplaceFilePreservingMetadata(path string, data []byte, defaultPerm fs.FileMode) error {
 	return (&Engine{}).replaceFilePreservingMetadata(path, data, defaultPerm)
+}
+
+// ReplaceFileIfUnchanged atomically writes data to path like
+// ReplaceFilePreservingMetadata, but verifies before and after an atomic swap
+// that the live file still matched beforeDigest (or did not exist when
+// beforeDigest is empty, using RenameNoReplace). If a concurrent save happened
+// right before the swap, it puts the moved-away save back (or preserves it on
+// disk if another save landed meanwhile) and returns ErrTargetChanged.
+func ReplaceFileIfUnchanged(path string, beforeDigest contract.Digest, data []byte, defaultPerm fs.FileMode) error {
+	return (&Engine{}).replaceFileIfUnchanged(path, beforeDigest, data, defaultPerm, nil, nil)
+}
+
+// RemoveFileIfUnchanged removes path only if its live content still matches
+// beforeDigest. It moves path aside before unlinking, verifies the moved-away
+// copy, and restores it (or preserves it on disk) if a concurrent write
+// modified it right before the move.
+func RemoveFileIfUnchanged(path string, beforeDigest contract.Digest) error {
+	return (&Engine{}).removeFileIfUnchanged(path, beforeDigest, nil, nil)
+}
+
+func openReplaceParent(path string) (parent, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return parent{}, fmt.Errorf("resolve %q: %w", path, err)
+	}
+	dir, base := filepath.Split(abs)
+	if base == "" || base == "." || base == ".." {
+		return parent{}, fmt.Errorf("%w: %q has no final name", ErrPathLink, path)
+	}
+	canonDir, err := canonical(filepath.Clean(dir))
+	if err != nil {
+		return parent{}, err
+	}
+	return openParent(filepath.Join(canonDir, base))
+}
+
+func (e *Engine) replaceFileIfUnchanged(path string, beforeDigest contract.Digest, data []byte, defaultPerm fs.FileMode, beforeCompare, beforeSwap func()) error {
+	p, err := openReplaceParent(path)
+	if err != nil {
+		return err
+	}
+	defer p.close()
+	return e.replaceFileAtChecked(p, beforeDigest, data, defaultPerm, beforeCompare, beforeSwap)
+}
+
+func (e *Engine) removeFileIfUnchanged(path string, beforeDigest contract.Digest, beforeCompare, beforeSwap func()) error {
+	p, err := openReplaceParent(path)
+	if err != nil {
+		return err
+	}
+	defer p.close()
+	if beforeCompare != nil {
+		beforeCompare()
+	}
+	if err := checkTargetDigest(p, beforeDigest, "before removal"); err != nil {
+		return err
+	}
+	if beforeSwap != nil {
+		beforeSwap()
+	}
+	aside, err := tempNameFor(p.name, "")
+	if err != nil {
+		return err
+	}
+	if err := platform.RenameNoReplace(p.fd(), p.name, p.fd(), aside); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("%w: %q disappeared before removal", ErrTargetChanged, p.path())
+		}
+		return fmt.Errorf("move %q aside before removal: %w", p.path(), err)
+	}
+	moved, isReg, readErr := readRegularAt(p.fd(), aside)
+	if readErr == nil && isReg && digest(moved) == beforeDigest {
+		if err := unix.Unlinkat(p.fd(), aside, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("unlink %q: %w", p.path(), err)
+		}
+		return e.syncDir(p)
+	}
+	// A concurrent write modified the file right before it was moved aside.
+	if backErr := platform.RenameNoReplace(p.fd(), aside, p.fd(), p.name); backErr == nil {
+		_ = e.syncDir(p)
+		return fmt.Errorf("%w: %q changed right before removal; restored the concurrent save", ErrTargetChanged, p.path())
+	}
+	kept := keepMovedSave(p, aside)
+	_ = e.syncDir(p)
+	return fmt.Errorf("%w: %q changed right before removal; kept the moved-away save at %s", ErrTargetChanged, p.path(), kept)
+}
+
+func checkTargetDigest(p parent, beforeDigest contract.Digest, when string) error {
+	liveSt, err := p.lstat()
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: %q disappeared %s", ErrTargetChanged, p.path(), when)
+	}
+	if err != nil {
+		return err
+	}
+	if err := p.refuseUnsafeTarget(); err != nil {
+		return err
+	}
+	lf, _, err := p.openChecked(liveSt)
+	if err != nil {
+		return err
+	}
+	liveData, readErr := io.ReadAll(lf)
+	_ = lf.Close()
+	if readErr != nil {
+		return fmt.Errorf("read %q %s: %w", p.path(), when, readErr)
+	}
+	if digest(liveData) != beforeDigest {
+		return fmt.Errorf("%w: %q changed %s", ErrTargetChanged, p.path(), when)
+	}
+	return nil
+}
+
+func readRegularAt(dirFD int, name string) (data []byte, regular bool, err error) {
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return nil, false, fmt.Errorf("look at %q: %w", name, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil, false, nil
+	}
+	fd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, false, fmt.Errorf("open %q: %w", name, err)
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer func() { _ = f.Close() }()
+	var fst unix.Stat_t
+	if err := unix.Fstat(fd, &fst); err != nil {
+		return nil, false, fmt.Errorf("look at the open %q: %w", name, err)
+	}
+	if fst.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil, false, nil
+	}
+	data, err = io.ReadAll(f)
+	if err != nil {
+		return nil, false, fmt.Errorf("read %q: %w", name, err)
+	}
+	return data, true, nil
+}
+
+func keepMovedSave(p parent, tmpName string) string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		saved := "." + p.name + ".wskit-concurrent-save-" + hex.EncodeToString(b[:])
+		if err := platform.RenameNoReplace(p.fd(), tmpName, p.fd(), saved); err == nil {
+			return filepath.Join(p.dir.Name(), saved)
+		}
+	}
+	return filepath.Join(p.dir.Name(), tmpName)
+}
+
+func tempNameFor(base string, run contract.RunID) (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("random temp name: %w", err)
+	}
+	name := "." + base + tempMarker
+	if run != "" {
+		name += string(run) + "-"
+	}
+	return name + hex.EncodeToString(b[:]), nil
+}
+
+func (e *Engine) stageTemp(p parent, spec fileSpec) (string, error) {
+	tmpName, tmp, err := createTemp(p, spec.run)
+	if err != nil {
+		return "", err
+	}
+	fail := func(err error) (string, error) {
+		_ = tmp.Close()
+		_ = unix.Unlinkat(p.fd(), tmpName, 0)
+		return "", err
+	}
+	if _, err := tmp.Write(spec.data); err != nil {
+		return fail(fmt.Errorf("write %q: %w", tmp.Name(), err))
+	}
+	if spec.owner != nil {
+		if err := chownFile(tmp, *spec.owner); err != nil {
+			return fail(err)
+		}
+	}
+	if err := tmp.Chmod(spec.perm & modeBits); err != nil {
+		return fail(fmt.Errorf("chmod %q: %w", tmp.Name(), err))
+	}
+	if spec.meta != nil {
+		if err := e.meta().Apply(tmp, *spec.meta); err != nil {
+			return fail(fmt.Errorf("apply metadata to %q: %w", tmp.Name(), err))
+		}
+		if spec.meta.ACLStatus == MetadataCaptured && spec.meta.ACL == nil {
+			if err := tmp.Chmod(spec.perm & modeBits); err != nil {
+				return fail(fmt.Errorf("chmod %q: %w", tmp.Name(), err))
+			}
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(fmt.Errorf("fsync %q: %w", tmp.Name(), err))
+	}
+	if spec.staged != nil {
+		if err := spec.staged(tmp); err != nil {
+			return fail(err)
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		_ = unix.Unlinkat(p.fd(), tmpName, 0)
+		return "", fmt.Errorf("close %q: %w", tmp.Name(), err)
+	}
+	return tmpName, nil
+}
+
+func (e *Engine) replaceFileAtChecked(p parent, beforeDigest contract.Digest, data []byte, defaultPerm fs.FileMode, beforeCompare, beforeSwap func()) error {
+	if beforeDigest == "" {
+		_, err := p.lstat()
+		if err == nil {
+			return fmt.Errorf("%w: %q appeared before write", ErrTargetChanged, p.path())
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		create := true
+		spec := fileSpec{
+			data:   data,
+			perm:   defaultPerm & modeBits,
+			create: &create,
+		}
+		if beforeCompare != nil || beforeSwap != nil {
+			spec.beforeRename = func() error {
+				if beforeCompare != nil {
+					beforeCompare()
+				}
+				if beforeSwap != nil {
+					beforeSwap()
+				}
+				return nil
+			}
+		}
+		if err := e.atomicWriteAt(p, spec); err != nil {
+			if errors.Is(err, errEditedMeanwhile) {
+				return fmt.Errorf("%w: %w", ErrTargetChanged, err)
+			}
+			return err
+		}
+		return nil
+	}
+	st, err := p.lstat()
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: %q disappeared before write", ErrTargetChanged, p.path())
+	}
+	if err != nil {
+		return err
+	}
+	if err := p.refuseUnsafeTarget(); err != nil {
+		return err
+	}
+	f, fst, err := p.openChecked(st)
+	if err != nil {
+		return err
+	}
+	meta, metaErr := e.meta().Read(f)
+	_ = f.Close()
+	if metaErr != nil {
+		return fmt.Errorf("read metadata of %q: %w", p.path(), metaErr)
+	}
+	owner := contract.Owner{UID: int(fst.Uid), GID: int(fst.Gid)}
+	tmpName, err := e.stageTemp(p, fileSpec{
+		data:  data,
+		perm:  unixMode(fst),
+		owner: &owner,
+		meta:  &meta,
+	})
+	if err != nil {
+		return err
+	}
+	if beforeCompare != nil {
+		beforeCompare()
+	}
+	if err := checkTargetDigest(p, beforeDigest, "before swap"); err != nil {
+		_ = unix.Unlinkat(p.fd(), tmpName, 0)
+		return err
+	}
+	if beforeSwap != nil {
+		beforeSwap()
+	}
+	if err := platform.RenameSwap(p.fd(), tmpName, p.fd(), p.name); err != nil {
+		_ = unix.Unlinkat(p.fd(), tmpName, 0)
+		if errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("%w: %q disappeared before swap", ErrTargetChanged, p.path())
+		}
+		return fmt.Errorf("swap %q: %w", p.path(), err)
+	}
+	moved, isReg, readErr := readRegularAt(p.fd(), tmpName)
+	if readErr == nil && isReg && digest(moved) == beforeDigest {
+		if err := unix.Unlinkat(p.fd(), tmpName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("unlink moved-away %q: %w", p.path(), err)
+		}
+		return e.syncDir(p)
+	}
+	// The file changed in the instant between compare and swap; put the person's
+	// moved-away save back if our staged bytes are still live at p.name.
+	wantDigest := digest(data)
+	liveNow, liveReg, liveErr := readRegularAt(p.fd(), p.name)
+	if liveErr == nil && liveReg && digest(liveNow) == wantDigest {
+		if backErr := platform.RenameSwap(p.fd(), tmpName, p.fd(), p.name); backErr == nil {
+			swappedBack, backReg, backReadErr := readRegularAt(p.fd(), tmpName)
+			if backReadErr == nil && backReg && digest(swappedBack) == wantDigest {
+				_ = unix.Unlinkat(p.fd(), tmpName, 0)
+				_ = e.syncDir(p)
+				return fmt.Errorf("%w: %q changed right before swap; restored the concurrent save", ErrTargetChanged, p.path())
+			}
+			kept := keepMovedSave(p, tmpName)
+			_ = e.syncDir(p)
+			return fmt.Errorf("%w: %q changed twice during swap; restored one save and kept the other at %s", ErrTargetChanged, p.path(), kept)
+		}
+	}
+	kept := keepMovedSave(p, tmpName)
+	_ = e.syncDir(p)
+	return fmt.Errorf("%w: %q changed right before swap; kept the moved-away save at %s", ErrTargetChanged, p.path(), kept)
 }
 
 func (e *Engine) replaceFilePreservingMetadata(path string, data []byte, defaultPerm fs.FileMode) error {

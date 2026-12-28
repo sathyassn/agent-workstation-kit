@@ -160,6 +160,11 @@ func runSetup(cmd *cobra.Command, opts Options, f *sharedFlags, units []contract
 	if err := s.collect(); err != nil {
 		return err
 	}
+	if len(units) == 0 && s.hasOwnAccountWork() {
+		if err := enforceAccountHome(cmd, opts, f.apply); err != nil {
+			return err
+		}
+	}
 	s.ask = s.asker()
 	if err := s.notice(); err != nil {
 		return err
@@ -339,6 +344,20 @@ func (s *setupRun) collect() error {
 		s.parts[unit.ID] = p
 	}
 	return nil
+}
+
+// hasOwnAccountWork reports whether the built plan holds any active unit that
+// belongs to this non-root account.
+func (s *setupRun) hasOwnAccountWork() bool {
+	if s.root {
+		return false
+	}
+	for _, p := range s.parts {
+		if p.own {
+			return true
+		}
+	}
+	return false
 }
 
 // leftOut says whether the person asked for u and the planning configuration leaves

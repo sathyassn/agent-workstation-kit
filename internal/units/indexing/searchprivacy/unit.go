@@ -245,10 +245,20 @@ func (u *Unit) survey(ctx context.Context, in contract.Inputs) (survey, error) {
 		}
 		folders = append(folders, folder)
 	}
-	needed := u.outermost(folders)
+	needed, err := u.outermost(folders)
+	if err != nil {
+		return survey{}, fmt.Errorf("assess %s: %w", u.ID(), err)
+	}
 	for _, n := range out.named {
 		for _, above := range needed {
-			if n.Folder != "" && u.inside(n.Folder, above) {
+			if n.Folder == "" {
+				continue
+			}
+			covered, err := u.coveredBy(n.Folder, above)
+			if err != nil {
+				return survey{}, fmt.Errorf("assess %s: %w", u.ID(), err)
+			}
+			if covered {
 				out.Notes = append(out.Notes, Shown(n.Path)+" needs no entry of its own, because "+Shown(above)+" covers it.")
 			}
 		}
@@ -587,13 +597,21 @@ func (u *Unit) lastApply(ctx context.Context) (lastApply, error) {
 			folders = append(folders, n.Folder)
 		}
 	}
-	seen := u.newLook()
-	for _, folder := range u.outermost(folders) {
+	var existing []string
+	for _, folder := range folders {
 		if _, there, err := u.resolve(folder); err != nil && !errors.Is(err, ErrInvalidConfig) {
 			return lastApply{}, err
 		} else if !there && err == nil {
 			continue
 		}
+		existing = append(existing, folder)
+	}
+	outer, err := u.outermost(existing)
+	if err != nil {
+		return lastApply{}, err
+	}
+	seen := u.newLook()
+	for _, folder := range outer {
 		v, err := seen.folder(ctx, folder)
 		if err != nil {
 			return lastApply{}, err

@@ -2,6 +2,7 @@ package engine_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/engine"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform/linux"
 )
 
 // editTarget changes a declared file as another program would.
@@ -142,8 +145,8 @@ func TestTakeBackLeavesAndNamesAFileThatSomebodyChanged(t *testing.T) {
 	want := originalState()
 	want[pathA] = ptr("somebody else\n")
 	w.assertState(t, want, "after the take-back")
-	if len(res.Left) != 1 || res.Left[0].Target != pathA || res.Left[0].Saved == "" || res.Left[0].Command == "" {
-		t.Fatalf("Left = %+v, want %s with its saved copy and a command", res.Left, pathA)
+	if len(res.Left) != 1 || res.Left[0].Target != pathA || res.Left[0].Saved == "" || res.Left[0].Command != "" {
+		t.Fatalf("Left = %+v, want %s with its saved copy and no command", res.Left, pathA)
 	}
 }
 
@@ -420,5 +423,175 @@ func TestStateFile(t *testing.T) {
 	}
 	if _, err := engine.OpenStateFile(open, "a.json"); err == nil {
 		t.Error("a folder that everybody can write was accepted")
+	}
+}
+
+type oomdCutRunner struct {
+	enabled        bool
+	enabledRuntime bool
+	active         bool
+	cutOnEnableNow bool
+}
+
+func (r *oomdCutRunner) Run(_ context.Context, spec platform.ExecSpec) (platform.ExecResult, error) {
+	if len(spec.Argv) < 2 {
+		return platform.ExecResult{ExitCode: 1}, nil
+	}
+	switch spec.Argv[1] {
+	case "is-active":
+		if r.active {
+			return platform.ExecResult{Stdout: "active\n"}, nil
+		}
+		return platform.ExecResult{ExitCode: 3, Stdout: "inactive\n"}, nil
+	case "is-enabled":
+		switch {
+		case r.enabled:
+			return platform.ExecResult{Stdout: "enabled\n"}, nil
+		case r.enabledRuntime:
+			return platform.ExecResult{Stdout: "enabled-runtime\n"}, nil
+		default:
+			return platform.ExecResult{ExitCode: 1, Stdout: "disabled\n"}, nil
+		}
+	case "enable":
+		isRuntime := slices.Contains(spec.Argv[2:], "--runtime")
+		isNow := slices.Contains(spec.Argv[2:], "--now")
+		if isRuntime {
+			r.enabledRuntime = true
+		} else {
+			r.enabled = true
+		}
+		if isNow {
+			if r.cutOnEnableNow {
+				r.cutOnEnableNow = false
+				panic("cut between enable and start")
+			}
+			r.active = true
+		}
+		return platform.ExecResult{}, nil
+	case "disable":
+		if slices.Contains(spec.Argv[2:], "--runtime") {
+			r.enabledRuntime = false
+		} else {
+			r.enabled = false
+		}
+		if slices.Contains(spec.Argv[2:], "--now") {
+			r.active = false
+		}
+		return platform.ExecResult{}, nil
+	case "start":
+		r.active = true
+		return platform.ExecResult{}, nil
+	case "stop":
+		r.active = false
+		return platform.ExecResult{}, nil
+	default:
+		return platform.ExecResult{ExitCode: 1}, nil
+	}
+}
+
+type oomdTestUnit struct {
+	prov contract.StateProvider
+}
+
+func (*oomdTestUnit) ID() contract.UnitID { return contract.UnitResourceLimits }
+
+func (u *oomdTestUnit) Describe(context.Context) (contract.Description, error) {
+	return contract.Description{
+		Unit:           u.ID(),
+		Scope:          contract.ScopeUser,
+		OwnedStateKeys: []contract.StateKey{linux.OomdServiceStateKey},
+	}, nil
+}
+
+func (u *oomdTestUnit) Plan(context.Context, contract.Inputs) (contract.Plan, error) {
+	return contract.Plan{ID: "oomd-plan", Unit: u.ID(), Digest: "oomd-digest"}, nil
+}
+
+func (u *oomdTestUnit) Apply(ctx context.Context, tx contract.Tx, _ contract.Plan) error {
+	return tx.SetState(ctx, u.prov, linux.OomdServiceStateKey, contract.State{Value: linux.OomdStateEnabledActive})
+}
+
+func (u *oomdTestUnit) Verify(context.Context, contract.Plan) (contract.Result, error) {
+	return contract.Result{Unit: u.ID(), Outcome: contract.OutcomeVerified}, nil
+}
+
+func (u *oomdTestUnit) Revert(context.Context, contract.Tx, contract.Receipt) error { return nil }
+
+func (u *oomdTestUnit) Status(context.Context) (contract.Status, error) {
+	return contract.Status{Unit: u.ID()}, nil
+}
+
+type oomdTestProvider struct {
+	*linux.OomdServiceProvider
+}
+
+func (oomdTestProvider) SavedValues(snapshot []byte) (map[contract.StateKey]string, error) {
+	var snap struct {
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal(snapshot, &snap); err != nil {
+		return nil, err
+	}
+	return map[contract.StateKey]string{linux.OomdServiceStateKey: snap.State}, nil
+}
+
+func (oomdTestProvider) SetCommand(contract.StateKey, contract.State) string { return "" }
+
+// TestTakeBackRestoresOomdCutBetweenEnableAndStart verifies that a guarded run
+// cut after systemctl enable and before start (leaving enabled,inactive) is
+// recognised as the kit's own write and restored to enabled-runtime,inactive.
+func TestTakeBackRestoresOomdCutBetweenEnableAndStart(t *testing.T) {
+	ctx := context.Background()
+	w := newWorld(t)
+	runner := &oomdCutRunner{enabledRuntime: true, active: false, cutOnEnableNow: true}
+	w.cont.SetRun(func(ctx context.Context, spec platform.LaunchSpec) (contract.CommandResult, error) {
+		res, err := runner.Run(ctx, platform.ExecSpec{Argv: spec.Argv, Env: spec.Env, Dir: spec.Dir})
+		if spec.Output != nil && res.Stdout != "" {
+			_, _ = spec.Output.Write([]byte(res.Stdout))
+		}
+		stderrW := spec.Stderr
+		if stderrW == nil {
+			stderrW = spec.Output
+		}
+		if stderrW != nil && res.Stderr != "" {
+			_, _ = stderrW.Write([]byte(res.Stderr))
+		}
+		return contract.CommandResult{ExitCode: res.ExitCode, Duration: res.Duration}, err
+	})
+	prov := oomdTestProvider{OomdServiceProvider: linux.NewOomdServiceProvider(runner, "")}
+	u := &oomdTestUnit{prov: prov} // the provider that the engine has registered
+	withProv := func(o *engine.Options) {
+		o.Providers = map[contract.StateProviderName]contract.StateProvider{prov.Name(): prov}
+	}
+
+	var run engine.StartingRun
+	e, self := w.engine(t, withProv, noteRun(&run))
+	func() {
+		defer func() {
+			r := recover()
+			if r != "cut between enable and start" {
+				t.Fatalf("recover = %v, want cut panic", r)
+			}
+		}()
+		_ = e.Apply(ctx, u, contract.Plan{ID: "oomd-plan", Unit: u.ID(), Digest: "oomd-digest"})
+	}()
+	w.table.Kill(self)
+
+	mid, err := prov.Read(ctx, linux.OomdServiceStateKey)
+	if err != nil || mid.Value != linux.OomdStateEnabledInactive {
+		t.Fatalf("live state after cut = (%+v, %v), want %q", mid, err, linux.OomdStateEnabledInactive)
+	}
+
+	e2, _ := w.engine(t, withProv)
+	res, err := e2.TakeBack(ctx, run.RunID)
+	if err != nil {
+		t.Fatalf("TakeBack: %v", err)
+	}
+	if len(res.Left) != 0 {
+		t.Fatalf("TakeBack left targets behind: %+v", res.Left)
+	}
+	got, err := prov.Read(ctx, linux.OomdServiceStateKey)
+	if err != nil || got.Value != linux.OomdStateEnabledRuntimeInactive {
+		t.Fatalf("state after TakeBack = (%+v, %v), want %q", got, err, linux.OomdStateEnabledRuntimeInactive)
 	}
 }

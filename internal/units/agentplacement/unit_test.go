@@ -603,3 +603,46 @@ func must(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
+
+func TestDisableHookRemovesBlockFromEveryBashLogin(t *testing.T) {
+	home, e := setupEngine(t)
+	profile := filepath.Join(home, ".profile")
+	bashLogin := filepath.Join(home, ".bash_login")
+	bashProfile := filepath.Join(home, ".bash_profile")
+	write(t, profile, "# user profile\n")
+
+	// Apply with shell_hook on: writes managed block into .profile.
+	on := true
+	uOn := newUnit(t, Options{Home: home, OS: linuxOS, Topology: contract.TopologySeparate, ShellHook: &on})
+	run(t, e, uOn, plan(t, e, uOn, contract.TopologySeparate))
+	withBlock, err := os.ReadFile(profile) //nolint:gosec // the test's own .profile
+	must(t, err)
+	if !strings.Contains(string(withBlock), blockBegin) {
+		t.Fatalf(".profile missing hook block:\n%s", withBlock)
+	}
+
+	// User creates .bash_profile and .bash_login (with a stale block in .bash_login too).
+	write(t, bashProfile, "# user bash_profile\n")
+	write(t, bashLogin, string(render(hookBody(shellBash, uOn.wrapper()), false))+"# user bash_login\n")
+
+	// Turn the shell hook off: must remove the managed block from all three files.
+	off := false
+	uOff := newUnit(t, Options{Home: home, OS: linuxOS, Topology: contract.TopologySeparate, ShellHook: &off})
+	pOff := plan(t, e, uOff, contract.TopologySeparate)
+	run(t, e, uOff, pOff)
+
+	assertFile(t, bashProfile, "# user bash_profile\n")
+	assertFile(t, bashLogin, "# user bash_login\n")
+	assertFile(t, profile, "# user profile\n")
+	if HookInPlace(t.Context(), home) {
+		t.Fatal("HookInPlace still true after turning shell_hook off")
+	}
+
+	// Re-introducing a block in .profile while .bash_profile exists must fail Verify.
+	write(t, profile, string(withBlock))
+	res, err := uOff.Verify(t.Context(), pOff)
+	must(t, err)
+	if res.Outcome == contract.OutcomeVerified {
+		t.Fatalf("Verify with leftover block in .profile = %+v, want stale/failed", res)
+	}
+}

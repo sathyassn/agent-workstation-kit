@@ -129,13 +129,20 @@ func (a *UserAgent) launchctl(ctx context.Context, args ...string) (platform.Exe
 }
 
 // SignedIn reports whether the account has a desktop session. Launch agents
-// run only in one.
+// run only in one. Only the statuses of launchd for a domain that is not there
+// mean no. Any other one, such as a launchctl that ran out of time, is an error,
+// because it does not say that the agent is gone.
 func (a *UserAgent) SignedIn(ctx context.Context) (bool, error) {
-	res, err := a.launchctl(ctx, "print", a.domain())
-	if err != nil {
+	res, err := a.launchctl(ctx, launchctlPrint, a.domain())
+	switch {
+	case err != nil:
 		return false, err
+	case res.ExitCode == 0:
+		return true, nil
+	case noDomain(res.ExitCode):
+		return false, nil
 	}
-	return res.ExitCode == 0, nil
+	return false, fmt.Errorf("%w: %w", ErrUserAgent, refused(res, launchctlPrint, a.domain()))
 }
 
 // Disabled reports whether somebody switched the agent off, which also stops

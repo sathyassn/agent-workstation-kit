@@ -29,6 +29,8 @@ type Brew struct {
 	Root string
 	// Offers are the programs that it can install; a cask is "cask/NAME".
 	Offers []string
+	// Apps maps a cask name to its bundle name under /Applications.
+	Apps map[string]string
 	// Status is how every installation ends after it installed what it can.
 	Status int
 
@@ -56,7 +58,8 @@ func (b *Brew) Setup(installed ...string) error {
 
 func (b *Brew) add(name string) error {
 	folder := "Cellar/" + name
-	if cask, ok := strings.CutPrefix(name, caskMark); ok {
+	cask, isCask := strings.CutPrefix(name, caskMark)
+	if isCask {
 		folder = "Caskroom/" + cask
 	}
 	dir := filepath.Join(b.Root, "/opt/homebrew", folder, "1.0")
@@ -66,6 +69,17 @@ func (b *Brew) add(name string) error {
 	err := os.WriteFile(filepath.Join(dir, "INSTALL_RECEIPT.json"), []byte(`{"installed_on_request":true}`), 0o600)
 	if err != nil {
 		return fmt.Errorf("install %s in the made-up Homebrew: %w", name, err)
+	}
+	if isCask {
+		if app := b.Apps[cask]; app != "" {
+			plist := filepath.Join(b.Root, "Applications", app, "Contents", "Info.plist")
+			if err := os.MkdirAll(filepath.Dir(plist), 0o750); err != nil {
+				return fmt.Errorf("install app %s in the made-up Homebrew: %w", app, err)
+			}
+			if err := os.WriteFile(plist, []byte("<plist/>\n"), 0o600); err != nil {
+				return fmt.Errorf("install app %s in the made-up Homebrew: %w", app, err)
+			}
+		}
 	}
 	return nil
 }
@@ -102,7 +116,7 @@ func (b *Brew) Change(_ context.Context, spec platform.LaunchSpec) (contract.Com
 	defer b.mu.Unlock()
 	b.changes = append(b.changes, strings.Join(spec.Argv, " "))
 	at := slices.Index(spec.Argv, brewBin)
-	if at < 0 || len(spec.Argv) < at+4 || spec.Argv[at+1] != "install" {
+	if at < 0 || len(spec.Argv) < at+4 || (spec.Argv[at+1] != "install" && spec.Argv[at+1] != "reinstall") {
 		return contract.CommandResult{}, fmt.Errorf("the made-up Homebrew does not know %q", spec.Argv)
 	}
 	mark := map[string]string{"--formula": "", "--cask": caskMark}[spec.Argv[at+2]]

@@ -200,8 +200,8 @@ func (p *part) groups(ctx context.Context) groupsOf {
 }
 
 // administratorNames are the person who runs this and the members of the groups of the
-// administrators. A group of a Mac can hold another group, and its members are
-// administrators too, so there macOS answers for each account. unclear are those that it
+// administrators, also those whose main group it is. A group of a Mac can hold another
+// group, and its members are administrators too, so the system answers for each account. unclear are those that it
 // gives no clear answer for. They count, because they can be administrators.
 func (p *part) administratorNames(ctx context.Context) (names, unclear []string, err error) {
 	if p.o.Person != "" {
@@ -214,15 +214,16 @@ func (p *part) administratorNames(ctx context.Context) (names, unclear []string,
 		}
 		names = append(names, slices.Sorted(slices.Values(group.Members))...)
 	}
-	if p.o.OS != platform.Darwin {
-		return names, nil, nil
-	}
+	// The list of a group leaves out those whose main group it is, such as a second
+	// administrator of Ubuntu made with the group sudo, so each account is asked too.
 	all, err := p.o.Accounts.Names(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("look for the administrators: %w", err)
 	}
 	for _, name := range all {
-		if service(name) || slices.Contains(names, name) {
+		// A Mac has many accounts of its own programs, all named with "_". On Ubuntu each
+		// account is asked, so that the preview can name a system account in the group.
+		if (p.o.OS == platform.Darwin && p.service(ctx, name) != "") || slices.Contains(names, name) {
 			continue
 		}
 		for _, group := range p.adminGroups() {
@@ -240,8 +241,31 @@ func (p *part) administratorNames(ctx context.Context) (names, unclear []string,
 	return names, unclear, nil
 }
 
-// service reports an account that macOS made for one of its own programs.
-func service(name string) bool { return strings.HasPrefix(name, "_") }
+// service says why an account is one that the system made for one of its own programs,
+// or is empty. On a Mac its name begins with "_". On Ubuntu a name says nothing, so it is
+// an account below the numbers of people whose shell is nologin or false. Such an account
+// can still use SSH with a key for SFTP or forwarding. An account that cannot be read
+// counts as a person, so that no administrator is left out.
+func (p *part) service(ctx context.Context, name string) string {
+	if p.o.OS == platform.Darwin {
+		if strings.HasPrefix(name, "_") {
+			return "its name begins with _, as the accounts of macOS's own programs do"
+		}
+		return ""
+	}
+	account, found, err := p.o.Accounts.Account(ctx, name)
+	if err != nil || !found || account.UID == 0 || account.UID >= firstPersonUID {
+		return ""
+	}
+	if !slices.Contains([]string{"/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false"}, account.Shell) {
+		return ""
+	}
+	return fmt.Sprintf("it looks like an account of the system: number %d, below %d, and the shell %s", account.UID, firstPersonUID, account.Shell)
+}
+
+// firstPersonUID is the first number that Ubuntu gives to the account of a person
+// (FIRST_UID in /etc/adduser.conf).
+const firstPersonUID = 1000
 
 // administrators blocks a change that takes the way in over SSH from one of them. It
 // returns the names that it blocked for.
@@ -256,13 +280,18 @@ func (p *part) administrators(ctx context.Context, c config, now reading, w *man
 	}
 	var seen []string
 	for _, name := range names {
-		switch {
-		case slices.Contains(seen, name), name == c.agent, service(name):
-			continue
-		case written && !slices.Contains(before, name): // the file of the kit keeps them out already
+		if slices.Contains(seen, name) || name == c.agent {
 			continue
 		}
 		seen = append(seen, name)
+		if why := p.service(ctx, name); why != "" {
+			w.Notes = append(w.Notes, name+" is in a group of the administrators and is not counted, because "+why+
+				". If somebody uses it over SSH for SFTP or forwarding, that ends. To keep it, add "+name+" to "+string(KeyAllowUsers))
+			continue
+		}
+		if written && !slices.Contains(before, name) { // the file of the kit keeps them out already
+			continue
+		}
 		who, err := p.person(ctx, name, now)
 		if err != nil {
 			return nil, err

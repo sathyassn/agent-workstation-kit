@@ -115,7 +115,7 @@ func (j Job) place(ctx context.Context, table routes, own []netip.Prefix, all []
 		if slices.Contains(own, k.To) {
 			continue
 		}
-		if err := table.change(ctx, "replace", k.To); err != nil {
+		if err := table.change(ctx, "add", k.To); err != nil {
 			errs, added = append(errs, err), false
 			continue
 		}

@@ -46,8 +46,9 @@ func TestHelperRecoveryProgram(t *testing.T) {
 	args := os.Args[slices.Index(os.Args, "--")+1:]
 	table := platformtest.NewProcessTable("boot-1")
 	err := Execute(context.Background(), args, Options{
-		Version:    testVersion,
-		userEngine: &userEngineParts{inspector: pidInspector{}, containment: platformtest.NewContainment(table)},
+		Version:     testVersion,
+		accountHome: os.Getenv("HOME"),
+		userEngine:  &userEngineParts{inspector: pidInspector{}, containment: platformtest.NewContainment(table)},
 		// A sandbox also refuses to start ps, which lists agent processes.
 		AgentPlacement: &AgentPlacementHooks{Processes: func(context.Context) ([]agentplacement.Process, error) { return nil, nil }},
 	})

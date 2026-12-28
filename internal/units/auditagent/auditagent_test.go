@@ -361,6 +361,28 @@ func TestOnlyTheAccountOfTheAgents(t *testing.T) {
 	}
 }
 
+func TestAuditAgentVerifyFailsForOtherAgentAccount(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	if err := a.apply(t, contract.Inputs{}); err != nil {
+		t.Fatal(err)
+	}
+	u := a.open(t)
+	p := a.plan(t, u, contract.Inputs{Config: map[contract.ConfigKey]string{auditagent.ConfigKeyAgentAccount: "other"}})
+	res, err := u.VerifyLast(t.Context(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != contract.OutcomeFailed {
+		t.Fatalf("outcome = %q, want %q (checks: %+v)", res.Outcome, contract.OutcomeFailed, res.Checks)
+	}
+	if !slices.ContainsFunc(res.Checks, func(c contract.CheckResult) bool {
+		return !c.OK && strings.Contains(c.Detail, "other")
+	}) {
+		t.Fatalf("checks do not name the other account: %+v", res.Checks)
+	}
+}
+
 func TestOnlyTheAccountReadsTheRecord(t *testing.T) {
 	t.Parallel()
 	a := newAccount(t)
@@ -483,5 +505,77 @@ func TestASecondUndoFindsNothing(t *testing.T) {
 	}
 	if err := a.undo(t); err != nil || a.record(t) != mine {
 		t.Errorf("the second undo = %v, record\n%s", err, a.record(t))
+	}
+}
+
+// tampered is the part, and right after its record is written somebody changes it.
+type tampered struct {
+	*auditagent.Unit
+	change func(path string) error
+}
+
+func (u tampered) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error {
+	return u.Unit.Apply(ctx, tamperTx{Tx: tx, change: u.change}, p) //nolint:wrapcheck // the part names itself
+}
+
+type tamperTx struct {
+	contract.Tx
+	change func(path string) error
+}
+
+func (tx tamperTx) WriteFile(ctx context.Context, path string, data []byte, perm fs.FileMode, owner contract.Owner) error {
+	if err := tx.Tx.WriteFile(ctx, path, data, perm, owner); err != nil {
+		return err //nolint:wrapcheck // as the engine says it
+	}
+	return tx.change(path)
+}
+
+// The check after an apply looks at owner and mode too, also when the apply had
+// nothing to write because the content was already right.
+func TestAnApplyFailsOnARecordWithAnotherMode(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	if err := a.apply(t, contract.Inputs{}); err != nil {
+		t.Fatal(err)
+	}
+	before := a.record(t)
+	if err := os.Chmod(a.path(), 0o644); err != nil { //nolint:gosec // the case is a record that others can read
+		t.Fatal(err)
+	}
+	if err := a.apply(t, contract.Inputs{}); err == nil {
+		t.Fatal("the apply passed with a record that others can read")
+	}
+	if a.record(t) != before {
+		t.Errorf("the record changed:\n%s", a.record(t))
+	}
+}
+
+// The check inside an apply compares the record with the bytes that this apply
+// handed to the transaction, and looks at its owner and mode. A record that
+// somebody changes in between does not pass as the apply's own.
+func TestTheCheckInsideAnApplyKnowsWhatItWrote(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(path string) error{
+		"other content": func(path string) error { return os.WriteFile(path, []byte("{}\n"), 0o600) },
+		"other mode":    func(path string) error { return os.Chmod(path, 0o644) }, //nolint:gosec // the case is a record that others can read
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			a := newAccount(t)
+			u := tampered{Unit: a.open(t), change: change}
+			err := a.process(t, func(e *engine.Engine) error {
+				p, err := e.Plan(t.Context(), u, contract.Inputs{})
+				if err != nil {
+					return err
+				}
+				if err := e.RecordAccountBaseline(t.Context(), u); err != nil {
+					return err
+				}
+				return e.Apply(t.Context(), u, p)
+			})
+			if err == nil {
+				t.Fatalf("apply passed with a record that somebody changed, record\n%s", a.record(t))
+			}
+		})
 	}
 }

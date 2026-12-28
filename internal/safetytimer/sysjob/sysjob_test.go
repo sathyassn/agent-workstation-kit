@@ -64,7 +64,7 @@ func newLab(t *testing.T, dir string) (*lab, Options, platform.HostReader) {
 	if err := os.WriteFile(program, []byte("the program\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	host := platform.HostReader{Root: l.root, CheckTool: func(string) error { return nil }}
+	host := platform.HostReader{Root: l.root, Owner: func(string) int { return 0 }, CheckTool: func(string) error { return nil }}
 	return l, Options{Dir: jobDir, Program: program, Installed: installed}, host
 }
 

@@ -75,6 +75,13 @@ func (e *Engine) PutBack(ctx context.Context, approve string) (res RecoveryResul
 		return res, err
 	}
 	defer l.releaseHost()
+	// A command of the run that still works can change what the plan reads. So it
+	// comes to its end first, and the approval holds for the plan after it.
+	if err := e.commandFirst(ctx, l, false, func(rec *Record) bool {
+		return e.opts.Scope == contract.ScopeUser && e.checkInterrupted(ctx, rec) == nil
+	}); err != nil {
+		return res, err
+	}
 	var r *recovery
 	if err := l.withJournal(ctx, func() error {
 		if r, err = e.planPutBack(ctx); err != nil || r.plan.Action == RecoveryNothing {
@@ -101,16 +108,9 @@ func (e *Engine) runPutBack(ctx context.Context, l *locks, self platform.Process
 		}
 		return res, nil
 	}
-	if c := rec.Command; c != nil && !c.Finished {
-		// Wait for what the run started, and never signal it. Only a take-back
-		// ends it, because nobody is there to wait for it.
-		wait, grace := true, time.Duration(0)
-		if rec.TakeBack {
-			wait, grace = c.PackageTransaction, e.opts.Grace
-		}
-		if err := e.empty(bk, c.Name, c.Supervisor, wait, grace); err != nil {
-			return res, fmt.Errorf("%w: run %s: %w", ErrEmptinessUnknown, rec.RunID, err)
-		}
+	// The caller drained it before its plan. This proves it once more.
+	if err := e.drainCommand(bk, rec); err != nil {
+		return res, err
 	}
 	if rec.TakeBack {
 		// Before the notes: without the open record they would contradict the
@@ -158,9 +158,13 @@ func (e *Engine) runPutBack(ctx context.Context, l *locks, self platform.Process
 			r.took(&res, s.target)
 		}
 		if !took && errors.Is(err, errEditedMeanwhile) {
-			if why != "" {
+			var kept keptSetting
+			switch {
+			case why != "":
 				res.hold(s.target, why)
-			} else {
+			case errors.As(err, &kept):
+				res.hold(s.target, kept.why)
+			default:
 				res.set(s.target, EffectLeave, "it changed while the kit was working")
 			}
 			if s.leftover {
@@ -189,6 +193,26 @@ func (e *Engine) runPutBack(ctx context.Context, l *locks, self platform.Process
 		return res, &ChangedError{What: "the run is put back and closed, except for these, which stay as they are:", Targets: left}
 	}
 	return res, nil
+}
+
+// drainCommand ends the command that the run of rec started last, when nothing
+// proves that it finished. A put-back waits for it and never signals it. Only a
+// take-back ends it, because nobody is there to wait for it. Such a command can
+// still change a file or a setting, so a plan of a put-back is made only after
+// it.
+func (e *Engine) drainCommand(ctx context.Context, rec *Record) error {
+	c := rec.Command
+	if c == nil || c.Finished {
+		return nil
+	}
+	wait, grace := true, time.Duration(0)
+	if rec.TakeBack {
+		wait, grace = c.PackageTransaction, e.opts.Grace
+	}
+	if err := e.empty(ctx, c.Name, c.Supervisor, wait, grace); err != nil {
+		return fmt.Errorf("%w: run %s: %w", ErrEmptinessUnknown, rec.RunID, err)
+	}
+	return nil
 }
 
 // closePutBack writes the failed result and closes the run. Until the last
@@ -311,6 +335,11 @@ func (e *Engine) putSetting(ctx context.Context, l *locks, rec *Record, s recove
 		return errEditedMeanwhile
 	}
 	if err := e.writeBack(ctx, s.provider, s.key, s.now, s.value); err != nil {
+		// The provider keeps it for a person, such as a rule of the kit that a rule
+		// of the person needs. That is settled and keeps no run open.
+		if stays := (*platform.KeptError)(nil); errors.As(err, &stays) && failed == nil {
+			return keptSetting{why: stays.Error()}
+		}
 		return errors.Join(fmt.Errorf("write the setting: %w", err), failed)
 	}
 	if live, err = e.readSetting(ctx, s.provider, s.key); err != nil || live != s.value {
@@ -318,6 +347,15 @@ func (e *Engine) putSetting(ctx context.Context, l *locks, rec *Record, s recove
 	}
 	return failed
 }
+
+// keptSetting is a setting that its provider keeps for a person. It stays as it is,
+// as one that changed while the kit was working, and why says so.
+type keptSetting struct{ why string }
+
+func (k keptSetting) Error() string { return k.why }
+
+// Is makes it one that stays as it is.
+func (keptSetting) Is(target error) bool { return target == errEditedMeanwhile } //nolint:errorlint // a sentinel
 
 // errNotTaken reports a setting that a write did not change, such as one that
 // an administrator locked.

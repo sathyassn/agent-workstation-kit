@@ -41,6 +41,10 @@ const (
 	OomdStateEnabledActive = "enabled,active"
 	// OomdStateEnabledInactive indicates systemd-oomd is enabled and inactive.
 	OomdStateEnabledInactive = "enabled,inactive"
+	// OomdStateEnabledRuntimeActive indicates systemd-oomd is enabled for this boot only and active.
+	OomdStateEnabledRuntimeActive = "enabled-runtime,active"
+	// OomdStateEnabledRuntimeInactive indicates systemd-oomd is enabled for this boot only and inactive.
+	OomdStateEnabledRuntimeInactive = "enabled-runtime,inactive"
 	// OomdStateDisabledActive indicates systemd-oomd is disabled and active.
 	OomdStateDisabledActive = "disabled,active"
 	// OomdStateDisabledInactive indicates systemd-oomd is disabled and inactive.
@@ -161,6 +165,7 @@ const (
 	cmdStop             = "stop"
 	flagQuiet           = "--quiet"
 	flagNow             = "--now"
+	flagRuntime         = "--runtime"
 	flagValue           = "--value"
 	ctrlMemory          = "memory"
 	ctrlCPU             = "cpu"
@@ -1478,21 +1483,60 @@ func (a *ResourceAdapter) UserSliceOverrides(ctx context.Context, agentHome stri
 	return found, nil
 }
 
+type oomdEnablement int
+
+const (
+	oomdDisabled oomdEnablement = iota
+	oomdEnabled
+	oomdEnabledRuntime
+)
+
+func parseOomdMode(val string) (enablement oomdEnablement, active, ok bool) {
+	switch val {
+	case OomdStateEnabledActive:
+		return oomdEnabled, true, true
+	case OomdStateEnabledInactive:
+		return oomdEnabled, false, true
+	case OomdStateEnabledRuntimeActive:
+		return oomdEnabledRuntime, true, true
+	case OomdStateEnabledRuntimeInactive:
+		return oomdEnabledRuntime, false, true
+	case OomdStateDisabledActive:
+		return oomdDisabled, true, true
+	case OomdStateDisabledInactive:
+		return oomdDisabled, false, true
+	default:
+		return oomdDisabled, false, false
+	}
+}
+
+func formatOomdMode(enablement oomdEnablement, active bool) string {
+	switch {
+	case enablement == oomdEnabledRuntime && active:
+		return OomdStateEnabledRuntimeActive
+	case enablement == oomdEnabledRuntime:
+		return OomdStateEnabledRuntimeInactive
+	default:
+		return CanonicalOomdState(enablement == oomdEnabled, active)
+	}
+}
+
+func classifyOOMDEnablement(raw string) oomdEnablement {
+	switch raw {
+	case stateEnabledRuntime:
+		return oomdEnabledRuntime
+	case stateEnabled, stateStatic, stateAlias:
+		return oomdEnabled
+	default:
+		return oomdDisabled
+	}
+}
+
 // ParseOomdState decodes a canonical systemd-oomd state value into enabled and
 // active booleans.
 func ParseOomdState(val string) (enabled, active, ok bool) {
-	switch val {
-	case OomdStateEnabledActive:
-		return true, true, true
-	case OomdStateEnabledInactive:
-		return true, false, true
-	case OomdStateDisabledActive:
-		return false, true, true
-	case OomdStateDisabledInactive:
-		return false, false, true
-	default:
-		return false, false, false
-	}
+	mode, act, valid := parseOomdMode(val)
+	return mode != oomdDisabled, act, valid
 }
 
 // CanonicalOomdState formats enabled and active booleans as a canonical state string.
@@ -1544,6 +1588,56 @@ func (p *OomdServiceProvider) Name() contract.StateProviderName {
 	return ProviderOOMD
 }
 
+// IntermediateStates reports the in-flight systemd-oomd states that Write can
+// pass through between from and to (such as enabled,inactive between enabling
+// and starting the service) so interrupted-run recovery treats a cut there as
+// the kit's own write.
+func (*OomdServiceProvider) IntermediateStates(key contract.StateKey, from, to string) []string {
+	if key != OomdServiceStateKey || from == to {
+		return nil
+	}
+	fromMode, fromActive, ok1 := parseOomdMode(from)
+	toMode, toActive, ok2 := parseOomdMode(to)
+	if !ok1 || !ok2 {
+		return nil
+	}
+	var candidates []string
+	switch {
+	case toMode == oomdEnabled && toActive:
+		if !fromActive {
+			candidates = append(candidates, OomdStateEnabledInactive)
+		}
+	case toMode == oomdDisabled && !toActive:
+		candidates = append(candidates, OomdStateDisabledActive, OomdStateEnabledInactive)
+		if fromMode == oomdEnabledRuntime {
+			candidates = append(candidates, OomdStateEnabledRuntimeInactive)
+		}
+	case toMode == oomdEnabled && !toActive:
+		if fromActive {
+			candidates = append(candidates, OomdStateEnabledActive)
+		}
+	case toMode == oomdDisabled && toActive:
+		if !fromActive {
+			candidates = append(candidates, OomdStateDisabledInactive)
+			if fromMode == oomdEnabledRuntime {
+				candidates = append(candidates, OomdStateEnabledRuntimeInactive)
+			}
+		}
+	case toMode == oomdEnabledRuntime:
+		candidates = append(candidates,
+			formatOomdMode(oomdDisabled, fromActive),
+			formatOomdMode(oomdEnabledRuntime, fromActive),
+		)
+	}
+	var out []string
+	for _, st := range candidates {
+		if st != from && st != to && !slices.Contains(out, st) {
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
 func (p *OomdServiceProvider) bin() string {
 	if p.Systemctl != "" {
 		return p.Systemctl
@@ -1585,13 +1679,13 @@ func (p *OomdServiceProvider) Read(ctx context.Context, key contract.StateKey) (
 	if err != nil {
 		return contract.State{}, err
 	}
-	enabled := isOOMDEnabledState(strings.TrimSpace(enRes.Stdout))
+	enablement := classifyOOMDEnablement(strings.TrimSpace(enRes.Stdout))
 	actRes, err := p.run(ctx, cmdIsActive, flagQuiet, oomdUnitName)
 	if err != nil {
 		return contract.State{}, err
 	}
 	active := actRes.ExitCode == 0
-	return contract.State{Value: CanonicalOomdState(enabled, active)}, nil
+	return contract.State{Value: formatOomdMode(enablement, active)}, nil
 }
 
 // Write sets systemd-oomd.service to the requested enabled/active state.
@@ -1602,25 +1696,40 @@ func (p *OomdServiceProvider) Write(ctx context.Context, key contract.StateKey, 
 	if key != OomdServiceStateKey {
 		return fmt.Errorf("%w: %q", platform.ErrStateKeyNotFound, key)
 	}
-	wantEnabled, wantActive, ok := ParseOomdState(want.Value)
+	wantMode, wantActive, ok := parseOomdMode(want.Value)
 	if !ok {
 		return fmt.Errorf("%w: unsupported systemd-oomd state %q", platform.ErrInvalidStateValue, want.Value)
 	}
-	return p.applyState(ctx, wantEnabled, wantActive)
+	return p.applyMode(ctx, wantMode, wantActive)
 }
 
-func (p *OomdServiceProvider) applyState(ctx context.Context, wantEnabled, wantActive bool) error {
+func (p *OomdServiceProvider) applyMode(ctx context.Context, want oomdEnablement, wantActive bool) error {
 	switch {
-	case wantEnabled && wantActive:
+	case want == oomdEnabled && wantActive:
+		prev := oomdEnabled
+		if enRes, enErr := p.run(ctx, cmdIsEnabled, oomdUnitName); enErr == nil {
+			prev = classifyOOMDEnablement(strings.TrimSpace(enRes.Stdout))
+		}
 		res, err := p.run(ctx, cmdEnable, flagNow, oomdUnitName)
 		if err != nil {
 			return err
 		}
 		if res.ExitCode != 0 {
+			// If enable --now enabled boot before failing to start, restore the earlier
+			// boot enablement so the service is not left permanently enabled on failure.
+			if prev != oomdEnabled {
+				if curRes, curErr := p.run(ctx, cmdIsEnabled, oomdUnitName); curErr == nil &&
+					classifyOOMDEnablement(strings.TrimSpace(curRes.Stdout)) == oomdEnabled {
+					_, _ = p.run(ctx, cmdDisable, oomdUnitName)
+					if prev == oomdEnabledRuntime {
+						_, _ = p.run(ctx, cmdEnable, flagRuntime, oomdUnitName)
+					}
+				}
+			}
 			return fmt.Errorf("%w: systemctl enable --now %s exited %d: %s",
 				platform.ErrProviderCommandFailed, oomdUnitName, res.ExitCode, strings.TrimSpace(res.Stderr))
 		}
-	case !wantEnabled && !wantActive:
+	case want == oomdDisabled && !wantActive:
 		res, err := p.run(ctx, cmdDisable, flagNow, oomdUnitName)
 		if err != nil {
 			return err
@@ -1629,7 +1738,10 @@ func (p *OomdServiceProvider) applyState(ctx context.Context, wantEnabled, wantA
 			return fmt.Errorf("%w: systemctl disable --now %s exited %d: %s",
 				platform.ErrProviderCommandFailed, oomdUnitName, res.ExitCode, strings.TrimSpace(res.Stderr))
 		}
-	case wantEnabled && !wantActive:
+		if err := p.clearRuntimeEnable(ctx); err != nil {
+			return err
+		}
+	case want == oomdEnabled && !wantActive:
 		if res, err := p.run(ctx, cmdEnable, oomdUnitName); err != nil {
 			return err
 		} else if res.ExitCode != 0 {
@@ -1640,17 +1752,55 @@ func (p *OomdServiceProvider) applyState(ctx context.Context, wantEnabled, wantA
 		} else if res.ExitCode != 0 {
 			return fmt.Errorf("%w: systemctl stop %s exited %d", platform.ErrProviderCommandFailed, oomdUnitName, res.ExitCode)
 		}
-	case !wantEnabled && wantActive:
+	case want == oomdDisabled && wantActive:
 		if res, err := p.run(ctx, cmdDisable, oomdUnitName); err != nil {
 			return err
 		} else if res.ExitCode != 0 {
 			return fmt.Errorf("%w: systemctl disable %s exited %d", platform.ErrProviderCommandFailed, oomdUnitName, res.ExitCode)
+		}
+		if err := p.clearRuntimeEnable(ctx); err != nil {
+			return err
 		}
 		if res, err := p.run(ctx, cmdStart, oomdUnitName); err != nil {
 			return err
 		} else if res.ExitCode != 0 {
 			return fmt.Errorf("%w: systemctl start %s exited %d", platform.ErrProviderCommandFailed, oomdUnitName, res.ExitCode)
 		}
+	case want == oomdEnabledRuntime:
+		if res, err := p.run(ctx, cmdDisable, oomdUnitName); err != nil {
+			return err
+		} else if res.ExitCode != 0 {
+			return fmt.Errorf("%w: systemctl disable %s exited %d", platform.ErrProviderCommandFailed, oomdUnitName, res.ExitCode)
+		}
+		if res, err := p.run(ctx, cmdEnable, flagRuntime, oomdUnitName); err != nil {
+			return err
+		} else if res.ExitCode != 0 {
+			return fmt.Errorf("%w: systemctl enable --runtime %s exited %d", platform.ErrProviderCommandFailed, oomdUnitName, res.ExitCode)
+		}
+		action := cmdStop
+		if wantActive {
+			action = cmdStart
+		}
+		if res, err := p.run(ctx, action, oomdUnitName); err != nil {
+			return err
+		} else if res.ExitCode != 0 {
+			return fmt.Errorf("%w: systemctl %s %s exited %d", platform.ErrProviderCommandFailed, action, oomdUnitName, res.ExitCode)
+		}
+	}
+	return nil
+}
+
+func (p *OomdServiceProvider) clearRuntimeEnable(ctx context.Context) error {
+	enRes, err := p.run(ctx, cmdIsEnabled, oomdUnitName)
+	if err != nil || classifyOOMDEnablement(strings.TrimSpace(enRes.Stdout)) != oomdEnabledRuntime {
+		return nil
+	}
+	res, err := p.run(ctx, cmdDisable, flagRuntime, oomdUnitName)
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("%w: systemctl disable --runtime %s exited %d", platform.ErrProviderCommandFailed, oomdUnitName, res.ExitCode)
 	}
 	return nil
 }
@@ -1697,11 +1847,11 @@ func (p *OomdServiceProvider) Restore(ctx context.Context, s contract.Snapshot) 
 	if snap.Version != oomdSnapshotVer {
 		return fmt.Errorf("%w: unsupported snapshot version %d", platform.ErrCorruptSnapshot, snap.Version)
 	}
-	enabled, active, ok := ParseOomdState(snap.State)
+	mode, active, ok := parseOomdMode(snap.State)
 	if !ok {
 		return fmt.Errorf("%w: invalid snapshot state %q", platform.ErrCorruptSnapshot, snap.State)
 	}
-	return p.applyState(ctx, enabled, active)
+	return p.applyMode(ctx, mode, active)
 }
 
 // ParseSystemdTimespanUSec parses a systemd timespan string (such as "14s",

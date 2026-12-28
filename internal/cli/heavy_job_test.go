@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -64,15 +65,35 @@ func newHeavyHost(t *testing.T, levels ...heavyjob.Level) *heavyHost {
 	return h
 }
 
+// lockedBuffer is a bytes.Buffer safe for concurrent writes and reads in tests
+// where a subprocess output copier and the CLI share a stream.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func (h *heavyHost) execute(t *testing.T, args ...string) result {
 	t.Helper()
-	var out, errOut bytes.Buffer
+	var out, errOut lockedBuffer
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	err := Execute(ctx, append([]string{contract.UnitResourceLimits.String()}, args...), Options{
 		Stdin: strings.NewReader("in\n"), Stdout: &out, Stderr: &errOut,
-		Getenv:  func(k string) string { return h.env[k] },
-		Version: testVersion, HeavyJob: &h.hooks,
+		Getenv:      func(k string) string { return h.env[k] },
+		accountHome: h.env["HOME"],
+		Version:     testVersion, HeavyJob: &h.hooks,
 	})
 	return result{err: err, stdout: out.String(), stderr: errOut.String()}
 }

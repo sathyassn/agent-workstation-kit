@@ -607,8 +607,72 @@ func TestUndoNamesOnlyWhatThePreviewNamed(t *testing.T) {
 		if !strings.Contains(said, own+" is in the list") || strings.Contains(said, projects) {
 			t.Errorf("with a new entry: %t: the undo says %q, want only %s named", entryComes, said, own)
 		}
-		if strings.Contains(said, `The list changed after the preview`) != entryComes || strings.Contains(said, "sudo "+read+`"`+data+`"`) != entryComes {
+		if strings.Contains(said, `The list changed after the preview`) != entryComes || strings.Contains(said, "sudo "+read+"'"+data+"'") != entryComes {
 			t.Errorf("with a new entry: %t: the undo says %q", entryComes, said)
+		}
+	}
+}
+
+func TestUndoShellQuotesVolumeWithMetacharacters(t *testing.T) {
+	t.Parallel()
+	const (
+		trickyDisk = "/Volumes/Work's $(id) `uname`"
+		trickyDir  = trickyDisk + "/code"
+		ownDir     = trickyDisk + "/own"
+		read       = "/usr/bin/mdutil -P "
+	)
+	setup := func(t *testing.T) *bench {
+		t.Helper()
+		b := newBench(t, platformtest.SearchState{})
+		b.disks = []string{trickyDisk}
+		for _, dir := range []string{trickyDir, ownDir} {
+			if err := os.MkdirAll(filepath.Join(b.root, dir), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return b
+	}
+	reads := func(b *bench) (n int) {
+		for _, call := range b.runner.Calls() {
+			if strings.HasPrefix(call, read) {
+				n++
+			}
+		}
+		return n
+	}
+	last := 0
+	for _, entryComes := range []bool{false, true} {
+		b := setup(t)
+		b.apply(t, trickyDir, ownDir)
+		b.personAdds(trickyDisk, ownDir)
+		plan, err := b.stageUndo(t)
+		if err != nil {
+			t.Fatalf("StageRootRevert: %v", err)
+		}
+		before, calls := reads(b), 0
+		b.runner.Change(func(s *platformtest.SearchState) {
+			s.DieWhen = func() bool {
+				if calls++; entryComes && calls == 2*last {
+					s.Lists[trickyDisk] = append(s.Lists[trickyDisk], trickyDir)
+				}
+				return false
+			}
+		})
+		b.said = nil
+		if err := b.undoPlan(t, plan); err != nil {
+			t.Fatalf("undo: %v", err)
+		}
+		last = reads(b) - before
+		if !entryComes {
+			continue
+		}
+		said := strings.Join(b.said, "\n")
+		want := "sudo /usr/bin/mdutil -P '/Volumes/Work'\\''s $(id) `uname`'"
+		if !strings.Contains(said, want) {
+			t.Errorf("undo warning = %q, want shell-quoted %q", said, want)
+		}
+		if strings.Contains(said, `"`+trickyDisk+`"`) {
+			t.Errorf("undo warning double-quoted shell metacharacters: %q", said)
 		}
 	}
 }
@@ -1001,5 +1065,64 @@ func TestCancelled(t *testing.T) {
 	}
 	if _, err := u.Status(ctx); !errors.Is(err, context.Canceled) {
 		t.Errorf("Status = %v", err)
+	}
+}
+
+func TestNestedMountFolderKeepsOwnEntry(t *testing.T) {
+	t.Parallel()
+	nestedMount := projects + "/external"
+	nestedRepo := nestedMount + "/repo"
+	sameVolChild := projects + "/sub"
+
+	b := newBench(t, platformtest.SearchState{
+		Lists: map[string][]string{
+			data:        {projects},
+			nestedMount: {},
+		},
+	})
+	b.disks = append(b.disks, nestedMount)
+	for _, dir := range []string{nestedRepo, sameVolChild} {
+		if err := os.MkdirAll(filepath.Join(b.root, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	u := b.unit()
+	a, err := u.Assess(t.Context(), inputs(projects, nestedRepo, sameVolChild))
+	if err != nil {
+		t.Fatalf("Assess: %v", err)
+	}
+	wantFolders := []searchprivacy.FolderState{
+		{Path: projects, State: searchprivacy.StateLeftOut, By: projects},
+		{Path: nestedRepo, State: searchprivacy.StateInSearch},
+	}
+	if !reflect.DeepEqual(a.Folders, wantFolders) {
+		t.Fatalf("Folders = %+v, want %+v", a.Folders, wantFolders)
+	}
+	notes := strings.Join(a.Notes, "\n")
+	if strings.Contains(notes, nestedRepo) && strings.Contains(notes, "covers it") {
+		t.Fatalf("nested mount got false covers-it note:\n%s", notes)
+	}
+	if !strings.Contains(notes, sameVolChild+" needs no entry of its own, because "+projects+" covers it.") {
+		t.Fatalf("same-volume child lost covers-it note:\n%s", notes)
+	}
+	res, _, err := u.Check(t.Context(), inputs(projects, nestedRepo))
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if res.Outcome != contract.OutcomeFailed {
+		t.Fatalf("Check outcome = %q, want failed (checks: %+v)", res.Outcome, res.Checks)
+	}
+	// A folder equal to the nested mount point itself must not inherit the parent volume's exclusion.
+	atMount, err := u.Assess(t.Context(), inputs(projects, nestedMount))
+	if err != nil {
+		t.Fatalf("Assess at mount point: %v", err)
+	}
+	wantAtMount := []searchprivacy.FolderState{
+		{Path: projects, State: searchprivacy.StateLeftOut, By: projects},
+		{Path: nestedMount, State: searchprivacy.StateInSearch},
+	}
+	if !reflect.DeepEqual(atMount.Folders, wantAtMount) {
+		t.Fatalf("Folders at mount = %+v, want %+v", atMount.Folders, wantAtMount)
 	}
 }

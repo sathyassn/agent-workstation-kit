@@ -17,3 +17,11 @@ func RenameNoReplace(fromDir int, from string, toDir int, to string) error {
 	}
 	return nil
 }
+
+// RenameSwap atomically exchanges the directory entries at from and to.
+func RenameSwap(fromDir int, from string, toDir int, to string) error {
+	if err := unix.Renameat2(fromDir, from, toDir, to, unix.RENAME_EXCHANGE); err != nil {
+		return fmt.Errorf("renameat2 exchange: %w", err)
+	}
+	return nil
+}

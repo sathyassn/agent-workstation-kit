@@ -79,7 +79,8 @@ func TestAFileThatARecoveryLeftIsNamedEveryTime(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			lab.want(t, contract.ExitFailed, ": sudo rm '"+tc.path+"'", lab.applyBaseline(t)...)
+			// The apply gives words, no command (A22).
+			lab.want(t, contract.ExitFailed, "remove "+tc.path+", which was not there before", lab.applyBaseline(t)...)
 
 			for range 2 {
 				lab.everyVerb(t, "sudo rm "+tc.path)

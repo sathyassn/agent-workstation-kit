@@ -119,9 +119,14 @@ If your only key has such an option, add a second one without it.
 | An account is missing | An administrator makes it by hand, as [Set up the accounts by hand](accounts.md#set-up-the-accounts-by-hand) says |
 | No account has a key | Add a key |
 
-`wskit` knows an administrator by the group `sudo` or `admin`, and counts the person who
-runs it. It cannot know whether an administrator uses SSH with a password: for one who has
-no key and is not named, the preview only says that the password no longer works.
+`wskit` knows an administrator by the group `sudo` or `admin`, also as the main group of
+an account, and counts the person who runs it. It does not count an account of the system
+in that group: on Ubuntu one with a number below 1000 and the shell `nologin` or `false`,
+on a Mac one whose name begins with `_`. The preview names each such account and the
+reason. Such an account can still use SSH with a key for SFTP or forwarding, and that
+ends; to keep it, add its name to `allow_users`. It cannot know whether an administrator uses SSH with a
+password: for one who has no key and is not named, the preview only says that the password
+no longer works.
 
 ## What it does not cover
 
@@ -137,6 +142,21 @@ no key and is not named, the preview only says that the password no longer works
 - **On Ubuntu, somebody can give `ssh.socket` a port of its own in systemd.** The kit
   looks at the settings of the SSH server and does not see that port. This command shows
   it: `systemctl show --property=Listen ssh.socket`.
+- **On Ubuntu, a mask on `ssh.service` or `ssh.socket` whose origin the Kit cannot prove
+  stops the preview.** The mask hides whether the unit starts with the machine, so an undo
+  could not bring that back. The preview names only the masked unit, and an administrator
+  who wants the server on runs `sudo systemctl unmask UNIT` first. The mask of the part
+  [`packages`](packages.md) has a record in `/var/lib/agent-workstation-kit/masks` that
+  names its link by inode and change time; the part takes that one away without a
+  question, and notes whether the unit was on or off below it. Its undo puts the mask back
+  over the same state. That mask is a new link, so the next apply says that the Kit cannot
+  tell who placed it and asks for the `unmask`.
+- **A socket that you stopped stays stopped.** The kit restarts `ssh.socket` to read new
+  settings only while it runs, and notes in `/run/agent-workstation-kit` that it was
+  active. The note stays until the socket is seen active again. A socket whose restart
+  failed, for example after the safety timer took new settings back, or that a cut left
+  stopped, is started again by the next run while the note is there and no `ssh.service`
+  runs alone. A socket that was not active before stays as it is.
 
 ## Check it
 

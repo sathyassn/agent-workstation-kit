@@ -93,9 +93,15 @@ func formatInterruptedRun(run engine.InterruptedRun, stateDir string) string {
 		b.WriteString("Everything is as it was before the run.\n")
 	} else {
 		b.WriteString("These are not as they were before the run. The kit or somebody else changed them:\n")
+		hasCmd := slices.ContainsFunc(run.Targets, func(t engine.RecoveryTarget) bool { return t.Command != "" })
+		hasHand := slices.ContainsFunc(run.Targets, func(t engine.RecoveryTarget) bool { return t.ByHand != "" || t.Command == "" })
 		do, check := "run its command.", ""
-		if slices.ContainsFunc(run.Targets, func(t engine.RecoveryTarget) bool { return t.ByHand != "" }) {
+		switch {
+		case hasCmd && hasHand:
 			do = "run its command or make its change."
+			check = "Run `" + programName + " " + putBackCommand.args + "` again. What is as before is not in the list any more. Repeat step 2 for the rest."
+		case hasHand:
+			do = "make its change."
 			check = "Run `" + programName + " " + putBackCommand.args + "` again. What is as before is not in the list any more. Repeat step 2 for the rest."
 		}
 		steps = append(steps, "Look at each one. Keep what you still need from it in another place, and then "+do)
@@ -205,6 +211,20 @@ func noteOtherCommand(opts Options, unit contract.UnitID) {
 	}
 }
 
+// otherRunOpenError marks the refusal of refuseOverInterrupted for a run of another part
+// that is open, as distinct from a journal of another part that cannot be read. Its
+// text is that of the error it holds.
+type otherRunOpenError struct{ err error }
+
+func (e otherRunOpenError) Error() string { return e.err.Error() }
+func (e otherRunOpenError) Unwrap() error { return e.err }
+
+// isOpenRun reports whether err is the refusal for an open run of another part.
+func isOpenRun(err error) bool {
+	var open otherRunOpenError
+	return errors.As(err, &open)
+}
+
 // refuseOverInterrupted refuses a change while a run of another part of the
 // account is cut off. The saved copies of that run are from before it. Putting
 // them back by hand would take out what this command writes into a file that
@@ -238,8 +258,8 @@ func refuseOverInterrupted(ctx context.Context, opts Options, j recoveryJournal,
 		case err != nil:
 			return inJournal(other, fmt.Errorf("%s was not changed, because another part of the account needs attention first: %w", j.unit, err))
 		case found && !run.Finished:
-			return NewError(ClassRecovery, fmt.Errorf("%s was not changed, because run %s of %s was interrupted and both can write the same files. "+
-				"Run `%s %s` first: it names the saved copies and the steps to go on by hand", j.unit, run.RunID, run.Unit, programName, putBackCommand.args))
+			return NewError(ClassRecovery, otherRunOpenError{fmt.Errorf("%s was not changed, because run %s of %s was interrupted and both can write the same files. "+
+				"Run `%s %s` first: it names the saved copies and the steps to go on by hand", j.unit, run.RunID, run.Unit, programName, putBackCommand.args)})
 		}
 	}
 	return nil
@@ -363,7 +383,14 @@ func (j recoveryJournal) answer() *engine.AnswerFile {
 	}
 	return &engine.AnswerFile{
 		Name: loginFileName, Against: agentsettings.StandsAgainst, Needed: agentsettings.NeedsAnswer,
+		HeldReason: agentsettings.HeldReason, HeldAnswerReason: agentsettings.HeldAnswerReason,
 		Settle: "To settle it, run " + settleCommand() + ".",
+		SettleFor: func(savedAnswer []byte) string {
+			if l, err := agentsettings.ReadLoginFile(savedAnswer); err == nil {
+				return "To return to the saved answer, run " + settleCommandFor(l) + "."
+			}
+			return "To settle it, run " + settleCommand() + "."
+		},
 	}
 }
 
@@ -615,6 +642,13 @@ func runRecovery(cmd *cobra.Command, sel recoverySelection, c recoveryCommand) e
 	}
 	switch {
 	case len(busy) == 0:
+		if sel.journal == "" {
+			if sysHome, herr := systemAccountHome(sel.opts); herr == nil {
+				if envHome, legacy := legacyHomeJournals(sel.opts, sysHome, sel.part); len(legacy) > 0 {
+					return NewRefusal(ruleJournalFolder, fmt.Errorf("no changes are recorded under %s; an older journal under HOME (%s) lies at %s: this version does not undo it; the version that wrote it can", sysHome, envHome, strings.Join(legacy, ", ")))
+				}
+			}
+		}
 		return write(engine.RecoveryResult{Action: engine.RecoveryNothing, Targets: []engine.RecoveryTarget{}}, c.nothing)
 	case len(busy) > 1:
 		order := ""
@@ -714,7 +748,11 @@ func (s recoverySelection) journals() ([]recoveryJournal, error) {
 		}
 		found = append(found, recoveryJournal{unit: unit, dir: dir, hostLock: filepath.Join(state, hostLockFileName), stateDir: state})
 	} else {
-		dir, lock, state, err := resolveAgentPlacementStatePaths(s.opts, resolveAccountHome(s.opts))
+		home, err := systemAccountHome(s.opts)
+		if err != nil {
+			return nil, err
+		}
+		dir, lock, state, err := resolveAgentPlacementStatePaths(s.opts, home)
 		if err != nil {
 			return nil, err
 		}

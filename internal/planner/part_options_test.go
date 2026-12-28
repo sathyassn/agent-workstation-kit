@@ -25,6 +25,7 @@ func TestPartOptionsBesideThePlan(t *testing.T) {
 	}
 	for _, bad := range []string{
 		"[ssh]\nprot = 1\n", "[shh]\nport = 1\n", "prot = 1\n", "[ssh]\nallow_users = ['a,b']\n", "[ssh]\nallow_users = [1]\n",
+		"\"ssh.allow_users\" = ['anna']\n", "[\"ssh.allow_users\"]\nx = 1\n", "\"ssh.port\" = 2222\n",
 	} {
 		if _, err := ReadConfigWith([]byte(bad), known); !errors.Is(err, ErrInput) {
 			t.Errorf("%q: %v, want %v", bad, err, ErrInput)

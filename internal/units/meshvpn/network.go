@@ -45,7 +45,15 @@ const (
 )
 
 const (
-	linuxProgram  = "/usr/bin/tailscale"
+	linuxProgram = "/usr/bin/tailscale"
+	// linuxDaemon is the service program of the package of Tailscale.
+	linuxDaemon    = "/usr/sbin/tailscaled"
+	linuxSystemctl = "/usr/bin/systemctl"
+	// The words of systemd for a unit that it does not know, and for one that is sure not
+	// to run.
+	unitNotFound  = "not-found"
+	unitInactive  = "inactive"
+	unitFailed    = "failed"
 	darwinProgram = "/usr/local/bin/tailscale"
 	// darwinDaemon is the service without the app, and darwinPlist its definition.
 	darwinDaemon = "/usr/local/bin/tailscaled"
@@ -183,6 +191,20 @@ func (r Reader) Look(ctx context.Context) (Network, error) {
 		return Network{}, err
 	}
 	if program == "" {
+		// On Ubuntu the command can be gone while its service still carries the network.
+		// A unit that systemd knows counts, wherever its file lies.
+		if r.os() == platform.Linux {
+			if there, err := r.there(linuxDaemon); err != nil || there {
+				return Network{}, fmt.Errorf("%w: the command %s is not there, and %s is, so its service can still carry the network", ErrCannotAsk, linuxProgram, linuxDaemon)
+			}
+			load, _, err := r.unitNow(ctx)
+			if err != nil {
+				return Network{}, fmt.Errorf("%w: the command %s is not there, and systemd does not say whether it knows %s", ErrCannotAsk, linuxProgram, linuxService)
+			}
+			if load != unitNotFound {
+				return Network{}, fmt.Errorf("%w: the command %s is not there, and systemd knows %s, so its service can still carry the network", ErrCannotAsk, linuxProgram, linuxService)
+			}
+		}
 		return Network{State: NotInstalled}, nil
 	}
 	res, err := r.Host.RunTool(ctx, program, "status", "--json", "--peers=false")
@@ -192,7 +214,12 @@ func (r Reader) Look(ctx context.Context) (Network, error) {
 	case err != nil:
 		return Network{}, fmt.Errorf("%w: %s did not answer", ErrCannotAsk, program) //nolint:errorlint // the error can repeat what the program said
 	case res.ExitCode != 0:
-		// This is how the program ends when it does not reach its service.
+		// The program ends so when it does not reach its service, and also when it fails
+		// or is killed while the service carries the network. Only the service manager
+		// can say stopped.
+		if stopped, err := r.stopped(ctx); err != nil || !stopped {
+			return Network{}, fmt.Errorf("%w: %s ended with status %d, and the service of Tailscale runs, or the system does not say", ErrCannotAsk, program, res.ExitCode)
+		}
 		return Network{State: ServiceStopped}, nil
 	}
 	var said answer
@@ -200,6 +227,43 @@ func (r Reader) Look(ctx context.Context) (Network, error) {
 		return Network{}, fmt.Errorf("%w: %s answers in a form that wskit does not know", ErrCannotAsk, program) //nolint:errorlint // the error can repeat a part of the answer
 	}
 	return r.network(said)
+}
+
+// stopped says that the service manager is sure that the service of Tailscale does not
+// run. On Ubuntu only the states inactive and failed are sure. Any other state, such as
+// activating, deactivating or reloading, can still carry the network.
+func (r Reader) stopped(ctx context.Context) (bool, error) {
+	if r.os() == platform.Linux {
+		_, active, err := r.unitNow(ctx)
+		return active == unitInactive || active == unitFailed, err
+	}
+	name, services, err := r.service()
+	if err != nil {
+		return false, err
+	}
+	st, err := services.Look(ctx, name)
+	return err == nil && st.Running == platform.ServiceStopped, err //nolint:wrapcheck // the callers say that they cannot tell
+}
+
+// unitNow is what systemd says about the unit of Tailscale, in its own words.
+func (r Reader) unitNow(ctx context.Context) (load, active string, err error) {
+	out, err := r.Host.Tool(ctx, linuxSystemctl, "--no-pager", "show", "--property=LoadState,ActiveState", linuxService)
+	if err != nil {
+		return "", "", fmt.Errorf("ask systemd about %s: %w", linuxService, err)
+	}
+	for line := range strings.Lines(out) {
+		name, value, _ := strings.Cut(strings.TrimSpace(line), "=")
+		switch name {
+		case "LoadState":
+			load = value
+		case "ActiveState":
+			active = value
+		}
+	}
+	if load == "" || active == "" {
+		return "", "", fmt.Errorf("systemd does not say how %s is", linuxService)
+	}
+	return load, active, nil
 }
 
 func (r Reader) network(said answer) (Network, error) {

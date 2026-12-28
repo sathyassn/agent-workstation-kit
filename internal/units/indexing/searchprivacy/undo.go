@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
@@ -68,12 +67,17 @@ func (o Undo) Questions() []string {
 	return lines
 }
 
+// shellQuote formats s as one literal POSIX shell argument.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 // lookAgain are the commands that show the lists of the recorded folders. After
 // the undo the kit has no command for that, because its record is gone.
 func lookAgain(r record) string {
 	var commands []string
 	for _, f := range r.Folders {
-		if c := "sudo /usr/bin/mdutil -P " + strconv.Quote(f.Volume); !slices.Contains(commands, c) {
+		if c := "sudo /usr/bin/mdutil -P " + shellQuote(f.Volume); !slices.Contains(commands, c) {
 			commands = append(commands, c)
 		}
 	}

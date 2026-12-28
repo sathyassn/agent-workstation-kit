@@ -37,8 +37,16 @@ func (p *part) onMac(ctx context.Context, c config) (managed.Want, error) {
 	if err != nil {
 		return managed.Want{}, err
 	}
+	// A firewall that blocks all incoming connections is on, and stays as it is.
+	on := darwin.FirewallOn
+	if live, err := p.mac.Read(ctx, darwin.AppFirewallKeyOn); err != nil {
+		return managed.Want{}, fmt.Errorf("firewall: %w", err)
+	} else if live.Value == darwin.FirewallBlockAll || now.BlockAll {
+		// Also a firewall that is off while a person set Block All: on, it blocks all.
+		on = darwin.FirewallBlockAll
+	}
 	w := managed.Want{Settings: []managed.Setting{
-		{Provider: p.mac, Key: darwin.AppFirewallKeyOn, Value: darwin.FirewallOn, Label: "The firewall of macOS"},
+		{Provider: p.mac, Key: darwin.AppFirewallKeyOn, Value: on, Label: "The firewall of macOS"},
 	}}
 	// After the firewall is on, because macOS uses it only then.
 	if c.mdns == mdnsOff {
@@ -65,7 +73,7 @@ func (p *part) onMac(ctx context.Context, c config) (managed.Want, error) {
 	case overNetwork:
 		w.Notes = append(w.Notes, fmt.Sprintf("You are connected over %s, port %d. The firewall lets that program in", you.through(), you.Local.Port()))
 	case you.known:
-		w.Notes = append(w.Notes, consoleLogin)
+		w.Notes = append(w.Notes, you.atTheMachine())
 	}
 	switch {
 	case !c.remoteAccess:

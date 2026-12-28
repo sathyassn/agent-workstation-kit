@@ -21,9 +21,63 @@ import (
 const (
 	statusLabelUnknown = "UNKNOWN"
 	lineBlocked        = "Blocked. "
+	orcaChoiceFile     = "orca.json"
 
 	orcaSourcesCheckedOn = "2026-12-23"
 )
+
+type orcaChoice struct {
+	SchemaVersion int            `json:"schema_version"`
+	RunID         contract.RunID `json:"run_id"`
+	StartAtLogin  bool           `json:"start_at_login"`
+}
+
+func saveOrcaChoice(stateDir string, runID contract.RunID, startAtLogin bool) error {
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return fmt.Errorf("create the state folder: %w", err)
+	}
+	data, err := json.MarshalIndent(orcaChoice{SchemaVersion: apSchemaVersion, RunID: runID, StartAtLogin: startAtLogin}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode the orca choice: %w", err)
+	}
+	if err := engine.ReplaceFilePreservingMetadata(filepath.Join(stateDir, orcaChoiceFile), append(data, '\n'), 0o600); err != nil {
+		return fmt.Errorf("save the orca choice: %w", err)
+	}
+	return nil
+}
+
+type orcaChoiceState int
+
+const (
+	orcaChoiceMissing orcaChoiceState = iota
+	orcaChoiceNoRunID
+	orcaChoiceOK
+)
+
+func readOrcaChoice(stateDir string) (orcaChoice, orcaChoiceState, error) {
+	data, err := os.ReadFile(filepath.Join(stateDir, orcaChoiceFile)) //nolint:gosec // the state folder of this account
+	if errors.Is(err, os.ErrNotExist) {
+		return orcaChoice{}, orcaChoiceMissing, nil
+	}
+	if err != nil {
+		return orcaChoice{}, orcaChoiceMissing, fmt.Errorf("read the orca choice: %w", err)
+	}
+	var c orcaChoice
+	if err := json.Unmarshal(data, &c); err != nil || c.SchemaVersion != apSchemaVersion {
+		return orcaChoice{}, orcaChoiceMissing, nil
+	}
+	if c.RunID == "" {
+		return c, orcaChoiceNoRunID, nil
+	}
+	return c, orcaChoiceOK, nil
+}
+
+func removeOrcaChoice(stateDir string) error {
+	if err := os.Remove(filepath.Join(stateDir, orcaChoiceFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove the orca choice: %w", err)
+	}
+	return nil
+}
 
 // OrcaHooks replaces the host access of the orca unit in tests, so that no
 // test downloads, installs or starts anything. Empty fields use the real one.
@@ -52,12 +106,14 @@ func (r resolvedOrca) journal() recoveryJournal {
 	}
 }
 
-func (r resolvedOrca) engine(ctx context.Context) (*engine.Engine, error) {
-	eng, err := newUserEngine(ctx, r.opts, r.journal())
+func (r resolvedOrca) engine(ctx context.Context, onApplied func(contract.RunID)) (*engine.Engine, error) {
+	j := r.journal()
+	j.applied = onApplied
+	eng, err := newUserEngine(ctx, r.opts, j)
 	if err != nil {
 		return nil, err
 	}
-	return eng, refuseInterrupted(ctx, r.opts, r.journal())
+	return eng, refuseInterrupted(ctx, r.opts, j)
 }
 
 // run makes the changes of step. An edit that somebody made since the last run
@@ -134,6 +190,10 @@ func wireOrcaUnit(unitCmd *cobra.Command, opts Options, flags *sharedFlags) {
 }
 
 func resolveOrca(opts Options, flags *sharedFlags, topologyFlag string) (resolvedOrca, error) {
+	return resolveOrcaWithStart(opts, flags, topologyFlag, nil)
+}
+
+func resolveOrcaWithStart(opts Options, flags *sharedFlags, topologyFlag string, startOverride *bool) (resolvedOrca, error) {
 	cfg, err := readPlanningConfig(flags.config)
 	if err != nil {
 		return resolvedOrca{}, err
@@ -148,7 +208,10 @@ func resolveOrca(opts Options, flags *sharedFlags, topologyFlag string) (resolve
 	}
 	home := hooks.Home
 	if home == "" {
-		home = resolveAccountHome(opts)
+		home, err = systemAccountHome(opts)
+		if err != nil {
+			return resolvedOrca{}, err
+		}
 	}
 	if resolved, err := filepath.EvalSymlinks(home); err == nil {
 		home = resolved
@@ -172,9 +235,13 @@ func resolveOrca(opts Options, flags *sharedFlags, topologyFlag string) (resolve
 	if err != nil {
 		return resolvedOrca{}, fmt.Errorf("orca: %w", err)
 	}
+	startAtLogin := cfg.Orca.StartAtLogin
+	if startOverride != nil {
+		startAtLogin = startOverride
+	}
 	u, err := orca.New(orca.Options{
 		Home: home, StateDir: stateDir, OS: osName, Arch: hooks.Arch, Topology: topology,
-		Version: cfg.Orca.Version, SHA256: cfg.Orca.SHA256, StartAtLogin: cfg.Orca.StartAtLogin,
+		Version: cfg.Orca.Version, SHA256: cfg.Orca.SHA256, StartAtLogin: startAtLogin,
 		Arguments: orcaArguments(flags.config, topologyFlag), UID: &uid, SystemFolder: hooks.SystemFolder, Tools: hooks.Tools,
 	})
 	if err != nil {
@@ -259,11 +326,27 @@ func runOrcaApply(cmd *cobra.Command, flags *sharedFlags, r resolvedOrca) error 
 		if err := refuseInterrupted(ctx, r.opts, r.journal()); err != nil {
 			return err
 		}
-		if planChanges(p) {
+		needsApply := planChanges(p)
+		recordChoiceOnly := false
+		if !needsApply {
+			choice, state, cerr := readOrcaChoice(r.stateDir)
+			if cerr != nil {
+				return orcaError(cerr)
+			}
+			recordChoiceOnly = state != orcaChoiceOK || choice.StartAtLogin != r.unit.StartAtLogin()
+			if !recordChoiceOnly {
+				if last, found, lerr := latestApplyReceipt(r.journal().dir, contract.UnitOrca, ""); lerr != nil {
+					return lerr
+				} else if !found || choice.RunID != last.RunID {
+					recordChoiceOnly = true
+				}
+			}
+		}
+		if needsApply || recordChoiceOnly {
 			if p, err = applyOrca(cmd, flags, r, p); err != nil {
 				return err
 			}
-			applied = true
+			applied = needsApply
 		}
 		if err := r.unit.Clean(); err != nil {
 			return orcaError(err)
@@ -313,13 +396,19 @@ func planChanges(p contract.Plan) bool {
 }
 
 // applyOrca downloads and checks the app first, because that can take long
-// and can be repeated at will, and only then opens a run of the engine.
+// and can be repeated at will, and only then opens a run of the engine. The
+// sign-in choice is saved inside the engine's Applied hook under this run's own
+// RunID while the execution lock is still held.
 func applyOrca(cmd *cobra.Command, flags *sharedFlags, r resolvedOrca, p contract.Plan) (contract.Plan, error) {
 	ctx := cmd.Context()
 	if err := os.MkdirAll(r.stateDir, 0o700); err != nil {
 		return p, fmt.Errorf("create the state folder: %w", err)
 	}
-	eng, err := r.engine(ctx)
+	eng, err := r.engine(ctx, func(run contract.RunID) {
+		if saveErr := saveOrcaChoice(r.stateDir, run, r.unit.StartAtLogin()); saveErr != nil {
+			cmd.PrintErrln("The change is made, but doctor needs another apply to remember Orca's sign-in choice: " + saveErr.Error())
+		}
+	})
 	if err != nil {
 		return p, err
 	}
@@ -453,6 +542,9 @@ func runOrcaRevert(cmd *cobra.Command, flags *sharedFlags, r resolvedOrca) error
 		if err := revertOrca(ctx, r, active); err != nil {
 			return err
 		}
+		if err := removeOrcaChoice(r.stateDir); err != nil {
+			return orcaError(err)
+		}
 		word, text = lineRestored, "Reverted orca.\n"
 	} else if app != "" {
 		if err := r.unit.CheckRemoval(ctx, app); err != nil {
@@ -474,7 +566,7 @@ func runOrcaRevert(cmd *cobra.Command, flags *sharedFlags, r resolvedOrca) error
 }
 
 func revertOrca(ctx context.Context, r resolvedOrca, active []contract.Receipt) error {
-	eng, err := r.engine(ctx)
+	eng, err := r.engine(ctx, nil)
 	if err != nil {
 		return err
 	}

@@ -179,6 +179,73 @@ func TestServicesUnmaskAndThenSwitch(t *testing.T) {
 	}
 }
 
+// TestServicesCutAroundTheMask: the note says "masked" before the mask goes. A cut
+// between the steps leaves a state that the recovery counts as the kit's own, and the
+// take-back, a write of "masked", puts back the mask over the state that was below it.
+func TestServicesCutAroundTheMask(t *testing.T) {
+	t.Parallel()
+	boot := platform.ServiceBootKey(sshUnit)
+	write := func(s *platform.Services, value string) error {
+		return s.Write(t.Context(), boot, contract.State{Value: value})
+	}
+	for name, tc := range map[string]struct {
+		below, want string
+		// die is the number of changes after which the machine goes away.
+		die int
+		// left is the state that the cut leaves, and note the note then.
+		left, note string
+	}{
+		"before the switch, enabled below":  {"enabled", platform.ServiceOff, 1, platform.ServiceOn, platform.ServiceMasked},
+		"before the switch, disabled below": {"disabled", platform.ServiceOn, 1, platform.ServiceOff, platform.ServiceMasked},
+		"after the switch":                  {"enabled", platform.ServiceOff, 2, platform.ServiceOff, platform.ServiceOn},
+	} {
+		tool := platformtest.NewSystemctl(map[string]platformtest.Unit{sshUnit: {File: "masked", Under: tc.below}})
+		s := unitsOf(t, tool, sshUnit)
+		tool.DieAfter(tc.die)
+		if err := write(s, tc.want); err == nil {
+			t.Fatalf("%s: the write went through the cut", name)
+		}
+		tool.DieAfter(0)
+		state, err := s.Read(t.Context(), boot)
+		if err != nil || state.Value != tc.left || tool.Note(sshUnit) != tc.note {
+			t.Fatalf("%s: the cut left %q (%v) and the note %q, want %q and %q", name, state.Value, err, tool.Note(sshUnit), tc.left, tc.note)
+		}
+		if tc.left != tc.want && !slices.Contains(s.IntermediateStates(boot, platform.ServiceMasked, tc.want), tc.left) {
+			t.Errorf("%s: %q is not a state between masked and %s", name, tc.left, tc.want)
+		}
+		if err := write(s, platform.ServiceMasked); err != nil {
+			t.Fatalf("%s: take-back: %v", name, err)
+		}
+		if u := tool.Unit(sshUnit); u.File != "masked" || u.Under != tc.below || tool.Note(sshUnit) != "" {
+			t.Errorf("%s: after the take-back the unit is %+v with the note %q, want masked over %s", name, u, tool.Note(sshUnit), tc.below)
+		}
+	}
+	// The undo is cut between the switch back and the mask.
+	tool := platformtest.NewSystemctl(map[string]platformtest.Unit{sshUnit: {File: "masked", Under: "disabled"}})
+	s := unitsOf(t, tool, sshUnit)
+	if err := write(s, platform.ServiceOn); err != nil {
+		t.Fatal(err)
+	}
+	tool.DieAfter(len(tool.Calls()) + 1)
+	if err := write(s, platform.ServiceMasked); err == nil {
+		t.Fatal("the undo went through the cut")
+	}
+	tool.DieAfter(0)
+	if u := tool.Unit(sshUnit); u.File != "disabled" || !slices.Contains(s.IntermediateStates(boot, platform.ServiceOn, platform.ServiceMasked), platform.ServiceOff) {
+		t.Fatalf("the cut of the undo left %+v, or off is not a state between", u)
+	}
+	if err := write(s, platform.ServiceMasked); err != nil {
+		t.Fatal(err)
+	}
+	if u := tool.Unit(sshUnit); u.File != "masked" || u.Under != "disabled" || tool.Note(sshUnit) != "" {
+		t.Errorf("after the undo again the unit is %+v with the note %q", u, tool.Note(sshUnit))
+	}
+	// Whether a unit runs now takes one step and has no state between.
+	if got := s.IntermediateStates(platform.ServiceRunningKey(sshUnit), platform.ServiceStopped, platform.ServiceRunning); got != nil {
+		t.Errorf("running has states between: %q", got)
+	}
+}
+
 func TestServicesRefuseAWrongChange(t *testing.T) {
 	t.Parallel()
 	boot, running := platform.ServiceBootKey(sshUnit), platform.ServiceRunningKey(sshUnit)

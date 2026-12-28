@@ -104,16 +104,21 @@ func openAgentSettings(ctx context.Context, opts Options, f *sharedFlags) (*agen
 	if r.desktop, r.prov, r.osName, r.geteuid, err = buildAgentSettingsUnit(opts); err != nil {
 		return nil, err
 	}
-	home := opts.Getenv(homeEnv)
-	if r.geteuid() == 0 || !filepath.IsAbs(home) || filepath.Clean(home) == "/" {
+	// Without root the home of the account comes from the system, also when HOME is
+	// not set: the command that only reads says so (checkAccountHome), and a change
+	// stopped there already.
+	if r.geteuid() == 0 {
 		return r, nil
 	}
-	if r.home, err = filepath.EvalSymlinks(home); err != nil {
-		return nil, NewRefusal(rulePartAccount, fmt.Errorf("find the home folder of the account: %w", err))
-	}
-	stateDir := planStateDir(opts)
-	if stateDir == "" {
+	if xdg := opts.Getenv(xdgStateHomeEnv); xdg != "" && !filepath.IsAbs(xdg) {
 		return nil, NewRefusal(rulePartAccount, fmt.Errorf("%s must be an absolute path", xdgStateHomeEnv))
+	}
+	if r.home, err = systemAccountHome(opts); err != nil {
+		return nil, err
+	}
+	_, _, stateDir, err := resolveAgentPlacementStatePaths(opts, r.home)
+	if err != nil {
+		return nil, fmt.Errorf("find the folder for the state of wskit: %w", err)
 	}
 	if stateDir, err = resolveExisting(stateDir); err != nil {
 		return nil, fmt.Errorf("find the folder for the state of wskit: %w", err)
@@ -358,7 +363,10 @@ func (r *agentSettingsRun) readStored() error {
 		return nil
 	case !exists:
 		return nil
-	case len(steps) == 0 && r.historyErr == nil:
+	case r.historyErr != nil:
+		r.problem = fmt.Sprintf("wskit cannot check %s, because the journal could not be read: %v", r.loginFile, r.historyErr)
+		return nil
+	case len(steps) == 0:
 		r.stray = true
 		r.problem = r.loginFile + " does not count, because no run of wskit recorded this answer. Move the file away before you answer."
 		return nil
@@ -378,10 +386,15 @@ func (r *agentSettingsRun) readStored() error {
 	return nil
 }
 
+// settleCommandFor returns the apply command for the given login answer.
+func settleCommandFor(l agentsettings.Login) string {
+	return "`" + programName + " " + contract.UnitAgentSettings.String() + " " + contract.VerbApply.String() +
+		" --" + flagLoginUsedBy + " " + l.String() + " --" + flagApply + "`"
+}
+
 // settleCommand takes the modes for agents out and stores the answer "a person".
 func settleCommand() string {
-	return "`" + programName + " " + contract.UnitAgentSettings.String() + " " + contract.VerbApply.String() +
-		" --" + flagLoginUsedBy + " " + agentsettings.LoginPerson.String() + " --" + flagApply + "`"
+	return settleCommandFor(agentsettings.LoginPerson)
 }
 
 // answerCommands names one command for each answer. Both are previews.
@@ -425,6 +438,9 @@ func (r *agentSettingsRun) answer(cmd *cobra.Command, flag string, ask bool) err
 		}
 	}
 	if !r.answered {
+		if r.historyErr != nil && r.problem != "" {
+			return r.historyError()
+		}
 		return nil
 	}
 	if r.historyErr != nil {

@@ -31,12 +31,22 @@ type loginWorld struct {
 
 const claudeSettings = ".claude/settings.json"
 
-// modesForAgents are the texts of the modes that the kit writes for agents.
+// grokAlwaysApprove is the other mode for agents of Grok, which a person can choose
+// with the answer "agents only". The check knows it beside the default one.
+const (
+	grokAlwaysApprove = `permission_mode = "always-approve"`
+	grokConfig        = ".grok/config.toml"
+	// answerPerson is the line of the answer "person". The head of every answer
+	// file names both answers, so a test looks for this line.
+	answerPerson = `login_used_by = "person"`
+)
+
+// modesForAgents are the texts of the default modes that the kit writes for agents.
 func modesForAgents() map[string]string {
 	return map[string]string{
 		claudeSettings:                          "bypassPermissions",
 		".codex/config.toml":                    `approval_policy = "never"`,
-		".grok/config.toml":                     `permission_mode = "auto"`,
+		grokConfig:                              `permission_mode = "auto"`,
 		".gemini/antigravity-cli/settings.json": `"agentMode": "auto"`,
 	}
 }
@@ -76,7 +86,17 @@ func (w *loginWorld) earlier(t *testing.T) (login []agentsettings.Step, since ma
 
 // answerFile is what the command gives to the engine.
 func answerFile() *engine.AnswerFile {
-	return &engine.AnswerFile{Name: "login.toml", Against: agentsettings.StandsAgainst, Needed: agentsettings.NeedsAnswer, Settle: "Settle it with the command."}
+	return &engine.AnswerFile{
+		Name: "login.toml", Against: agentsettings.StandsAgainst, Needed: agentsettings.NeedsAnswer,
+		HeldReason: agentsettings.HeldReason, HeldAnswerReason: agentsettings.HeldAnswerReason,
+		Settle: "Settle it with `wskit agent-settings apply --login-used-by person --apply`.",
+		SettleFor: func(savedAnswer []byte) string {
+			if l, err := agentsettings.ReadLoginFile(savedAnswer); err == nil {
+				return "To return to the saved answer, run `wskit agent-settings apply --login-used-by " + l.String() + " --apply`."
+			}
+			return "Settle it with `wskit agent-settings apply --login-used-by person --apply`."
+		},
+	}
 }
 
 func (w *loginWorld) stored(t *testing.T) []byte {
@@ -220,8 +240,14 @@ func (w *loginWorld) check(t *testing.T, when string) {
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			t.Fatal(err)
 		}
-		if strings.Contains(string(data), mode) {
-			t.Errorf("%s: %s holds %s beside the answer %q", when, name, mode, l)
+		modes := []string{mode}
+		if name == grokConfig {
+			modes = append(modes, grokAlwaysApprove)
+		}
+		for _, m := range modes {
+			if strings.Contains(string(data), m) {
+				t.Errorf("%s: %s holds %s beside the answer %q", when, name, m, l)
+			}
 		}
 	}
 }
@@ -636,4 +662,380 @@ func (w *loginWorld) allPlaced(t *testing.T, id contract.RunID) bool {
 		}
 	}
 	return placed == len(modesForAgents())+1
+}
+
+// A saved Grok file with always-approve and no login answer must be held back
+// on recovery so always-approve is never restored into a person's login, both
+// without a login file in the manifest and when an explicit person-mode apply
+// is cut between writing Grok and writing the login answer.
+func TestStandsAgainstGrokAlwaysApprove(t *testing.T) {
+	t.Parallel()
+	for name, withAnswer := range map[string]bool{
+		"without answer entry in manifest":              false,
+		"explicit person apply cut before answer write": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newLoginWorld(t)
+			grokPath := w.path(".grok/config.toml")
+			// Apply agents-only with grok_mode = "always-approve".
+			if err := w.watched(t, func() {}, func(e *engine.Engine) error {
+				host, err := agentsettings.NewOSHost(agentsettings.WithOS(runtime.GOOS), agentsettings.WithHomes(agentsettings.DefaultHomes(w.home)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				u := agentsettings.New(host, agentsettings.WithLoginFile(w.answer))
+				p, err := e.Plan(t.Context(), u, contract.Inputs{Config: map[contract.ConfigKey]string{
+					agentsettings.ConfigKeyLogin:    agentsettings.LoginAgentsOnly.String(),
+					agentsettings.ConfigKeyGrokMode: "always-approve",
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return e.Apply(t.Context(), u, p)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if data := readFile(t, grokPath); !strings.Contains(data, `"always-approve"`) {
+				t.Fatalf("grok after agents-only = %q", data)
+			}
+			if err := os.Remove(w.answer); err != nil {
+				t.Fatal(err)
+			}
+			var opts []agentsettings.Option
+			if withAnswer {
+				opts = append(opts, agentsettings.WithLoginFile(w.answer))
+			}
+			var moments []moment
+			if err := w.watched(t, func() { moments = append(moments, w.moment(t)) }, func(e *engine.Engine) error {
+				return w.applyAs(t, e, agentsettings.LoginPerson, func(u contract.Unit) contract.Unit { return u }, opts...)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// Pick the moment right after Grok was written to "ask" and before the answer file exists.
+			checked := 0
+			for _, m := range moments {
+				if !strings.Contains(string(m[grokPath].data), `"ask"`) {
+					continue
+				}
+				_, answerPresent := m[w.answer]
+				if withAnswer && answerPresent {
+					continue
+				}
+				w.goTo(t, m)
+				// Manual recovery (shipped resume) must not offer a command or backup
+				// that restores Grok's always-approve mode, and must explain why.
+				ir, found, irErr := engine.ReadInterruptedRun(t.Context(), w.journal, engine.JournalAccess{
+					Inspector: w.table.Inspector(w.table.Spawn()),
+					Answer:    answerFile(),
+				})
+				if irErr != nil || !found {
+					t.Fatalf("ReadInterruptedRun = (%+v, %v, %v)", ir, found, irErr)
+				}
+				var manualGrok *engine.RecoveryTarget
+				for i := range ir.Targets {
+					if ir.Targets[i].Target == grokPath {
+						tc := ir.Targets[i]
+						manualGrok = &tc
+					}
+				}
+				if manualGrok == nil || manualGrok.Command != "" || manualGrok.Saved != "" ||
+					!strings.Contains(manualGrok.Reason, "always-approve") || !strings.Contains(manualGrok.Reason, "not restored") {
+					t.Fatalf("manual recovery target for grok = %+v, want no command/backup and always-approve refusal", manualGrok)
+				}
+				var grokTarget *engine.RecoveryTarget
+				err := w.watched(t, func() {}, func(e *engine.Engine) error {
+					p, err := e.PlanPutBack(t.Context())
+					if err != nil {
+						return err
+					}
+					for i := range p.Targets {
+						if p.Targets[i].Target == grokPath {
+							tc := p.Targets[i]
+							grokTarget = &tc
+						}
+					}
+					_, err = e.PutBack(t.Context(), engine.ApprovalPhrase(p.Digest))
+					return err
+				})
+				var changed *engine.ChangedError
+				if err == nil || !errors.As(err, &changed) {
+					t.Fatalf("PutBack err = %v, want *engine.ChangedError", err)
+				}
+				if grokTarget == nil || grokTarget.Effect != engine.EffectLeave || !strings.Contains(grokTarget.Reason, "always-approve") {
+					t.Fatalf("grok recovery target = %+v, want EffectLeave naming always-approve", grokTarget)
+				}
+				if data := readFile(t, grokPath); strings.Contains(data, `"always-approve"`) {
+					t.Fatalf("grok was restored to always-approve:\n%s", data)
+				}
+				checked++
+				break
+			}
+			if checked == 0 {
+				t.Fatal("no cut moment captured after Grok was switched to ask before answer write")
+			}
+		})
+	}
+}
+
+// Switching from agents-only (with Grok always-approve) to person and cutting
+// after both login.toml and Grok were updated: the saved answer is agents-only, so
+// recovery does not hold Grok's saved mode back and prints no settle command. The
+// resume leaves the answer and the mode together, never a mode for agents beside
+// the answer "person".
+func TestRecoveryBringsAnswerAndGrokBackTogether(t *testing.T) {
+	t.Parallel()
+	w := newLoginWorld(t)
+	grokPath := w.path(".grok/config.toml")
+	if err := w.watched(t, func() {}, func(e *engine.Engine) error {
+		host, err := agentsettings.NewOSHost(agentsettings.WithOS(runtime.GOOS), agentsettings.WithHomes(agentsettings.DefaultHomes(w.home)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		u := agentsettings.New(host, agentsettings.WithLoginFile(w.answer))
+		p, err := e.Plan(t.Context(), u, contract.Inputs{Config: map[contract.ConfigKey]string{
+			agentsettings.ConfigKeyLogin:    agentsettings.LoginAgentsOnly.String(),
+			agentsettings.ConfigKeyGrokMode: "always-approve",
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e.Apply(t.Context(), u, p)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chosen := w.moment(t)
+
+	var moments []moment
+	if err := w.watched(t, func() { moments = append(moments, w.moment(t)) }, func(e *engine.Engine) error {
+		return w.applyAs(t, e, agentsettings.LoginPerson, func(u contract.Unit) contract.Unit { return u }, agentsettings.WithLoginFile(w.answer))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	// Every moment of the open run after both writes.
+	for _, m := range moments {
+		ans, okAns := m[w.answer]
+		grok, okGrok := m[grokPath]
+		if !okAns || !okGrok || !strings.Contains(string(ans.data), answerPerson) || !strings.Contains(string(grok.data), `"ask"`) {
+			continue
+		}
+		w.goTo(t, m)
+		ir, found, err := engine.ReadInterruptedRun(t.Context(), w.journal, engine.JournalAccess{
+			Inspector: w.table.Inspector(w.table.Spawn()),
+			Answer:    answerFile(),
+		})
+		if err != nil {
+			t.Fatalf("ReadInterruptedRun = (%+v, %v)", ir, err)
+		}
+		if !found || ir.Finished {
+			continue // the run had closed, or had only its record left to close
+		}
+		answerAt := slices.IndexFunc(ir.Targets, func(r engine.RecoveryTarget) bool { return r.Target == w.answer })
+		grokAt := slices.IndexFunc(ir.Targets, func(r engine.RecoveryTarget) bool { return r.Target == grokPath })
+		// Both differ from their saved copies, so both are named: the answer
+		// first, the mode after it.
+		if answerAt < 0 || grokAt < 0 || answerAt > grokAt {
+			t.Fatalf("answer at %d, grok at %d in %+v, want both, the answer first", answerAt, grokAt, ir.Targets)
+		}
+		// Neither file is held back, and no settle command is printed for them.
+		for _, got := range []engine.RecoveryTarget{ir.Targets[answerAt], ir.Targets[grokAt]} {
+			if got.Effect == engine.EffectLeave || got.Saved == "" || got.ByHand == "" || strings.Contains(got.Reason, "--login-used-by") {
+				t.Fatalf("target = %+v, want it to come back with the other", got)
+			}
+		}
+		// Resume: after every write and at the end no mode for agents stands beside the
+		// answer "person" (putBackWatched checks it). At the end both are as saved.
+		when := fmt.Sprintf("resume at moment %d", checked)
+		named := w.putBackWatched(t, when, func() {})
+		if slices.Contains(named, w.answer) {
+			// Cut while the answer was written: the kit cannot tell whether somebody
+			// changed it since, so it stays, and Grok's mode stays with it.
+			if !slices.Contains(named, grokPath) {
+				t.Fatalf("%s left the answer but not Grok's mode: %v", when, named)
+			}
+			continue
+		}
+		if len(named) != 0 {
+			t.Fatalf("%s left %v", when, named)
+		}
+		if ans, grok := readFile(t, w.answer), readFile(t, grokPath); ans != string(chosen[w.answer].data) || grok != string(chosen[grokPath].data) {
+			t.Errorf("%s: the answer and Grok's mode are not as saved:\n%s\n%s", when, ans, grok)
+		}
+		checked++
+	}
+	if checked == 0 {
+		t.Fatal("no cut moment captured after both login.toml and Grok were written to person/ask")
+	}
+}
+
+// applyAgentsOnly stores the answer "agents only" with Grok's mode always-approve.
+func (w *loginWorld) applyAgentsOnly(t *testing.T, e *engine.Engine) error {
+	t.Helper()
+	host, err := agentsettings.NewOSHost(agentsettings.WithOS(runtime.GOOS), agentsettings.WithHomes(agentsettings.DefaultHomes(w.home)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, earlier := w.earlier(t)
+	u := agentsettings.New(host, agentsettings.WithLoginFile(w.answer), agentsettings.WithEarlier(earlier))
+	p, err := e.Plan(t.Context(), u, contract.Inputs{Config: map[contract.ConfigKey]string{
+		agentsettings.ConfigKeyLogin:    agentsettings.LoginAgentsOnly.String(),
+		agentsettings.ConfigKeyGrokMode: "always-approve",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e.Apply(t.Context(), u, p)
+}
+
+// In both directions, wherever the change of the answer is cut off, the way back
+// never gives the account more rights than the stricter of the two states: no
+// answer "a person" stands beside a mode for agents. That holds after each single
+// step by hand, in the order that the kit names them, and after each write of the
+// automatic way back.
+func TestTheWayBackKeepsTheStricterRightsAtEveryStep(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		before, run func(*testing.T, *loginWorld, *engine.Engine) error
+	}{
+		"from agents only to a person": {
+			before: func(t *testing.T, w *loginWorld, e *engine.Engine) error { return w.applyAgentsOnly(t, e) },
+			run: func(t *testing.T, w *loginWorld, e *engine.Engine) error {
+				return w.applyAs(t, e, agentsettings.LoginPerson, func(u contract.Unit) contract.Unit { return u }, agentsettings.WithLoginFile(w.answer))
+			},
+		},
+		"from a person to agents only": {
+			before: func(t *testing.T, w *loginWorld, e *engine.Engine) error {
+				return w.answerWith(t, e, agentsettings.LoginPerson, false)
+			},
+			run: func(t *testing.T, w *loginWorld, e *engine.Engine) error { return w.applyAgentsOnly(t, e) },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newLoginWorld(t)
+			if err := w.watched(t, func() {}, func(e *engine.Engine) error { return tc.before(t, w, e) }); err != nil {
+				t.Fatal(err)
+			}
+			var moments []moment
+			if err := w.watched(t, func() { moments = append(moments, w.moment(t)) }, func(e *engine.Engine) error { return tc.run(t, w, e) }); err != nil {
+				t.Fatal(err)
+			}
+			steps := 0
+			for i, m := range moments {
+				w.goTo(t, m)
+				ir, found, err := engine.ReadInterruptedRun(t.Context(), w.journal, engine.JournalAccess{
+					Inspector: w.table.Inspector(w.table.Spawn()),
+					Answer:    answerFile(),
+				})
+				if err != nil {
+					t.Fatalf("moment %d: ReadInterruptedRun = %v", i, err)
+				}
+				if !found || ir.Finished {
+					continue
+				}
+				// By hand: each step that the kit names, one after the other.
+				for j, target := range ir.Targets {
+					if target.Effect == engine.EffectLeave || target.ByHand == "" {
+						continue
+					}
+					doByHand(t, target.ByHand, "")
+					w.check(t, fmt.Sprintf("moment %d, after step %d (%s)", i, j+1, target.Target))
+					steps++
+				}
+				// The automatic way back, from the same moment.
+				w.goTo(t, m)
+				w.putBackWatched(t, fmt.Sprintf("moment %d, put back", i), func() {})
+			}
+			if steps == 0 {
+				t.Fatal("no step by hand was named at any moment")
+			}
+		})
+	}
+}
+
+// When the saved answer has no way back, here because the answer file is a link
+// now, the steps by hand do not bring back the Grok mode that needs it: the mode
+// is held back with its reason, after the answer.
+func TestStepsByHandHoldTheModeWhenTheAnswerCannotComeBack(t *testing.T) {
+	t.Parallel()
+	w := newLoginWorld(t)
+	grokPath := w.path(".grok/config.toml")
+	if err := w.watched(t, func() {}, func(e *engine.Engine) error {
+		host, err := agentsettings.NewOSHost(agentsettings.WithOS(runtime.GOOS), agentsettings.WithHomes(agentsettings.DefaultHomes(w.home)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		u := agentsettings.New(host, agentsettings.WithLoginFile(w.answer))
+		p, err := e.Plan(t.Context(), u, contract.Inputs{Config: map[contract.ConfigKey]string{
+			agentsettings.ConfigKeyLogin:    agentsettings.LoginAgentsOnly.String(),
+			agentsettings.ConfigKeyGrokMode: "always-approve",
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e.Apply(t.Context(), u, p)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var moments []moment
+	if err := w.watched(t, func() { moments = append(moments, w.moment(t)) }, func(e *engine.Engine) error {
+		return w.applyAs(t, e, agentsettings.LoginPerson, func(u contract.Unit) contract.Unit { return u }, agentsettings.WithLoginFile(w.answer))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Somebody puts a link, or a folder, where the answer was.
+	for name, put := range map[string]func(t *testing.T, data []byte){
+		"a link": func(t *testing.T, data []byte) {
+			elsewhere := filepath.Join(t.TempDir(), "login.toml")
+			if err := os.WriteFile(elsewhere, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(os.Remove(w.answer), os.Symlink(elsewhere, w.answer)); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a folder": func(t *testing.T, _ []byte) {
+			if err := errors.Join(os.Remove(w.answer), os.Mkdir(w.answer, 0o700)); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		checked := 0
+		for _, m := range moments {
+			ans, okAns := m[w.answer]
+			grok, okGrok := m[grokPath]
+			if !okAns || !okGrok || !strings.Contains(string(ans.data), answerPerson) || !strings.Contains(string(grok.data), `"ask"`) {
+				continue
+			}
+			w.goTo(t, m)
+			put(t, ans.data)
+			ir, found, err := engine.ReadInterruptedRun(t.Context(), w.journal, engine.JournalAccess{
+				Inspector: w.table.Inspector(w.table.Spawn()),
+				Answer:    answerFile(),
+			})
+			if err != nil {
+				t.Fatalf("%s: ReadInterruptedRun = (%+v, %v)", name, ir, err)
+			}
+			if !found || ir.Finished {
+				continue
+			}
+			answerAt := slices.IndexFunc(ir.Targets, func(r engine.RecoveryTarget) bool { return r.Target == w.answer })
+			grokAt := slices.IndexFunc(ir.Targets, func(r engine.RecoveryTarget) bool { return r.Target == grokPath })
+			if answerAt < 0 || grokAt < 0 || answerAt > grokAt {
+				t.Fatalf("%s: answer at %d, grok at %d in %+v, want both, the answer first", name, answerAt, grokAt, ir.Targets)
+			}
+			// No step copies into what stands there now.
+			if a := ir.Targets[answerAt]; a.Command != "" || strings.Contains(a.ByHand, "Otherwise copy") {
+				t.Fatalf("%s: answer target = %+v, want no step to copy", name, a)
+			}
+			if g := ir.Targets[grokAt]; g.Effect != engine.EffectLeave || g.Saved != "" || g.Command != "" || g.ByHand != "" || !strings.Contains(g.Reason, "cannot be put back") {
+				t.Fatalf("%s: grok target = %+v, want it held back with its reason and no step", name, g)
+			}
+			checked++
+		}
+		if checked == 0 {
+			t.Fatalf("%s: no cut moment captured after both login.toml and Grok were written to person/ask", name)
+		}
+	}
 }

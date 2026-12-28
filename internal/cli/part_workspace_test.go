@@ -340,6 +340,10 @@ func TestWorkspacePartAfterAnInterruption(t *testing.T) {
 			t.Fatalf("%s: %v\n%s", m[1], err, out)
 		}
 	}
+	// The record file is named in words, not by a command (A22).
+	if files := followWords(t, message); !slices.Contains(files, h.path(workspaceRecord)) {
+		t.Fatalf("the words do not name %s:\n%s", h.path(workspaceRecord), message)
+	}
 	h.folders(t)
 	closeByHand(t, message)
 	h.ok(t, applyWorkspace...)

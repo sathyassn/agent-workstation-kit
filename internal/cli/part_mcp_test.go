@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -174,12 +174,36 @@ func (h *recoveryHome) byHand(t *testing.T) {
 	if strings.Contains(message, "TOKEN") {
 		t.Errorf("the steps show a secret of the person:\n%s", message)
 	}
-	for _, m := range shownCommand.FindAllStringSubmatch(message, -1) {
-		if out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", m[1]).CombinedOutput(); err != nil { //nolint:gosec // the command under test
-			t.Fatalf("%s: %v\n%s\n%s", m[1], err, out, message)
+	for _, file := range followWords(t, message) {
+		if strings.HasSuffix(file, ".toml") && !strings.Contains(file, mcp.RecordFilename) {
+			t.Errorf("a copy for a TOML file of a program: %s", file)
 		}
-		if strings.Contains(m[1], ".toml'") && !strings.Contains(m[1], mcp.RecordFilename) {
-			t.Errorf("a command for a TOML file of a program: %s", m[1])
+	}
+	if strings.Contains(message, "jq ") {
+		t.Errorf("the steps still print a jq command:\n%s", message)
+	}
+	for _, m := range shownCommand.FindAllStringSubmatch(message, -1) {
+		t.Errorf("MCP manual recovery printed a shell command: %s", m[1])
+	}
+	for _, m := range createFolderStep.FindAllStringSubmatch(message, -1) {
+		// #nosec G703 -- this path is under the test's own home.
+		if err := os.MkdirAll(m[1], 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, m := range makeFileStep.FindAllStringSubmatch(message, -1) {
+		if _, err := os.Stat(m[1]); os.IsNotExist(err) {
+			if err := os.MkdirAll(filepath.Dir(m[1]), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			content := ""
+			if strings.HasSuffix(m[1], ".json") {
+				content = "{}\n"
+			}
+			// #nosec G703 -- this path is under the test's own home.
+			if err := os.WriteFile(m[1], []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	for _, m := range editorStep.FindAllStringSubmatch(message, -1) {
@@ -188,12 +212,49 @@ func (h *recoveryHome) byHand(t *testing.T) {
 			says(t, h.fails(t, contract.ExitRefused, nil, putBackArgs...).stderr, "change "+m[1]+" in an editor")
 		})
 	}
+	for _, m := range removeFileStep.FindAllStringSubmatch(message, -1) {
+		// #nosec G703 -- this path is under the test's own home.
+		if err := os.Remove(m[1]); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	for _, m := range removeFolderStep.FindAllStringSubmatch(message, -1) {
+		// #nosec G703 -- this path is under the test's own home.
+		if err := os.Remove(m[1]); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	for _, m := range removeReceiptStep.FindAllStringSubmatch(message, -1) {
+		// #nosec G703 -- this path is under the test's own home.
+		if err := os.Remove(m[1]); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	for _, m := range replaceReceiptStep.FindAllStringSubmatch(message, -1) {
+		// #nosec G703 -- saved copy is inside the test's own journal.
+		data, err := os.ReadFile(m[2])
+		if err != nil {
+			t.Fatal(err)
+		}
+		// #nosec G703 -- this path is under the test's own home.
+		if err := os.WriteFile(m[1], data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	h.fails(t, contract.ExitRefused, []string{"Everything is as it was before the run"}, putBackArgs...)
 	closeByHand(t, message)
 }
 
 // editorStep is a step that a person does in an editor, with its file and its lines.
-var editorStep = regexp.MustCompile(`change (\S+) in an editor:\n((?: {6}.*\n)+)`)
+var (
+	editorStep         = regexp.MustCompile(`change (\S+) in an editor:\n((?: {6}.*\n)+)`)
+	createFolderStep   = regexp.MustCompile(`create the folder (\S+) if it is not there\.`)
+	removeFolderStep   = regexp.MustCompile(`remove the folder (\S+) only if it is empty\.`)
+	makeFileStep       = regexp.MustCompile(`make (\S+) (?:containing \{\}|as an empty file) if it is not there\.`)
+	removeFileStep     = regexp.MustCompile(`remove (\S+) only if `)
+	removeReceiptStep  = regexp.MustCompile(`remove the MCP receipt (\S+)\.`)
+	replaceReceiptStep = regexp.MustCompile(`replace the MCP receipt (\S+) with the saved copy at (\S+)\.`)
+)
 
 // inAnEditor does such a step. It calls slipped after a first try with a line too few.
 func inAnEditor(t *testing.T, file, step string, slipped func()) {
@@ -208,8 +269,12 @@ func inAnEditor(t *testing.T, file, step string, slipped func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if strings.HasSuffix(file, ".json") {
+		inJSONEditor(t, file, data, step, save)
+		return
+	}
 	text, header := string(data), regexp.MustCompile(`\[mcp_servers\.[a-z0-9]+\]`).FindString(step)
-	if strings.Contains(step, "Take out the table") {
+	if strings.Contains(step, "the settings of wskit are:") {
 		at := strings.Index(text, "\n"+header+"\n")
 		if at < 0 || strings.Contains(text[at+2:], "\n[") {
 			t.Fatalf("%s does not end with the table %s:\n%s", file, header, text)
@@ -232,13 +297,64 @@ func inAnEditor(t *testing.T, file, step string, slipped func()) {
 	save(text + strings.Join(lines, "\n") + "\n")
 }
 
+func inJSONEditor(t *testing.T, file string, data []byte, step string, save func(string)) {
+	t.Helper()
+	root := map[string]any{}
+	if err := json.Unmarshal(data, &root); err != nil {
+		t.Fatalf("parse %s: %v\n%s", file, err, data)
+	}
+	switch {
+	case strings.Contains(step, `Take out "mcpServers" only if it is empty`):
+		if grp, ok := root["mcpServers"].(map[string]any); ok && len(grp) == 0 {
+			delete(root, "mcpServers")
+		}
+	case strings.Contains(step, `Add "mcpServers": {}`):
+		if _, ok := root["mcpServers"]; !ok {
+			root["mcpServers"] = map[string]any{}
+		}
+	case strings.Contains(step, "the settings of wskit are:"):
+		m := regexp.MustCompile(`In mcpServers\.([a-z0-9-]+),`).FindStringSubmatch(step)
+		if len(m) != 2 {
+			t.Fatalf("cannot find server name in step:\n%s", step)
+		}
+		if grp, ok := root["mcpServers"].(map[string]any); ok {
+			delete(grp, m[1])
+		}
+	case strings.Contains(step, "with these lines of wskit:"):
+		m := regexp.MustCompile(`Only if mcpServers\.([a-z0-9-]+) is gone,`).FindStringSubmatch(step)
+		if len(m) != 2 {
+			t.Fatalf("cannot find server name in step:\n%s", step)
+		}
+		var pairs []string
+		for _, line := range strings.Split(step, "\n") {
+			if named, ok := strings.CutPrefix(line, "        "); ok {
+				pairs = append(pairs, named)
+			}
+		}
+		obj := map[string]any{}
+		if err := json.Unmarshal([]byte("{"+strings.Join(pairs, ",")+"}"), &obj); err != nil {
+			t.Fatalf("parse json lines %q: %v", pairs, err)
+		}
+		grp, _ := root["mcpServers"].(map[string]any)
+		if grp == nil {
+			grp = map[string]any{}
+			root["mcpServers"] = grp
+		}
+		grp[m[1]] = obj
+	default:
+		t.Fatalf("unhandled JSON editor step for %s:\n%s", file, step)
+	}
+	out, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	save(string(out) + "\n")
+}
+
 // The process ends after any of the writes of an apply. The steps that resume names
 // lead back to the state before, and then the part works again.
 func TestMCPPartAfterACutInTheApply(t *testing.T) {
 	needsNoPutBack(t)
-	if _, err := exec.LookPath("jq"); err != nil {
-		t.Skip("the steps by hand need jq")
-	}
 	for writes := range mcpWrites + 1 {
 		t.Run(strconv.Itoa(writes), func(t *testing.T) {
 			h := newMCPHome(t)
@@ -256,9 +372,6 @@ func TestMCPPartAfterACutInTheApply(t *testing.T) {
 // a next undo finishes it.
 func TestMCPPartAfterACutInTheUndo(t *testing.T) {
 	needsNoPutBack(t)
-	if _, err := exec.LookPath("jq"); err != nil {
-		t.Skip("the steps by hand need jq")
-	}
 	for writes := range mcpWrites + 1 {
 		t.Run(strconv.Itoa(writes), func(t *testing.T) {
 			h := newMCPHome(t)
@@ -304,7 +417,14 @@ func TestMCPPartNamesAnEditDuringAFailedApply(t *testing.T) {
 	if r.err == nil {
 		t.Fatal("the apply did not fail")
 	}
-	says(t, r.stderr, "change "+h.path(codexServers)+" in an editor", "Take out the table [mcp_servers.context7]", "Every other table stays")
+	says(t, r.stderr,
+		"change "+h.path(codexServers)+" in an editor",
+		"In [mcp_servers.context7], the settings of wskit are:",
+		"only if it still reads",
+		"otherwise it is yours, leave it",
+		"Remove [mcp_servers.context7] whole only when all its values are wskit's values above",
+		"every other table",
+	)
 	for _, m := range shownCommand.FindAllStringSubmatch(r.stderr, -1) {
 		t.Errorf("a command for a TOML file: %s", m[1])
 	}
@@ -449,14 +569,51 @@ func TestMCPPartWhileTheProgramsWrite(t *testing.T) {
 		says(t, h.ok(t, "mcp", "status"), "in place", "can take the changes back")
 	})
 	h.nothingNew(t, applyMCP...)
+	says(t, h.ok(t, revertMCP...), "(it holds your own settings (tools), so it stays)")
 	args := h.approved(t, revertMCP)
 	h.write(t, claudeServers, strings.Replace(claude, "\"numStartups\": 8", "\"numStartups\": 9", 1)) // also after the preview
 	h.ok(t, args...)
 	files := mcpFiles()
 	h.holds(t, map[string]string{
 		claudeServers: strings.Replace(files[claudeServers], "\"numStartups\": 7", "\"numStartups\": 9,\n  \"tipsHistory\": {}", 1),
-		codexServers:  files[codexServers] + project, grokServers: files[grokServers], agyServers: "(absent)",
+		grokServers:   files[grokServers], agyServers: "(absent)",
 	})
+	h.wantServers(t, map[string][]string{codexServers: {"context7", "mine"}})
+	says(t, h.read(t, codexServers), approval, project)
+}
+
+func TestRemoveCodexServerWithChoicesIsBlocked(t *testing.T) {
+	for name, tc := range map[string]struct {
+		extra, key string
+	}{
+		"enabled false": {extra: "enabled = false\n", key: "enabled"},
+		"timeout":       {extra: "startup_timeout_sec = 45\n", key: "startup_timeout_sec"},
+		"tool approval": {extra: "\n[mcp_servers.context7.tools.search]\napproval_mode = \"approve\"\n", key: "tools"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newMCPHome(t)
+			h.ok(t, addMCP...)
+			withChoice := h.read(t, codexServers) + tc.extra
+			h.write(t, codexServers, withChoice)
+
+			h.unchanged(t, func() {
+				preview := h.ok(t, "mcp", "remove", "context7")
+				says(t, preview, "blocked:", h.path(codexServers), tc.key)
+				h.fails(t, contract.ExitRefused, []string{"wskit changed nothing", tc.key}, "mcp", "remove", "context7", "--apply")
+				revertPreview := h.ok(t, revertMCP...)
+				says(t, revertPreview, "it holds your own settings ("+tc.key+")")
+			})
+			if got := h.read(t, codexServers); got != withChoice {
+				t.Fatalf("codex config changed:\n%s\nwant:\n%s", got, withChoice)
+			}
+			// Undo keeps the server with the person's choice and removes the untouched ones.
+			h.ok(t, h.approved(t, revertMCP)...)
+			if got := h.read(t, codexServers); got != withChoice {
+				t.Fatalf("undo deleted server with choices:\n%s\nwant:\n%s", got, withChoice)
+			}
+			h.wantServers(t, map[string][]string{claudeServers: {"mine"}, codexServers: {"context7", "mine"}})
+		})
+	}
 }
 
 // A program that started since keeps its file, with its own settings in it.
@@ -740,10 +897,104 @@ func TestMCPPartAndTheConnectors(t *testing.T) {
 		h.write(t, claudeSettings, mine)
 		h.ok(t, agentsOnly...)
 		before := h.read(t, claudeSettings)
-		says(t, h.ok(t, applyMCP...), "Applied mcp")
-		says(t, h.ok(t, "mcp", "plan"), "wskit did not write it, so it stays")
+		h.fails(t, contract.ExitRefused, []string{"wskit did not write it, so it stays", h.path(claudeSettings)}, applyMCP...)
+		says(t, h.ok(t, "mcp", "plan"), "blocked: ", "wskit did not write it, so it stays")
 		h.holds(t, map[string]string{claudeSettings: before})
 	})
+}
+
+func TestConnectorsOffNotPossibleFailsVerify(t *testing.T) {
+	t.Run("explicit false in settings file", func(t *testing.T) {
+		h := newMCPHome(t)
+		h.write(t, claudeSettings, "{\"disableClaudeAiConnectors\": false}\n")
+		h.ok(t, "agent-settings", "apply", "--login-used-by", "person", "--apply")
+		h.ok(t, applyMCP...)
+		h.ok(t, "agent-settings", "apply", "--login-used-by", "agents-only", "--apply")
+		out := h.fails(t, contract.ExitFailed, nil, "mcp", "verify").stdout
+		says(t, out, "mcp-connectors", h.path(claudeSettings), "disableClaudeAiConnectors")
+	})
+	t.Run("symlinked settings file", func(t *testing.T) {
+		h := newMCPHome(t)
+		h.ok(t, "agent-settings", "apply", "--login-used-by", "agents-only", "--apply")
+		target := h.path("linked-settings.json")
+		if err := os.Rename(h.path(claudeSettings), target); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, h.path(claudeSettings)); err != nil {
+			t.Fatal(err)
+		}
+		out := h.fails(t, contract.ExitFailed, nil, "mcp", "verify").stdout
+		says(t, out, "mcp-connectors", h.path(claudeSettings), "link")
+	})
+	t.Run("symlinked .claude folder", func(t *testing.T) {
+		h := newMCPHome(t)
+		h.ok(t, "agent-settings", "apply", "--login-used-by", "agents-only", "--apply")
+		h.ok(t, applyMCP...)
+		target := h.path("linked-claude")
+		if err := os.Rename(h.path(".claude"), target); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, h.path(".claude")); err != nil {
+			t.Fatal(err)
+		}
+		out := h.fails(t, contract.ExitFailed, nil, "mcp", "verify").stdout
+		says(t, out, "mcp-connectors", h.path(".claude"), "link")
+		h.fails(t, contract.ExitRefused, []string{h.path(".claude"), "link"}, applyMCP...)
+	})
+}
+
+func TestMCPKeepsConnectorsOffWhenLoginAnswerUnknown(t *testing.T) {
+	const off = "\"disableClaudeAiConnectors\": true"
+	const loginFile = ".local/state/agent-workstation-kit/" + loginFileName
+	for name, damage := range map[string]func(t *testing.T, h *recoveryHome){
+		"answer file removed": func(t *testing.T, h *recoveryHome) {
+			t.Helper()
+			if err := os.Remove(h.path(loginFile)); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"answer file edited": func(t *testing.T, h *recoveryHome) {
+			t.Helper()
+			h.write(t, loginFile, "login_used_by = \"person\"\n# edited\n")
+		},
+		"unreadable history with person answer": func(t *testing.T, h *recoveryHome) {
+			t.Helper()
+			jdir := partJournalDir(h.path(".local/state/agent-workstation-kit"), contract.UnitAgentSettings)
+			if err := os.WriteFile(filepath.Join(jdir, "record.json"), []byte("{not json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			h.write(t, loginFile, "login_used_by = \"person\"\n")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newMCPHome(t)
+			h.ok(t, "agent-settings", "apply", "--login-used-by", "agents-only", "--apply")
+			h.ok(t, applyMCP...)
+			says(t, h.read(t, claudeSettings), off)
+
+			damage(t, h)
+			plan := h.run("mcp", "plan")
+			if plan.err != nil {
+				t.Fatalf("mcp plan: %v (stderr=%q)", plan.err, plan.stderr)
+			}
+			planOut := plan.stdout
+			if strings.Contains(planOut, "remove agent-config:"+h.path(claudeSettings)+"#disableClaudeAiConnectors") {
+				t.Fatalf("plan turns connectors back on:\n%s", planOut)
+			}
+			says(t, planOut, "keeps the connectors of the claude.ai account off")
+
+			if name == "unreadable history with person answer" {
+				// The plan names the part that needs attention first; the apply stops at it.
+				says(t, plan.stderr, "another part of the account needs attention first")
+				if r := h.run(applyMCP...); r.err == nil || !strings.Contains(r.stderr+r.err.Error(), "another part of the account needs attention first") {
+					t.Fatalf("mcp apply with a broken journal of agent-settings: %v (stderr=%q)", r.err, r.stderr)
+				}
+			} else {
+				h.nothingNew(t, applyMCP...)
+			}
+			says(t, h.read(t, claudeSettings), off)
+		})
+	}
 }
 
 // A write that fails in the middle leaves every file as it was.
@@ -835,7 +1086,8 @@ func TestMCPPartKnowsTheKeysOfEachProgram(t *testing.T) {
 
 	// A person turned the server off in two programs. That is their choice, and verify
 	// says that these programs do not load it.
-	h.write(t, codexServers, changed(codexServers, `url = "`+address+`"`, `url = "`+address+`"`+"\nenabled = false"))
+	codex := changed(codexServers, `url = "`+address+`"`, `url = "`+address+`"`+"\nenabled = false")
+	h.write(t, codexServers, codex)
 	h.write(t, agyServers, changed(agyServers, `"serverUrl": "`+address+`"`, `"serverUrl": "`+address+`", "disabled": true`))
 	out := h.ok(t, "mcp", "verify")
 	says(t, out, "mcp: verified", h.path(codexServers)+": the server github is turned off there", h.path(agyServers)+": the server github is turned off there")
@@ -845,7 +1097,7 @@ func TestMCPPartKnowsTheKeysOfEachProgram(t *testing.T) {
 	h.write(t, claudeServers, claude)
 	h.write(t, agyServers, agy)
 	h.ok(t, h.approved(t, revertMCP)...)
-	h.holds(t, map[string]string{claudeServers: claude, agyServers: agy, codexServers: mcpFiles()[codexServers], grokServers: mcpFiles()[grokServers]})
+	h.holds(t, map[string]string{claudeServers: claude, agyServers: agy, codexServers: codex, grokServers: mcpFiles()[grokServers]})
 }
 
 func TestMCPPartJSON(t *testing.T) {
@@ -881,4 +1133,111 @@ func TestMCPPartJSON(t *testing.T) {
 		}
 		walk(h.partJournal(contract.UnitMCP))
 	})
+}
+
+// A cut right before the swap leaves a temporary file next to the settings file
+// while the settings file itself is unchanged. resume must name that file and
+// its place with the same sentence as the next apply, and must never say
+// "Everything is as it was before the run" while it lies there.
+func TestMCPResumeNamesTemporaryCopyLeftBeforeSwap(t *testing.T) {
+	needsNoPutBack(t)
+	h := newMCPHome(t)
+	h.dies(t, 0, addMCP...)
+	tmpName := "..claude.json.wskit-tmp-0123456789abcdef"
+	h.write(t, tmpName, `{"savedByPerson":true}`)
+	tmpPath := h.path(tmpName)
+	wantSentence := "an earlier write left " + tmpPath + " next to " + h.path(claudeServers) + "; check whether it holds your own settings and move or remove it first"
+
+	resumeMsg := h.fails(t, contract.ExitRefused, []string{wantSentence}, putBackArgs...).stderr
+	if strings.Contains(resumeMsg, "Everything is as it was before the run") {
+		t.Fatalf("resume falsely said everything is as it was while temp file lies there:\n%s", resumeMsg)
+	}
+	for _, m := range shownCommand.FindAllStringSubmatch(resumeMsg, -1) {
+		t.Errorf("resume printed a shell command: %s", m[1])
+	}
+	// The record that the cut-off run wrote is named in words (A22).
+	if files := followWords(t, resumeMsg); !slices.Contains(files, h.path(mcpRecord)) {
+		t.Fatalf("the words do not name %s:\n%s", h.path(mcpRecord), resumeMsg)
+	}
+	closeByHand(t, resumeMsg)
+	// Next apply (plan/apply) reports the exact same sentence while the temp file lies there.
+	out := h.ok(t, "mcp", "add", "context7")
+	says(t, out, wantSentence)
+	// Removing the temp file lets the next apply succeed.
+	if err := os.Remove(tmpPath); err != nil {
+		t.Fatal(err)
+	}
+	h.ok(t, addMCP...)
+}
+
+// Shared account parts (like mcp) enforce the same HOME vs system home rule:
+// mutating and recovery commands stop immediately on mismatch without writing
+// anything, read-only previews continue and name the difference, and once HOME
+// matches the system home the full preview -> apply -> verify -> undo lifecycle
+// runs cleanly against that one home.
+func TestAccountPartsEnforceSystemHomeLifecycle(t *testing.T) {
+	h := newMCPHome(t)
+	wrongHome, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMismatch := "HOME points to " + wrongHome + ", but the home of this account is " + h.home + ". Start the command again with HOME set to " + h.home + "."
+
+	h.adjust = func(o *Options) {
+		orig := o.Getenv
+		o.Getenv = func(k string) string {
+			if k == homeEnv {
+				return wrongHome
+			}
+			return orig(k)
+		}
+	}
+	h.unchanged(t, func() {
+		// Read-only commands go on and name the difference on stderr.
+		r := h.run("mcp", "add", "context7")
+		if r.err != nil {
+			t.Fatalf("mcp plan with mismatched HOME: %v (stderr=%q)", r.err, r.stderr)
+		}
+		says(t, r.stderr, "HOME points to "+wrongHome+", but the home of this account is "+h.home)
+		// Mutating and recovery commands stop immediately before reading or writing anything.
+		h.fails(t, contract.ExitRefused, []string{wantMismatch}, addMCP...)
+		h.fails(t, contract.ExitRefused, []string{wantMismatch}, putBackArgs...)
+	})
+	if entries, err := os.ReadDir(wrongHome); err != nil || len(entries) != 0 {
+		t.Fatalf("refused command wrote into mismatched HOME: %v (%v)", entries, err)
+	}
+
+	// Restore matching HOME and run the ordinary lifecycle to its end:
+	// preview -> apply -> verify -> undo.
+	h.adjust = nil
+	says(t, h.ok(t, "mcp", "add", "context7"), "context7")
+	h.ok(t, addMCP...)
+	says(t, h.ok(t, "mcp", "verify"), "mcp: verified")
+	h.ok(t, h.approved(t, revertMCP)...)
+	h.asBefore(t)
+}
+
+// Ordinary MCP lifecycle (preview -> apply -> verify -> undo) plus cut-during-undo
+// verifying that restore wording leaves a modified entry whole and only names
+// fields for an entry that is gone.
+func TestMCPOrdinaryLifecycleAndRestoreByHand(t *testing.T) {
+	needsNoPutBack(t)
+	h := newMCPHome(t)
+	says(t, h.ok(t, "mcp", "add", "context7"), "context7")
+	h.ok(t, addMCP...)
+	says(t, h.ok(t, "mcp", "verify"), "mcp: verified")
+	// Cut during undo after removing a server so resume prints restore guidance.
+	h.dies(t, 2, h.approved(t, revertMCP)...)
+	msg := h.fails(t, contract.ExitRefused, []string{
+		"is already there and is not exactly wskit's entry below, leave it whole; add nothing to it.",
+		"is gone, add it",
+	}, putBackArgs...).stderr
+	if strings.Contains(msg, "add if missing") || strings.Contains(msg, "Take these") {
+		t.Fatalf("restore wording tells person to merge or delete fields on a surviving entry:\n%s", msg)
+	}
+	h.byHand(t)
+	if out := h.ok(t, revertMCP...); !strings.Contains(out, "Nothing to undo") {
+		h.ok(t, h.approved(t, revertMCP)...)
+	}
+	h.sameContent(t)
 }

@@ -42,6 +42,7 @@ class ParseStepsTest(unittest.TestCase):
         commands = "".join(step.run for step in build)
         for name in rehearsal.TARGETS:
             self.assertIn(f'-o "$release_dir/{name}" ./cmd/wskit\n', commands)
+        self.assertNotIn("wskit_testhome", WORKFLOW)
         self.assertEqual(commands.count(rehearsal.DOWNLOAD), 1)
         self.assertIn(rehearsal.FAULT_CHECK, [step.run for step in build])
         self.assertIn({"CGO_ENABLED": "0"}, [step.env for step in build])

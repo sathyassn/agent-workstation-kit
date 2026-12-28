@@ -262,7 +262,7 @@ func (u *Unit) Apply(ctx context.Context, tx contract.Tx, p contract.Plan) error
 	if !s.install {
 		return nil
 	}
-	return u.place()
+	return u.place(ctx)
 }
 
 func applyFiles(ctx context.Context, tx contract.Tx, edits []fileEdit) error {
@@ -281,7 +281,10 @@ func applyFiles(ctx context.Context, tx contract.Tx, edits []fileEdit) error {
 	return nil
 }
 
-func (u *Unit) place() error {
+func (u *Unit) place(ctx context.Context) error {
+	if !u.ticketFits(ctx, u.stagedApp()) {
+		return fmt.Errorf("%w: staged Orca failed re-verification before moving into place", ErrNotPrepared)
+	}
 	if err := os.Mkdir(u.userFolder(), 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
 		return fmt.Errorf("create the applications folder: %w", err)
 	}

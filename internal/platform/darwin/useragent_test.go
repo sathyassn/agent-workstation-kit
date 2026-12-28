@@ -319,3 +319,31 @@ func TestUserAgentReportsAFailedLoad(t *testing.T) {
 		t.Fatalf("failed load: %v", err)
 	}
 }
+
+// statusAnswer ends every command with one status, as a launchctl that ran out of
+// time does.
+type statusAnswer int
+
+func (s statusAnswer) Run(context.Context, platform.ExecSpec) (platform.ExecResult, error) {
+	return platform.ExecResult{ExitCode: int(s), Stderr: "Terminated"}, nil
+}
+
+// Only the statuses of launchd for a job or a domain that is not there mean that the
+// agent is gone. Any other one is an error, so nobody reads a running agent as stopped.
+func TestJobTimeoutIsNotAbsence(t *testing.T) {
+	t.Parallel()
+	for status, gone := range map[int]bool{143: false, 1: false, 5: false, 125: true, 112: true} {
+		a, _ := newUserAgent(t)
+		a.Runner = statusAnswer(status)
+		job, err := a.Job(t.Context())
+		if gone && (err != nil || job.Loaded) {
+			t.Errorf("status %d: job = %+v, %v, want none", status, job, err)
+		}
+		if !gone && !errors.Is(err, darwin.ErrUserAgent) {
+			t.Errorf("status %d: job = %+v, %v, want an error", status, job, err)
+		}
+		if _, err := a.SignedIn(t.Context()); (err == nil) != gone {
+			t.Errorf("status %d: signed in: %v", status, err)
+		}
+	}
+}

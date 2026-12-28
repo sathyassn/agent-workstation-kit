@@ -542,7 +542,7 @@ func TestFileChangedByAnotherProgram(t *testing.T) {
 	if err != nil || r == nil || r.Outcome != OutcomePartlyTakenBack || len(r.Left) != 1 {
 		t.Fatalf("Check = %+v, %v", r, err)
 	}
-	if l := r.Left[0]; l.Target != fileGate || l.Reason == "" || l.Command == "" {
+	if l := r.Left[0]; l.Target != fileGate || l.Reason == "" || l.Command != "" || !strings.Contains(l.ByHand, "Otherwise copy "+l.Saved+" to "+fileGate) {
 		t.Fatalf("Left = %+v", l)
 	}
 	if saved, err := os.ReadFile(r.Left[0].Saved); err != nil || string(saved) != before()[fileGate] {
@@ -563,7 +563,7 @@ func TestResultNamesEveryCopy(t *testing.T) {
 	g := m.start(t, Session{}, func(o *Options) {
 		o.TakeBack = func(context.Context, contract.RunID) (engine.TakenBack, error) {
 			return engine.TakenBack{Left: []engine.RecoveryTarget{{
-				Target: fileGate, Reason: "edited", Saved: "/saved", Command: "copy it", Kept: []string{"/kept-1", "/kept-2"},
+				Target: fileGate, Reason: "edited", Saved: "/saved", ByHand: "copy it", Kept: []string{"/kept-1", "/kept-2"},
 			}}, Copies: []engine.SavedCopy{{Target: fileAdded, Copy: "/kept-3"}}}, nil
 		}
 	})
@@ -575,7 +575,7 @@ func TestResultNamesEveryCopy(t *testing.T) {
 		t.Fatalf("state = %+v, %v", now, err)
 	}
 	l := now.Last.Left[0]
-	if l.Target != fileGate || l.Reason != "edited" || l.Saved != "/saved" || l.Command != "copy it" || !slices.Equal(l.Kept, []string{"/kept-1", "/kept-2"}) {
+	if l.Target != fileGate || l.Reason != "edited" || l.Saved != "/saved" || l.ByHand != "copy it" || !slices.Equal(l.Kept, []string{"/kept-1", "/kept-2"}) {
 		t.Fatalf("Left = %+v", l)
 	}
 	if !slices.Equal(now.Last.Copies, []Copy{{Target: fileAdded, Copy: "/kept-3"}}) {

@@ -2,12 +2,15 @@ package cli
 
 import (
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
 	"github.com/sathyassn/agent-workstation-kit/internal/health"
+	"github.com/sathyassn/agent-workstation-kit/internal/platform/darwin"
 	"github.com/sathyassn/agent-workstation-kit/internal/platform/platformtest"
 )
 
@@ -133,6 +136,19 @@ func TestHealthAfterTheRevertOfPlacement(t *testing.T) {
 
 func TestHealthOfOrca(t *testing.T) {
 	m := newOrcaMachine(t)
+	wrapper := filepath.Join(m.home, ".local", "bin", "agent-work-shell")
+	if err := os.MkdirAll(filepath.Dir(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wrapper, darwin.RenderShellWrapper(darwin.DefaultWrapperPaths()), 0o700); err != nil { //nolint:gosec // executable wrapper fixture
+		t.Fatal(err)
+	}
+	runningOrca := func() []darwin.SessionProcess {
+		return []darwin.SessionProcess{
+			{PID: 100, PPID: 1, UID: m.uid, Nice: 0, Priority: darwin.AgentMaxPriority + 10, Path: filepath.Join(m.app(), "Contents/MacOS/Orca")},
+			{PID: 101, PPID: 100, UID: m.uid, Nice: darwin.AgentNice, Priority: darwin.AgentMaxPriority, Age: time.Minute, TTY: "ttys001", Path: "-zsh"},
+		}
+	}
 	ask := func() health.Report {
 		self := m.table.Spawn()
 		defer m.table.Kill(self)
@@ -140,11 +156,64 @@ func TestHealthOfOrca(t *testing.T) {
 	}
 	wantHealth(t, ask(), health.NotApplied)
 	for range 2 {
+		m.tools.Processes = nil
+		m.want(contract.ExitDone, []string{"apply", "--config", m.config, "--apply"})
+		// When Orca is closed, unknown process checks must report not checked, never passing.
+		wantHealth(t, ask(), health.WaitsForPerson, "not checked", "Orca does not run")
+		// When Orca runs with a placed terminal, doctor reports InPlace.
+		m.tools.Processes = runningOrca()
+		wantHealth(t, ask(), health.InPlace)
+		// An app reinstall/update whose receipt leaves wskit.orca.plist intact keeps
+		// start_at_login from the saved choice instead of guessing from the receipt.
+		m.tools.Processes = nil
+		if err := os.RemoveAll(m.app()); err != nil {
+			t.Fatal(err)
+		}
+		m.tools.Archive = "1.2.4"
+		m.configure("purpose = 'agent-host'\n", "1.2.4")
+		m.want(contract.ExitDone, []string{"apply", "--config", m.config, "--apply"})
+		m.tools.Processes = runningOrca()
+		wantHealth(t, ask(), health.InPlace)
+		// An older choice without a run ID makes doctor say it cannot tell until
+		// the next apply.
+		if err := os.WriteFile(filepath.Join(m.state, orcaChoiceFile), []byte(`{"schema_version":1,"start_at_login":true}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wantHealth(t, ask(), health.WaitsForPerson, "not checked", "orca-start", "until the next apply", "no run ID")
+		// A stale orca.json (cut after a new apply changed start_at_login, before
+		// saving the choice) must report not checked, never a false failure.
+		if err := os.WriteFile(filepath.Join(m.state, orcaChoiceFile), []byte(`{"schema_version":1,"run_id":"stale-run","start_at_login":false}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wantHealth(t, ask(), health.WaitsForPerson, "not checked", "orca-start", "until the next apply")
+		// Re-running apply records orca.json under this run's own RunID.
 		m.want(contract.ExitDone, []string{"apply", "--config", m.config, "--apply"})
 		wantHealth(t, ask(), health.InPlace)
+		m.tools.Processes = nil
 		m.want(contract.ExitDone, []string{"revert", "--apply"})
 		wantHealth(t, ask(), health.NotApplied)
+		m.tools.Archive = "1.2.3"
+		m.configure("purpose = 'agent-host'\n", "1.2.3")
 	}
+}
+
+func TestDoctorOrcaMissingAppFails(t *testing.T) {
+	m := newOrcaMachine(t)
+	wrapper := filepath.Join(m.home, ".local", "bin", "agent-work-shell")
+	if err := os.MkdirAll(filepath.Dir(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wrapper, darwin.RenderShellWrapper(darwin.DefaultWrapperPaths()), 0o700); err != nil { //nolint:gosec // executable wrapper fixture
+		t.Fatal(err)
+	}
+	m.want(contract.ExitDone, []string{"apply", "--config", m.config, "--apply"})
+	if err := os.RemoveAll(m.app()); err != nil {
+		t.Fatal(err)
+	}
+	self := m.table.Spawn()
+	defer m.table.Kill(self)
+	rep := askAccountPart(t, m.options(self), contract.UnitOrca)
+	wantHealth(t, rep, health.Failing, "orca-app", "Orca is not in")
 }
 
 // The journal alone does not show that the hook is gone from the startup files. With the

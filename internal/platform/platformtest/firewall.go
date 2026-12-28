@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/platform"
 )
@@ -32,6 +33,16 @@ const (
 	fakeEnable   = "enable"
 	fakeDisable  = "disable"
 	fakeInactive = "inactive"
+
+	// Chains and targets of iptables, and words of a UFW rule.
+	chainInput    = "INPUT"
+	chainForward  = "FORWARD"
+	targetAccept  = "ACCEPT"
+	dirForward    = "FWD"
+	wordIn        = "in"
+	wordOut       = "out"
+	wordAny       = "any"
+	optionBlocked = "--getblockall"
 )
 
 // UFW is a made-up Ubuntu with the firewall UFW and a few units of systemd. It answers
@@ -49,12 +60,59 @@ type UFW struct {
 	ignore string
 	// packages is what dpkg-query lists.
 	packages string
+	// loadedInput and loadedForward are the policies that iptables has now for
+	// INPUT and FORWARD; "" is that of the file. tablesFail makes iptables fail.
+	loadedInput, loadedForward string
+	tablesFail                 bool
+}
+
+// SetLoadedInput makes the system use policy for INPUT, such as "ACCEPT", whatever
+// the file of UFW says, as after a change of the file without a reload. fail makes
+// iptables give no answer.
+func (m *UFW) SetLoadedInput(policy string, fail bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.loadedInput, m.tablesFail = policy, fail
+}
+
+// SetLoadedForward is SetLoadedInput for FORWARD.
+func (m *UFW) SetLoadedForward(policy string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.loadedForward = policy
+}
+
+// tables answers `iptables -S INPUT` and `iptables -S FORWARD`.
+func (m *UFW) tables(chain string) (platform.ExecResult, error) {
+	if m.tablesFail {
+		return platform.ExecResult{ExitCode: 1, Stderr: "iptables: no answer"}, nil
+	}
+	policy := map[string]string{chainInput: m.loadedInput, chainForward: m.loadedForward}[chain]
+	if policy == "" {
+		text, err := m.text(fakeUFWDefaults)
+		if err != nil {
+			return platform.ExecResult{}, err
+		}
+		for line := range strings.Lines(text) {
+			if value, ok := strings.CutPrefix(strings.TrimSpace(line), "DEFAULT_"+chain+"_POLICY="); ok {
+				policy = strings.Trim(value, `"`)
+			}
+		}
+	}
+	if !m.loaded {
+		policy = targetAccept
+	}
+	return platform.ExecResult{Stdout: "-P " + chain + " " + policy + "\n-N ufw-before-input\n"}, nil
 }
 
 // FakeUnit is one unit of systemd. File is as systemctl prints it, such as "enabled".
 type FakeUnit struct {
 	File   string
 	Active bool
+	// Started is when the unit started; zero is just now. StartUnknown makes systemd
+	// say no time.
+	Started      time.Time
+	StartUnknown bool
 }
 
 var _ platform.CommandRunner = (*UFW)(nil)
@@ -113,6 +171,16 @@ func (m *UFW) DropIPv6() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.v6 = nil
+}
+
+// SetFamilyRules sets the IPv4 and IPv6 rule tables independently, to model
+// divergent family rules in `ufw status`.
+func (m *UFW) SetFamilyRules(v4, v6 []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.v4 = slices.Clone(v4)
+	m.v6 = slices.Clone(v6)
+	_ = m.save()
 }
 
 // Ignore makes each command that begins with line end well and change nothing. "" is
@@ -203,12 +271,17 @@ func (m *UFW) Run(_ context.Context, spec platform.ExecSpec) (platform.ExecResul
 		out, err = m.ufw(args, line)
 	case fakeSystemctl:
 		out, err = m.systemctl(args)
+	case "/usr/sbin/iptables", "/usr/sbin/ip6tables":
+		if chain, ok := strings.CutPrefix(line, "-S "); ok && (chain == chainInput || chain == chainForward) {
+			return m.tables(chain)
+		}
 	case "/bin/sh": // the reload of the kit
 		switch reload := strings.Join(spec.Argv, " "); {
 		case strings.Contains(reload, "ufw-init"):
 			m.loaded, err = m.enabled()
 		case strings.HasSuffix(reload, noMachineUnit) && m.units[noMachineUnit] != nil && m.units[noMachineUnit].Active:
 			m.calls = append(m.calls, "restart "+noMachineUnit)
+			m.units[noMachineUnit].Started = time.Time{} // now
 		}
 	case "/usr/bin/dpkg-query":
 		if m.packages == "" {
@@ -232,8 +305,8 @@ func (m *UFW) ufw(args []string, line string) (string, error) {
 		m.loaded = args[0] == fakeEnable
 		return "", m.assign(fakeUFWConfig, "ENABLED", map[bool]string{true: fakeYes, false: "no"}[m.loaded])
 	case "default":
-		chain := map[string]string{"incoming": "INPUT", "outgoing": "OUTPUT", "routed": "FORWARD"}[args[2]]
-		policy := map[string]string{"allow": "ACCEPT", "deny": "DROP", "reject": "REJECT"}[args[1]]
+		chain := map[string]string{"incoming": chainInput, "outgoing": "OUTPUT", "routed": chainForward}[args[2]]
+		policy := map[string]string{"allow": targetAccept, "deny": "DROP", "reject": "REJECT"}[args[1]]
 		return "", m.assign(fakeUFWDefaults, "DEFAULT_"+chain+"_POLICY", `"`+policy+`"`)
 	case "prepend":
 		rule, comment, _ := strings.Cut(strings.TrimPrefix(line, "prepend "), fakeComment)
@@ -282,23 +355,152 @@ func (m *UFW) added() string {
 	return out
 }
 
-// status lists only rules of the form that the kit writes.
+// status formats m.v4 and m.v6 as `ufw status` does in UFW 0.36.2.
 func (m *UFW) status() string {
 	if !m.loaded {
 		return "Status: inactive\n"
 	}
 	out := "Status: active\n\nTo                         Action      From\n--                         ------      ----\n"
-	for family, rules := range map[string][]string{"": m.v4, " (v6)": m.v6} {
-		for _, rule := range rules {
-			if f := strings.Fields(rule); len(f) >= 10 && f[1] == "in" && f[6] == "port" {
-				out += f[7] + "/" + f[9] + family + " on " + f[3] + "  " + strings.ToUpper(f[0]) + "  Anywhere" + family + "\n"
+	for _, group := range []struct {
+		v6    bool
+		rules []string
+	}{{false, m.v4}, {true, m.v6}} {
+		for _, rule := range group.rules {
+			if row, ok := formatUFWStatusRow(rule, group.v6); ok {
+				out += row + "\n"
 			}
 		}
 	}
 	return out
 }
 
+func formatUFWStatusRow(rule string, v6 bool) (string, bool) {
+	rule, _, _ = strings.Cut(rule, fakeComment)
+	words := strings.Fields(rule)
+	if len(words) < 2 {
+		return "", false
+	}
+	dir := "IN"
+	if words[0] == "route" {
+		dir = dirForward
+		words = words[1:]
+	}
+	if len(words) < 2 {
+		return "", false
+	}
+	action := strings.ToUpper(words[0])
+	var ifaceIn, fromAddr, toAddr, toPort, proto, toApp string
+	port := &toPort
+	app := &toApp
+	for i := 1; i < len(words); i++ {
+		w := words[i]
+		switch w {
+		case "log", "log-all":
+			continue
+		case wordIn, wordOut:
+			if w == wordOut && dir != dirForward {
+				dir = "OUT"
+			}
+			if i+2 < len(words) && words[i+1] == "on" {
+				if w == wordIn {
+					ifaceIn = words[i+2]
+				}
+				i += 2
+			}
+		case "from":
+			if i+1 < len(words) {
+				i++
+				if words[i] != wordAny {
+					fromAddr = words[i]
+				}
+				port, app = new(string), new(string)
+			}
+		case "to":
+			if i+1 < len(words) {
+				i++
+				if words[i] != wordAny {
+					toAddr = words[i]
+				}
+				port, app = &toPort, &toApp
+			}
+		case "port":
+			if i+1 < len(words) {
+				i++
+				*port = words[i]
+			}
+		case "proto":
+			if i+1 < len(words) {
+				i++
+				proto = words[i]
+			}
+		case "app":
+			if i+1 < len(words) {
+				i++
+				*app = strings.Trim(words[i], "'")
+			}
+		default:
+			if len(w) > 0 && w[0] >= '0' && w[0] <= '9' {
+				toPort, proto, _ = strings.Cut(w, "/")
+			} else {
+				toApp = strings.Trim(w, "'")
+			}
+		}
+	}
+	isV4Addr := func(a string) bool { return strings.Contains(a, ".") }
+	isV6Addr := func(a string) bool { return strings.Contains(a, ":") }
+	if v6 && (isV4Addr(fromAddr) || isV4Addr(toAddr)) {
+		return "", false
+	}
+	if !v6 && (isV6Addr(fromAddr) || isV6Addr(toAddr)) {
+		return "", false
+	}
+	suffix := ""
+	if v6 {
+		suffix = " (v6)"
+	}
+	toCol := "Anywhere"
+	switch {
+	case toPort != "":
+		toCol = toPort
+		if proto != "" {
+			toCol += "/" + proto
+		}
+		if toAddr != "" {
+			toCol = toAddr + " " + toCol
+		}
+	case toApp != "":
+		toCol = toApp
+		if toAddr != "" {
+			toCol = toAddr + " " + toCol
+		}
+	case toAddr != "":
+		toCol = toAddr
+	}
+	if toAddr == "" {
+		toCol += suffix
+	}
+	if ifaceIn != "" {
+		toCol += " on " + ifaceIn
+	}
+	fromCol := "Anywhere" + suffix
+	if fromAddr != "" {
+		fromCol = fromAddr
+	}
+	return toCol + "  " + action + " " + dir + "  " + fromCol, true
+}
+
 func (m *UFW) systemctl(args []string) (string, error) {
+	if args[0] == fakeShow && slices.Contains(args, "--property=ActiveEnterTimestamp") {
+		unit := m.units[args[len(args)-1]]
+		if unit == nil || !unit.Active || unit.StartUnknown {
+			return "ActiveEnterTimestamp=\n", nil
+		}
+		started := unit.Started
+		if started.IsZero() {
+			started = time.Now().Add(2 * time.Second) // after every file of the test, in another second
+		}
+		return fmt.Sprintf("ActiveEnterTimestamp=@%d\n", started.Unix()), nil
+	}
 	if args[0] == fakeShow {
 		unit := m.units[args[len(args)-1]]
 		if unit == nil {
@@ -353,6 +555,11 @@ type AppFirewall struct {
 	// ScreenSharing is what the firewall says about Screen Sharing, such as "blocked.".
 	// "" is "permitted.".
 	ScreenSharing string
+	// SeparateBlockAll answers as an earlier macOS: --getglobalstate leaves Block All
+	// out, and only --getblockall says it.
+	SeparateBlockAll bool
+	// BlockAllFails makes --getblockall fail.
+	BlockAllFails bool
 
 	mu      sync.Mutex
 	set     map[string]bool
@@ -406,13 +613,16 @@ func (m *AppFirewall) Run(_ context.Context, spec platform.ExecSpec) (platform.E
 	word := func(name, on, off string) string { return map[bool]string{true: on, false: off}[m.set[name]] }
 	// As macOS 26.5.2 does, blocking everything answers for the whole firewall.
 	state := word("globalstate", "enabled. (State = 1)", "disabled. (State = 0)")
-	if m.set["blockall"] {
+	if m.set["blockall"] && !m.SeparateBlockAll {
 		state = "blocking all non-essential incoming connections. (State = 2)"
+	}
+	if option == optionBlocked && m.BlockAllFails {
+		return platform.ExecResult{ExitCode: 1, Stderr: "no answer"}, nil
 	}
 	answers := map[string]string{
 		"--getglobalstate": "Firewall is " + state,
 		"--getstealthmode": "Firewall stealth mode is " + word("stealthmode", fakeOn, "off"),
-		"--getblockall":    "Firewall has block all state set to " + word("blockall", fakeEnabled+".", fakeDisabled+"."),
+		optionBlocked:      "Firewall has block all state set to " + word("blockall", fakeEnabled+".", fakeDisabled+"."),
 		"--getallowsigned": "Automatically allow built-in signed software " + word("allowsigned", "ENABLED.", "DISABLED.") +
 			"\nAutomatically allow downloaded signed software ENABLED.",
 	}

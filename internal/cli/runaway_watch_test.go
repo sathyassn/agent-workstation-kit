@@ -61,6 +61,7 @@ func newWatchMac(t *testing.T) *watchMac {
 	})
 	uid := rwTestUID
 	m.opts = Options{
+		accountHome: m.home(),
 		Getenv: func(key string) string {
 			return map[string]string{"HOME": m.home(), "XDG_STATE_HOME": filepath.Join(root, "state")}[key]
 		},
@@ -216,6 +217,18 @@ func TestRunawayWatchLifecycle(t *testing.T) {
 	if !m.installed() {
 		t.Fatal("the watch could not be installed again")
 	}
+}
+
+func TestRunawayWatchApplyUnhealthyExitsNonzero(t *testing.T) {
+	t.Parallel()
+	m := newWatchMac(t)
+	m.run(contract.ExitDone, "apply", "--apply")
+	statusPath := filepath.Join(filepath.Dir(m.log()), "watch-status.json")
+	if err := os.Remove(statusPath); err != nil {
+		t.Fatal(err)
+	}
+	r := m.run(contract.ExitFailed, "apply", "--apply")
+	m.says(r, "FAIL ")
 }
 
 func TestRunawayWatchWarnsAboutALowDisk(t *testing.T) {

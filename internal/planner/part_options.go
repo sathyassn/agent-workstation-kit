@@ -38,14 +38,20 @@ func ReadConfigWith(data []byte, known []contract.ConfigKey) (Config, error) {
 }
 
 // declared says whether some part takes key, or an option in the table key.
+// It compares TOML key segments directly so quoted keys containing dots
+// (such as "ssh.allow_users") are rejected instead of silently discarded.
 func declared(key toml.Key, meta toml.MetaData, known []contract.ConfigKey) bool {
-	name := strings.Join(key, ".")
-	if slices.Contains(known, contract.ConfigKey(name)) {
-		return true
+	isHash := meta.Type(key...) == "Hash"
+	for _, k := range known {
+		segs := strings.Split(string(k), ".")
+		if slices.Equal([]string(key), segs) {
+			return true
+		}
+		if isHash && len(key) < len(segs) && slices.Equal([]string(key), segs[:len(key)]) {
+			return true
+		}
 	}
-	return meta.Type(key...) == "Hash" && slices.ContainsFunc(known, func(k contract.ConfigKey) bool {
-		return strings.HasPrefix(string(k), name+".")
-	})
+	return false
 }
 
 // partOptions returns the options in data that keys names. A list becomes text

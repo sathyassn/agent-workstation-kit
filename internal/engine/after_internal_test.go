@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/sathyassn/agent-workstation-kit/internal/contract"
@@ -306,27 +307,65 @@ func TestExitCodeOfFilesLeft(t *testing.T) {
 	}
 }
 
-// Only an administrator changes the files of an administrator part, so every program
-// in a shown command has sudo. The commands of an account stay as they are.
-func TestCommandsForAdministratorsHaveSudo(t *testing.T) {
-	was := ManifestEntry{Path: "/etc/f", Kind: KindFile, Mode: 0o644}
-	odd := ManifestEntry{Path: "/etc/a && b", Kind: KindFile, Mode: 0o644}
-	for _, tc := range []struct {
-		en          ManifestEntry
-		saved, want string
+// TestFileBackInWordsOnly: a left file gets no command, because the file can change before
+// somebody types it and a copy brings back no access list or security label. The words
+// say to look for a link first, then name the saved copy, the place, the owner and the
+// mode. They promise no restore by wskit, which this version does not do.
+func TestFileBackInWordsOnly(t *testing.T) {
+	plain := ManifestEntry{Path: "/etc/f", Kind: KindFile, Mode: 0o640, UID: 0, GID: 4}
+	acl := plain
+	acl.ACLStatus, acl.ACL = MetadataCaptured, &FileACL{Kind: ACLKindLinuxPOSIX, Access: []byte{2, 0, 0, 0}}
+	xattr := plain
+	xattr.XattrsStatus, xattr.Xattrs = MetadataCaptured, []XattrEntry{{Name: []byte("user.mine"), Value: []byte("1")}}
+	label := plain
+	label.XattrsStatus, label.Xattrs = MetadataCaptured, []XattrEntry{{Name: []byte("security.selinux"), Value: []byte("x")}}
+	used := plain
+	used.XattrsStatus, used.Xattrs = MetadataCaptured, []XattrEntry{{Name: []byte(xattrLastUsedDate), Value: []byte("x")}}
+	for name, tc := range map[string]struct {
+		en   ManifestEntry
+		more bool // it names the access list and the attributes
 	}{
-		{ManifestEntry{Path: "/etc/a && b", Kind: KindAbsent}, "", "sudo rm '/etc/a && b'"},
-		{was, "/s", "sudo test -f '/s' && sudo rm -f '/etc/f' && sudo install -o 0 -g 0 -m 0644 '/s' '/etc/f'"},
-		{odd, "/s", `sudo sh -c 'test -f '\''/s'\'' && rm -f '\''/etc/a && b'\'' && install -o 0 -g 0 -m 0644 '\''/s'\'' '\''/etc/a && b'\'''`},
-		{ManifestEntry{Path: "/etc/link", Kind: KindSymlink}, "/s", ""},
+		"plain": {plain, false}, "access list": {acl, true}, "attribute": {xattr, true}, "security label": {label, true}, "date of last use": {used, false},
 	} {
-		plain := commandBack(tc.en, tc.saved)
-		for scope, want := range map[contract.Scope]string{contract.ScopeRoot: tc.want, contract.ScopeUser: plain} {
-			left := &FilesLeftError{Files: []LeftFile{{Path: tc.en.Path, Saved: tc.saved, Command: plain}}}
-			left.forScope(scope)
-			if got := left.Files[0].Command; got != want {
-				t.Errorf("command for %s = %s\nwant %s", scope, got, want)
-			}
+		byHand := byHandBack(tc.en, ManifestEntry{Path: "/etc/f", Kind: KindFile}, "/s")
+		if !strings.HasPrefix(byHand, "look first whether /etc/f is a link or a folder. If it is, stop and copy nothing. Otherwise copy /s to /etc/f, with the owner 0:4 and the mode 0640") ||
+			strings.Contains(byHand, "resume") {
+			t.Errorf("%s: by hand %q", name, byHand)
+		}
+		if got := strings.Contains(byHand, "access list"); got != tc.more {
+			t.Errorf("%s: names the access list = %t: %q", name, got, byHand)
+		}
+	}
+	if byHand := byHandBack(ManifestEntry{Path: "/etc/new", Kind: KindAbsent}, ManifestEntry{}, ""); !strings.HasPrefix(byHand, "remove /etc/new, which was not there before.") {
+		t.Errorf("absent: %q", byHand)
+	}
+	if byHand := byHandBack(ManifestEntry{Path: "/etc/link", Kind: KindSymlink}, ManifestEntry{}, "/s"); byHand != "" {
+		t.Errorf("a link that was there before: %q", byHand)
+	}
+	// A target that is a link now gets no step, only the link and its target.
+	byHand := byHandBack(plain, ManifestEntry{Path: "/etc/f", Kind: KindSymlink, Link: "/srv/lab/f"}, "/s")
+	if byHand != "/etc/f is a link to /srv/lab/f now. wskit gives no step to copy or change anything through it. Decide yourself what belongs at /etc/f." {
+		t.Errorf("a link now: %q", byHand)
+	}
+	// The preview of the way back says the same, and shows no command.
+	target := (&Engine{}).fileTarget("run-1", ManifestEntry{Path: "/etc/f", Kind: KindFile}, acl)
+	if target.Command != "" || !strings.Contains(target.WayBack(), "is a link or a folder. If it is, stop") || strings.Contains(target.WayBack(), "run: ") {
+		t.Errorf("target = %+v, way back %q", target, target.WayBack())
+	}
+}
+
+// Only an administrator changes the settings of an administrator part, so a shown
+// command has sudo. The commands of an account stay as they are.
+func TestCommandsForAdministratorsHaveSudo(t *testing.T) {
+	const command = "systemctl enable ssh.socket"
+	for scope, want := range map[contract.Scope]string{contract.ScopeRoot: "sudo " + command, contract.ScopeUser: command} {
+		left := &FilesLeftError{Files: []LeftFile{{Path: "ssh.socket", Command: command}, {Path: "/etc/f", ByHand: "copy"}}}
+		left.forScope(scope)
+		if got := left.Files[0].Command; got != want {
+			t.Errorf("command for %s = %s\nwant %s", scope, got, want)
+		}
+		if got := left.Files[1].Command; got != "" {
+			t.Errorf("a file got a command for %s: %s", scope, got)
 		}
 	}
 }

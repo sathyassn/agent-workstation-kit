@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -98,11 +99,23 @@ func runLeftOpen(ctx context.Context, opts Options, id contract.UnitID) bool {
 func openRunOfAccount(ctx context.Context, opts Options, id contract.UnitID) error {
 	err := interruptedFirst(ctx, opts, id, nil)
 	if err == nil {
-		_, hostLock, stateDir, pathErr := resolveAgentPlacementStatePaths(opts, placementHome(opts))
+		home, pathErr := placementHome(opts)
+		if pathErr != nil {
+			return nil //nolint:nilerr // the command itself says what is wrong
+		}
+		_, hostLock, stateDir, pathErr := resolveAgentPlacementStatePaths(opts, home)
 		if pathErr != nil {
 			return nil //nolint:nilerr // the command itself says what is wrong
 		}
 		err = refuseOverInterrupted(ctx, opts, recoveryJournal{unit: id, hostLock: hostLock, stateDir: stateDir}, false)
+		// The journal of another part cannot be read: the preview goes on and names that
+		// part first. The apply and the undo stop at it (newUserEngine).
+		if err != nil && !isOpenRun(err) {
+			if opts.Stderr != nil {
+				_, _ = io.WriteString(opts.Stderr, "Note: "+err.Error()+"\n")
+			}
+			return nil
+		}
 	}
 	var e *Error
 	if errors.As(err, &e) && e.Class == ClassRecovery {

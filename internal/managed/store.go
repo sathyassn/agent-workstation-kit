@@ -172,6 +172,11 @@ func (s *store) begin(steps []step) {
 			s.planned = append(s.planned, plannedKey{Key: st.key})
 		}
 		s.planned[i].Writes = append(s.planned[i].Writes, st.to.digest())
+		if m, ok := s.inner.(intermediateProvider); ok {
+			for _, inter := range m.IntermediateStates(st.key, st.from.text, st.to.text) {
+				s.planned[i].Writes = append(s.planned[i].Writes, (value{set: true, text: inter}).digest())
+			}
+		}
 	}
 }
 

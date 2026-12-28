@@ -3,7 +3,9 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"slices"
 
 	"github.com/spf13/cobra"
@@ -35,8 +37,8 @@ func mcpPart() ownAccountPart {
 				return nil, fmt.Errorf("read the list of MCP servers: %w", err)
 			}
 			u, err := mcp.New(mcp.Options{
-				Home: home, StateDir: state, Catalog: list, Replace: engine.ReplaceFilePreservingMetadata, Getenv: opts.Getenv,
-				AgentsOnly: func(ctx context.Context) bool { return onlyAgentsUseLogin(ctx, opts) },
+				Home: home, StateDir: state, Catalog: list, Replace: replaceMCPFile, Getenv: opts.Getenv,
+				LoginStatus: func(ctx context.Context) (mcp.LoginState, string) { return loginState(ctx, opts) },
 			})
 			if err != nil {
 				return nil, fmt.Errorf("open the MCP servers of the account: %w", err)
@@ -58,7 +60,7 @@ func mcpPart() ownAccountPart {
 			}
 			// Without the list no server is known, and then an undo leaves them all.
 			list, _ := mcp.LoadDefaultCatalog()
-			return mcp.NewSettings(list, engine.ReplaceFilePreservingMetadata)
+			return mcp.NewSettings(list, replaceMCPFile)
 		},
 		stays: []string{"a sign-in to a server. The agent programs keep it themselves"},
 		explain: contract.Explain{
@@ -84,6 +86,24 @@ func mcpPart() ownAccountPart {
 // mcpCheckedOn is the day on which the pages about the servers were read.
 const mcpCheckedOn = "2026-12-25"
 
+func replaceMCPFile(path string, before contract.Digest, data []byte, perm fs.FileMode) error {
+	var err error
+	if data == nil {
+		err = engine.RemoveFileIfUnchanged(path, before)
+	} else {
+		err = engine.ReplaceFileIfUnchanged(path, before, data, perm)
+	}
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, engine.ErrTargetChanged):
+		return fmt.Errorf("%w: %w", mcp.ErrPlanDrifted, err)
+	default:
+		// The error of the engine names the file already.
+		return fmt.Errorf("change a settings file of an agent program: %w", err)
+	}
+}
+
 func checkMCPOptions(values map[contract.ConfigKey]string) error {
 	list, err := mcp.LoadDefaultCatalog()
 	if err != nil {
@@ -95,11 +115,27 @@ func checkMCPOptions(values map[contract.ConfigKey]string) error {
 	return nil
 }
 
-// onlyAgentsUseLogin reads the answer that agent-settings keeps. In doubt a person
-// uses the login.
-func onlyAgentsUseLogin(ctx context.Context, opts Options) bool {
+// loginState reads the answer that agent-settings keeps. When the answer is
+// missing, edited, or unreadable it returns LoginUnknown with the read problem.
+func loginState(ctx context.Context, opts Options) (mcp.LoginState, string) {
 	r, err := openAgentSettings(ctx, opts, &sharedFlags{})
-	return err == nil && r.stored == agentsettings.LoginAgentsOnly && r.problem == ""
+	if err != nil {
+		return mcp.LoginUnknown, err.Error()
+	}
+	if r.historyErr != nil {
+		return mcp.LoginUnknown, r.historyErr.Error()
+	}
+	if r.problem != "" {
+		return mcp.LoginUnknown, r.problem
+	}
+	switch r.stored {
+	case agentsettings.LoginAgentsOnly:
+		return mcp.LoginAgents, ""
+	case agentsettings.LoginPerson:
+		return mcp.LoginPerson, ""
+	default:
+		return mcp.LoginUnknown, ""
+	}
 }
 
 // wireMCPChoice adds `wskit mcp add NAME` and `wskit mcp remove NAME`. Each is the

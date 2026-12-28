@@ -22,7 +22,7 @@ const (
 )
 
 func definition(off bool) string {
-	text := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Label</key><string>` + demoLabel + `</string>`
+	text := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Label</key><string>` + demoLabel + `</string><key>ProgramArguments</key><array><string>/usr/local/bin/demo</string></array>`
 	if off {
 		text += `<key>Disabled</key><true/>`
 	}
@@ -42,7 +42,7 @@ func jobOf(t *testing.T, r platform.CommandRunner, text string) *platform.Servic
 			t.Fatal(err)
 		}
 	}
-	host := platform.HostReader{Root: root, Runner: r, CheckTool: func(string) error { return nil }}
+	host := platform.HostReader{Root: root, Runner: r, Owner: func(string) int { return 0 }, CheckTool: func(string) error { return nil }}
 	s, err := darwin.NewServices(host, darwin.Daemon{Label: demoLabel, Plist: demoPlist})
 	if err != nil {
 		t.Fatal(err)
@@ -301,5 +301,177 @@ func TestServicesNameTheCommandForAPerson(t *testing.T) {
 		if got := s.SetCommand(tc.key, contract.State{Value: tc.value}); got != tc.want {
 			t.Errorf("SetCommand %s %q = %q, want %q", tc.key, tc.value, got, tc.want)
 		}
+	}
+}
+
+func TestServicesValidatePlistAndExecutable(t *testing.T) {
+	t.Parallel()
+	const (
+		goodBin  = "/usr/local/bin/demo-daemon"
+		otherBin = "/opt/demo/bin/demo-daemon"
+		linkBin  = "/usr/local/bin/demo-link"
+		altPlist = "/opt/demo/demo.plist"
+	)
+	plistWith := func(body string) string {
+		return `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Label</key><string>` + demoLabel + `</string>` + body + `</dict></plist>`
+	}
+	progArgs := func(exe string) string {
+		return `<key>ProgramArguments</key><array><string>` + exe + `</string></array>`
+	}
+	progKey := func(exe string) string {
+		return `<key>Program</key><string>` + exe + `</string>`
+	}
+	writeFile := func(t *testing.T, root, rel, data string, mode os.FileMode) {
+		t.Helper()
+		full := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil { //nolint:gosec // the mode of a system folder that the trust check reads
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(data), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(full, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		setup   func(t *testing.T, root string)
+		owners  map[string]int
+		wantErr bool
+	}{
+		"trusted ProgramArguments": {
+			setup: func(t *testing.T, root string) {
+				writeFile(t, root, goodBin, "#!/bin/sh\n", 0o755)
+				writeFile(t, root, demoPlist, plistWith(progArgs(goodBin)), 0o644)
+			},
+		},
+		"trusted Program over root symlink": {
+			setup: func(t *testing.T, root string) {
+				writeFile(t, root, otherBin, "#!/bin/sh\n", 0o755)
+				if err := os.MkdirAll(filepath.Join(root, filepath.Dir(linkBin)), 0o755); err != nil { //nolint:gosec // the mode of a system folder that the trust check reads
+					t.Fatal(err)
+				}
+				if err := os.Symlink(otherBin, filepath.Join(root, linkBin)); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, root, demoPlist, plistWith(progKey(linkBin)), 0o644)
+			},
+		},
+		"migrated plist points to user-owned executable": {
+			setup: func(t *testing.T, root string) {
+				writeFile(t, root, otherBin, "#!/bin/sh\n", 0o755)
+				writeFile(t, root, demoPlist, plistWith(progArgs(otherBin)), 0o644)
+			},
+			owners:  map[string]int{otherBin: 501},
+			wantErr: true,
+		},
+		"migrated plist points to group-writable executable": {
+			setup: func(t *testing.T, root string) {
+				writeFile(t, root, otherBin, "#!/bin/sh\n", 0o775)
+				writeFile(t, root, demoPlist, plistWith(progArgs(otherBin)), 0o644)
+			},
+			wantErr: true,
+		},
+		"executable symlink owned by non-root pointing to root binary": {
+			setup: func(t *testing.T, root string) {
+				writeFile(t, root, goodBin, "#!/bin/sh\n", 0o755)
+				if err := os.Symlink(goodBin, filepath.Join(root, linkBin)); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, root, demoPlist, plistWith(progArgs(linkBin)), 0o644)
+			},
+			owners:  map[string]int{linkBin: 501},
+			wantErr: true,
+		},
+		"executable symlink inside group-writable directory": {
+			setup: func(t *testing.T, root string) {
+				writeFile(t, root, goodBin, "#!/bin/sh\n", 0o755)
+				dir := filepath.Join(root, "/opt/writable")
+				if err := os.MkdirAll(dir, 0o775); err != nil { //nolint:gosec // the case is a folder that its group may change
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dir, 0o775); err != nil { //nolint:gosec // the case is a folder that its group may change
+					t.Fatal(err)
+				}
+				if err := os.Symlink(goodBin, filepath.Join(dir, "exe")); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, root, demoPlist, plistWith(progArgs("/opt/writable/exe")), 0o644)
+			},
+			wantErr: true,
+		},
+		"plist writable by group": {
+			setup: func(t *testing.T, root string) {
+				writeFile(t, root, goodBin, "#!/bin/sh\n", 0o755)
+				writeFile(t, root, demoPlist, plistWith(progArgs(goodBin)), 0o664)
+			},
+			wantErr: true,
+		},
+		"plist symlink owned by non-root": {
+			setup: func(t *testing.T, root string) {
+				writeFile(t, root, goodBin, "#!/bin/sh\n", 0o755)
+				writeFile(t, root, altPlist, plistWith(progArgs(goodBin)), 0o644)
+				if err := os.MkdirAll(filepath.Join(root, filepath.Dir(demoPlist)), 0o755); err != nil { //nolint:gosec // the mode of a system folder that the trust check reads
+					t.Fatal(err)
+				}
+				if err := os.Symlink(altPlist, filepath.Join(root, demoPlist)); err != nil {
+					t.Fatal(err)
+				}
+			},
+			owners:  map[string]int{demoPlist: 501},
+			wantErr: true,
+		},
+		"plist names no executable": {
+			setup: func(t *testing.T, root string) {
+				writeFile(t, root, demoPlist, plistWith(""), 0o644)
+			},
+			wantErr: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for _, step := range []struct {
+				name  string
+				job   platformtest.Job
+				key   contract.StateKey
+				value string
+			}{
+				{"enable", platformtest.Job{Off: true, Set: "disabled"}, platform.ServiceBootKey(demoLabel), platform.ServiceOn},
+				{"start", platformtest.Job{}, platform.ServiceRunningKey(demoLabel), platform.ServiceRunning},
+			} {
+				t.Run(step.name, func(t *testing.T) {
+					t.Parallel()
+					root := t.TempDir()
+					tc.setup(t, root)
+					jobs := oneJob(step.job)
+					host := platform.HostReader{
+						Root:   root,
+						Runner: jobs,
+						Owner:  func(path string) int { return tc.owners[path] },
+						CheckTool: func(path string) error {
+							if path == "/bin/launchctl" || path == "/usr/bin/plutil" {
+								return nil
+							}
+							return (platform.HostReader{
+								Root:  root,
+								Owner: func(p string) int { return tc.owners[p] },
+							}).CheckTrustedBinary(path)
+						},
+					}
+					s, err := darwin.NewServices(host, darwin.Daemon{Label: demoLabel, Plist: demoPlist})
+					if err != nil {
+						t.Fatal(err)
+					}
+					err = s.Write(t.Context(), step.key, contract.State{Value: step.value})
+					if (err != nil) != tc.wantErr {
+						t.Fatalf("Write = %v, wantErr %t", err, tc.wantErr)
+					}
+					if tc.wantErr && len(jobs.Calls()) != 0 {
+						t.Fatalf("launchctl ran despite untrusted daemon: %v", jobs.Calls())
+					}
+				})
+			}
+		})
 	}
 }

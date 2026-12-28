@@ -173,10 +173,17 @@ func TestAptReadsWhatDpkgAndAptPrint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string]string{"curl": "8.18.0-1ubuntu2", "tzdata": "2026b-1", "libc6:i386": "2.43-1", "libc6": "", "old": "", "ghost": ""} {
+	for name, want := range map[string]string{
+		"curl": "8.18.0-1ubuntu2", "tzdata": "2026b-1", "libc6:i386": "2.43-1", "libc6": "", "old": "", "ghost": "",
+		// The type of this machine, or of all, is the same package.
+		"curl:amd64": "8.18.0-1ubuntu2", "tzdata:all": "2026b-1", "libc6:amd64": "", "curl:arm64": "",
+	} {
 		if got := s.Version(name); got != want {
 			t.Errorf("version of %s = %q, want %q", name, got, want)
 		}
+	}
+	if missing, _ := s.Missing(aptPackages(t, "curl:amd64", "tzdata:all", "curl:arm64")...); len(missing) != 1 || missing[0].Name != "curl:arm64" {
+		t.Errorf("missing = %v, want only curl:arm64", missing)
 	}
 	if want := []string{"bad", "man-db"}; !slices.Equal(s.Unfinished, want) {
 		t.Errorf("unfinished = %v, want %v", s.Unfinished, want)
@@ -211,6 +218,42 @@ func TestAptNamesWhatNobodyOffers(t *testing.T) {
 	apt, _ := madeUpApt(platformtest.AptState{Offered: offered, Known: true})
 	if _, _, err := apt.NotOffered(t.Context(), linux.AptPackage{Name: "--purge"}); !errors.Is(err, linux.ErrAptName) {
 		t.Errorf("an option as a name: %v", err)
+	}
+}
+
+// TestAptSaysWhatComesTooAndKeepsOut: the simulation names the packages that a package
+// needs, and no upgrade. dpkg says whether a half done package was configured before.
+func TestAptSaysWhatComesToo(t *testing.T) {
+	t.Parallel()
+	state := platformtest.AptState{
+		Installed: map[string]string{"bash": "5.3-1", "curl": "8.18.0-1"},
+		Offered:   map[string][]string{"ssh": {"1:9.9-1"}, "openssh-server": {"1:9.9-1"}, "jq": {"1.8.1-3"}},
+		Deps:      map[string][]string{"ssh": {"openssh-server"}}, Known: true,
+		Configured: map[string]string{"openssh-server": "1:9.6-1"},
+	}
+	apt, _ := madeUpApt(state)
+	got, known, err := apt.WouldInstall(t.Context(), aptPackages(t, "ssh", "jq")...)
+	if err != nil || !known || !slices.Equal(got, []string{"jq", "openssh-server", "ssh"}) {
+		t.Errorf("would install %q, %t, %v", got, known, err)
+	}
+	for name, want := range map[string]bool{"openssh-server": true, "jq": false} {
+		if got, err := apt.ConfiguredBefore(t.Context(), name); err != nil || got != want {
+			t.Errorf("%s configured before = %t, %v, want %t", name, got, err, want)
+		}
+	}
+	// An upgrade is no new installation.
+	upgrade := linux.Apt{Host: madeUpUbuntu(t, map[string]string{
+		aptOptions + "install --simulate --no-remove -- ripgrep": "NOTE: This is only a simulation!\n" +
+			"Inst openssh-server [1:9.6p1-3ubuntu13] (1:9.6p1-3ubuntu13.5 Ubuntu:24.04/noble-updates [amd64])\n" +
+			"Inst ripgrep (14.1.0-1 Ubuntu:24.04/noble [amd64])\nConf ripgrep (14.1.0-1 Ubuntu:24.04/noble [amd64])\n",
+	})}
+	if got, known, err := upgrade.WouldInstall(t.Context(), aptPackages(t, "ripgrep")...); err != nil || !known || !slices.Equal(got, []string{"ripgrep"}) {
+		t.Errorf("with an upgrade: %q, %t, %v, want only ripgrep", got, known, err)
+	}
+	// Before the first `apt-get update` apt cannot say it.
+	apt, _ = madeUpApt(platformtest.AptState{Offered: state.Offered})
+	if got, known, err := apt.WouldInstall(t.Context(), aptPackages(t, "ssh")...); err != nil || known || len(got) != 0 {
+		t.Errorf("without lists: %q, %t, %v", got, known, err)
 	}
 }
 

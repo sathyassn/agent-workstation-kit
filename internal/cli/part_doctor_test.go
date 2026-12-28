@@ -42,6 +42,8 @@ func doctorLab(t *testing.T, goos string) Options {
 			}
 			return ""
 		},
+		accountHome:     home,
+		AgentPlacement:  &AgentPlacementHooks{Home: home},
 		AgentSettingsOS: goos,
 		geteuid:         func() int { return 501 },
 	}

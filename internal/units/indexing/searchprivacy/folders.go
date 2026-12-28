@@ -38,17 +38,46 @@ func parseFolders(raw string) ([]string, error) {
 }
 
 // outermost returns the folders in order, without a folder that is inside
-// another one. One entry of the list is enough for both.
-func (u *Unit) outermost(folders []string) []string {
+// another one on the same volume. A folder on another volume mounted inside
+// the first keeps its own entry, because each volume has its own Search
+// Privacy list.
+func (u *Unit) outermost(folders []string) ([]string, error) {
 	sorted := slices.Compact(slices.Sorted(slices.Values(folders)))
+	volumes := make(map[string]string, len(sorted))
+	for _, folder := range sorted {
+		vol, err := u.volumeOf(folder)
+		if err != nil {
+			return nil, err
+		}
+		volumes[folder] = vol
+	}
 	var out []string
 	for i, folder := range sorted {
 		twice := slices.ContainsFunc(sorted[:i], func(o string) bool { return u.same(o, folder) })
-		if !twice && !slices.ContainsFunc(sorted, func(o string) bool { return u.inside(folder, o) }) {
+		covered := slices.ContainsFunc(sorted, func(o string) bool {
+			return u.same(volumes[folder], volumes[o]) && u.inside(folder, o)
+		})
+		if !twice && !covered {
 			out = append(out, folder)
 		}
 	}
-	return out
+	return out, nil
+}
+
+// coveredBy reports whether folder is inside above on the same volume.
+func (u *Unit) coveredBy(folder, above string) (bool, error) {
+	if !u.inside(folder, above) {
+		return false, nil
+	}
+	vFolder, err := u.volumeOf(folder)
+	if err != nil {
+		return false, err
+	}
+	vAbove, err := u.volumeOf(above)
+	if err != nil {
+		return false, err
+	}
+	return u.same(vFolder, vAbove), nil
 }
 
 // inside reports whether folder is somewhere below above.
@@ -194,10 +223,12 @@ func (l *look) folder(ctx context.Context, name string) (folderView, error) {
 	}
 	v := folderView{path: name, volume: volume, state: st}
 	above := []string{volume}
-	for p := path.Dir(name); ; p = path.Dir(p) {
-		above = append(above, p)
-		if p == "/" {
-			break
+	if !l.unit.same(name, volume) {
+		for p := path.Dir(name); !l.unit.same(p, volume); p = path.Dir(p) {
+			above = append(above, p)
+			if p == "/" {
+				break
+			}
 		}
 	}
 	for _, entry := range st.entries {

@@ -104,14 +104,20 @@ func resolveRunawayWatch(ctx context.Context, opts Options, f *sharedFlags) (*ru
 
 // runawayWatchOptions are the options of this account without its limits.
 func runawayWatchOptions(opts Options) runawaywatch.Options {
-	stateDir := planStateDir(opts)
+	home := ""
+	if h := opts.RunawayWatch; h != nil && h.Home != "" {
+		home = h.Home
+	} else if sysHome, err := systemAccountHome(opts); err == nil {
+		home = sysHome
+	}
+	stateDir, err := accountStateDir(opts, "", home, false)
+	if err != nil {
+		stateDir = planStateDir(opts)
+	}
 	o := runawaywatch.Options{
-		Home: resolveAccountHome(opts), CopyDir: filepath.Join(stateDir, rwCopyDirName), HeavyJobsDir: filepath.Join(stateDir, heavyJobStateDir),
+		Home: home, CopyDir: filepath.Join(stateDir, rwCopyDirName), HeavyJobsDir: filepath.Join(stateDir, heavyJobStateDir),
 	}
 	if h := opts.RunawayWatch; h != nil {
-		if h.Home != "" {
-			o.Home = h.Home
-		}
 		o.OS, o.UID, o.Runner, o.Pythons = h.OS, h.UID, h.Runner, h.Pythons
 		o.Now, o.ReadyWait, o.Poll = h.Now, h.ReadyWait, h.Poll
 	}
@@ -149,7 +155,17 @@ func runawayWatchError(err error) error {
 // runawayWatchJournal is the journal of this part alone, as for every other
 // part.
 func runawayWatchJournal(opts Options, p contract.StateProvider) (recoveryJournal, error) {
-	_, hostLock, stateDir, err := ensureAgentPlacementStatePaths(opts, resolveAccountHome(opts))
+	home := ""
+	if h := opts.RunawayWatch; h != nil && h.Home != "" {
+		home = h.Home
+	} else {
+		var herr error
+		home, herr = systemAccountHome(opts)
+		if herr != nil {
+			return recoveryJournal{}, herr
+		}
+	}
+	_, hostLock, stateDir, err := ensureAgentPlacementStatePaths(opts, home)
 	if err != nil {
 		return recoveryJournal{}, err
 	}
@@ -283,8 +299,21 @@ func runRunawayWatchApply(cmd *cobra.Command, opts Options, f *sharedFlags) erro
 	if res.Applied {
 		text = "The watch is installed.\n" + formatRunawayWatchChanges(u, p)
 	}
-	return writeRunawayWatch(cmd, f, res, text+formatRunawayWatchChecks(rep)+
-		"To see what it stopped, run: wskit runaway-watch status\nTo remove it, run: wskit runaway-watch revert --apply")
+	if !rep.Healthy() {
+		if res.Applied {
+			text = "The watch was installed, but its check failed.\n" + formatRunawayWatchChanges(u, p)
+		} else {
+			text = "Nothing to change, but the watch check failed.\n"
+		}
+	}
+	if err := writeRunawayWatch(cmd, f, res, text+formatRunawayWatchChecks(rep)+
+		"To see what it stopped, run: wskit runaway-watch status\nTo remove it, run: wskit runaway-watch revert --apply"); err != nil {
+		return err
+	}
+	if !rep.Healthy() {
+		return NewError(ClassFailed, errResultReported)
+	}
+	return nil
 }
 
 func formatRunawayWatchChecks(rep runawaywatch.Report) string {

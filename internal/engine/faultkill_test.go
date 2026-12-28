@@ -184,12 +184,12 @@ func (w *world) runCommandBack(t *testing.T, err error, setting func() error) {
 		}
 		return
 	}
-	if f.Command == "" || !strings.Contains(err.Error(), f.Command) {
-		t.Fatalf("no command is named for %s: %v", f.Path, err)
+	if f.ByHand == "" || f.Command != "" || !strings.Contains(err.Error(), f.ByHand) {
+		t.Fatalf("no words, or a command, for %s: %v", f.Path, err)
 	}
 	// The account of the test is below a root folder, which the kit does not
 	// name.
-	runShown(t, strings.ReplaceAll(f.Command, "'"+f.Path+"'", "'"+filepath.Join(w.root, f.Path)+"'"))
+	doByHand(t, f.ByHand, w.root)
 }
 
 // finished reports whether the last run closed with a verified receipt, as

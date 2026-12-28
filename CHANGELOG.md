@@ -301,12 +301,9 @@ one.
 - **Commands without a function:** `interview`, `status`, `migrate`, `adopt` and `unmanage`
   change nothing and exit with status 2. `wskit next` names the first step and does not move
   on to the next one. Use `wskit setup`.
-- **Two packages with known flaws in the source code:** `go.mod` still names
-  `golang.org/x/net` v0.63.0 (CVE-2026-97044 and CVE-2026-97047, rated high) and
-  `github.com/yuin/goldmark` v1.7.8 (CVE-2026-5160, rated medium). They are repaired in
-  v0.64.0 and v1.7.17. No program of the kit contains one of them, on Ubuntu or on a Mac:
-  only a test uses them. Go's own library had the two flaws of `golang.org/x/net` too, and
-  Go 1.26.12, which builds the kit, has the repair. The updates come before 1.0.0.
+- **The check of `audit-agent`** reads the owner and the mode of its record by the name of
+  the file, and then opens the file again to read it. Somebody who can already replace a
+  file of the account could swap it in between. 1.0.0 takes all three from one open file.
 - **Checksums:** they find a damaged download. They do not protect against somebody who can
   change the release itself.
 
@@ -594,8 +591,33 @@ one.
 - The undo of an administrator part with an approval value that was already used exits with status 3, as its page says, and gives the reason once. Before, it was status 2 and the reason twice (TSK-1064).
 - `wskit baseline plan` and `wskit baseline verify` as administrator create no folders and change no modes any more, also when only some of the folders of the kit are there, as after a restart of Ubuntu (TSK-019).
 - `scripts/bootstrap.sh --apply` says at its end when the open terminal does not find `wskit` yet, and shows the `export PATH` command for it. Its exit status is still the one of the `wskit` command that it runs (TSK-006).
+- A change or an undo of a part for one account, `agent-settings` included, stops when
+  `HOME` is not set or names another folder than the home of the account. A command that
+  only reads goes on with the home of the account and says so in one line (TSK-1042).
+- After an interrupted change of `wskit agent-settings`, the way back brings the stored
+  answer and the mode of each program back together. The steps by hand come in an order
+  that never gives a program more rights than before or after the change, and keep a
+  mode when its answer cannot come back (TSK-1042).
+- `wskit firewall` counts a rule of UFW as its own only when it is an allow with the
+  comment of the kit. Before, a deny with that comment counted as the kit's (TSK-1042).
+- On a Mac, the question before you confirm a change no longer says that your
+  connection shows access while a program for remote control runs. It names the program
+  (TSK-1042).
+- After a broken-off installation, `wskit packages` says that a service runs now, not
+  that it can be reached: the firewall can still stop it (TSK-1042).
+- `wskit mcp plan` goes on when the journal of another part of the account is damaged,
+  and names that part. The apply and the undo still stop (TSK-1042).
+- The watch program no longer stops a program for lack of free memory when
+  `vm_stat` or `/proc/meminfo` gives no reading, and it counts the time of low memory
+  anew after such a gap (TSK-1042).
+- The watch program keeps interpreters protected, also against signals to their
+  process group, when `ps` or `/proc` cannot read their arguments (TSK-1042).
 
 ### Security
+
+- `go.mod` names `golang.org/x/net` v0.64.0 and `github.com/yuin/goldmark` v1.7.17. The
+  older versions had CVE-2026-97044, CVE-2026-97047 and CVE-2026-5160. Only a test used
+  them; no program of the kit contained them (TSK-1079).
 
 - The server `playwright` in `registry/mcp.toml` is version 0.0.87 instead of 0.0.28. Versions below 0.0.40 have a flaw of high severity, with which a web page can reach the server (GHSA-6fg3-hvw7-2fwq). No released `wskit` wrote the old version (TSK-1028).
 - On Ubuntu, `wskit workloads` refuses a range in `/etc/subuid` or `/etc/subgid` that gives the agent account numbers of the machine: the number of an account or a group, or any number below 100000. With such a range a container could work as root on the machine, and the preview still said that no container gets administrator rights. Now the preview names the file and the line, and `verify` fails. `wskit` gives no range itself: without one, the preview says what an administrator sets (TSK-1032).

@@ -26,7 +26,18 @@ type RunningProcess struct {
 	// The system proves that: no account without administrator rights can start such a
 	// process with a program of its own.
 	NoMachineServer bool
+	// ScreenSharingServer says that the process is the Screen Sharing server of macOS,
+	// run by the system. Everybody can give a program its name, but only an
+	// administrator can run one with the account of the system.
+	ScreenSharingServer bool
 }
+
+// ScreenSharingPort is the port on which the Screen Sharing server of macOS takes a
+// connection.
+const ScreenSharingPort = 5900
+
+// ScreenSharingName is the name of the program of the Screen Sharing server of macOS.
+const ScreenSharingName = "screensharingd"
 
 // NoMachineAccount is the account that the installation of a NoMachine server makes for
 // it. Nobody logs in with it.

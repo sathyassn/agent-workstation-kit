@@ -28,6 +28,8 @@ const (
 	aptPinPriority = "1000"
 
 	dpkgInstalled = "installed"
+	// dpkgArchAll is the architecture of a package that runs on every type.
+	dpkgArchAll = "all"
 )
 
 // Errors of Apt. Each text says what a person does next.
@@ -82,6 +84,8 @@ func (p AptPackage) String() string {
 // AptState is what dpkg says about the packages of this machine.
 type AptState struct {
 	installed map[string]string
+	// native is the processor type of this machine, such as "amd64".
+	native string
 	// Unfinished are packages that an earlier installation left half done.
 	// InstallCommands begin with finishing them. If that fails, a person runs
 	// `sudo apt-get --fix-broken install`; say so in the preview.
@@ -89,14 +93,23 @@ type AptState struct {
 }
 
 // Version is the installed version of a package, or "".
-func (s AptState) Version(name string) string { return s.installed[name] }
+func (s AptState) Version(name string) string { return s.installed[s.key(name)] }
+
+// key is name as dpkg lists it: a package of the processor type of this machine, or of
+// every type ("all"), has no type in its name there, also when a person wrote one.
+func (s AptState) key(name string) string {
+	if base, arch, ok := strings.Cut(name, ":"); ok && (arch == dpkgArchAll || (arch == s.native && s.native != "")) {
+		return base
+	}
+	return name
+}
 
 // Missing compares want with the machine. missing is not installed. other has a
 // sentence for each package that is installed in another version than want names;
 // a person decides about those.
 func (s AptState) Missing(want ...AptPackage) (missing []AptPackage, other []string) {
 	for _, p := range want {
-		switch found := s.installed[p.Name]; {
+		switch found := s.installed[s.key(p.Name)]; {
 		case found == "":
 			missing = append(missing, p)
 		case p.Version != "" && found != p.Version:
@@ -121,6 +134,7 @@ func (a Apt) State(ctx context.Context) (AptState, error) {
 	}
 	s := AptState{installed: map[string]string{}}
 	for _, e := range entries {
+		s.native = e.native
 		switch e.status {
 		case dpkgInstalled:
 			s.installed[e.name] = e.version
@@ -132,7 +146,8 @@ func (a Apt) State(ctx context.Context) (AptState, error) {
 	return s, nil
 }
 
-type dpkgEntry struct{ status, name, version string }
+// dpkgEntry is one package. native is the processor type of the machine.
+type dpkgEntry struct{ status, name, version, native string }
 
 // dpkgList reads every package that dpkg knows, also one that is only half
 // installed or removed. A package of another processor type has it in its name, as
@@ -154,8 +169,8 @@ func dpkgList(ctx context.Context, r platform.HostReader) ([]dpkgEntry, error) {
 		if len(f) != 4 {
 			return nil, fmt.Errorf("read packages: %w: dpkg-query printed %q", platform.ErrProviderCommandFailed, strings.TrimSpace(line))
 		}
-		e := dpkgEntry{status: f[0], name: f[1], version: f[3]}
-		if f[2] != native && f[2] != "all" {
+		e := dpkgEntry{status: f[0], name: f[1], version: f[3], native: native}
+		if f[2] != native && f[2] != dpkgArchAll {
 			e.name += ":" + f[2]
 		}
 		installed = installed || e.status == dpkgInstalled
@@ -213,6 +228,50 @@ func (s AptState) InstallCommands(want ...AptPackage) ([]contract.Command, error
 // half done, for managed.Work. Without any there is no command. InstallCommands
 // begin with them already.
 func (s AptState) FinishCommands() []contract.Command { return s.repair() }
+
+// ConfiguredBefore says that dpkg configured a package once before, so that a half done
+// installation of it is an update that was cut off, not a new installation.
+func (a Apt) ConfiguredBefore(ctx context.Context, name string) (bool, error) {
+	if err := (AptPackage{Name: name}).check(); err != nil {
+		return false, err
+	}
+	text, err := a.Host.Tool(ctx, dpkgQueryTool, "-W", "-f=${Config-Version}", name)
+	if err != nil {
+		return false, fmt.Errorf("ask dpkg about %s: %w", name, err)
+	}
+	return strings.TrimSpace(text) != "", nil
+}
+
+// WouldInstall are the packages that apt would install new for want, with those that
+// they need, as `apt-get --simulate` says. An upgrade of an installed package is not one
+// of them: apt prints its installed version in brackets ("Inst NAME [OLD] (NEW ...)").
+// It changes nothing and needs no administrator. known is false when apt cannot say it,
+// such as before the first `apt-get update`.
+func (a Apt) WouldInstall(ctx context.Context, want ...AptPackage) (names []string, known bool, err error) {
+	specs := make([]string, 0, len(want))
+	for _, p := range want {
+		if err := p.check(); err != nil {
+			return nil, false, err
+		}
+		specs = append(specs, p.String())
+	}
+	if len(specs) == 0 {
+		return nil, true, nil
+	}
+	res, err := a.Host.RunTool(ctx, aptGet("install", append([]string{"--simulate", "--no-remove", "--"}, specs...)...)...)
+	if err != nil {
+		return nil, false, fmt.Errorf("ask apt what it would install: %w", err)
+	}
+	if res.ExitCode != 0 {
+		return nil, false, nil
+	}
+	for line := range strings.Lines(res.Stdout) {
+		if f := strings.Fields(line); len(f) > 1 && f[0] == "Inst" && (len(f) < 3 || !strings.HasPrefix(f[2], "[")) {
+			names = append(names, f[1])
+		}
+	}
+	return names, true, nil
+}
 
 // NotOffered are the packages of want that no source of this machine offers under
 // this name, in any version. known is false when the machine has not read its package

@@ -1016,7 +1016,7 @@ func (e *Engine) restoreOne(dir string, en ManifestEntry, after *afterLog) (*Lef
 	if en.Kind == KindFile {
 		stays.Saved = filepath.Join(dir, en.Data)
 	}
-	stays.Command = commandBack(en, stays.Saved)
+	stays.ByHand = byHandBack(en, ManifestEntry{}, stays.Saved)
 	if en.Kind == KindCreated {
 		// Its manifest entry identifies the run's own file, and restoreCreated
 		// leaves any other file at that path without reporting it.
@@ -1054,6 +1054,7 @@ func (e *Engine) restoreOne(dir string, en ManifestEntry, after *afterLog) (*Lef
 	case err == nil:
 		return nil, nil
 	case errors.Is(err, errTargetForeign):
+		stays.ByHand = byHandBack(en, seen, stays.Saved) // no step through a link
 		return stays, nil
 	case errors.Is(err, errTargetBefore):
 		// A kill can have come between an earlier restore's rename and its

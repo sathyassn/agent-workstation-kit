@@ -307,27 +307,36 @@ func linksOf(info fs.FileInfo) uint64 {
 
 // check reads what the job found.
 func (p *part) check(ctx context.Context) ([]contract.CheckResult, error) {
-	if _, found, err := p.unit.Remembered(); err != nil || !found {
+	in, found, err := p.unit.Remembered()
+	if err != nil || !found {
 		return nil, err //nolint:wrapcheck // managed names the part
+	}
+	_, hosts, err := p.destinations(in)
+	if err != nil {
+		return nil, err
 	}
 	s, err := readStatus(p.o.Host)
 	if err != nil {
 		return nil, err
 	}
-	// The tunnel can end between two runs of the job. On one line, the public scan takes
-	// the call for a host name.
-	when := " when the job last looked, at " + s.Updated.
-		Local().Format("2006-01-02 15:04")
-	one := contract.CheckResult{Name: "vpn tunnel", OK: true, Detail: "the VPN was connected" + when}
-	switch age := p.o.Now().Sub(s.Updated); {
-	case s.Updated.IsZero() || age > statusAge || age < -statusAge:
-		one.OK, one.Detail = false, "the job "+refreshUnit+" did not run lately. Look at it with: systemctl status "+refreshUnit
+	one, counts := tunnelCheck(s, hosts, p.o.Now())
+	if !counts {
 		return []contract.CheckResult{one}, nil
-	case s.Problem != "":
-		one.OK, one.Detail = false, s.Problem
-	case !s.Tunnel:
-		one.OK, one.Detail = false, ErrTunnel.Error()+". Check your lines in "+personFile
 	}
+	if one.OK {
+		// A success counts only while the tunnel is there now (A42).
+		switch _, up, err := (Job{Host: p.o.Host.Within(ctx)}).tunnel(ctx); {
+		case ctx.Err() != nil:
+			return nil, fmt.Errorf("ask strongSwan about the tunnel: %w", ctx.Err())
+		case err != nil:
+			one.OK, one.Detail = false, "cannot tell whether the VPN is connected now: "+err.Error()
+			return []contract.CheckResult{one}, nil
+		case !up:
+			one.OK, one.Detail = false, "the VPN is not connected now, although it was"+lookedAt(s)+". The job tries again within 10 minutes. Look at it with: systemctl status "+refreshUnit
+			return []contract.CheckResult{one}, nil
+		}
+	}
+	when := lookedAt(s)
 	list, err := readKept(p.o.Host)
 	if errors.Is(err, fs.ErrPermission) {
 		return nil, managed.ErrNeedsAdministrator
@@ -361,6 +370,39 @@ func (p *part) check(ctx context.Context) ([]contract.CheckResult, error) {
 		out = append(out, check)
 	}
 	return out, nil
+}
+
+// lookedAt says when the job wrote s. The tunnel can end between two runs of the job.
+// On one line, the public scan takes the call for a host name.
+func lookedAt(s Status) string {
+	return " when the job last looked, at " + s.Updated.
+		Local().Format("2006-01-02 15:04")
+}
+
+// tunnelCheck is the check of the tunnel from the status s. hosts is the list of hosts
+// that the last apply wrote. counts is false for a status that says nothing about
+// these hosts: one that is too old, or one of another list, as when the job failed or
+// was stopped before it wrote a new one.
+func tunnelCheck(s Status, hosts []byte, now time.Time) (one contract.CheckResult, counts bool) {
+	one = contract.CheckResult{Name: "vpn tunnel", OK: true, Detail: "the VPN was connected" + lookedAt(s)}
+	switch age := now.Sub(s.Updated); {
+	case s.Updated.IsZero() || age > statusAge || age < -statusAge:
+		one.OK, one.Detail = false, "the job "+refreshUnit+" did not run lately. Look at it with: systemctl status "+refreshUnit
+		return one, false
+	case s.Started.IsZero() || s.Updated.Before(s.Started):
+		one.OK, one.Detail = false, "the job "+refreshUnit+" started again and wrote no result after that, so wskit cannot tell whether the VPN works. "+
+			"Look at it with: systemctl status "+refreshUnit
+		return one, false
+	case s.Problem != "":
+		one.OK, one.Detail = false, s.Problem
+	case s.For != listDigest(hosts):
+		one.OK, one.Detail = false, "the job "+refreshUnit+" did not look at the hosts of the last apply yet, so wskit cannot say whether their traffic goes through the VPN. "+
+			"Look at it with: systemctl status "+refreshUnit
+		return one, false
+	case !s.Tunnel:
+		one.OK, one.Detail = false, ErrTunnel.Error()+". Check your lines in "+personFile
+	}
+	return one, true
 }
 
 // checkMac asks the system for the route to each host.

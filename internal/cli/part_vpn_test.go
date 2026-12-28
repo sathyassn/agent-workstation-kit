@@ -83,7 +83,7 @@ func (m *vpnMachine) ip(argv []string) string {
 		for to := range m.routes {
 			out = append(out, `{"dst":"`+strings.TrimSuffix(to, "/32")+`","dev":"wskit-vpn","protocol":"214"}`)
 		}
-	case strings.Contains(line, " replace "):
+	case strings.Contains(line, " route add "):
 		m.routes[argv[4]] = true
 	case strings.Contains(line, " del "):
 		delete(m.routes, argv[4])
@@ -123,6 +123,10 @@ func (m *vpnMachine) Run(ctx context.Context, spec platform.LaunchSpec) (contrac
 			err = nil // it is in the status
 		}
 		return contract.CommandResult{}, err
+	case strings.Contains(line, "--list-sas") && !m.refused && m.systemd.Unit(vpnTunnel).Active == "active":
+		// As strongSwan says it for a tunnel that carries traffic.
+		return say("wskit-vpn: #1, ESTABLISHED, IKEv2\n  remote 'gateway' @ " + vpnAddress(1).String() + "[4500]\n" +
+			"  wskit-vpn: #1, reqid 1, INSTALLED, TUNNEL\n")
 	case strings.HasPrefix(line, "/usr/sbin/swanctl "):
 		return say("")
 	case strings.HasPrefix(line, "/sbin/route "):
@@ -351,6 +355,9 @@ func TestVPNVerifyWhileTheTunnelIsDown(t *testing.T) {
 	if !strings.Contains(shown, "it goes through the VPN, which was connected"+when) {
 		t.Errorf("verify does not say from when the way to the host is:\n%s", shown)
 	}
+	// A42: the tunnel ended after the job looked. The earlier success no longer counts.
+	m.refused = true
+	lab.want(t, contract.ExitFailed, "the VPN is not connected now", "vpn", "verify")
 }
 
 // The interface does not go. The undo says so and does not end as finished. When a person

@@ -37,6 +37,8 @@ func (ConnectionReader) Running(ctx context.Context) ([]platform.RunningProcess,
 			Name:            name,
 			Started:         p.Proc.P_starttime.Sec*microsecondsPerSecond + int64(p.Proc.P_starttime.Usec),
 			NoMachineServer: ofNoMachine(name, uid, lookupAccount),
+			// launchd starts it as root when somebody connects over Screen Sharing.
+			ScreenSharingServer: name == platform.ScreenSharingName && uid == 0,
 		})
 	}
 	return out, nil
