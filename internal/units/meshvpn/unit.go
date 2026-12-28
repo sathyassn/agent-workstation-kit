@@ -116,6 +116,14 @@ func (p part) install() string {
 // withoutService is for a machine that has the program and not its service.
 func (p part) withoutService() string {
 	if p.reader.os() == platform.Darwin {
+		check := p.reader.Host.CheckTool
+		if check == nil {
+			check = p.reader.Host.CheckTrustedBinary
+		}
+		if check(darwinDaemon) != nil {
+			return darwinDaemon + " is missing, or an account that is no administrator can change it. " +
+				"It would run as administrator, so wskit does not turn it on"
+		}
 		return "Tailscale is installed without its service. An administrator adds it with `sudo " + darwinDaemon + " install-system-daemon`. Then start again"
 	}
 	return "Tailscale is installed without its service " + p.name + ". An administrator installs it again, as " + downloadPage + "/linux says. Then start again"
