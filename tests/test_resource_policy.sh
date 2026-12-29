@@ -11,9 +11,22 @@ umask 022
 
 repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 script="$repo_dir/scripts/apply-resource-policy-linux.sh"
-work=$(mktemp -d)
+root_work=$(mktemp -d)
+work=$root_work
 lock_pid=''
-trap '[[ -z "$lock_pid" ]] || kill "$lock_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
+group_names=()
+group_pids=()
+cleanup_root() {
+  local p
+  if ((${#group_pids[@]} > 0)); then
+    for p in "${group_pids[@]}"; do
+      kill "$p" 2>/dev/null || true
+    done
+  fi
+  [[ -z "$lock_pid" ]] || kill "$lock_pid" 2>/dev/null || true
+  rm -rf "$root_work"
+}
+trap cleanup_root EXIT
 
 fail() {
   printf 'test_resource_policy: %s\n' "$*" >&2
@@ -22,6 +35,20 @@ fail() {
 
 stubs="$work/stubs"
 mkdir -p "$stubs" "$work/tmp"
+real_python3=$(type -P python3)
+real_perl=$(type -P perl 2>/dev/null || true)
+real_flock=$(type -P flock 2>/dev/null || true)
+real_stat=$(type -P stat)
+real_stat_gnu=false
+if "$real_stat" --version >/dev/null 2>&1; then
+  real_stat_gnu=true
+fi
+use_perl=false
+if [[ -n "$real_perl" && "$real_perl" != *[[:space:]]* ]]; then
+  use_perl=true
+fi
+# Run Python helpers inside the policy script with -I -S -B via its full path.
+printf '#!/bin/sh\nexec %q -I -S -B "$@"\n' "$real_python3" >"$stubs/python3"
 cat >"$stubs/uname" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "-s" ]; then echo Linux; else /usr/bin/uname "$@"; fi
@@ -71,9 +98,29 @@ esac
 EOF
 # flock [-n] FD: lock an inherited descriptor as util-linux flock does (macOS
 # has no flock command). The lock stays with the caller's open descriptor.
-cat >"$stubs/flock" <<'EOF'
-#!/bin/sh
-exec python3 -c '
+if [[ -z "$real_flock" ]]; then
+  if [[ "$use_perl" == true ]]; then
+    {
+      printf '#!%s\n' "$real_perl"
+      cat <<'EOF'
+use strict;
+use Fcntl qw(LOCK_EX LOCK_NB);
+my $flags = LOCK_EX;
+if (@ARGV && $ARGV[0] eq "-n") {
+  $flags |= LOCK_NB;
+  shift @ARGV;
+}
+exit 2 unless @ARGV;
+my $fd = int($ARGV[0]);
+my $fh;
+open($fh, "+<&=", $fd) || open($fh, ">&=", $fd) || open($fh, "<&=", $fd) or exit 1;
+flock($fh, $flags) or exit 1;
+EOF
+    } >"$stubs/flock"
+  else
+    {
+      printf '#!/bin/sh\nexec %q -I -S -B -c '\''\n' "$real_python3"
+      cat <<'EOF'
 import fcntl, sys
 args = sys.argv[1:]
 flags = fcntl.LOCK_EX
@@ -86,14 +133,91 @@ except BlockingIOError:
     sys.exit(1)
 ' "$@"
 EOF
+    } >"$stubs/flock"
+  fi
+fi
 # stat [-L] -c FORMAT [--] PATH: GNU-style stat for fixture tests on both
 # Linux and macOS. Reads real file type and permissions from the fixture tree,
 # while stubbing root ownership (0) for unprivileged fixtures unless a path's
 # inode matches STUB_NONROOT_PATH (reported as UID 1001), or STUB_FD9_OWNER /
 # STUB_FD9_FTYPE overrides /proc/self/fd/9 and /dev/fd/9.
-cat >"$stubs/stat" <<'EOF'
-#!/bin/sh
-exec python3 -c '
+if [[ "$use_perl" == true ]]; then
+  {
+    printf '#!%s\n' "$real_perl"
+    cat <<'EOF'
+use strict;
+my $follow = 0;
+my $fmt;
+while (@ARGV) {
+  my $a = shift @ARGV;
+  if ($a eq "-L") {
+    $follow = 1;
+  } elsif ($a eq "-c") {
+    exit 2 unless @ARGV;
+    $fmt = shift @ARGV;
+  } elsif ($a eq "--") {
+    last;
+  } else {
+    unshift @ARGV, $a;
+    last;
+  }
+}
+exit 2 if !defined $fmt || !@ARGV;
+my $path = $ARGV[0];
+my $is_fd9 = ($path eq "/proc/self/fd/9" || $path eq "/dev/fd/9");
+my @st;
+if ($is_fd9) {
+  my $fh;
+  if (open($fh, "+<&=", 9) || open($fh, ">&=", 9) || open($fh, "<&=", 9)) {
+    @st = stat($fh);
+  }
+} else {
+  @st = $follow ? stat($path) : lstat($path);
+}
+if (!@st) {
+  print STDERR "stat: $!\n";
+  exit 1;
+}
+my ($dev, $ino, $mode, $nlink, $uid, $gid, $size) = @st[0, 1, 2, 3, 4, 5, 7];
+my $ft = $mode & 0170000;
+my $ftype =
+  $ft == 0040000 ? "directory" :
+  $ft == 0120000 ? "symbolic link" :
+  $ft == 0100000 ? ($size == 0 ? "regular empty file" : "regular file") :
+  $ft == 0010000 ? "fifo" :
+  $ft == 0140000 ? "socket" :
+  $ft == 0020000 ? "character special file" :
+  $ft == 0060000 ? "block special file" : "unknown";
+$uid = 0;
+if (defined $ENV{STUB_NONROOT_PATH} && length $ENV{STUB_NONROOT_PATH}) {
+  my @nst = lstat($ENV{STUB_NONROOT_PATH});
+  if (@nst && $nst[0] == $dev && $nst[1] == $ino) {
+    $uid = (defined $ENV{STUB_NONROOT_UID} && length $ENV{STUB_NONROOT_UID}) ? int($ENV{STUB_NONROOT_UID}) : 1001;
+  }
+}
+if ($is_fd9) {
+  $uid = int($ENV{STUB_FD9_OWNER}) if defined $ENV{STUB_FD9_OWNER} && length $ENV{STUB_FD9_OWNER};
+  $ftype = $ENV{STUB_FD9_FTYPE} if defined $ENV{STUB_FD9_FTYPE} && length $ENV{STUB_FD9_FTYPE};
+}
+my $omode = sprintf("%o", $mode & 07777);
+my %map = (
+  "%d" => $dev,
+  "%i" => $ino,
+  "%u" => $uid,
+  "%g" => $gid,
+  "%s" => $size,
+  "%h" => $nlink,
+  "%a" => $omode,
+  "%F" => $ftype,
+);
+$fmt =~ s/(%[diugshaF])/$map{$1}/g;
+print "$fmt\n";
+EOF
+  } >"$stubs/stat"
+else
+  {
+    printf '#!/bin/sh\nexec %q -I -S -B -c '\''\n' "$real_python3"
+    cat <<'EOF'
 import os, stat, sys
 
 follow = False
@@ -169,10 +293,34 @@ out = (
 sys.stdout.write(out + "\n")
 ' "$@"
 EOF
+  } >"$stubs/stat"
+fi
 # mv -T SOURCE DEST where mv lacks -T (macOS): never move into a directory.
 # GNU mv (Linux) runs as it is.
 if ! mv --version >/dev/null 2>&1; then
-  cat >"$stubs/mv" <<'EOF'
+  if [[ "$use_perl" == true ]]; then
+    {
+      printf '#!%s\n' "$real_perl"
+      cat <<'EOF'
+use strict;
+if (@ARGV && $ARGV[0] eq "-T") {
+  shift @ARGV;
+  shift @ARGV if @ARGV && $ARGV[0] eq "--";
+  if (@ARGV == 2) {
+    my ($src, $dst) = @ARGV;
+    if (-d $dst && !-l $dst) {
+      print STDERR "mv: $dst is a directory\n";
+      exit 1;
+    }
+    exit 0 if rename($src, $dst);
+  }
+  exec "/bin/mv", "-f", "--", @ARGV or exit 127;
+}
+exec "/bin/mv", @ARGV or exit 127;
+EOF
+    } >"$stubs/mv"
+  else
+    cat >"$stubs/mv" <<'EOF'
 #!/bin/sh
 [ "${1:-}" = -T ] || exec /bin/mv "$@"
 shift
@@ -180,6 +328,7 @@ shift
 if [ -d "$2" ] && [ ! -L "$2" ]; then echo "mv: $2 is a directory" >&2; exit 1; fi
 exec /bin/mv -f -- "$1" "$2"
 EOF
+  fi
 fi
 cat >"$stubs/oomctl" <<'EOF'
 #!/bin/sh
@@ -198,10 +347,9 @@ make_host() {
   mkdir -p "$root"/{proc/sys/vm,run/systemd/system,sys/fs/cgroup,etc/sysctl.d,etc/systemd/system/user-1001.slice.d,usr/lib/systemd/system,var/lib/systemd/linger}
   chmod 0755 "$root/var" "$root/var/lib"
   printf 'MemTotal:       %d kB\nMemFree:        1024 kB\n' $((mem_gib * 1024 * 1024)) >"$root/proc/meminfo"
-  : >"$root/proc/cpuinfo"
   for ((i = 0; i < cores; i++)); do
-    printf 'processor\t: %d\n\n' "$i" >>"$root/proc/cpuinfo"
-  done
+    printf 'processor\t: %d\n\n' "$i"
+  done >"$root/proc/cpuinfo"
   printf 'Filename\tType\tSize\tUsed\tPriority\n' >"$root/proc/swaps"
   if ((swap_gib > 0)); then
     printf '/swap.img\tfile\t%d\t0\t-2\n' $((swap_gib * 1024 * 1024)) >>"$root/proc/swaps"
@@ -229,30 +377,143 @@ add_zram_generator() {
 }
 
 # snapshot DIR: every path with its type, mode and content checksum or link.
-snapshot() {
-  (
-    cd "$1"
-    find . -print | LC_ALL=C sort | while IFS= read -r path; do
-      if [[ -L "$path" ]]; then
-        printf 'L %s -> %s\n' "$path" "$(readlink "$path")"
-      elif [[ -f "$path" ]]; then
-        printf 'F %s %s %s\n' "$path" "$(stat -c %a "$path" 2>/dev/null || stat -f %Lp "$path")" "$(cksum <"$path")"
-      else
-        printf 'D %s\n' "$path"
-      fi
-    done
-  )
+if [[ "$use_perl" == true ]]; then
+  {
+    printf '#!%s\n' "$real_perl"
+    cat <<'EOF'
+use strict;
+my @crc_table;
+for my $i (0 .. 255) {
+  my $c = $i << 24;
+  for (0 .. 7) {
+    $c = ($c & 0x80000000) ? ((($c << 1) ^ 0x04c11db7) & 0xffffffff) : (($c << 1) & 0xffffffff);
+  }
+  $crc_table[$i] = $c;
 }
+sub posix_cksum {
+  my ($path) = @_;
+  open(my $fh, "<:raw", $path) or die "cannot open $path: $!\n";
+  my $crc = 0;
+  my $len = 0;
+  my $buf;
+  while (my $n = read($fh, $buf, 65536)) {
+    $len += $n;
+    for my $b (unpack("C*", $buf)) {
+      $crc = ((($crc << 8) & 0xffffffff) ^ $crc_table[(($crc >> 24) ^ $b) & 0xff]);
+    }
+  }
+  close($fh);
+  my $n = $len;
+  while ($n > 0) {
+    $crc = ((($crc << 8) & 0xffffffff) ^ $crc_table[(($crc >> 24) ^ ($n & 0xff)) & 0xff]);
+    $n >>= 8;
+  }
+  $crc = (~$crc) & 0xffffffff;
+  return "$crc $len";
+}
+chdir($ARGV[0]) or die "chdir: $!\n";
+my @paths = (".");
+my @stack = (".");
+while (@stack) {
+  my $dir = pop @stack;
+  opendir(my $dh, $dir) or die "opendir $dir: $!\n";
+  my @entries = readdir($dh);
+  closedir($dh);
+  for my $e (@entries) {
+    next if $e eq "." || $e eq "..";
+    my $p = "$dir/$e";
+    push @paths, $p;
+    if (!-l $p && -d $p) {
+      push @stack, $p;
+    }
+  }
+}
+for my $p (sort @paths) {
+  my @st = lstat($p) or die "lstat $p: $!\n";
+  my $ft = $st[2] & 0170000;
+  if ($ft == 0120000) {
+    my $t = readlink($p);
+    print "L $p -> $t\n";
+  } elsif ($ft == 0100000) {
+    my $mode = sprintf("%o", $st[2] & 07777);
+    my $ck = posix_cksum($p);
+    print "F $p $mode $ck\n";
+  } else {
+    print "D $p\n";
+  }
+}
+EOF
+  } >"$root_work/snapshot.pl"
+  chmod 0755 "$root_work/snapshot.pl"
+  snapshot_helper="$root_work/snapshot.pl"
+  snapshot() {
+    "$snapshot_helper" "$1"
+  }
+else
+  snapshot_helper="$root_work/snapshot.py"
+  cat >"$snapshot_helper" <<'EOF'
+import os, stat, sys
+
+crc_table = []
+for i in range(256):
+    c = i << 24
+    for _ in range(8):
+        c = (((c << 1) ^ 0x04C11DB7) & 0xFFFFFFFF) if (c & 0x80000000) else ((c << 1) & 0xFFFFFFFF)
+    crc_table.append(c)
+
+def posix_cksum(path):
+    crc = 0
+    length = 0
+    with open(path, "rb") as fh:
+        while True:
+            buf = fh.read(65536)
+            if not buf:
+                break
+            length += len(buf)
+            for b in buf:
+                crc = ((crc << 8) & 0xFFFFFFFF) ^ crc_table[((crc >> 24) ^ b) & 0xFF]
+    n = length
+    while n > 0:
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ crc_table[((crc >> 24) ^ (n & 0xFF)) & 0xFF]
+        n >>= 8
+    return f"{(~crc) & 0xFFFFFFFF} {length}"
+
+os.chdir(sys.argv[1])
+paths = ["."]
+stack = ["."]
+while stack:
+    d = stack.pop()
+    for name in os.listdir(d):
+        p = f"{d}/{name}"
+        paths.append(p)
+        st = os.lstat(p)
+        if stat.S_ISDIR(st.st_mode):
+            stack.append(p)
+paths.sort(key=lambda s: os.fsencode(s))
+for p in paths:
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode):
+        print(f"L {p} -> {os.readlink(p)}")
+    elif stat.S_ISREG(st.st_mode):
+        print(f"F {p} {stat.S_IMODE(st.st_mode):o} {posix_cksum(p)}")
+    else:
+        print(f"D {p}")
+EOF
+  snapshot() {
+    "$real_python3" -I -S -B "$snapshot_helper" "$1"
+  }
+fi
 
 # assert_reverted DIR BEFORE: revert deleted the state folder, kept the
 # persistent lock file (0600 in 0755 parent), and restored everything else
 # byte-identically to BEFORE.
-file_mode() {
-  stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
-}
-file_inode() {
-  stat -c %i "$1" 2>/dev/null || stat -f %i "$1"
-}
+if [[ "$real_stat_gnu" == true ]]; then
+  file_mode() { "$real_stat" -c %a "$1"; }
+  file_inode() { "$real_stat" -c %i "$1"; }
+else
+  file_mode() { "$real_stat" -f %Lp "$1"; }
+  file_inode() { "$real_stat" -f %i "$1"; }
+fi
 strip_persistent_lock() {
   grep -v -E '^(D \./var/lib/agent-workstation-kit|F \./var/lib/agent-workstation-kit/resource-policy\.lock 600 4294967295 0)$' || true
 }
@@ -297,7 +558,7 @@ receipt_of() {
 verify_slice_matches_verifier() {
   local slice=$1 total=$2 swap_kib=$3 cores=$4 desktop=$5
   shift 5
-  python3 - "$repo_dir/scripts/lib" "$slice" "$total" "$swap_kib" "$cores" "$desktop" "${PLANNED_ZRAM_KIB:-0}" "${ACTIVE_ZRAM_KIB:-0}" "$@" <<'EOF' || fail "phase verifier disagrees with $slice"
+  "$real_python3" -I -S -B - "$repo_dir/scripts/lib" "$slice" "$total" "$swap_kib" "$cores" "$desktop" "${PLANNED_ZRAM_KIB:-0}" "${ACTIVE_ZRAM_KIB:-0}" "$@" <<'EOF' || fail "phase verifier disagrees with $slice"
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -326,7 +587,7 @@ EOF
 verify_receipt_matches_verifier() {
   local root=$1
   shift
-  python3 - "$repo_dir/scripts/lib" "$root" "$@" <<'EOF' || fail "receipt verifier disagrees with $root"
+  "$real_python3" -I -S -B - "$repo_dir/scripts/lib" "$root" "$@" <<'EOF' || fail "receipt verifier disagrees with $root"
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -366,6 +627,26 @@ for name, expected in (("etc/systemd/user/agent-work.slice", agent_slice_text("a
 EOF
 }
 
+# Snapshot the real host paths before any group runs; checked again after all
+# groups finish to prove nothing outside the test folder changed.
+host_paths=(/var/lib/agent-workstation-kit /etc/systemd/user /etc/sysctl.d /var/lib/systemd/linger
+  /proc/sys/vm/swappiness /etc/systemd/system)
+host_state() {
+  local path
+  for path in "${host_paths[@]}"; do
+    if [[ -d "$path" ]]; then
+      printf '%s\n' "$path"
+      ls -lA "$path" 2>/dev/null || printf 'unreadable\n'
+    elif [[ -e "$path" ]]; then
+      printf '%s %s\n' "$path" "$(cksum <"$path" 2>/dev/null || printf 'unreadable')"
+    else
+      printf '%s absent\n' "$path"
+    fi
+  done
+}
+host_before=$(host_state)
+
+group_core_part1() {
 # 1. Preview changes nothing, shows derivations, and names every planned change.
 host=$(new_host preview 60 16 32)
 before=$(snapshot "$host")
@@ -690,7 +971,7 @@ earlier_msg="This host's resource policy was applied by an earlier version. Reve
 host=$(new_host old-receipt-zram 64 8 16)
 add_zram_generator "$host"
 policy "$host" --zram-percent 25 --apply >/dev/null
-python3 - "$host" <<'EOF'
+"$real_python3" -I -S -B - "$host" <<'EOF'
 import sys
 from pathlib import Path
 host = Path(sys.argv[1])
@@ -1019,15 +1300,19 @@ refuses reserve-gib 'replaced by --reserve-fixed-gib' --memory-reserve-gib 8
 refuses high-over-max 'must be greater than' --memory-high-percent 80 --memory-max-percent 80
 refuses too-many-reserved-cores 'must be less than host CPU cores' --reserve-cores 16
 STUB_SYSTEMD_VERSION=245 refuses old-systemd 'too old'
+# shellcheck disable=SC2329 # invoked indirectly via REFUSE_SETUP
 cgroup_v1() { rm "$1/sys/fs/cgroup/cgroup.controllers"; }
 REFUSE_SETUP=cgroup_v1 refuses cgroup-v1 'cgroup v2'
+# shellcheck disable=SC2329 # invoked indirectly via REFUSE_SETUP
 no_cpu_controller() { printf 'cpuset io memory hugetlb pids rdma misc\n' >"$1/sys/fs/cgroup/cgroup.controllers"; }
 REFUSE_SETUP=no_cpu_controller refuses no-cpu-controller 'cpu controller is not available'
 STUB_DELEGATE='pids' refuses no-delegation 'does not delegate the memory controller'
 STUB_DELEGATE='memory pids' refuses memory-only-delegation 'does not delegate the cpu controller'
+# shellcheck disable=SC2329 # invoked indirectly via REFUSE_SETUP
 fstab_tmp() { printf 'tmpfs /tmp tmpfs defaults 0 0\n' >>"$1/etc/fstab"; }
 REFUSE_SETUP=fstab_tmp refuses fstab-tmp 'tmpfs from fstab' --tmp disk
 refuses no-zram-generator 'systemd-zram-generator' --zram-percent 25
+# shellcheck disable=SC2329 # invoked indirectly via REFUSE_SETUP
 no_init() { rm -r "$1/run/systemd/system"; }
 REFUSE_SETUP=no_init refuses no-systemd 'not the running init system'
 host=$(new_host no-receipt 64)
@@ -1065,7 +1350,9 @@ for state in static alias enabled-runtime; do
     fail "oomd state $state was not treated as enabled"
   fi
 done
+}
 
+group_faults() {
 # 9. An interrupted apply never blocks revert, and revert restores the host.
 interrupt() {
   local label=$1 command=$2 root before output
@@ -1122,14 +1409,16 @@ for stop in 1 5 9 14; do
   policy "$root" --revert --apply >/dev/null 2>&1 || fail "revert after a revert stopped at restore $stop failed"
   assert_reverted "$root" "$before" "revert after a revert stopped at restore $stop"
 done
+}
 
+group_locks_part1() {
 # Persistent lock at /var/lib/agent-workstation-kit/resource-policy.lock:
 # held for the whole apply or revert, refuses a second apply and a revert,
 # and stays valid even after revert deletes the state folder.
 hold_lock() {
   local target=$1 ready="$work/lock-ready" deadline=$((SECONDS + ${LOCK_WAIT_SECONDS:-120}))
   rm -f "$ready"
-  python3 -c 'import fcntl, os, sys, time
+  "$real_python3" -I -S -B -c 'import fcntl, os, sys, time
 fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
 fcntl.flock(fd, fcntl.LOCK_EX)
 open(sys.argv[2], "w").close()
@@ -1355,7 +1644,9 @@ if output=$(policy "$host" --revert --apply 2>&1); then
 fi
 grep -Fq 'receipt.tsv is a symbolic link' <<<"$output" || fail "symlinked receipt printed: $output"
 [[ "$(snapshot "$host")" == "$before" ]] || fail 'a refused revert through a symlinked receipt changed the host'
+}
 
+group_core_part2() {
 # 10. Agent processes outside agent-work.slice are found; others are not.
 # make_proc DIR PID UID COMM CGROUP [ARGV...]
 make_proc() {
@@ -1388,7 +1679,7 @@ for pid in 201 202 203; do
 done
 [[ $(wc -l <<<"$outside") -eq 3 ]] || fail "placement check flagged too much: $outside"
 # The phase verifier uses the same predicate and fails closed.
-python3 - "$repo_dir" "$work/proc-pass" "$work/proc-fail" <<'EOF' || fail 'phase verifier placement check'
+"$real_python3" -I -S -B - "$repo_dir" "$work/proc-pass" "$work/proc-fail" <<'EOF' || fail 'phase verifier placement check'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1] + "/scripts/lib")
@@ -1542,28 +1833,14 @@ grep -Fq 'has no live cgroup under agent-work.slice' \
 grep -Fq 'has no live cgroup under agent-work.slice' \
   <<<"$(service_audit "${applied_state/agent.slice\/agent-work.slice/app.slice}")" || fail 'service audit accepted a service running in its old slice'
 grep -Fq 'cannot inspect' <<<"$(service_audit '')" || fail 'service audit accepted an unavailable manager'
+}
 
+group_locks_part2() {
 # 14. A11: a preview changes nothing; the undo leaves a setting that changed
 # since the apply and keeps files in the state folder that the kit did not
 # write; no apply deletes a file with the temporary name. Every command that
 # changes the machine is a stand-in, and every path written is inside $work:
 # the real host paths that the script writes are compared before and after.
-host_paths=(/var/lib/agent-workstation-kit /etc/systemd/user /etc/sysctl.d /var/lib/systemd/linger
-  /proc/sys/vm/swappiness /etc/systemd/system)
-host_state() {
-  local path
-  for path in "${host_paths[@]}"; do
-    if [[ -d "$path" ]]; then
-      printf '%s\n' "$path"
-      ls -lA "$path" 2>/dev/null || printf 'unreadable\n'
-    elif [[ -e "$path" ]]; then
-      printf '%s %s\n' "$path" "$(cksum <"$path" 2>/dev/null || printf 'unreadable')"
-    else
-      printf '%s absent\n' "$path"
-    fi
-  done
-}
-host_before=$(host_state)
 
 host=$(new_host preview-only 64)
 [[ "$host" == "$work"/* ]] || fail "fixture host $host is outside the test folder"
@@ -1733,7 +2010,6 @@ grep -Fq 'edited during revert' "$host/etc/systemd/user/agent-work.slice" || \
 host=$(new_host undo-same-bytes-race 64)
 same_bytes_stubs="$work/same-bytes-stubs"
 mkdir -p "$same_bytes_stubs"
-real_python3=$(type -P python3)
 cat >"$same_bytes_stubs/python3" <<EOF
 #!/bin/sh
 if [ "\${1:-}" = "-c" ] && printf '%s' "\${2:-}" | grep -Fq 'os.link('; then
@@ -1742,7 +2018,7 @@ if [ "\${1:-}" = "-c" ] && printf '%s' "\${2:-}" | grep -Fq 'os.link('; then
     chmod 0644 "\$4"
   fi
 fi
-exec "$real_python3" "\$@"
+exec "$real_python3" -I -S -B "\$@"
 EOF
 chmod 0755 "$same_bytes_stubs/python3"
 if EXTRA_STUBS="$same_bytes_stubs" policy "$host" --apply >/dev/null 2>&1; then
@@ -1872,7 +2148,7 @@ rm -f "$host/etc/systemd/user/agent-work.slice"
 mkfifo "$host/etc/systemd/user/agent-work.slice"
 revert_fifo_out="$work/revert-refuse-fifo.out"
 revert_fifo_rc=0
-python3 - "$revert_fifo_out" "$BASH" "$script" "$host" "$stubs" "$work/tmp" <<'PY' || revert_fifo_rc=$?
+"$real_python3" -I -S -B - "$revert_fifo_out" "$BASH" "$script" "$host" "$stubs" "$work/tmp" <<'PY' || revert_fifo_rc=$?
 import os, subprocess, sys
 out_file, bash_bin, script_path, host, stubs, tmp_dir = sys.argv[1:7]
 env = os.environ.copy()
@@ -1904,7 +2180,7 @@ mkdir -p "$host/etc/systemd/user"
 mkfifo "$host/etc/systemd/user/agent-work.slice"
 fifo_out="$work/refuse-fifo.out"
 fifo_rc=0
-python3 - "$fifo_out" "$BASH" "$script" "$host" "$stubs" "$work/tmp" <<'PY' || fifo_rc=$?
+"$real_python3" -I -S -B - "$fifo_out" "$BASH" "$script" "$host" "$stubs" "$work/tmp" <<'PY' || fifo_rc=$?
 import os, subprocess, sys
 out_file, bash_bin, script_path, host, stubs, tmp_dir = sys.argv[1:7]
 env = os.environ.copy()
@@ -1938,7 +2214,7 @@ grep -Fq 'is not a plain file' <<<"$out" || \
 
 host=$(new_host refuse-socket 64)
 mkdir -p "$host/etc/systemd/user"
-python3 - "$host/etc/systemd/user" <<'PY'
+"$real_python3" -I -S -B - "$host/etc/systemd/user" <<'PY'
 import os, socket, sys
 os.chdir(sys.argv[1])
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -2105,6 +2381,56 @@ grep -Fq '/etc/sysctl.d/60-agent-workstation-swap.conf changed after apply' <<<"
   fail "unexpected message on interrupted replacement mode change: $rep_out"
 [[ "$(file_mode "$host/etc/sysctl.d/60-agent-workstation-swap.conf")" == 600 ]] || \
   fail "revert changed mode of live file after interrupted replacement: $(file_mode "$host/etc/sysctl.d/60-agent-workstation-swap.conf")"
+}
+
+group_core() {
+  group_core_part1
+  group_core_part2
+}
+
+group_locks_and_recovery() {
+  group_locks_part1
+  group_locks_part2
+}
+
+run_group() {
+  local name=$1 fn=$2 log="$root_work/$1.log"
+  (
+    work="$root_work/$name"
+    mkdir -p "$work/tmp"
+    lock_pid=''
+    trap '[[ -z "$lock_pid" ]] || kill "$lock_pid" 2>/dev/null || true' EXIT
+    "$fn"
+    printf 'GROUP_DONE %s\n' "$name"
+  ) >"$log" 2>&1 &
+  group_names+=("$name")
+  group_pids+=("$!")
+}
+
+run_group group_core group_core
+run_group group_faults group_faults
+run_group group_locks_and_recovery group_locks_and_recovery
+
+failed_groups=0
+for i in "${!group_pids[@]}"; do
+  name=${group_names[i]}
+  pid=${group_pids[i]}
+  log="$root_work/$name.log"
+  rc=0
+  wait "$pid" || rc=$?
+  last_line=''
+  if [[ -f "$log" ]]; then
+    last_line=$(tail -n 1 "$log" 2>/dev/null || true)
+  fi
+  if ((rc != 0)) || [[ "$last_line" != "GROUP_DONE $name" ]]; then
+    failed_groups=1
+    printf 'test_resource_policy: group %s failed (exit %d)\n' "$name" "$rc" >&2
+    if [[ -s "$log" ]]; then
+      cat "$log" >&2
+    fi
+  fi
+done
+((failed_groups == 0)) || exit 1
 
 [[ "$(host_state)" == "$host_before" ]] || fail 'the resource policy tests changed a path outside the test folder'
 
