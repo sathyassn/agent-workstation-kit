@@ -16,20 +16,29 @@ work=$root_work
 lock_pid=''
 group_names=()
 group_pids=()
-# A kill -9 of the parent cannot be caught: groups finish on their own and the lock holder exits when its parent is gone.
+# The parent sends no signals to groups because bash can reap an ended child
+# before wait, risking a signal to a reused PID; groups stop via go-on instead.
 cleanup_root() {
-  local i pid
-  if ((${#group_pids[@]} > 0)); then
-    for i in "${!group_pids[@]}"; do
-      pid=${group_pids[i]}
-      [[ -n "$pid" ]] || continue
-      kill -TERM "$pid" 2>/dev/null || true
-    done
-    for i in "${!group_pids[@]}"; do
-      pid=${group_pids[i]}
-      [[ -n "$pid" ]] || continue
-      wait "$pid" 2>/dev/null || true
-      group_pids[i]=''
+  local name tries=0 missing
+  rm -f "$root_work/go-on"
+  if ((${#group_names[@]} > 0)); then
+    while :; do
+      missing=0
+      for name in "${group_names[@]}"; do
+        if [[ ! -e "$root_work/$name.ended" ]]; then
+          missing=1
+          break
+        fi
+      done
+      if ((missing == 0)); then
+        break
+      fi
+      if ((tries >= 150)); then
+        printf 'test_resource_policy: %s still in use\n' "$root_work" >&2
+        return 0
+      fi
+      sleep 0.2
+      tries=$((tries + 1))
     done
   fi
   rm -rf "$root_work"
@@ -558,6 +567,10 @@ assert_reverted() {
 # policy DIR ARGS...: run the script against the fixture DIR. EXTRA_STUBS
 # names a directory of stubs that take precedence, to make a step fail.
 policy() {
+  if [[ ! -e "$root_work/go-on" ]]; then
+    printf 'stopped: the test was ended\n' >&2
+    exit 1
+  fi
   local root=$1
   shift
   TMPDIR="$work/tmp" STUB_STATE="$root.state" AWK_RESOURCE_TEST_ROOT="$root" PATH="${EXTRA_STUBS:+$EXTRA_STUBS:}$stubs:$PATH" \
@@ -565,6 +578,10 @@ policy() {
 }
 
 new_host() {
+  if [[ ! -e "$root_work/go-on" ]]; then
+    printf 'stopped: the test was ended\n' >&2
+    exit 1
+  fi
   local root="$work/$1"
   make_host "$root" "$2" "${3:-8}" "${4:-16}"
   mkdir -p "$root.state"
@@ -2433,7 +2450,6 @@ group_locks_and_recovery() {
 
 run_group() {
   local name=$1 fn=$2 log="$root_work/$1.log"
-  group_names+=("$name")
   (
     work="$root_work/$name"
     mkdir -p "$work/tmp"
@@ -2442,30 +2458,18 @@ run_group() {
     group_self_pid=${BASHPID:-$(sh -c 'echo "$PPID"')}
     # shellcheck disable=SC2329 # invoked by trap
     cleanup_group() {
-      if [[ -n "$lock_pid" ]]; then
-        kill -TERM "$lock_pid" 2>/dev/null || true
-        wait "$lock_pid" 2>/dev/null || true
-        lock_pid=''
-      fi
-    }
-    # shellcheck disable=SC2329 # invoked by trap
-    on_group_signal() {
-      local sig=$1
-      trap '' INT TERM HUP
-      trap - EXIT
-      cleanup_group
-      trap - INT TERM HUP
-      kill -s "$sig" "$group_self_pid"
+      [[ -z "$lock_pid" ]] || kill "$lock_pid" 2>/dev/null || true
+      : >"$root_work/$name.ended"
     }
     trap cleanup_group EXIT
-    trap 'on_group_signal INT' INT
-    trap 'on_group_signal TERM' TERM
-    trap 'on_group_signal HUP' HUP
     "$fn"
     printf 'GROUP_DONE %s\n' "$name"
-  ) >"$log" 2>&1 & group_pids+=("$!")
+  ) >"$log" 2>&1 &
+  group_names+=("$name")
+  group_pids+=("$!")
 }
 
+: >"$root_work/go-on"
 run_group group_core group_core
 run_group group_faults group_faults
 run_group group_locks_and_recovery group_locks_and_recovery
