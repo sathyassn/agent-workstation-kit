@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import fnmatch
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -16,7 +18,61 @@ from typing import TextIO
 
 
 ROOT = Path(__file__).resolve().parents[1]
-POLICY_PATH = ROOT / ".codeflow/policy.json"
+POLICY_REL = ".codeflow/policy.json"
+SCANNER_REL = "tests/check_public_release.py"
+POLICY_PATH = ROOT / POLICY_REL
+HOOK_COMMANDS = frozenset(
+    {
+        "pre-commit",
+        "commit-msg",
+        "pre-merge-commit",
+        "pre-push",
+        "reference-transaction",
+    }
+)
+# Text endings accepted for a top-level LICENSE.<ext> doc-only file.
+LICENSE_TEXT_SUFFIXES = frozenset({"txt", "md", "markdown", "rst", "adoc"})
+# Git flags that ignore replacement refs and prevent repository settings from
+# starting external programs (pagers, fsmonitor, hooks, diff drivers, gpg).
+LOCAL_GIT_PREFIX: tuple[str, ...] = (
+    "--no-pager",
+    "--no-replace-objects",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.alternateRefsCommand=",
+    "-c",
+    "core.sshCommand=false",
+    "-c",
+    "diff.external=",
+    "-c",
+    "diff.textconv=",
+    "-c",
+    "diff.submodule=short",
+    "-c",
+    "diff.interHunkContext=0",
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "gpg.program=false",
+    "-c",
+    "color.ui=false",
+    "-c",
+    "color.diff=false",
+)
+REMOTE_GIT_PREFIX: tuple[str, ...] = (
+    "--no-pager",
+    "--no-replace-objects",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.alternateRefsCommand=",
+)
+HUNK_HEADER_BYTES = re.compile(rb"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 # The branch where `codeflow task new` records id reservations.
 CODEFLOW_REGISTRY_REF = "refs/heads/codeflow/registry"
 # The only paths a registry commit may change to skip the full gate; the same
@@ -78,20 +134,135 @@ class Policy:
     breaking_watch_paths: tuple[str, ...]
 
 
-def git(*args: str, check: bool = True, input_text: str | None = None) -> str:
-    """Run Git in the repository and return stdout."""
-    result = subprocess.run(
-        ["git", *args],
+def _git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _run_git_bytes(
+    *args: str, input_bytes: bytes | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    """Run a local Git command returning raw bytes without newline translation."""
+    return subprocess.run(
+        ["git", *LOCAL_GIT_PREFIX, *args],
         cwd=ROOT,
         check=False,
         capture_output=True,
-        text=True,
-        input=input_text,
+        input=input_bytes,
+        env=_git_env(),
     )
+
+
+def git_bytes(
+    *args: str, check: bool = True, input_bytes: bytes | None = None
+) -> bytes:
+    """Run Git in the repository and return raw stdout bytes."""
+    result = _run_git_bytes(*args, input_bytes=input_bytes)
+    if check and result.returncode != 0:
+        detail = (
+            result.stderr.decode("utf-8", errors="replace").strip()
+            or result.stdout.decode("utf-8", errors="replace").strip()
+            or "Git command failed"
+        )
+        raise DisciplineError(detail)
+    return result.stdout
+
+
+def _run_git(
+    *args: str, input_text: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run a local Git command without replace refs or repo-configured programs."""
+    return subprocess.run(
+        ["git", *LOCAL_GIT_PREFIX, *args],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        encoding="utf-8",
+        errors="surrogateescape",
+        input=input_text,
+        env=_git_env(),
+    )
+
+
+def git(*args: str, check: bool = True, input_text: str | None = None) -> str:
+    """Run Git in the repository and return stdout."""
+    result = _run_git(*args, input_text=input_text)
     if check and result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip() or "Git command failed"
         raise DisciplineError(detail)
     return result.stdout
+
+
+def _refuse_symlink_components(
+    rel: str, label: str, *, allow_missing: bool = False
+) -> Path:
+    current = ROOT
+    for part in Path(rel).parts:
+        current = current / part
+        if current.is_symlink():
+            raise DisciplineError(f"{label} must not be a symbolic link: {rel}")
+    if not allow_missing and not current.exists():
+        raise DisciplineError(f"{label} is missing: {rel}")
+    return current
+
+
+def _open_regular_file(path: Path, label: str) -> int:
+    try:
+        rel = path.relative_to(ROOT)
+    except ValueError:
+        if path.is_symlink():
+            raise DisciplineError(f"{label} must not be a symbolic link: {path}")
+    else:
+        _refuse_symlink_components(rel.as_posix(), label, allow_missing=True)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError as exc:
+        raise DisciplineError(f"{label} is missing: {path}") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP or path.is_symlink():
+            raise DisciplineError(
+                f"{label} must not be a symbolic link: {path}"
+            ) from exc
+        raise DisciplineError(
+            f"cannot read {label}: {path}: {exc.strerror or exc}"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise DisciplineError(f"{label} must be a regular file: {path}")
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_regular_text(path: Path, label: str) -> str:
+    fd = _open_regular_file(path, label)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _validate_scanner() -> Path:
+    """Verify the pre-push privacy scanner exists as a plain, non-symlink file."""
+    scanner = ROOT / SCANNER_REL
+    try:
+        fd = _open_regular_file(scanner, "pre-push privacy scanner")
+    except DisciplineError as exc:
+        if " is missing: " in str(exc):
+            raise DisciplineError(
+                f"pre-push privacy scanner is missing: {SCANNER_REL}; "
+                "refusing to skip the privacy scan"
+            ) from exc
+        raise
+    os.close(fd)
+    return scanner
 
 
 def _string_list(container: dict[str, object], key: str) -> tuple[str, ...]:
@@ -110,12 +281,10 @@ def _positive_int(container: dict[str, object], key: str) -> int:
     return value
 
 
-def load_policy(path: Path = POLICY_PATH) -> Policy:
-    """Load and validate the policy fields enforced by the native checker."""
+def _parse_policy_text(raw_text: str) -> Policy:
+    """Parse and validate policy JSON text."""
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise DisciplineError(f"policy file is missing: {path}") from exc
+        raw = json.loads(raw_text)
     except json.JSONDecodeError as exc:
         raise DisciplineError(f"invalid policy JSON: {exc}") from exc
     if not isinstance(raw, dict) or raw.get("schema_version") != 1:
@@ -168,6 +337,148 @@ def load_policy(path: Path = POLICY_PATH) -> Policy:
     )
 
 
+def load_policy(path: Path = POLICY_PATH) -> Policy:
+    """Load and validate the policy file, refusing symbolic links."""
+    return _parse_policy_text(_read_regular_text(path, "policy file"))
+
+
+def load_hook_policy() -> Policy:
+    """Load policy from HEAD in hooks when possible, falling back with a note."""
+    _refuse_symlink_components(POLICY_REL, "policy file", allow_missing=True)
+    head_res = _run_git("rev-parse", "--verify", "--quiet", "HEAD")
+    if head_res.returncode != 0:
+        print(
+            f"Git discipline note: no HEAD commit yet; reading policy from working tree {POLICY_REL}",
+            file=sys.stderr,
+        )
+        return load_policy(ROOT / POLICY_REL)
+    tree_raw = git("ls-tree", "-z", "HEAD", "--", ".codeflow", POLICY_REL)
+    policy_oid = ""
+    for entry in tree_raw.split("\0"):
+        if not entry:
+            continue
+        meta, sep, path = entry.partition("\t")
+        if not sep:
+            continue
+        parts = meta.split()
+        if len(parts) != 3:
+            continue
+        mode, obj_type, oid = parts
+        if path == ".codeflow" and mode == "120000":
+            raise DisciplineError(
+                "policy directory in HEAD must not be a symbolic link: .codeflow"
+            )
+        if path == POLICY_REL:
+            if mode == "120000":
+                raise DisciplineError(
+                    f"policy file in HEAD must not be a symbolic link: {POLICY_REL}"
+                )
+            if obj_type != "blob":
+                raise DisciplineError(
+                    f"policy file in HEAD must be a regular file: {POLICY_REL}"
+                )
+            policy_oid = oid
+    if not policy_oid:
+        print(
+            f"Git discipline note: HEAD has no {POLICY_REL}; reading policy from working tree {POLICY_REL}",
+            file=sys.stderr,
+        )
+        return load_policy(ROOT / POLICY_REL)
+    return _parse_policy_text(git("cat-file", "blob", policy_oid))
+
+
+def validate_staged_policy() -> None:
+    """Validate any staged change to .codeflow/policy.json before committing.
+
+    The rules judging the commit stay those from HEAD; this check stops a broken,
+    weakened, symlinked, or removed policy from being committed and locking out
+    its own repair.
+    """
+    diff_raw = git_bytes(
+        "diff",
+        "--cached",
+        "--name-status",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-z",
+        "--",
+        ".codeflow",
+        POLICY_REL,
+    )
+    if not diff_raw:
+        return
+    tokens = [
+        item.decode("utf-8", errors="surrogateescape")
+        for item in diff_raw.split(b"\0")
+        if item
+    ]
+    policy_changed = False
+    idx = 0
+    while idx < len(tokens):
+        status = tokens[idx]
+        idx += 1
+        if status.startswith(("R", "C")):
+            if idx + 1 >= len(tokens):
+                break
+            old_path, new_path = tokens[idx], tokens[idx + 1]
+            idx += 2
+            if old_path in (".codeflow", POLICY_REL) or new_path in (
+                ".codeflow",
+                POLICY_REL,
+            ):
+                policy_changed = True
+        else:
+            if idx >= len(tokens):
+                break
+            path = tokens[idx]
+            idx += 1
+            if path in (".codeflow", POLICY_REL):
+                policy_changed = True
+    if not policy_changed:
+        return
+
+    stage_raw = git_bytes(
+        "ls-files", "--stage", "-z", "--", ".codeflow", POLICY_REL
+    )
+    policy_oid = ""
+    for entry in stage_raw.split(b"\0"):
+        if not entry:
+            continue
+        meta_b, sep, path_b = entry.partition(b"\t")
+        if not sep:
+            continue
+        path = path_b.decode("utf-8", errors="surrogateescape")
+        if path not in (".codeflow", POLICY_REL):
+            continue
+        parts = meta_b.decode("utf-8", errors="surrogateescape").split()
+        if len(parts) != 3:
+            continue
+        mode, oid, stage = parts
+        if stage != "0":
+            raise DisciplineError(
+                f"staged policy file has unresolved merge conflict: {path}"
+            )
+        if path == ".codeflow" and mode == "120000":
+            raise DisciplineError(
+                "staged policy directory must not be a symbolic link: .codeflow"
+            )
+        if path == POLICY_REL:
+            if mode == "120000":
+                raise DisciplineError(
+                    f"staged policy file must not be a symbolic link: {POLICY_REL}"
+                )
+            if mode not in ("100644", "100755"):
+                raise DisciplineError(
+                    f"staged policy file must be a regular file: {POLICY_REL}"
+                )
+            policy_oid = oid
+    if not policy_oid:
+        raise DisciplineError(
+            f"policy file must not be removed from the commit: {POLICY_REL}"
+        )
+    _parse_policy_text(git("cat-file", "blob", policy_oid))
+
+
 def current_branch() -> str:
     """Return the current branch, rejecting detached HEAD."""
     branch = git("branch", "--show-current").strip()
@@ -218,22 +529,65 @@ def validate_branch(
         )
 
 
-def _visible_message_lines(message: str) -> list[str]:
-    return [line.rstrip() for line in message.splitlines() if not line.startswith("#")]
+def _visible_message_lines(
+    message: str, *, strip_comments: bool = True
+) -> list[str]:
+    if strip_comments:
+        return [
+            line.rstrip()
+            for line in message.splitlines()
+            if not line.startswith("#")
+        ]
+    return [line.rstrip() for line in message.splitlines()]
+
+
+def _is_merge_in_progress() -> bool:
+    """Return True when the commit being created will have two or more parents."""
+    return (
+        _run_git("rev-parse", "--verify", "--quiet", "HEAD").returncode == 0
+        and _run_git("rev-parse", "--verify", "--quiet", "MERGE_HEAD").returncode == 0
+    )
+
+
+def _head_is_merge_commit() -> bool:
+    """Return True when HEAD exists and has two or more parents."""
+    result = _run_git("rev-list", "--parents", "-n", "1", "HEAD")
+    if result.returncode != 0:
+        return False
+    return len(result.stdout.split()) >= 3
+
+
+def _is_merge_commit_message(
+    message: str, *, strip_comments: bool = True
+) -> bool:
+    """Return True for an active merge or an amend of a multi-parent HEAD merge."""
+    if _is_merge_in_progress():
+        return True
+    lines = _visible_message_lines(message, strip_comments=strip_comments)
+    return (
+        bool(lines)
+        and lines[0].startswith("Merge ")
+        and _head_is_merge_commit()
+    )
 
 
 def validate_message(
-    message: str, policy: Policy, *, allow_generated_body: bool = False
+    message: str,
+    policy: Policy,
+    *,
+    allow_generated_body: bool = False,
+    is_merge: bool = False,
+    strip_comments: bool = True,
 ) -> None:
-    """Validate one non-merge commit message."""
-    lines = _visible_message_lines(message)
+    """Validate one commit message; only true multi-parent merges skip format checks."""
+    lines = _visible_message_lines(message, strip_comments=strip_comments)
     while lines and not lines[-1]:
         lines.pop()
     if not lines or not lines[0]:
         raise DisciplineError("commit message is empty")
-    subject = lines[0]
-    if subject.startswith("Merge "):
+    if is_merge:
         return
+    subject = lines[0]
     if len(subject) > policy.commit_subject_max_len:
         raise DisciplineError(
             f"commit subject exceeds {policy.commit_subject_max_len} characters"
@@ -297,10 +651,14 @@ def validate_message(
 
 
 def warn_unmarked_contract_change(
-    message: str, paths: list[str], policy: Policy
+    message: str,
+    paths: list[str],
+    policy: Policy,
+    *,
+    strip_comments: bool = True,
 ) -> None:
     """Warn when declared contract surfaces change without a breaking marker."""
-    lines = _visible_message_lines(message)
+    lines = _visible_message_lines(message, strip_comments=strip_comments)
     if not lines or "!:" in lines[0] or "BREAKING CHANGE:" in message:
         return
     watched = sorted(
@@ -319,14 +677,69 @@ def warn_unmarked_contract_change(
         )
 
 
-def _staged_paths() -> list[str]:
+def _split_nul_paths_bytes(raw: bytes) -> list[str]:
     return [
-        item
-        for item in git(
-            "diff", "--cached", "--name-only", "--diff-filter=ACMR"
-        ).splitlines()
+        item.decode("utf-8", errors="surrogateescape")
+        for item in raw.split(b"\0")
         if item
     ]
+
+
+def _extract_added_lines(diff_bytes: bytes) -> str:
+    """Extract added line contents from a --unified=0 --inter-hunk-context=0 diff.
+
+    Reads raw bytes and splits only at LF (b'\\n') so bare CR bytes inside a
+    staged line cannot desynchronize hunk line counts.
+    """
+    additions: list[bytes] = []
+    remaining_old = 0
+    remaining_new = 0
+    for line in diff_bytes.split(b"\n"):
+        if remaining_old == 0 and remaining_new == 0:
+            match = HUNK_HEADER_BYTES.match(line)
+            if match:
+                remaining_old = (
+                    int(match.group(1)) if match.group(1) is not None else 1
+                )
+                remaining_new = (
+                    int(match.group(2)) if match.group(2) is not None else 1
+                )
+            continue
+        if line.startswith(b"+") and remaining_new > 0:
+            additions.append(line[1:])
+            remaining_new -= 1
+        elif line.startswith(b"-") and remaining_old > 0:
+            remaining_old -= 1
+        elif line.startswith(b"\\ "):
+            continue
+        else:
+            match = HUNK_HEADER_BYTES.match(line)
+            if match:
+                remaining_old = (
+                    int(match.group(1)) if match.group(1) is not None else 1
+                )
+                remaining_new = (
+                    int(match.group(2)) if match.group(2) is not None else 1
+                )
+            else:
+                remaining_old = 0
+                remaining_new = 0
+    return b"\n".join(additions).decode("utf-8", errors="surrogateescape")
+
+
+def _staged_paths() -> list[str]:
+    return _split_nul_paths_bytes(
+        git_bytes(
+            "diff",
+            "--cached",
+            "--name-only",
+            "--diff-filter=ACMRT",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-z",
+            "--",
+        )
+    )
 
 
 def validate_staged_secrets() -> None:
@@ -340,12 +753,18 @@ def validate_staged_secrets() -> None:
             raise DisciplineError(
                 f"credential-like file must not be staged: {relative}"
             )
-    added = git("diff", "--cached", "--no-ext-diff", "--unified=0", "--")
-    additions = "\n".join(
-        line[1:]
-        for line in added.splitlines()
-        if line.startswith("+") and not line.startswith("+++")
+    added = git_bytes(
+        "diff",
+        "--cached",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--text",
+        "--unified=0",
+        "--inter-hunk-context=0",
+        "--",
     )
+    additions = _extract_added_lines(added)
     if SECRET_LIKE.search(additions):
         raise DisciplineError("secret-shaped value found in staged additions")
 
@@ -368,11 +787,28 @@ def validate_pr_body(body: str, policy: Policy, *, code_change: bool) -> None:
 
 
 def _changed_paths(base: str, head: str) -> list[str]:
-    return [
-        item
-        for item in git("diff", "--name-only", base, head).splitlines()
-        if item
-    ]
+    return _split_nul_paths_bytes(
+        git_bytes(
+            "diff",
+            "--name-only",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-z",
+            base,
+            head,
+            "--",
+        )
+    )
+
+
+def _is_license_doc(path: str) -> bool:
+    if "/" in path:
+        return False
+    if path == "LICENSE":
+        return True
+    if path.startswith("LICENSE."):
+        return path.removeprefix("LICENSE.").lower() in LICENSE_TEXT_SUFFIXES
+    return False
 
 
 def _is_docs_only(paths: list[str]) -> bool:
@@ -386,7 +822,7 @@ def _is_docs_only(paths: list[str]) -> bool:
     return bool(paths) and all(
         path.startswith("docs/")
         or path in top_level_docs
-        or Path(path).name.startswith("LICENSE")
+        or _is_license_doc(path)
         or path == ".github/pull_request_template.md"
         for path in paths
     )
@@ -410,33 +846,37 @@ def validate_commit_range(
     if not commits:
         raise DisciplineError(f"commit range is empty: {base}..{head}")
     for commit in commits:
-        message = git("show", "-s", "--format=%B", commit)
+        message = git(
+            "show", "-s", "--no-ext-diff", "--no-textconv", "--no-notes", "--format=%B", commit
+        )
         try:
             validate_message(
-                message, policy, allow_generated_body=allow_generated_body
+                message,
+                policy,
+                allow_generated_body=allow_generated_body,
+                is_merge=False,
+                strip_comments=False,
             )
         except DisciplineError as exc:
             short = git("rev-parse", "--short", commit).strip()
             raise DisciplineError(f"commit {short}: {exc}") from exc
-        paths = [
-            item
-            for item in git(
-                "diff-tree", "--no-commit-id", "--name-only", "-r", commit
-            ).splitlines()
-            if item
-        ]
-        warn_unmarked_contract_change(message, paths, policy)
+        paths = _split_nul_paths_bytes(
+            git_bytes(
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-z",
+                commit,
+            )
+        )
+        warn_unmarked_contract_change(message, paths, policy, strip_comments=False)
 
 
 def _is_ancestor(old: str, new: str) -> bool:
-    result = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", old, new],
-        cwd=ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    return result.returncode == 0
+    return _run_git("merge-base", "--is-ancestor", old, new).returncode == 0
 
 
 def _is_zero_oid(value: str) -> bool:
@@ -477,7 +917,9 @@ def _collect_tag_objects(oid: str, *, max_depth: int = 16) -> list[str]:
     seen: set[str] = set()
     current = oid
     while True:
-        obj_type = git("cat-file", "-t", current, check=False).strip()
+        obj_type = git("cat-file", "-t", current).strip()
+        if not obj_type:
+            raise DisciplineError(f"cannot determine Git object type: {current}")
         if obj_type != "tag":
             break
         if current in seen:
@@ -514,15 +956,15 @@ def _destination_commits(remote_location: str | None) -> list[str]:
     location = (remote_location or "").strip()
     if not location or location.startswith("-"):
         return []
-    env = os.environ.copy()
-    env["GIT_TERMINAL_PROMPT"] = "0"
+    env = _git_env()
     try:
         listing = subprocess.run(
-            ["git", "ls-remote", "--heads", "--tags", location],
+            ["git", *REMOTE_GIT_PREFIX, "ls-remote", "--heads", "--tags", location],
             cwd=ROOT,
             check=False,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
             timeout=LS_REMOTE_TIMEOUT_SECONDS,
             env=env,
         )
@@ -597,7 +1039,16 @@ def _is_registry_record_commit(sha: str) -> bool:
         # A merge, a root commit or an unreadable commit gets the full gate.
         return False
     raw = git(
-        "diff-tree", "-r", "--root", "--no-renames", "--no-commit-id", "--raw", "-z", sha,
+        "diff-tree",
+        "-r",
+        "--root",
+        "--no-renames",
+        "--no-commit-id",
+        "--raw",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-z",
+        sha,
         check=False,
     )
     fields = raw.split("\0")
@@ -675,9 +1126,11 @@ def run_pre_push(
             continue
         non_delete_updates.append((local_oid, remote_oid, remote_ref))
     if updates:
+        scanner = _validate_scanner() if non_delete_updates else None
         gate_env = os.environ.copy()
         for inherited_git_key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
             gate_env.pop(inherited_git_key, None)
+        gate_env["GIT_NO_REPLACE_OBJECTS"] = "1"
         # Only the destination's live tips bound the pushed range; remote_name
         # is not used, because its tracking refs can be stale.
         destination_commits = (
@@ -705,8 +1158,8 @@ def run_pre_push(
             if result.returncode != 0:
                 raise DisciplineError("pre-push repository gate failed")
 
-        scanner = ROOT / "tests/check_public_release.py"
-        if non_delete_updates and scanner.is_file():
+        if non_delete_updates:
+            assert scanner is not None
             commits: list[str] = []
             seen_commits: set[str] = set()
             tag_objects: list[str] = []
@@ -796,23 +1249,32 @@ def run_reference_transaction(stage: str, stdin: TextIO, policy: Policy) -> None
 
 
 def command_policy(_args: argparse.Namespace, policy: Policy) -> None:
-    print(f"Git discipline policy is valid: {POLICY_PATH.relative_to(ROOT)}")
+    print(f"Git discipline policy is valid: {POLICY_REL}")
 
 
 def command_pre_commit(_args: argparse.Namespace, policy: Policy) -> None:
     validate_branch(current_branch(), policy)
+    validate_staged_policy()
     validate_staged_secrets()
 
 
 def command_commit_msg(args: argparse.Namespace, policy: Policy) -> None:
     validate_branch(current_branch(), policy)
     message = Path(args.message_file).read_text(encoding="utf-8")
-    validate_message(message, policy)
-    warn_unmarked_contract_change(message, _staged_paths(), policy)
+    validate_message(
+        message,
+        policy,
+        is_merge=_is_merge_commit_message(message, strip_comments=True),
+        strip_comments=True,
+    )
+    warn_unmarked_contract_change(
+        message, _staged_paths(), policy, strip_comments=True
+    )
 
 
 def command_pre_merge(_args: argparse.Namespace, policy: Policy) -> None:
     validate_branch(current_branch(), policy)
+    validate_staged_policy()
 
 
 def command_pre_push(args: argparse.Namespace, policy: Policy) -> None:
@@ -901,7 +1363,10 @@ COMMANDS = {
 def main() -> int:
     args = build_parser().parse_args()
     try:
-        policy = load_policy()
+        if args.command in HOOK_COMMANDS:
+            policy = load_hook_policy()
+        else:
+            policy = load_policy(ROOT / POLICY_REL)
         COMMANDS[args.command](args, policy)
     except (DisciplineError, OSError) as exc:
         print(f"Git discipline blocked the operation: {exc}", file=sys.stderr)
