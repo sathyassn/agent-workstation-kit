@@ -16,17 +16,131 @@ work=$root_work
 lock_pid=''
 group_names=()
 group_pids=()
+is_child_of() {
+  local pid=$1 parent=$2 ppid
+  [[ -n "$pid" ]] || return 1
+  ppid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]') || return 1
+  [[ "$ppid" == "$parent" ]]
+}
+has_own_pgid() {
+  local pid=$1 pgid
+  [[ -n "$pid" ]] || return 1
+  pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]') || return 1
+  [[ "$pgid" == "$pid" ]]
+}
+is_alive_non_zombie() {
+  local pid=$1 st
+  st=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]') || return 1
+  [[ -n "$st" && "${st#Z}" == "$st" ]]
+}
 cleanup_root() {
-  local p
+  local i pid remaining=0 tries=0
+  local active_pids=() active_pgids=()
+  set +m 2>/dev/null || true
   if ((${#group_pids[@]} > 0)); then
-    for p in "${group_pids[@]}"; do
-      kill "$p" 2>/dev/null || true
+    for i in "${!group_pids[@]}"; do
+      pid=${group_pids[i]}
+      [[ -n "$pid" ]] || continue
+      if is_child_of "$pid" "$$"; then
+        active_pids+=("$pid")
+        if has_own_pgid "$pid"; then
+          active_pgids+=("$pid")
+          kill -TERM -- "-$pid" 2>/dev/null || true
+        else
+          kill -TERM "$pid" 2>/dev/null || true
+        fi
+      else
+        group_pids[i]=''
+      fi
     done
   fi
-  [[ -z "$lock_pid" ]] || kill "$lock_pid" 2>/dev/null || true
+  if ((${#active_pids[@]} > 0)); then
+    while ((tries < 30)); do
+      remaining=0
+      for i in "${!active_pids[@]}"; do
+        pid=${active_pids[i]}
+        [[ -n "$pid" ]] || continue
+        if is_alive_non_zombie "$pid"; then
+          remaining=1
+        else
+          wait "$pid" 2>/dev/null || true
+          active_pids[i]=''
+        fi
+      done
+      if ((remaining == 0 && ${#active_pgids[@]} > 0)); then
+        for i in "${!active_pgids[@]}"; do
+          pid=${active_pgids[i]}
+          [[ -n "$pid" ]] || continue
+          if kill -0 -- "-$pid" 2>/dev/null; then
+            remaining=1
+          else
+            active_pgids[i]=''
+          fi
+        done
+      fi
+      if ((remaining == 0)); then
+        break
+      fi
+      sleep 0.1
+      tries=$((tries + 1))
+    done
+    if ((remaining != 0)); then
+      if ((${#active_pgids[@]} > 0)); then
+        for i in "${!active_pgids[@]}"; do
+          pid=${active_pgids[i]}
+          [[ -n "$pid" ]] || continue
+          kill -KILL -- "-$pid" 2>/dev/null || true
+        done
+      fi
+      for pid in "${active_pids[@]}"; do
+        [[ -n "$pid" ]] || continue
+        if is_child_of "$pid" "$$"; then
+          kill -KILL "$pid" 2>/dev/null || true
+        fi
+      done
+    fi
+    for pid in "${active_pids[@]}"; do
+      [[ -n "$pid" ]] || continue
+      wait "$pid" 2>/dev/null || true
+    done
+    if ((${#active_pgids[@]} > 0)); then
+      tries=0
+      while ((tries < 20)); do
+        remaining=0
+        for i in "${!active_pgids[@]}"; do
+          pid=${active_pgids[i]}
+          [[ -n "$pid" ]] || continue
+          if kill -0 -- "-$pid" 2>/dev/null; then
+            remaining=1
+          else
+            active_pgids[i]=''
+          fi
+        done
+        if ((remaining == 0)); then
+          break
+        fi
+        sleep 0.1
+        tries=$((tries + 1))
+      done
+    fi
+    for i in "${!group_pids[@]}"; do
+      group_pids[i]=''
+    done
+  fi
   rm -rf "$root_work"
 }
+on_root_signal() {
+  local sig=$1
+  trap '' INT TERM HUP
+  trap - EXIT
+  cleanup_root
+  trap - INT TERM HUP
+  kill -s "$sig" "$$"
+}
 trap cleanup_root EXIT
+trap 'on_root_signal INT' INT
+trap 'on_root_signal TERM' TERM
+trap 'on_root_signal HUP' HUP
 
 fail() {
   printf 'test_resource_policy: %s\n' "$*" >&2
@@ -396,13 +510,16 @@ sub posix_cksum {
   my $crc = 0;
   my $len = 0;
   my $buf;
-  while (my $n = read($fh, $buf, 65536)) {
+  while (1) {
+    my $n = read($fh, $buf, 65536);
+    die "cannot read $path: $!\n" if !defined $n;
+    last if $n == 0;
     $len += $n;
     for my $b (unpack("C*", $buf)) {
       $crc = ((($crc << 8) & 0xffffffff) ^ $crc_table[(($crc >> 24) ^ $b) & 0xff]);
     }
   }
-  close($fh);
+  close($fh) or die "cannot close $path: $!\n";
   my $n = $len;
   while ($n > 0) {
     $crc = ((($crc << 8) & 0xffffffff) ^ $crc_table[(($crc >> 24) ^ ($n & 0xff)) & 0xff]);
@@ -433,6 +550,7 @@ for my $p (sort @paths) {
   my $ft = $st[2] & 0170000;
   if ($ft == 0120000) {
     my $t = readlink($p);
+    die "cannot readlink $p: $!\n" if !defined $t;
     print "L $p -> $t\n";
   } elsif ($ft == 0100000) {
     my $mode = sprintf("%o", $st[2] & 07777);
@@ -1417,16 +1535,32 @@ group_locks_part1() {
 # and stays valid even after revert deletes the state folder.
 hold_lock() {
   local target=$1 ready="$work/lock-ready" deadline=$((SECONDS + ${LOCK_WAIT_SECONDS:-120}))
+  local holder_ppid=${group_self_pid:-$$}
   rm -f "$ready"
   "$real_python3" -I -S -B -c 'import fcntl, os, sys, time
 fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
 fcntl.flock(fd, fcntl.LOCK_EX)
 open(sys.argv[2], "w").close()
-time.sleep(3600)' "$target" "$ready" &
-  lock_pid=$!
-  # release_lock and the exit trap end the holder, not its sleep.
+ppid = int(sys.argv[3])
+root_pid = int(sys.argv[4])
+deadline = time.monotonic() + 60
+while time.monotonic() < deadline:
+    if os.getppid() != ppid:
+        break
+    try:
+        os.kill(root_pid, 0)
+    except ProcessLookupError:
+        break
+    except PermissionError:
+        pass
+    time.sleep(0.1)' "$target" "$ready" "$holder_ppid" "$$" & lock_pid=$!
+  # release_lock and the exit trap end the holder; it also exits on parent death or timeout.
   until [[ -e "$ready" ]]; do
-    kill -0 "$lock_pid" 2>/dev/null || fail 'the lock holder ended before it took the lock'
+    if ! kill -0 "$lock_pid" 2>/dev/null; then
+      wait "$lock_pid" 2>/dev/null || true
+      lock_pid=''
+      fail 'the lock holder ended before it took the lock'
+    fi
     if ((SECONDS >= deadline)); then
       # KILL also ends a holder that hangs or is stopped.
       kill -KILL "$lock_pid" 2>/dev/null || true
@@ -1438,9 +1572,13 @@ time.sleep(3600)' "$target" "$ready" &
   done
 }
 release_lock() {
-  kill "$lock_pid" 2>/dev/null || true
-  wait "$lock_pid" 2>/dev/null || true
-  lock_pid=''
+  if [[ -n "$lock_pid" ]]; then
+    if is_child_of "$lock_pid" "${group_self_pid:-$$}"; then
+      kill "$lock_pid" 2>/dev/null || true
+    fi
+    wait "$lock_pid" 2>/dev/null || true
+    lock_pid=''
+  fi
 }
 host=$(new_host locked-apply 64)
 mkdir -p "$host/var/lib/agent-workstation-kit"
@@ -2395,16 +2533,42 @@ group_locks_and_recovery() {
 
 run_group() {
   local name=$1 fn=$2 log="$root_work/$1.log"
+  group_names+=("$name")
+  set -m
   (
+    set +m
     work="$root_work/$name"
     mkdir -p "$work/tmp"
     lock_pid=''
-    trap '[[ -z "$lock_pid" ]] || kill "$lock_pid" 2>/dev/null || true' EXIT
+    # shellcheck disable=SC2016 # $PPID must expand in the child sh to get this subshell PID
+    group_self_pid=${BASHPID:-$(sh -c 'echo "$PPID"')}
+    # shellcheck disable=SC2329 # invoked by trap
+    cleanup_group() {
+      if [[ -n "$lock_pid" ]]; then
+        if is_child_of "$lock_pid" "$group_self_pid"; then
+          kill -TERM "$lock_pid" 2>/dev/null || true
+        fi
+        wait "$lock_pid" 2>/dev/null || true
+        lock_pid=''
+      fi
+    }
+    # shellcheck disable=SC2329 # invoked by trap
+    on_group_signal() {
+      local sig=$1
+      trap '' INT TERM HUP
+      trap - EXIT
+      cleanup_group
+      trap - INT TERM HUP
+      kill -s "$sig" "$group_self_pid"
+    }
+    trap cleanup_group EXIT
+    trap 'on_group_signal INT' INT
+    trap 'on_group_signal TERM' TERM
+    trap 'on_group_signal HUP' HUP
     "$fn"
     printf 'GROUP_DONE %s\n' "$name"
-  ) >"$log" 2>&1 &
-  group_names+=("$name")
-  group_pids+=("$!")
+  ) >"$log" 2>&1 & group_pids+=("$!")
+  set +m
 }
 
 run_group group_core group_core
@@ -2415,9 +2579,11 @@ failed_groups=0
 for i in "${!group_pids[@]}"; do
   name=${group_names[i]}
   pid=${group_pids[i]}
+  [[ -n "$pid" ]] || continue
   log="$root_work/$name.log"
   rc=0
   wait "$pid" || rc=$?
+  group_pids[i]=''
   last_line=''
   if [[ -f "$log" ]]; then
     last_line=$(tail -n 1 "$log" 2>/dev/null || true)
