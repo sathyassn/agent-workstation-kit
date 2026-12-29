@@ -16,114 +16,19 @@ work=$root_work
 lock_pid=''
 group_names=()
 group_pids=()
-is_child_of() {
-  local pid=$1 parent=$2 ppid
-  [[ -n "$pid" ]] || return 1
-  ppid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]') || return 1
-  [[ "$ppid" == "$parent" ]]
-}
-has_own_pgid() {
-  local pid=$1 pgid
-  [[ -n "$pid" ]] || return 1
-  pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]') || return 1
-  [[ "$pgid" == "$pid" ]]
-}
-is_alive_non_zombie() {
-  local pid=$1 st
-  st=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]') || return 1
-  [[ -n "$st" && "${st#Z}" == "$st" ]]
-}
+# A kill -9 of the parent cannot be caught: groups finish on their own and the lock holder exits when its parent is gone.
 cleanup_root() {
-  local i pid remaining=0 tries=0
-  local active_pids=() active_pgids=()
-  set +m 2>/dev/null || true
+  local i pid
   if ((${#group_pids[@]} > 0)); then
     for i in "${!group_pids[@]}"; do
       pid=${group_pids[i]}
       [[ -n "$pid" ]] || continue
-      if is_child_of "$pid" "$$"; then
-        active_pids+=("$pid")
-        if has_own_pgid "$pid"; then
-          active_pgids+=("$pid")
-          kill -TERM -- "-$pid" 2>/dev/null || true
-        else
-          kill -TERM "$pid" 2>/dev/null || true
-        fi
-      else
-        group_pids[i]=''
-      fi
+      kill -TERM "$pid" 2>/dev/null || true
     done
-  fi
-  if ((${#active_pids[@]} > 0)); then
-    while ((tries < 30)); do
-      remaining=0
-      for i in "${!active_pids[@]}"; do
-        pid=${active_pids[i]}
-        [[ -n "$pid" ]] || continue
-        if is_alive_non_zombie "$pid"; then
-          remaining=1
-        else
-          wait "$pid" 2>/dev/null || true
-          active_pids[i]=''
-        fi
-      done
-      if ((remaining == 0 && ${#active_pgids[@]} > 0)); then
-        for i in "${!active_pgids[@]}"; do
-          pid=${active_pgids[i]}
-          [[ -n "$pid" ]] || continue
-          if kill -0 -- "-$pid" 2>/dev/null; then
-            remaining=1
-          else
-            active_pgids[i]=''
-          fi
-        done
-      fi
-      if ((remaining == 0)); then
-        break
-      fi
-      sleep 0.1
-      tries=$((tries + 1))
-    done
-    if ((remaining != 0)); then
-      if ((${#active_pgids[@]} > 0)); then
-        for i in "${!active_pgids[@]}"; do
-          pid=${active_pgids[i]}
-          [[ -n "$pid" ]] || continue
-          kill -KILL -- "-$pid" 2>/dev/null || true
-        done
-      fi
-      for pid in "${active_pids[@]}"; do
-        [[ -n "$pid" ]] || continue
-        if is_child_of "$pid" "$$"; then
-          kill -KILL "$pid" 2>/dev/null || true
-        fi
-      done
-    fi
-    for pid in "${active_pids[@]}"; do
+    for i in "${!group_pids[@]}"; do
+      pid=${group_pids[i]}
       [[ -n "$pid" ]] || continue
       wait "$pid" 2>/dev/null || true
-    done
-    if ((${#active_pgids[@]} > 0)); then
-      tries=0
-      while ((tries < 20)); do
-        remaining=0
-        for i in "${!active_pgids[@]}"; do
-          pid=${active_pgids[i]}
-          [[ -n "$pid" ]] || continue
-          if kill -0 -- "-$pid" 2>/dev/null; then
-            remaining=1
-          else
-            active_pgids[i]=''
-          fi
-        done
-        if ((remaining == 0)); then
-          break
-        fi
-        sleep 0.1
-        tries=$((tries + 1))
-      done
-    fi
-    for i in "${!group_pids[@]}"; do
       group_pids[i]=''
     done
   fi
@@ -1539,22 +1444,19 @@ hold_lock() {
   rm -f "$ready"
   "$real_python3" -I -S -B -c 'import fcntl, os, sys, time
 fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
-fcntl.flock(fd, fcntl.LOCK_EX)
-open(sys.argv[2], "w").close()
 ppid = int(sys.argv[3])
-root_pid = int(sys.argv[4])
-deadline = time.monotonic() + 60
-while time.monotonic() < deadline:
+while True:
     if os.getppid() != ppid:
-        break
+        sys.exit(0)
     try:
-        os.kill(root_pid, 0)
-    except ProcessLookupError:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         break
-    except PermissionError:
-        pass
-    time.sleep(0.1)' "$target" "$ready" "$holder_ppid" "$$" & lock_pid=$!
-  # release_lock and the exit trap end the holder; it also exits on parent death or timeout.
+    except BlockingIOError:
+        time.sleep(0.2)
+open(sys.argv[2], "w").close()
+while os.getppid() == ppid:
+    time.sleep(0.2)' "$target" "$ready" "$holder_ppid" & lock_pid=$!
+  # release_lock and the exit trap end the holder; it also exits when its parent is gone.
   until [[ -e "$ready" ]]; do
     if ! kill -0 "$lock_pid" 2>/dev/null; then
       wait "$lock_pid" 2>/dev/null || true
@@ -1573,9 +1475,7 @@ while time.monotonic() < deadline:
 }
 release_lock() {
   if [[ -n "$lock_pid" ]]; then
-    if is_child_of "$lock_pid" "${group_self_pid:-$$}"; then
-      kill "$lock_pid" 2>/dev/null || true
-    fi
+    kill -TERM "$lock_pid" 2>/dev/null || true
     wait "$lock_pid" 2>/dev/null || true
     lock_pid=''
   fi
@@ -2534,9 +2434,7 @@ group_locks_and_recovery() {
 run_group() {
   local name=$1 fn=$2 log="$root_work/$1.log"
   group_names+=("$name")
-  set -m
   (
-    set +m
     work="$root_work/$name"
     mkdir -p "$work/tmp"
     lock_pid=''
@@ -2545,9 +2443,7 @@ run_group() {
     # shellcheck disable=SC2329 # invoked by trap
     cleanup_group() {
       if [[ -n "$lock_pid" ]]; then
-        if is_child_of "$lock_pid" "$group_self_pid"; then
-          kill -TERM "$lock_pid" 2>/dev/null || true
-        fi
+        kill -TERM "$lock_pid" 2>/dev/null || true
         wait "$lock_pid" 2>/dev/null || true
         lock_pid=''
       fi
@@ -2568,7 +2464,6 @@ run_group() {
     "$fn"
     printf 'GROUP_DONE %s\n' "$name"
   ) >"$log" 2>&1 & group_pids+=("$!")
-  set +m
 }
 
 run_group group_core group_core
