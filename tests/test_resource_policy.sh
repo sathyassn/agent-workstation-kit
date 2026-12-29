@@ -40,11 +40,18 @@ case "$*" in
   "is-enabled systemd-oomd.service")
     if [ -n "${STUB_OOMD_STATE:-}" ]; then echo "$STUB_OOMD_STATE"
     elif [ -f "$STUB_STATE/oomd-enabled" ]; then echo enabled; else echo disabled; fi ;;
+  "is-active --quiet systemd-oomd.service")
+    if [ -n "${STUB_OOMD_ACTIVE:-}" ]; then [ "$STUB_OOMD_ACTIVE" = active ] && exit 0 || exit 3
+    elif [ -f "$STUB_STATE/oomd-active" ]; then exit 0; else exit 3; fi ;;
   "cat -- user@1001.service -.slice")
     printf '%s\n' '# /usr/lib/systemd/system/user@.service.d/10-oomd-user-service-defaults.conf' \
       '[Service]' 'ManagedOOMMemoryPressure=kill' 'ManagedOOMMemoryPressureLimit=50%' ;;
-  "enable --now systemd-oomd.service") touch "$STUB_STATE/oomd-enabled" ;;
-  "disable --now systemd-oomd.service") rm -f "$STUB_STATE/oomd-enabled" ;;
+  "enable --now systemd-oomd.service") touch "$STUB_STATE/oomd-enabled" "$STUB_STATE/oomd-active" ;;
+  "enable systemd-oomd.service") touch "$STUB_STATE/oomd-enabled" ;;
+  "start systemd-oomd.service") touch "$STUB_STATE/oomd-active" ;;
+  "disable --now systemd-oomd.service") rm -f "$STUB_STATE/oomd-enabled" "$STUB_STATE/oomd-active" ;;
+  "disable systemd-oomd.service") rm -f "$STUB_STATE/oomd-enabled" ;;
+  "stop systemd-oomd.service") rm -f "$STUB_STATE/oomd-active" ;;
   "is-active --quiet user@1001.service") exit 0 ;;
   "is-active --quiet graphical.target")
     [ "${STUB_GRAPHICAL_TARGET:-1}" = "1" ] && exit 0 || exit 3 ;;
@@ -149,7 +156,16 @@ if is_fd9:
         ftype = os.environ["STUB_FD9_FTYPE"]
 
 mode = f"{stat.S_IMODE(st.st_mode):o}"
-out = fmt.replace("%u", str(uid)).replace("%a", mode).replace("%F", ftype)
+out = (
+    fmt.replace("%d", str(st.st_dev))
+    .replace("%i", str(st.st_ino))
+    .replace("%u", str(uid))
+    .replace("%g", str(st.st_gid))
+    .replace("%s", str(st.st_size))
+    .replace("%h", str(st.st_nlink))
+    .replace("%a", mode)
+    .replace("%F", ftype)
+)
 sys.stdout.write(out + "\n")
 ' "$@"
 EOF
@@ -383,7 +399,8 @@ for expected in \
   'Would replace /etc/systemd/system/user-1001.slice.d/50-agent-workstation.conf' \
   'Would create /etc/systemd/system/user@1001.service.d/50-agent-workstation.conf' \
   'Would mask tmp.mount' 'Would set vm.swappiness from 60 to 10' \
-  'Would run loginctl enable-linger agent-01' 'Would run systemctl enable --now systemd-oomd.service' \
+  'Would run loginctl enable-linger agent-01' 'Would run systemctl enable systemd-oomd.service' \
+  'Would run systemctl start systemd-oomd.service' \
   'Would create /etc/systemd/system/user@.service.d/10-oomd-user-service-defaults.conf' \
   'Would create /etc/systemd/system/-.slice.d/10-oomd-root-slice-defaults.conf' \
   'oomd scope:         agent-work.slice and orca_agents.slice (user workload slices only; user-1001.slice excluded); overrides 2 vendor default drop-in(s)' \
@@ -1044,7 +1061,7 @@ done
 for state in static alias enabled-runtime; do
   host=$(new_host "oomd-$state" 64)
   output=$(STUB_OOMD_STATE=$state policy "$host")
-  if grep -Fq 'systemctl enable --now systemd-oomd.service' <<<"$output"; then
+  if grep -Fq 'systemctl enable systemd-oomd.service' <<<"$output"; then
     fail "oomd state $state was not treated as enabled"
   fi
 done
@@ -1298,6 +1315,28 @@ fi
 grep -Fq 'resource-policy.lock is owned by UID 1001, not root' <<<"$output" || fail "lock owner printed: $output"
 [[ "$(snapshot "$host")" == "$before" ]] || fail 'refused lock owner changed the host'
 
+# An existing lock keeps its mode; a hard-linked lock is refused unchanged.
+host=$(new_host lock-existing-mode 64)
+mkdir -p "$host/var/lib/agent-workstation-kit"
+: >"$host/var/lib/agent-workstation-kit/resource-policy.lock"
+chmod 0644 "$host/var/lib/agent-workstation-kit/resource-policy.lock"
+policy "$host" --apply >/dev/null || fail 'apply with an existing root lock failed'
+[[ $(file_mode "$host/var/lib/agent-workstation-kit/resource-policy.lock") == 644 ]] ||
+  fail "apply changed the mode of an existing lock: $(file_mode "$host/var/lib/agent-workstation-kit/resource-policy.lock")"
+
+host=$(new_host lock-hard-link 64)
+mkdir -p "$host/var/lib/agent-workstation-kit" "$work/lock-link-elsewhere"
+: >"$host/var/lib/agent-workstation-kit/resource-policy.lock"
+chmod 0644 "$host/var/lib/agent-workstation-kit/resource-policy.lock"
+ln "$host/var/lib/agent-workstation-kit/resource-policy.lock" "$work/lock-link-elsewhere/other-name"
+before=$(snapshot "$host")
+if output=$(policy "$host" --apply 2>&1); then
+  fail 'expected a hard-linked lock file to be refused'
+fi
+grep -Fq 'resource-policy.lock has 2 hard links' <<<"$output" || fail "hard-linked lock printed: $output"
+[[ "$(snapshot "$host")" == "$before" ]] || fail 'refused hard-linked lock changed the host'
+[[ $(file_mode "$work/lock-link-elsewhere/other-name") == 644 ]] || fail 'refused hard-linked lock changed the other name'
+
 host=$(new_host lock-fd9-owner 64)
 if output=$(STUB_FD9_OWNER=1001 policy "$host" --apply 2>&1); then
   fail 'expected non-root open lock descriptor to be refused'
@@ -1503,5 +1542,570 @@ grep -Fq 'has no live cgroup under agent-work.slice' \
 grep -Fq 'has no live cgroup under agent-work.slice' \
   <<<"$(service_audit "${applied_state/agent.slice\/agent-work.slice/app.slice}")" || fail 'service audit accepted a service running in its old slice'
 grep -Fq 'cannot inspect' <<<"$(service_audit '')" || fail 'service audit accepted an unavailable manager'
+
+# 14. A11: a preview changes nothing; the undo leaves a setting that changed
+# since the apply and keeps files in the state folder that the kit did not
+# write; no apply deletes a file with the temporary name. Every command that
+# changes the machine is a stand-in, and every path written is inside $work:
+# the real host paths that the script writes are compared before and after.
+host_paths=(/var/lib/agent-workstation-kit /etc/systemd/user /etc/sysctl.d /var/lib/systemd/linger
+  /proc/sys/vm/swappiness /etc/systemd/system)
+host_state() {
+  local path
+  for path in "${host_paths[@]}"; do
+    if [[ -d "$path" ]]; then
+      printf '%s\n' "$path"
+      ls -lA "$path" 2>/dev/null || printf 'unreadable\n'
+    elif [[ -e "$path" ]]; then
+      printf '%s %s\n' "$path" "$(cksum <"$path" 2>/dev/null || printf 'unreadable')"
+    else
+      printf '%s absent\n' "$path"
+    fi
+  done
+}
+host_before=$(host_state)
+
+host=$(new_host preview-only 64)
+[[ "$host" == "$work"/* ]] || fail "fixture host $host is outside the test folder"
+before=$(snapshot "$host")
+policy "$host" >/dev/null || fail 'the preview failed'
+[[ "$(snapshot "$host")" == "$before" ]] || fail 'the preview changed the fixture host'
+
+host=$(new_host undo-changed 64)
+[[ "$host" == "$work"/* ]] || fail "fixture host $host is outside the test folder"
+policy "$host" --apply >/dev/null
+[[ "$(cat "$host/proc/sys/vm/swappiness")" != 60 ]] || fail 'the apply did not change vm.swappiness'
+[[ -f "$host.state/oomd-enabled" ]] || fail 'the apply did not turn on systemd-oomd'
+printf '33\n' >"$host/proc/sys/vm/swappiness"
+printf 'notes of a person\n' >"$host/var/lib/agent-workstation-kit/resource-policy/notes.txt"
+before=$(snapshot "$host")
+preview=$(STUB_OOMD_STATE=masked policy "$host" --revert)
+[[ "$(snapshot "$host")" == "$before" ]] || fail 'the preview of the undo changed the fixture host'
+grep -Fq 'leave vm.swappiness as it is: it changed since the apply' <<<"$preview" ||
+  fail "the preview of the undo does not say that it leaves vm.swappiness: $preview"
+grep -Fq 'leave systemd-oomd.service as it is: it changed since the apply' <<<"$preview" ||
+  fail "the preview of the undo does not say that it leaves systemd-oomd: $preview"
+: >"$host.state/systemctl.log"
+STUB_OOMD_STATE=masked policy "$host" --revert --apply >"$work/undo-changed.out" 2>&1 ||
+  fail "the undo failed: $(cat "$work/undo-changed.out")"
+[[ "$(cat "$host/proc/sys/vm/swappiness")" == 33 ]] || fail 'the undo replaced a vm.swappiness that a person chose'
+if grep -Fq 'disable systemd-oomd.service' "$host.state/systemctl.log" || \
+   grep -Fq 'disable --now systemd-oomd.service' "$host.state/systemctl.log"; then
+  fail 'the undo turned off systemd-oomd after a person changed it'
+fi
+[[ ! -e "$host/var/lib/systemd/linger/agent-01" ]] || fail 'the undo kept the linger that only the apply set'
+[[ -f "$host/var/lib/agent-workstation-kit/resource-policy/notes.txt" ]] ||
+  fail 'the undo deleted a file in the state folder that the kit did not write'
+[[ ! -e "$(receipt_of "$host")" ]] || fail 'the undo kept its receipt'
+[[ -z "$(ls -A "$host/var/lib/agent-workstation-kit/resource-policy/backups" 2>/dev/null)" ]] ||
+  fail 'the undo kept its copies'
+grep -Fq 'files that the kit did not write' "$work/undo-changed.out" ||
+  fail "the undo did not say which folder stays: $(cat "$work/undo-changed.out")"
+
+host=$(new_host tmp-name 64)
+printf 'draft of a person\n' >"$host/etc/sysctl.d/60-agent-workstation-swap.conf.agent-workstation-tmp"
+before=$(snapshot "$host")
+if output=$(policy "$host" --apply 2>&1); then
+  fail 'expected the apply to stop at a file with the temporary name'
+fi
+grep -Fq 'Nothing was changed' <<<"$output" || fail "the stop at a file with the temporary name printed: $output"
+[[ "$(snapshot "$host")" == "$before" ]] || fail 'an apply that stopped at a file with the temporary name changed the fixture host'
+
+# In its own state folder only the script writes, so the temporary file of a
+# run that was cut off is replaced there.
+host=$(new_host state-tmp 64)
+mkdir -p "$host/var/lib/agent-workstation-kit/resource-policy"
+printf 'cut-off run\n' >"$(receipt_of "$host").agent-workstation-tmp"
+policy "$host" --apply >/dev/null 2>&1 || fail 'the apply stopped at a temporary file in its own state folder'
+[[ ! -e "$(receipt_of "$host").agent-workstation-tmp" ]] || fail 'the apply kept the temporary file of a cut-off run'
+grep -Fxq $'state\tcomplete' "$(receipt_of "$host")" || fail 'the apply after a cut-off run did not complete its receipt'
+
+# Point 6: enable and start for systemd-oomd are two independent steps, each
+# with its own recovery path.
+# 14a. Interrupted apply where systemctl enable succeeded and systemctl start
+# failed: revert must still disable systemd-oomd instead of skipping undo.
+host=$(new_host oomd-interrupted-start 64)
+fail_start_stubs="$work/fail-start-stubs"
+mkdir -p "$fail_start_stubs"
+cat >"$fail_start_stubs/systemctl" <<EOF
+#!/bin/sh
+if [ "\$*" = "start systemd-oomd.service" ]; then
+  exit 1
+fi
+exec "$stubs/systemctl" "\$@"
+EOF
+chmod 0755 "$fail_start_stubs/systemctl"
+if EXTRA_STUBS="$fail_start_stubs" policy "$host" --apply >/dev/null 2>&1; then
+  fail 'apply succeeded despite failing systemctl start systemd-oomd.service'
+fi
+[[ -f "$host.state/oomd-enabled" && ! -f "$host.state/oomd-active" ]] || \
+  fail 'interrupted apply did not leave oomd enabled and inactive'
+: >"$host.state/systemctl.log"
+policy "$host" --revert --apply >/dev/null
+[[ ! -f "$host.state/oomd-enabled" && ! -f "$host.state/oomd-active" ]] || \
+  fail 'revert after interrupted start left systemd-oomd enabled'
+grep -Fxq 'disable systemd-oomd.service' "$host.state/systemctl.log" || \
+  fail 'revert after interrupted start did not disable systemd-oomd'
+
+# 14b. Someone stops systemd-oomd after apply (still enabled, now inactive):
+# undo skips the start step (leaves it stopped) and disables the enable step.
+host=$(new_host oomd-stopped-after 64)
+policy "$host" --apply >/dev/null
+[[ -f "$host.state/oomd-enabled" && -f "$host.state/oomd-active" ]] || fail 'apply did not enable and start systemd-oomd'
+rm -f "$host.state/oomd-active"
+: >"$host.state/systemctl.log"
+policy "$host" --revert --apply >/dev/null
+if grep -Fq 'stop systemd-oomd.service' "$host.state/systemctl.log"; then
+  fail 'undo ran systemctl stop on an already-stopped systemd-oomd'
+fi
+grep -Fxq 'disable systemd-oomd.service' "$host.state/systemctl.log" || \
+  fail 'undo did not disable systemd-oomd when enable state was unchanged'
+
+# 14c. systemd-oomd was already running (active) before apply, but not enabled:
+# apply enables it without restarting, and undo disables it without stopping it.
+host=$(new_host oomd-running-before 64)
+touch "$host.state/oomd-active"
+: >"$host.state/systemctl.log"
+policy "$host" --apply >/dev/null
+grep -Fxq 'enable systemd-oomd.service' "$host.state/systemctl.log" || fail 'apply did not use enable for already-running oomd'
+[[ -f "$host.state/oomd-enabled" && -f "$host.state/oomd-active" ]] || fail 'oomd should be enabled and active after apply'
+: >"$host.state/systemctl.log"
+policy "$host" --revert --apply >/dev/null
+grep -Fxq 'disable systemd-oomd.service' "$host.state/systemctl.log" || fail 'undo did not disable without --now for pre-running oomd'
+if grep -Fq 'disable --now systemd-oomd.service' "$host.state/systemctl.log" || grep -Fq 'stop systemd-oomd.service' "$host.state/systemctl.log"; then
+  fail 'undo stopped a systemd-oomd that was already running before apply'
+fi
+[[ ! -f "$host.state/oomd-enabled" && -f "$host.state/oomd-active" ]] || fail 'undo did not leave pre-running oomd running'
+
+# 14d. systemd-oomd was already enabled before apply, but stopped:
+# apply starts it, and undo stops it without disabling it.
+host=$(new_host oomd-enabled-before 64)
+touch "$host.state/oomd-enabled"
+: >"$host.state/systemctl.log"
+policy "$host" --apply >/dev/null
+grep -Fxq 'start systemd-oomd.service' "$host.state/systemctl.log" || fail 'apply did not start already-enabled oomd'
+[[ -f "$host.state/oomd-enabled" && -f "$host.state/oomd-active" ]] || fail 'oomd should be enabled and active after apply'
+: >"$host.state/systemctl.log"
+policy "$host" --revert --apply >/dev/null
+grep -Fxq 'stop systemd-oomd.service' "$host.state/systemctl.log" || fail 'undo did not stop without disabling for pre-enabled oomd'
+if grep -Fq 'disable' "$host.state/systemctl.log"; then
+  fail 'undo disabled a systemd-oomd that was already enabled before apply'
+fi
+[[ -f "$host.state/oomd-enabled" && ! -f "$host.state/oomd-active" ]] || fail 'undo did not restore pre-enabled stopped state'
+
+# Point 7d: revert detects mode-only changes AND edits made after preflight
+# directly before each file removal or restore.
+host=$(new_host undo-mode-change 64)
+policy "$host" --apply >/dev/null
+chmod 0600 "$host/etc/systemd/user/agent-work.slice"
+if out=$(policy "$host" --revert --apply 2>&1); then
+  fail 'revert did not refuse a mode-only change on a managed file'
+fi
+grep -Fq 'identity or permissions changed after apply' <<<"$out" || \
+  fail "unexpected output on mode-only change: $out"
+[[ "$(file_mode "$host/etc/systemd/user/agent-work.slice")" == 600 ]] || \
+  fail 'revert overwrote a file with a mode-only change'
+
+# Edit made AFTER preflight passes (during an earlier revert step's loginctl call)
+# must stop revert right before modifying the edited file.
+host=$(new_host undo-mid-edit 64)
+policy "$host" --apply >/dev/null
+mid_edit_stubs="$work/mid-edit-stubs"
+mkdir -p "$mid_edit_stubs"
+cat >"$mid_edit_stubs/loginctl" <<EOF
+#!/bin/sh
+if [ "\$1" = "disable-linger" ]; then
+  printf '# edited during revert\n' >>"$host/etc/systemd/user/agent-work.slice"
+fi
+exec "$stubs/loginctl" "\$@"
+EOF
+chmod 0755 "$mid_edit_stubs/loginctl"
+if out=$(EXTRA_STUBS="$mid_edit_stubs" policy "$host" --revert --apply 2>&1); then
+  fail 'revert did not stop when a managed file was edited after preflight'
+fi
+grep -Fq 'edited during revert' "$host/etc/systemd/user/agent-work.slice" || \
+  fail 'revert discarded an edit made after preflight'
+
+# Final point 7: undo removes only the inode that the Kit published. If a user
+# creates a file with the exact same bytes and mode 0644 right before link(2)
+# fails (or replaces a created file with a different inode of identical bytes),
+# undo must leave the user's file alone.
+host=$(new_host undo-same-bytes-race 64)
+same_bytes_stubs="$work/same-bytes-stubs"
+mkdir -p "$same_bytes_stubs"
+real_python3=$(type -P python3)
+cat >"$same_bytes_stubs/python3" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-c" ] && printf '%s' "\${2:-}" | grep -Fq 'os.link('; then
+  if [ "\${4:-}" = "$host/etc/systemd/user/agent-work.slice" ] && [ ! -e "\$4" ]; then
+    cp -- "\$3" "\$4"
+    chmod 0644 "\$4"
+  fi
+fi
+exec "$real_python3" "\$@"
+EOF
+chmod 0755 "$same_bytes_stubs/python3"
+if EXTRA_STUBS="$same_bytes_stubs" policy "$host" --apply >/dev/null 2>&1; then
+  fail 'apply succeeded despite user file appearing before link(2)'
+fi
+user_slice="$host/etc/systemd/user/agent-work.slice"
+[[ -f "$user_slice" ]] || fail 'test setup did not plant user slice file'
+user_slice_inode=$(file_inode "$user_slice")
+if policy "$host" --revert --apply >/dev/null 2>&1; then
+  fail 'revert accepted a user file with identical bytes that apply never published'
+fi
+[[ -f "$user_slice" && "$(file_inode "$user_slice")" == "$user_slice_inode" ]] || \
+  fail 'revert deleted a user file with the same bytes as an unpublished step'
+
+# KTR112 point 2: directly before replacing a live file, apply compares it with
+# the backup copy taken earlier; if it differs, apply replaces nothing, removes
+# the staged file, and stops with an explanation.
+host=$(new_host apply-edit-before-replace 64)
+mkdir -p "$host/etc/systemd/user"
+printf '# original user slice\n' >"$host/etc/systemd/user/agent-work.slice"
+edit_before_replace_stubs="$work/edit-before-replace-stubs"
+mkdir -p "$edit_before_replace_stubs"
+cat >"$edit_before_replace_stubs/sync" <<EOF
+#!/bin/sh
+for arg in "\$@"; do
+  if [ "\$arg" = "$host/etc/systemd/user/agent-work.slice.agent-workstation-tmp" ]; then
+    printf '# edited before replace\n' >>"$host/etc/systemd/user/agent-work.slice"
+  fi
+done
+exec "$stubs/sync" "\$@"
+EOF
+chmod 0755 "$edit_before_replace_stubs/sync"
+if out=$(EXTRA_STUBS="$edit_before_replace_stubs" policy "$host" --apply 2>&1); then
+  fail 'apply replaced a live file that changed after its backup was taken'
+fi
+grep -Fq 'changed after its backup was taken' <<<"$out" || \
+  fail "unexpected error when live file changed before replace: $out"
+grep -Fq 'edited before replace' "$host/etc/systemd/user/agent-work.slice" || \
+  fail 'apply overwrote the edit made before replace'
+[[ ! -e "$host/etc/systemd/user/agent-work.slice.agent-workstation-tmp" ]] || \
+  fail 'apply left the staged temp file behind after refusing replacement'
+# KTR118/KTR124 point 1 & 3: receipt must not mark the refused file as replaced;
+# --revert preview must not say it removes the receipt/backup it keeps; and
+# --revert --apply must put back all earlier steps while leaving BOTH the edited
+# file and its backup (with receipt) in place and naming the backup path.
+receipt_file="$host/var/lib/agent-workstation-kit/resource-policy/receipt.tsv"
+skipped_backup="$host/var/lib/agent-workstation-kit/resource-policy/backups/_etc_systemd_user_agent-work.slice"
+grep -Eq '^skipped[[:space:]]+' "$receipt_file" || \
+  fail "receipt did not record skipped intention: $(cat "$receipt_file")"
+if grep -Fq $'\t/etc/systemd/user/agent-work.slice\treplaced\t' "$receipt_file"; then
+  fail 'receipt recorded replaced before the replacement happened'
+fi
+skip_preview_out=$(policy "$host" --revert 2>&1) || \
+  fail "revert preview failed after skipped replacement: $skip_preview_out"
+grep -Fq 'keeping backup' <<<"$skip_preview_out" || \
+  fail "revert preview did not say it keeps the skipped backup: $skip_preview_out"
+if grep -Fq 'remove the receipt and the copies' <<<"$skip_preview_out"; then
+  fail "revert preview contradicted itself by saying it removes the receipt and copies: $skip_preview_out"
+fi
+skip_revert_out=$(policy "$host" --revert --apply 2>&1) || \
+  fail "revert failed after apply refused replacement of an edited live file: $skip_revert_out"
+grep -Fq '/var/lib/agent-workstation-kit/resource-policy/backups/_etc_systemd_user_agent-work.slice' <<<"$skip_revert_out" || \
+  fail "revert did not name the kept backup path for skipped step: $skip_revert_out"
+[[ ! -e "$host/etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf" ]] || \
+  fail 'revert did not put back earlier step agent.slice.d/50-agent-workstation-kit.conf'
+[[ -f "$skipped_backup" ]] || fail 'revert deleted backup of skipped step whose live file was edited'
+grep -Fq 'original user slice' "$skipped_backup" || fail 'kept backup content of skipped step was altered'
+[[ -f "$receipt_file" ]] || fail 'revert deleted receipt while keeping backup of skipped step'
+grep -Fq 'edited before replace' "$host/etc/systemd/user/agent-work.slice" || \
+  fail 'revert overwrote the edited file that apply never replaced'
+
+# KTR120 point 2 & KTR124 point 3: apply cut off right between mv -T (rename)
+# and record replaced, followed by a user edit to the live file. Preview must
+# not say it removes what it keeps; undo must leave the edited file alone, keep
+# its backup and receipt, warn in one sentence naming the backup path, and
+# still revert all earlier steps.
+host=$(new_host apply-cut-between-rename-and-receipt 64)
+mkdir -p "$host/etc/systemd/user"
+printf '# original before cut-off rename\n' >"$host/etc/systemd/user/agent-work.slice"
+cut_rename_stubs="$work/cut-rename-stubs"
+mkdir -p "$cut_rename_stubs"
+cat >"$cut_rename_stubs/sync" <<EOF
+#!/bin/sh
+for arg in "\$@"; do
+  if [ "\$arg" = "$host/etc/systemd/user" ] && \
+     [ -f "$host/etc/systemd/user/agent-work.slice" ] && \
+     ! grep -Fq 'original before cut-off rename' "$host/etc/systemd/user/agent-work.slice"; then
+    exit 1
+  fi
+done
+exec "$stubs/sync" "\$@"
+EOF
+chmod 0755 "$cut_rename_stubs/sync"
+if EXTRA_STUBS="$cut_rename_stubs" policy "$host" --apply >/dev/null 2>&1; then
+  fail 'apply did not stop between rename and receipt'
+fi
+cut_receipt="$host/var/lib/agent-workstation-kit/resource-policy/receipt.tsv"
+cut_backup="$host/var/lib/agent-workstation-kit/resource-policy/backups/_etc_systemd_user_agent-work.slice"
+[[ -f "$cut_receipt" && -f "$cut_backup" ]] || fail 'cut-off apply missing receipt or backup'
+if grep -Fq $'\t/etc/systemd/user/agent-work.slice\treplaced' "$cut_receipt"; then
+  fail 'receipt recorded replaced despite cut-off right after rename'
+fi
+printf '# edited after cut-off rename\n' >>"$host/etc/systemd/user/agent-work.slice"
+cut_preview_out=$(policy "$host" --revert 2>&1) || \
+  fail "revert preview failed on unclear cut-off step: $cut_preview_out"
+if grep -Fq 'remove the receipt and the copies' <<<"$cut_preview_out"; then
+  fail "revert preview contradicted itself on unclear step: $cut_preview_out"
+fi
+cut_revert_out=$(policy "$host" --revert --apply 2>&1) || \
+  fail "revert failed on unclear cut-off step: $cut_revert_out"
+grep -Fq 'unclear' <<<"$cut_revert_out" || fail "revert did not say step is unclear: $cut_revert_out"
+grep -Fq '/var/lib/agent-workstation-kit/resource-policy/backups/_etc_systemd_user_agent-work.slice' <<<"$cut_revert_out" || \
+  fail "revert did not name kept backup path: $cut_revert_out"
+grep -Fq 'edited after cut-off rename' "$host/etc/systemd/user/agent-work.slice" || \
+  fail 'revert overwrote file edited after cut-off rename'
+[[ -f "$cut_backup" ]] || fail 'revert deleted backup of unclear cut-off step'
+grep -Fq 'original before cut-off rename' "$cut_backup" || fail 'kept backup content was altered'
+[[ -f "$cut_receipt" ]] || fail 'revert deleted receipt of unclear cut-off step'
+[[ ! -e "$host/etc/systemd/user/agent.slice.d/50-agent-workstation-kit.conf" ]] || \
+  fail 'revert did not put back earlier step agent.slice.d/50-agent-workstation-kit.conf'
+
+# KTR118 point 3: undo refuses a pipe (FIFO) at a managed file path before
+# anything opens it (without hanging).
+host=$(new_host revert-refuse-fifo 64)
+policy "$host" --apply >/dev/null
+rm -f "$host/etc/systemd/user/agent-work.slice"
+mkfifo "$host/etc/systemd/user/agent-work.slice"
+revert_fifo_out="$work/revert-refuse-fifo.out"
+revert_fifo_rc=0
+python3 - "$revert_fifo_out" "$BASH" "$script" "$host" "$stubs" "$work/tmp" <<'PY' || revert_fifo_rc=$?
+import os, subprocess, sys
+out_file, bash_bin, script_path, host, stubs, tmp_dir = sys.argv[1:7]
+env = os.environ.copy()
+env["PATH"] = f"{stubs}:{env['PATH']}"
+env["STUB_STATE"] = f"{host}.state"
+env["AWK_RESOURCE_TEST_ROOT"] = host
+env["TMPDIR"] = tmp_dir
+proc = subprocess.run(
+    [bash_bin, script_path, "--agent", "agent-01", "--revert", "--apply"],
+    env=env,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=5,
+    check=False,
+)
+open(out_file, "w", encoding="utf-8").write(proc.stdout)
+sys.exit(proc.returncode)
+PY
+[[ "$revert_fifo_rc" -ne 0 ]] || fail 'revert did not refuse a FIFO at a managed file path'
+grep -Fq 'is not a plain file' "$revert_fifo_out" || \
+  fail "unexpected output on FIFO during revert: $(cat "$revert_fifo_out")"
+[[ -p "$host/etc/systemd/user/agent-work.slice" ]] || fail 'revert modified or removed FIFO managed path'
+
+# KTR112 point 3: refuse anything other than a plain regular file (pipe/FIFO,
+# directory, socket) before anything opens it.
+host=$(new_host refuse-fifo 64)
+mkdir -p "$host/etc/systemd/user"
+mkfifo "$host/etc/systemd/user/agent-work.slice"
+fifo_out="$work/refuse-fifo.out"
+fifo_rc=0
+python3 - "$fifo_out" "$BASH" "$script" "$host" "$stubs" "$work/tmp" <<'PY' || fifo_rc=$?
+import os, subprocess, sys
+out_file, bash_bin, script_path, host, stubs, tmp_dir = sys.argv[1:7]
+env = os.environ.copy()
+env["PATH"] = f"{stubs}:{env['PATH']}"
+env["STUB_STATE"] = f"{host}.state"
+env["AWK_RESOURCE_TEST_ROOT"] = host
+env["TMPDIR"] = tmp_dir
+proc = subprocess.run(
+    [bash_bin, script_path, "--agent", "agent-01"],
+    env=env,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=5,
+    check=False,
+)
+open(out_file, "w", encoding="utf-8").write(proc.stdout)
+sys.exit(proc.returncode)
+PY
+[[ "$fifo_rc" -ne 0 ]] || fail 'preview did not refuse a FIFO at a managed file path'
+grep -Fq 'is not a plain file' "$fifo_out" || \
+  fail "unexpected output on FIFO managed path: $(cat "$fifo_out")"
+
+host=$(new_host refuse-dir 64)
+mkdir -p "$host/etc/systemd/user/agent-work.slice"
+if out=$(policy "$host" 2>&1); then
+  fail 'preview did not refuse a directory at a managed file path'
+fi
+grep -Fq 'is not a plain file' <<<"$out" || \
+  fail "unexpected output on directory managed path: $out"
+
+host=$(new_host refuse-socket 64)
+mkdir -p "$host/etc/systemd/user"
+python3 - "$host/etc/systemd/user" <<'PY'
+import os, socket, sys
+os.chdir(sys.argv[1])
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.bind("agent-work.slice")
+sock.close()
+PY
+if out=$(policy "$host" 2>&1); then
+  fail 'preview did not refuse a socket at a managed file path'
+fi
+grep -Fq 'is not a plain file' <<<"$out" || \
+  fail "unexpected output on socket managed path: $out"
+
+# KTR126 point 1: a backup is never overwritten. First apply ends after taking
+# the backup and before recording that step in the receipt (then revert clears
+# earlier steps leaving the orphaned backup); the live file is edited; second
+# apply keeps the older backup, writes a numbered backup (.1), names it in the
+# receipt and warns; undo restores the second content while keeping the first
+# backup untouched so both older contents are there.
+host=$(new_host backup-no-clobber 64)
+mkdir -p "$host/etc/systemd/user"
+printf '# first version before interrupted apply\n' >"$host/etc/systemd/user/agent-work.slice"
+cut_after_backup_stubs="$work/cut-after-backup-stubs"
+mkdir -p "$cut_after_backup_stubs"
+cat >"$cut_after_backup_stubs/sync" <<EOF
+#!/bin/sh
+for arg in "\$@"; do
+  if [ "\$arg" = "$host/var/lib/agent-workstation-kit/resource-policy/installed/_etc_systemd_user_agent-work.slice.agent-workstation-tmp" ]; then
+    exit 1
+  fi
+done
+exec "$stubs/sync" "\$@"
+EOF
+chmod 0755 "$cut_after_backup_stubs/sync"
+if EXTRA_STUBS="$cut_after_backup_stubs" policy "$host" --apply >/dev/null 2>&1; then
+  fail 'first apply did not stop after backup and before recording step'
+fi
+first_backup="$host/var/lib/agent-workstation-kit/resource-policy/backups/_etc_systemd_user_agent-work.slice"
+[[ -f "$first_backup" ]] || fail 'first apply did not create backup before stopping'
+policy "$host" --revert --apply >/dev/null 2>&1 || fail 'cleanup revert of earlier steps failed'
+[[ -f "$first_backup" ]] || fail 'revert deleted orphaned backup from interrupted first apply'
+printf '# second version edited before second apply\n' >"$host/etc/systemd/user/agent-work.slice"
+second_apply_out=$(policy "$host" --apply 2>&1) || fail "second apply failed: $second_apply_out"
+grep -Fq 'An older backup of /etc/systemd/user/agent-work.slice already lies at' <<<"$second_apply_out" || \
+  fail "second apply did not warn about existing older backup: $second_apply_out"
+second_backup="$host/var/lib/agent-workstation-kit/resource-policy/backups/_etc_systemd_user_agent-work.slice.1"
+[[ -f "$second_backup" ]] || fail 'second apply did not write numbered backup .1'
+grep -Fq 'first version before interrupted apply' "$first_backup" || fail 'second apply overwrote the first backup'
+grep -Fq 'second version edited before second apply' "$second_backup" || fail 'second backup lacks second version'
+grep -Fq $'\t_etc_systemd_user_agent-work.slice.1\t' "$host/var/lib/agent-workstation-kit/resource-policy/receipt.tsv" || \
+  fail 'receipt did not record numbered backup name .1'
+policy "$host" --revert --apply >/dev/null 2>&1 || fail 'second undo failed'
+grep -Fq 'second version edited before second apply' "$host/etc/systemd/user/agent-work.slice" || \
+  fail 'second undo did not restore second version'
+[[ -f "$first_backup" ]] || fail 'second undo deleted the older first backup'
+grep -Fq 'first version before interrupted apply' "$first_backup" || \
+  fail 'older first backup content was altered during second undo'
+
+# KTR126 point 2: when deleting a backup fails (read-only backups folder), the
+# helper returns the fault, the receipt stays, and undo fails saying it is not
+# complete.
+if [[ "$(id -u)" -ne 0 ]]; then
+  host=$(new_host backup-delete-fails 64)
+  policy "$host" --apply >/dev/null
+  backups_ro="$host/var/lib/agent-workstation-kit/resource-policy/backups"
+  ro_receipt="$host/var/lib/agent-workstation-kit/resource-policy/receipt.tsv"
+  chmod 0500 "$backups_ro"
+  ro_rc=0
+  ro_out=$(policy "$host" --revert --apply 2>&1) || ro_rc=$?
+  chmod 0700 "$backups_ro"
+  [[ "$ro_rc" -ne 0 ]] || fail "revert exited 0 despite failing to delete backup in unwritable folder: $ro_out"
+  grep -Fq 'Revert is not complete' <<<"$ro_out" || fail "revert did not say it is not complete: $ro_out"
+  [[ -f "$ro_receipt" ]] || fail 'receipt was deleted even though backup deletion failed'
+  [[ -f "$backups_ro/_etc_sysctl.d_60-agent-workstation-swap.conf" ]] || fail 'expected backup file missing'
+fi
+
+# KTR131 point 1: an older backup with identical bytes but a different mode is
+# never reused. Second apply allocates .1 with the live file's mode; undo
+# restores the live file's own mode and keeps the older backup intact.
+host=$(new_host backup-same-bytes-other-mode 64)
+mkdir -p "$host/etc/systemd/user"
+printf '# same bytes across both applies\n' >"$host/etc/systemd/user/agent-work.slice"
+chmod 0600 "$host/etc/systemd/user/agent-work.slice"
+cut_after_mode_backup_stubs="$work/cut-after-mode-backup-stubs"
+mkdir -p "$cut_after_mode_backup_stubs"
+cat >"$cut_after_mode_backup_stubs/sync" <<EOF
+#!/bin/sh
+for arg in "\$@"; do
+  if [ "\$arg" = "$host/var/lib/agent-workstation-kit/resource-policy/installed/_etc_systemd_user_agent-work.slice.agent-workstation-tmp" ]; then
+    exit 1
+  fi
+done
+exec "$stubs/sync" "\$@"
+EOF
+chmod 0755 "$cut_after_mode_backup_stubs/sync"
+if EXTRA_STUBS="$cut_after_mode_backup_stubs" policy "$host" --apply >/dev/null 2>&1; then
+  fail 'first apply (same-bytes-other-mode) did not stop after backup'
+fi
+first_mode_backup="$host/var/lib/agent-workstation-kit/resource-policy/backups/_etc_systemd_user_agent-work.slice"
+[[ -f "$first_mode_backup" && "$(file_mode "$first_mode_backup")" == 600 ]] || \
+  fail 'first apply did not save mode 600 backup'
+policy "$host" --revert --apply >/dev/null 2>&1 || fail 'cleanup revert (same-bytes-other-mode) failed'
+[[ -f "$first_mode_backup" && "$(file_mode "$first_mode_backup")" == 600 ]] || \
+  fail 'cleanup revert altered or removed mode 600 backup'
+chmod 0640 "$host/etc/systemd/user/agent-work.slice"
+mode_apply_out=$(policy "$host" --apply 2>&1) || fail "second apply (same-bytes-other-mode) failed: $mode_apply_out"
+grep -Fq 'An older backup of /etc/systemd/user/agent-work.slice already lies at' <<<"$mode_apply_out" || \
+  fail "second apply did not warn about older backup with different mode: $mode_apply_out"
+second_mode_backup="$host/var/lib/agent-workstation-kit/resource-policy/backups/_etc_systemd_user_agent-work.slice.1"
+[[ -f "$second_mode_backup" && "$(file_mode "$second_mode_backup")" == 640 ]] || \
+  fail 'second apply did not create numbered backup .1 with mode 640'
+[[ "$(file_mode "$first_mode_backup")" == 600 ]] || \
+  fail 'second apply altered older mode 600 backup'
+grep -Fq $'\t_etc_systemd_user_agent-work.slice.1\t' "$host/var/lib/agent-workstation-kit/resource-policy/receipt.tsv" || \
+  fail 'receipt did not record numbered backup .1 for different mode'
+policy "$host" --revert --apply >/dev/null 2>&1 || fail 'second undo (same-bytes-other-mode) failed'
+[[ "$(file_mode "$host/etc/systemd/user/agent-work.slice")" == 640 ]] || \
+  fail "undo restored wrong mode on live file: $(file_mode "$host/etc/systemd/user/agent-work.slice")"
+grep -Fq 'same bytes across both applies' "$host/etc/systemd/user/agent-work.slice" || \
+  fail 'undo lost live file content'
+[[ -f "$first_mode_backup" && "$(file_mode "$first_mode_backup")" == 600 ]] || \
+  fail 'undo deleted or altered older mode 600 backup'
+[[ ! -e "$second_mode_backup" ]] || \
+  fail 'undo left behind the undone numbered backup .1'
+
+# KTR141 path 1: after an interrupted removal (begin ... removed, no done), if
+# the live file keeps the backup's bytes but its mode changed, revert must
+# treat it as changed and leave it alone with the same message as changed bytes.
+host=$(new_host interrupted-remove-rights 64)
+policy "$host" --apply >/dev/null
+rm_receipt="$host/var/lib/agent-workstation-kit/resource-policy/receipt.tsv"
+rm_backups="$host/var/lib/agent-workstation-kit/resource-policy/backups"
+mkdir -p "$host/etc/systemd/user"
+printf '# original note\n' >"$rm_backups/_etc_systemd_user_removed-note.conf"
+chmod 0640 "$rm_backups/_etc_systemd_user_removed-note.conf"
+printf '# original note\n' >"$host/etc/systemd/user/removed-note.conf"
+chmod 0600 "$host/etc/systemd/user/removed-note.conf"
+grep -v $'^state\t' "$rm_receipt" >"$work/ktr141-rm-receipt.tmp"
+printf 'begin\t99\tfile\t/etc/systemd/user/removed-note.conf\tremoved\t_etc_systemd_user_removed-note.conf\t-\n' >>"$work/ktr141-rm-receipt.tmp"
+mv "$work/ktr141-rm-receipt.tmp" "$rm_receipt"
+rm_rc=0
+rm_out=$(policy "$host" --revert --apply 2>&1) || rm_rc=$?
+[[ "$rm_rc" -ne 0 ]] || fail "revert overwrote file with changed mode after interrupted removal: $rm_out"
+grep -Fq '/etc/systemd/user/removed-note.conf was recreated after apply' <<<"$rm_out" || \
+  fail "unexpected message on interrupted removal mode change: $rm_out"
+[[ "$(file_mode "$host/etc/systemd/user/removed-note.conf")" == 600 ]] || \
+  fail "revert changed mode of live file after interrupted removal: $(file_mode "$host/etc/systemd/user/removed-note.conf")"
+
+# KTR141 path 2: after an interrupted replacement/revert where live bytes match
+# the backup but mode changed, revert must refuse with the same message as
+# changed bytes and leave the live file untouched.
+host=$(new_host interrupted-replace-rights 64)
+policy "$host" --apply >/dev/null
+rep_receipt="$host/var/lib/agent-workstation-kit/resource-policy/receipt.tsv"
+stop_n=$(awk -F'\t' '$1=="begin"{ids[++n]=$2; p[n]=$4} END{for(i=n;i>=1;i--){k++; if(p[i]=="/etc/sysctl.d/60-agent-workstation-swap.conf"){print k; exit}}}' "$rep_receipt")
+[[ -n "$stop_n" ]] || fail 'could not locate swap conf step in receipt'
+if AWK_RESOURCE_TEST_STOP_AFTER=$stop_n policy "$host" --revert --apply >/dev/null 2>&1; then
+  fail 'revert did not stop at swap conf step'
+fi
+chmod 0600 "$host/etc/sysctl.d/60-agent-workstation-swap.conf"
+rep_rc=0
+rep_out=$(policy "$host" --revert --apply 2>&1) || rep_rc=$?
+[[ "$rep_rc" -ne 0 ]] || fail "revert overwrote file with changed mode after interrupted replacement: $rep_out"
+grep -Fq '/etc/sysctl.d/60-agent-workstation-swap.conf changed after apply' <<<"$rep_out" || \
+  fail "unexpected message on interrupted replacement mode change: $rep_out"
+[[ "$(file_mode "$host/etc/sysctl.d/60-agent-workstation-swap.conf")" == 600 ]] || \
+  fail "revert changed mode of live file after interrupted replacement: $(file_mode "$host/etc/sysctl.d/60-agent-workstation-swap.conf")"
+
+[[ "$(host_state)" == "$host_before" ]] || fail 'the resource policy tests changed a path outside the test folder'
 
 printf 'Resource policy tests passed.\n'

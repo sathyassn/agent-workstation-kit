@@ -11,7 +11,7 @@ macOS has a list for this: System Settings, Spotlight, Search Privacy. No
 supported command changes it, so a person adds and removes the folders. The kit
 names them, checks the list, and records which folders were left out before.
 
-## What it changes
+## Changes
 
 | | Changed by |
 |---|---|

@@ -54,7 +54,9 @@ The shared agent account is never added to the root-equivalent docker group.
 EOF
 
 run apt-get update
-run env DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}"
+# --no-remove: apt stops instead of removing a package that conflicts, such as
+# an installed Docker.
+run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove "${packages[@]}"
 
 cat <<EOF
 

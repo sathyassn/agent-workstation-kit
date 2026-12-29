@@ -20,6 +20,8 @@ import argparse
 import ctypes
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+import errno
+import fcntl
 import fnmatch
 import json
 import os
@@ -1540,20 +1542,231 @@ def _default_pid_alive(pid: int, *, proc_root: Path = Path("/proc")) -> bool:
         return True
 
 
-def append_incident_log(log_file: Path, record: dict[str, object]) -> None:
-    """Append one record. A full disk must not end the watch, so it only reports."""
-    line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+def _is_os_root_symlink(path: Path, st: os.stat_result) -> bool:
+    if sys.platform != "darwin" or str(path) not in ("/var", "/tmp", "/etc"):
+        return False
     try:
-        log_file.parent.mkdir(parents=True, exist_ok=True)
+        return st.st_uid == 0 and os.readlink(path) == f"private/{path.name}"
+    except OSError:
+        return False
+
+
+def _ensure_log_parent_dir(parent: Path) -> None:
+    """Walk every ancestor of parent without following symlinks, and create
+    missing directories with mode 0700 only on directories created by this call."""
+    abs_parent = Path(os.path.abspath(str(parent)))
+    missing: list[Path] = []
+    seen_existing = False
+    cur = abs_parent
+    while True:
+        if cur == Path(cur.anchor):
+            break
         try:
-            os.chmod(log_file.parent, 0o700)
-        except OSError:
-            pass
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
-        fd = os.open(str(log_file), flags, 0o600)
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            if not seen_existing:
+                missing.append(cur)
+            cur = cur.parent
+            continue
+        seen_existing = True
+        if stat.S_ISLNK(st.st_mode):
+            if not _is_os_root_symlink(cur, st):
+                raise OSError(errno.ELOOP, "symbolic link in log directory path", str(cur))
+        elif not stat.S_ISDIR(st.st_mode):
+            raise OSError(errno.ENOTDIR, "not a directory", str(cur))
+        cur = cur.parent
+    for directory in reversed(missing):
         try:
-            os.write(fd, line.encode("utf-8"))
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            st = os.lstat(directory)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise OSError(errno.ENOTDIR, "not a directory", str(directory))
+        else:
+            try:
+                os.chmod(directory, 0o700)
+            except OSError:
+                pass
+
+
+CUT_LINE_MARK = "cut_line_before"
+
+
+def _own_record(raw_line: bytes) -> dict[str, object] | None:
+    try:
+        parsed = json.loads(raw_line.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(parsed, dict) or parsed.get("schema") != SCHEMA_VERSION:
+        return None
+    return parsed
+
+
+def _inspect_watchdog_log(fd: int) -> tuple[bool, bool, bool]:
+    """Return (is_own, ends_with_newline, tail_cut) for the open existing log.
+
+    is_own is True only when every non-empty line is a record of this
+    watchdog, apart from lines that a stop or a power cut left incomplete:
+    the last line when it has no newline (tail_cut), and an earlier line only
+    when the record right after it carries CUT_LINE_MARK. An incomplete line
+    stays in the log, so nothing that was in the file is lost.
+    """
+    os.lseek(fd, 0, os.SEEK_SET)
+    chunks: list[bytes] = []
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    raw = b"".join(chunks)
+    if not raw:
+        # An empty plain file with the right owner and rights (checked by the
+        # caller) counts as a new log, e.g. after a first append failed to lock.
+        return True, True, False
+    ends_with_newline = raw.endswith(b"\n")
+    lines = [line for line in raw.split(b"\n") if line.strip()]
+    saw_record = False
+    for index, line in enumerate(lines):
+        if _own_record(line) is not None:
+            saw_record = True
+            continue
+        if index == len(lines) - 1 and not ends_with_newline:
+            return saw_record, False, True
+        following = _own_record(lines[index + 1]) if index + 1 < len(lines) else None
+        if following is None or following.get(CUT_LINE_MARK) is not True:
+            return False, ends_with_newline, False
+    return saw_record, ends_with_newline, False
+
+
+def _is_own_watchdog_log(fd: int) -> bool:
+    """Return True only when the open existing log holds records of this
+    watchdog, as _inspect_watchdog_log decides."""
+    return _inspect_watchdog_log(fd)[0]
+
+
+LOG_LOCK_TIMEOUT_SECONDS = 0.25
+LOG_LOCK_POLL_SECONDS = 0.01
+
+
+def _acquire_log_lock(
+    fd: int,
+    *,
+    timeout: float = LOG_LOCK_TIMEOUT_SECONDS,
+    poll: float = LOG_LOCK_POLL_SECONDS,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
+    """Take an exclusive non-blocking lock on fd within timeout, or raise OSError."""
+    deadline = monotonic() + max(0.0, timeout)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                raise
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise OSError(errno.EAGAIN, "could not lock log file in time") from exc
+            sleep_fn(min(poll, remaining))
+
+
+def _write_whole(fd: int, data: bytes, size_before: int) -> None:
+    """Write data at the end of fd. When the write stops short, cut back to
+    size_before only if the file still ends right where this run's own write
+    ended, so another writer's later bytes are never cut."""
+    written = 0
+    try:
+        written = os.write(fd, data)
+        if written != len(data):
+            raise OSError(errno.EIO, f"wrote {written} of {len(data)} bytes")
+    except OSError:
+        if written > 0:
+            try:
+                if os.fstat(fd).st_size == size_before + written:
+                    os.ftruncate(fd, size_before)
+            except OSError:
+                pass
+        raise
+
+
+def append_incident_log(
+    log_file: Path,
+    record: dict[str, object],
+    *,
+    lock_timeout: float = LOG_LOCK_TIMEOUT_SECONDS,
+) -> None:
+    """Append one record. Walks ancestors without following links, opens
+    nonblocking, takes one exclusive lock around inspection, write and
+    rollback, verifies provenance on existing logs, creates new logs
+    owner-only (0600), and only reports errors so a log failure never ends
+    the watch."""
+    stamped: dict[str, object] = {"schema": SCHEMA_VERSION, **record}
+    line = json.dumps(stamped, sort_keys=True, separators=(",", ":")) + "\n"
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    try:
+        _ensure_log_parent_dir(log_file.parent)
+        fd = -1
+        created = False
+        try:
+            fd = os.open(
+                str(log_file),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | os.O_NOFOLLOW | nonblock,
+                0o600,
+            )
+            created = True
+        except FileExistsError:
+            fd = os.open(
+                str(log_file),
+                os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | nonblock,
+            )
+        locked = False
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise OSError(errno.EINVAL, "log path is not a plain regular file", str(log_file))
+            if created:
+                os.fchmod(fd, 0o600)
+            _acquire_log_lock(fd, timeout=lock_timeout)
+            locked = True
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise OSError(errno.EINVAL, "log path is not a plain regular file", str(log_file))
+            prefix = ""
+            if not created:
+                if st.st_uid != os.geteuid():
+                    raise OSError(errno.EACCES, "existing log file is not owned by this account", str(log_file))
+                if stat.S_IMODE(st.st_mode) & 0o077:
+                    raise OSError(errno.EACCES, "existing log file is readable or writable by group/others", str(log_file))
+                is_own, ends_with_newline, tail_cut = _inspect_watchdog_log(fd)
+                if not is_own:
+                    raise OSError(errno.EACCES, "existing file is not a log of this watchdog", str(log_file))
+                if tail_cut:
+                    # Keep the incomplete line as it is and vouch for it, so
+                    # later runs still know the log as their own.
+                    stamped[CUT_LINE_MARK] = True
+                    line = json.dumps(stamped, sort_keys=True, separators=(",", ":")) + "\n"
+                if not ends_with_newline:
+                    prefix = "\n"
+            size_before = os.fstat(fd).st_size
+            try:
+                _write_whole(fd, (prefix + line).encode("utf-8"), size_before)
+            except OSError:
+                if created:
+                    # Remove a newly created file only if it holds nothing
+                    # after taking the failed write back.
+                    try:
+                        if os.fstat(fd).st_size == 0:
+                            os.unlink(str(log_file))
+                    except OSError:
+                        pass
+                raise
         finally:
+            if locked:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
             os.close(fd)
     except OSError as exc:
         print(f"cannot write the log: {exc.strerror}: {line}", file=sys.stderr, end="", flush=True)

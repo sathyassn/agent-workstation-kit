@@ -61,7 +61,7 @@ printf '%s  %s\n' "$driver_sha256" "$archive" | sha256sum --check --status || di
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install --yes --no-install-recommends build-essential curl debhelper dh-dkms dkms linux-headers-generic linux-headers-"$(uname -r)" mokutil
+apt-get install --yes --no-remove --no-install-recommends build-essential curl debhelper dh-dkms dkms linux-headers-generic linux-headers-"$(uname -r)" mokutil
 runuser -u "$build_user" -- tar --extract --gzip --file "$archive" --directory "$work_dir"
 source_dir="$work_dir/r8127-dkms-$driver_commit"
 [[ -d "$source_dir/debian" ]] || die 'Verified archive has an unexpected layout.'
@@ -70,7 +70,7 @@ source_dir="$work_dir/r8127-dkms-$driver_commit"
 runuser -u "$build_user" -- sh -c 'cd "$1" && exec dpkg-buildpackage --build=binary --no-sign' sh "$source_dir"
 package=$(find "$work_dir" -maxdepth 1 -type f -name 'r8127-dkms_*.deb' -print -quit)
 [[ -n "$package" ]] || die 'DKMS package was not produced.'
-apt-get install --yes "$package"
+apt-get install --yes --no-remove "$package"
 
 dkms status | grep -F r8127 || die 'r8127 is not registered with DKMS.'
 signer=$(modinfo -F signer r8127 2>/dev/null || true)

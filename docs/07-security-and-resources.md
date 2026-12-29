@@ -297,8 +297,12 @@ slices from the receipt, not from a new reading, and checks the values systemd
 holds for both slices (parsing systemd timespans for `CPUQuotaPerSecUSec`).
 
 Every file is written to a temporary file in its destination folder, flushed
-to disk, then renamed over the destination, so a file is either the old or the
-new version. Apply and revert hold an exclusive lock on a persistent file,
+to disk, checked against the live file directly before replacement, and then
+renamed over the destination, so a file is either the old or the new version.
+Between the last check and the rename a very short moment stays, because POSIX
+rename has no compare-and-swap on an existing file; a pre-change backup copy
+is kept so a save in that instant can be recovered. Apply and revert hold an
+exclusive lock on a persistent file,
 `/var/lib/agent-workstation-kit/resource-policy.lock` (`0600` in a `0755`
 root-owned parent), which revert never removes even when it deletes
 `resource-policy/`, so two runs never interleave. Before locking, the script
@@ -343,6 +347,18 @@ automated because it can destroy homes, credentials, or project state. The
 pilot rollback exercise must therefore use the documented recovery console,
 reviewed package rollback, and backup/restore plan—not a generic destructive
 uninstall command.
+
+### Worktree clean-up
+
+`scripts/proactive-worktree-cleanup.sh` previews by default (`--dry-run`) and
+only removes merged worktrees when run by hand with `--apply`. An ignored
+folder counts as made by a tool only when the tool's own mark lies directly in
+it with the right content: `target/` with `CACHEDIR.TAG` and its signature
+line, `.venv/` or `venv/` with `pyvenv.cfg`, `node_modules/` with
+`.package-lock.json`, `.modules.yaml` or `.yarn-state.yml`, or `__pycache__/`
+holding only `.pyc` files. Known limit: a file of your own that you put inside
+such a marked tool folder is deleted with the worktree; the preview names these
+folders. Without that mark, every ignored file keeps the worktree and is named.
 
 ## Human approval boundaries
 

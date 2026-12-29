@@ -70,7 +70,7 @@ In doubt the login counts as a person's:
   `apply --login-used-by person --apply` then takes the mode back and stores
   `person`. A mode that `wskit` wrote for agents never counts as your choice.
 
-## What each answer writes
+## Effect of each answer
 
 The files are `~/.claude/settings.json`, `~/.codex/config.toml`,
 `~/.grok/config.toml` and `~/.gemini/antigravity-cli/settings.json`. Other
@@ -149,7 +149,7 @@ without questions, use the settings from the table "No-prompts defaults".
 
 For `agy`, `accept-edits` changes files without asking, and `plan` only plans.
 
-### Where the modes come from
+### Source of the modes
 
 Read on 24 December 2026, together with the help of the named version. The
 programs change their defaults, so check again after a large update.

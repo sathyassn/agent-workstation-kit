@@ -6,7 +6,8 @@
 #   - Only linked worktrees directly inside <repo>/.worktrees/<name> are eligible.
 #     Primary repository checkouts and out-of-repo worktrees are never touched.
 #   - Never forces worktree removal (no force flag on git worktree remove).
-#   - Never force-deletes branches (uses lowercase git branch -d exclusively).
+#   - Never force-deletes branches (deletes strictly merged, unchecked-out
+#     branches atomically against the pinned tip with git update-ref -d).
 #   - Skips any worktree matching cleanup exclusions, keep-list globs,
 #     transient landing lanes (.land-*), locked worktrees, active Orca workers,
 #     live OS processes or cwd matches (Linux /proc + fuser and macOS lsof),
@@ -18,6 +19,9 @@
 
 set -euo pipefail
 umask 0022
+# `git status` may otherwise write the index of a worktree it looks at, so a
+# preview would change files.
+export GIT_OPTIONAL_LOCKS=0
 
 MODE="dry-run"
 SCAN_ROOT="${AWK_WORKTREE_SCAN_ROOT:-/srv/work}"
@@ -38,7 +42,7 @@ Usage: proactive-worktree-cleanup.sh [options]
 
 Options:
   --dry-run                 Report eligible removals without modifying git state (default)
-  --apply                   Execute safe worktree removals, prune, and merged branch deletes
+  --apply                   Execute safe worktree removals and merged branch deletes
   --root <dir>              Root directory to scan for git repositories (default: /srv/work)
   --repo <dir>              Restrict scan to a specific git repository (repeatable)
   --base-ref <ref>          Explicit git ref to check merge ancestry against
@@ -140,12 +144,94 @@ for req in git python3; do
   fi
 done
 
+# --json-out replaces only an unedited versioned report of this script, or
+# migrates a recognized unmarked report from the previous release after keeping
+# a durable backup copy. At any other or edited file the run stops before it
+# changes anything.
+JSON_OUT_SNAPSHOT=""
+if [[ -n "$JSON_OUT" ]]; then
+  if ! JSON_OUT_SNAPSHOT=$(python3 - "$JSON_OUT" <<'PY'
+import hashlib, json, os, stat, sys
+
+LEGACY_KEYS = frozenset({
+    "generated_at", "mode", "scan_root", "min_age_hours", "triage_hours",
+    "filesystem_before", "filesystem_after", "reclaimed_bytes_fs_avail_delta",
+    "reclaimed_bytes_worktrees_apparent", "totals", "repos",
+    "worktrees_removed", "worktrees_would_remove", "worktrees_remove_failed",
+    "worktrees_skipped_ignored", "worktrees_missing_folder",
+    "branches_deleted_list", "branches_would_delete_list",
+    "branches_deleted_count_by_repo", "branches_would_delete_count_by_repo",
+    "branches_refused_count_by_repo", "triage_overdue_worktrees",
+})
+OWNED_KEYS = LEGACY_KEYS | frozenset({"tool", "report_version", "branch_recovery_records", "content_sha256"})
+TOTAL_KEYS = frozenset({
+    "repos_scanned", "linked_worktrees_before", "linked_worktrees_after",
+    "worktrees_removed", "worktrees_would_remove", "worktrees_remove_failed",
+    "worktrees_skipped_ignored", "worktrees_missing_folder",
+    "branches_deleted", "branches_would_delete", "branches_refused_or_head_lag",
+    "triage_overdue_worktrees",
+})
+
+path = sys.argv[1]
+flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(path, flags)
+except FileNotFoundError:
+    print("absent")
+    sys.exit(0)
+except OSError:
+    sys.exit(1)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(1)
+    with os.fdopen(fd, "rb") as fh:
+        fd = -1
+        raw = fh.read()
+    data = json.loads(raw.decode("utf-8"))
+except (OSError, UnicodeDecodeError, ValueError):
+    sys.exit(1)
+finally:
+    if fd >= 0:
+        os.close(fd)
+
+if not isinstance(data, dict):
+    sys.exit(1)
+totals = data.get("totals")
+shape_ok = (
+    data.get("mode") in ("dry-run", "apply")
+    and isinstance(data.get("scan_root"), str)
+    and isinstance(totals, dict)
+    and frozenset(totals.keys()) == TOTAL_KEYS
+)
+if not shape_ok:
+    sys.exit(1)
+raw_sha = hashlib.sha256(raw).hexdigest()
+keys = frozenset(data.keys())
+if keys == OWNED_KEYS and data.get("tool") == "proactive-worktree-cleanup" and data.get("report_version") == 1:
+    body = {k: v for k, v in data.items() if k != "content_sha256"}
+    want = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    if data.get("content_sha256") != want:
+        sys.exit(1)
+    print(f"owned|{st.st_dev}|{st.st_ino}|{st.st_uid}|{st.st_gid}|{stat.S_IMODE(st.st_mode)}|{raw_sha}")
+    sys.exit(0)
+if keys in (LEGACY_KEYS, LEGACY_KEYS | frozenset({"branch_recovery_records"})):
+    print(f"legacy|{st.st_dev}|{st.st_ino}|{st.st_uid}|{st.st_gid}|{stat.S_IMODE(st.st_mode)}|{raw_sha}")
+    sys.exit(0)
+sys.exit(1)
+PY
+  ); then
+    echo "ERROR: $JSON_OUT is not a report of this script. Nothing was changed. Name a new file, or move this one away." >&2
+    exit 2
+  fi
+fi
+
 if [[ "$EXCLUSIONS_EXPLICIT" -eq 0 ]]; then
   if [[ -f "${SCAN_ROOT}/cleanup-exclusions.tsv" ]]; then
     EXCLUSION_FILES+=("${SCAN_ROOT}/cleanup-exclusions.tsv")
   fi
 else
-  for ef in "${EXCLUSION_FILES[@]}"; do
+  for ef in "${EXCLUSION_FILES[@]+"${EXCLUSION_FILES[@]}"}"; do
     if [[ ! -f "$ef" ]]; then
       echo "ERROR: exclusions file missing (fail-closed): $ef" >&2
       exit 2
@@ -153,7 +239,7 @@ else
   done
 fi
 
-for kf in "${KEEP_FILES[@]}"; do
+for kf in "${KEEP_FILES[@]+"${KEEP_FILES[@]}"}"; do
   if [[ ! -f "$kf" ]]; then
     echo "ERROR: keep-file missing (fail-closed): $kf" >&2
     exit 2
@@ -162,7 +248,7 @@ done
 
 if [[ -n "${AWK_KEEP_WORKTREES:-}" ]]; then
   IFS=',' read -r -a env_keeps <<<"${AWK_KEEP_WORKTREES}"
-  for pat in "${env_keeps[@]}"; do
+  for pat in "${env_keeps[@]+"${env_keeps[@]}"}"; do
     [[ -n "$pat" ]] && KEEP_PATTERNS+=("$pat")
   done
 fi
@@ -174,7 +260,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 EVENTS_FILE="${TMP_DIR}/events.ndjson"
 : > "$EVENTS_FILE"
 
-for kf in "${KEEP_FILES[@]}"; do
+for kf in "${KEEP_FILES[@]+"${KEEP_FILES[@]}"}"; do
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%%#*}"
     line="${line#"${line%%[![:space:]]*}"}"
@@ -184,7 +270,7 @@ for kf in "${KEEP_FILES[@]}"; do
 done
 
 declare -a EXCLUSION_CHAINS=()
-for ef in "${EXCLUSION_FILES[@]}"; do
+for ef in "${EXCLUSION_FILES[@]+"${EXCLUSION_FILES[@]}"}"; do
   line_no=0
   while IFS=$'\t' read -r col1 col2 col3 _rest || [[ -n "${col1:-}" ]]; do
     line_no=$((line_no + 1))
@@ -315,6 +401,527 @@ PY
 
 realpath_safe() {
   python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+# classify_ignored prints four fields separated by the unit separator (0x1f):
+# the number of ignored files that are no known build output, up to 20 of
+# their names, the number of ignored build entries, and up to 50 of their
+# names. Git names a whole ignored folder as one entry, so a build folder is
+# Each ignored entry in the worktree is checked for a marked tool folder:
+#   - target/ with CACHEDIR.TAG carrying the standard signature line
+#   - .venv/ or venv/ with pyvenv.cfg
+#   - node_modules/ with .package-lock.json, .modules.yaml or .yarn-state.yml
+#   - __pycache__/ holding only plain .pyc files
+# A marked tool folder counts as a whole and is named in the preview. Without
+# that mark, every ignored file keeps the worktree and is named. On a Git error
+# it prints ERR and the reason.
+classify_ignored() {
+  python3 - "$1" <<'PY'
+import json, os, stat, subprocess, sys
+
+SEP = "\x1f"
+wt = sys.argv[1]
+res = subprocess.run(
+    ["git", "-C", wt, "status", "--porcelain", "-z", "--ignored=matching"],
+    capture_output=True,
+    check=False,
+)
+if res.returncode != 0:
+    print(f"ERR{SEP}git_status_ignored_failed{SEP}0{SEP}")
+    sys.exit(0)
+
+CACHEDIR_TAG_SIG = b"Signature: 8a477f597d28d172789f06886806bc55"
+MARKED_TOOL_DIRS = frozenset({"target", ".venv", "venv", "node_modules", "__pycache__"})
+PNPM_MODULES_KEYS = ("hoistPattern:", "layoutVersion:", "packageManager:", "storeDir:", "virtualStoreDir:")
+
+def parts_of(rel_path):
+    return [p for p in rel_path.rstrip("/").split("/") if p and p != "."]
+
+def read_plain_file(full_path, max_bytes=65536):
+    """Read a plain regular file without following links or blocking on pipes."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(full_path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        chunks = []
+        remaining = max_bytes
+        while remaining > 0:
+            chunk = os.read(fd, min(8192, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+def has_valid_cachedir_tag(dir_path):
+    raw = read_plain_file(os.path.join(dir_path, "CACHEDIR.TAG"), max_bytes=4096)
+    if raw is None:
+        return False
+    first_line = raw.splitlines()[0] if raw.splitlines() else b""
+    return first_line == CACHEDIR_TAG_SIG
+
+def has_valid_pyvenv_cfg(dir_path):
+    raw = read_plain_file(os.path.join(dir_path, "pyvenv.cfg"), max_bytes=16384)
+    if raw is None:
+        return False
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    for line in text.splitlines():
+        if not line or line[0].isspace() or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        if key.strip().lower() == "home" and val.strip():
+            return True
+    return False
+
+def has_valid_yarn_state(text):
+    in_metadata = False
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line[0].isspace():
+            in_metadata = line.strip() == "__metadata:"
+            continue
+        if in_metadata:
+            stripped = line.lstrip()
+            if stripped.startswith("version:") and stripped[len("version:"):].strip():
+                return True
+    return False
+
+def has_valid_node_modules_mark(dir_path):
+    lock_raw = read_plain_file(os.path.join(dir_path, ".package-lock.json"), max_bytes=262144)
+    if lock_raw is not None:
+        try:
+            data = json.loads(lock_raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            data = None
+        if isinstance(data, dict) and "lockfileVersion" in data:
+            return True
+    pnpm_raw = read_plain_file(os.path.join(dir_path, ".modules.yaml"), max_bytes=65536)
+    if pnpm_raw is not None:
+        try:
+            text = pnpm_raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = ""
+        if any(line.startswith(PNPM_MODULES_KEYS) for line in text.splitlines()):
+            return True
+    yarn_raw = read_plain_file(os.path.join(dir_path, ".yarn-state.yml"), max_bytes=65536)
+    if yarn_raw is not None:
+        try:
+            text = yarn_raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = ""
+        if has_valid_yarn_state(text):
+            return True
+    return False
+
+def is_only_pyc_pycache(dir_path):
+    try:
+        entries = os.listdir(dir_path)
+    except OSError:
+        return False
+    if not entries:
+        return False
+    for name in entries:
+        if not name.endswith(".pyc"):
+            return False
+        child_path = os.path.join(dir_path, name)
+        try:
+            cst = os.lstat(child_path)
+        except OSError:
+            return False
+        if not stat.S_ISREG(cst.st_mode):
+            return False
+    return True
+
+def is_marked_tool_dir(folder_path, dir_name):
+    try:
+        st = os.lstat(folder_path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return False
+    if dir_name == "target":
+        return has_valid_cachedir_tag(folder_path)
+    if dir_name in (".venv", "venv"):
+        return has_valid_pyvenv_cfg(folder_path)
+    if dir_name == "node_modules":
+        return has_valid_node_modules_mark(folder_path)
+    if dir_name == "__pycache__":
+        return is_only_pyc_pycache(folder_path)
+    return False
+
+def files_of(rel_path):
+    """Names each file in an ignored folder, so that the report names files, not folders."""
+    top = os.path.join(wt, rel_path.rstrip("/"))
+    try:
+        st = os.lstat(top)
+    except OSError:
+        return [rel_path]
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return [rel_path]
+    found = []
+    def on_err(err):
+        bad = getattr(err, "filename", None)
+        found.append(os.path.relpath(bad, wt) if bad else rel_path)
+    for root, dirs, files in os.walk(top, followlinks=False, onerror=on_err):
+        dirs.sort()
+        links = [d for d in dirs if os.path.islink(os.path.join(root, d))]
+        for name in sorted(files + links):
+            found.append(os.path.relpath(os.path.join(root, name), wt))
+    return found or [rel_path]
+
+def classify_entry(rel_path):
+    """Returns (kept_files, marked_tool_folder).
+
+    If rel_path is (or sits inside) a marked tool folder with no symlinked
+    ancestors, returns ([], '<folder>/'). Otherwise returns (files_of(rel_path), None).
+    """
+    parts = parts_of(rel_path)
+    if not parts:
+        return files_of(rel_path), None
+    cur = wt
+    for idx, part in enumerate(parts):
+        cur = os.path.join(cur, part)
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return files_of(rel_path), None
+        if stat.S_ISLNK(st.st_mode):
+            return files_of(rel_path), None
+        if part in MARKED_TOOL_DIRS and stat.S_ISDIR(st.st_mode):
+            if is_marked_tool_dir(cur, part):
+                folder_rel = "/".join(parts[: idx + 1]) + "/"
+                return [], folder_rel
+    return files_of(rel_path), None
+
+def plain(name):
+    return name.replace(SEP, "?").replace("\n", "?").replace(",", "?")
+
+non_build, build = [], []
+for entry in res.stdout.split(b"\0"):
+    if not entry.startswith(b"!! "):
+        continue
+    rel = entry[3:].decode("utf-8", errors="replace")
+    kept_items, marked_folder = classify_entry(rel)
+    if kept_items:
+        non_build.extend(kept_items)
+    elif marked_folder is not None:
+        build.append(marked_folder)
+
+build_folders = sorted(set(build))
+shown_build = [plain(n) for n in build_folders[:50]]
+hidden_build = len(build_folders) - len(shown_build)
+if hidden_build > 0:
+    shown_build.append(f"... (+{hidden_build} more)")
+print(SEP.join([
+    str(len(non_build)), ",".join(plain(n) for n in non_build[:20]),
+    str(len(build_folders)), ",".join(shown_build),
+]))
+PY
+}
+
+build_summary_json() {
+  local fs_after_json=$1
+  python3 - "$MODE" "$SCAN_ROOT" "$TRIAGE_HOURS" "$MIN_AGE_HOURS" "$FS_BEFORE_JSON" "$fs_after_json" "$EVENTS_FILE" <<'PY'
+import json, sys, time
+
+mode, scan_root, triage_h, min_age_h, fs_before_s, fs_after_s, events_path = sys.argv[1:8]
+fs_before = json.loads(fs_before_s)
+fs_after = json.loads(fs_after_s)
+
+events = []
+with open(events_path, "r", encoding="utf-8") as fh:
+    for line in fh:
+        line = line.strip()
+        if line:
+            events.append(json.loads(line))
+
+repos = {}
+wt_removed = []
+wt_would_remove = []
+wt_remove_failed = []
+wt_skipped_ignored = []
+wt_missing_folder = []
+wt_triage = []
+br_deleted = []
+br_would_delete = []
+br_refused = []
+br_recovery = []
+
+for ev in events:
+    k = ev["kind"]
+    if k == "repo_counts":
+        repos[ev["repo"]] = {
+            "base": ev["base"],
+            "linked_before": ev["linked_before"],
+            "linked_after": ev["linked_after"],
+        }
+    elif k == "wt_removed":
+        wt_removed.append(ev)
+    elif k == "wt_would_remove":
+        wt_would_remove.append(ev)
+    elif k == "wt_remove_failed":
+        wt_remove_failed.append(ev)
+    elif k == "wt_skip" and ev.get("reason") == "ignored_files_present":
+        wt_skipped_ignored.append(ev)
+    elif k == "wt_prunable":
+        wt_missing_folder.append(ev)
+    elif k == "wt_skip" and ev.get("triage_overdue"):
+        wt_triage.append(ev)
+    elif k == "branch_deleted":
+        br_deleted.append(ev)
+    elif k == "branch_would_delete":
+        br_would_delete.append(ev)
+    elif k == "branch_recovery_record":
+        br_recovery.append(ev)
+    elif k in ("branch_refused_d", "branch_blocked_head_lag"):
+        br_refused.append(ev)
+
+reclaimed_du = sum(int(x.get("size_bytes", 0)) for x in (wt_removed if mode == "apply" else wt_would_remove))
+
+out = {
+    "tool": "proactive-worktree-cleanup",
+    "report_version": 1,
+    "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    "mode": mode,
+    "scan_root": scan_root,
+    "min_age_hours": int(min_age_h),
+    "triage_hours": int(triage_h),
+    "filesystem_before": fs_before,
+    "filesystem_after": fs_after,
+    "reclaimed_bytes_fs_avail_delta": fs_after["avail_bytes"] - fs_before["avail_bytes"],
+    "reclaimed_bytes_worktrees_apparent": reclaimed_du,
+    "totals": {
+        "repos_scanned": len(repos),
+        "linked_worktrees_before": sum(v["linked_before"] for v in repos.values()),
+        "linked_worktrees_after": sum(v["linked_after"] for v in repos.values()),
+        "worktrees_removed": len(wt_removed),
+        "worktrees_would_remove": len(wt_would_remove),
+        "worktrees_remove_failed": len(wt_remove_failed),
+        "worktrees_skipped_ignored": len(wt_skipped_ignored),
+        "worktrees_missing_folder": len(wt_missing_folder),
+        "branches_deleted": len(br_deleted),
+        "branches_would_delete": len(br_would_delete),
+        "branches_refused_or_head_lag": len(br_refused),
+        "triage_overdue_worktrees": len(wt_triage),
+    },
+    "repos": repos,
+    "worktrees_removed": wt_removed,
+    "worktrees_would_remove": wt_would_remove,
+    "worktrees_remove_failed": wt_remove_failed,
+    "worktrees_skipped_ignored": wt_skipped_ignored,
+    "worktrees_missing_folder": wt_missing_folder,
+    "branch_recovery_records": br_recovery,
+    "branches_deleted_list": br_deleted,
+    "branches_would_delete_list": br_would_delete,
+    "branches_deleted_count_by_repo": dict(sorted(
+        ((r, sum(1 for b in br_deleted if b["repo"] == r)) for r in {b["repo"] for b in br_deleted})
+    )),
+    "branches_would_delete_count_by_repo": dict(sorted(
+        ((r, sum(1 for b in br_would_delete if b["repo"] == r)) for r in {b["repo"] for b in br_would_delete})
+    )),
+    "branches_refused_count_by_repo": dict(sorted(
+        ((r, sum(1 for b in br_refused if b["repo"] == r)) for r in {b["repo"] for b in br_refused})
+    )),
+    "triage_overdue_worktrees": wt_triage,
+}
+import hashlib
+out["content_sha256"] = hashlib.sha256(
+    json.dumps(out, sort_keys=True, separators=(",", ":")).encode("utf-8")
+).hexdigest()
+print(json.dumps(out, indent=2))
+PY
+}
+
+write_json_out_atomic() {
+  local payload=$1
+  [[ -n "$JSON_OUT" ]] || return 0
+  mkdir -p "$(dirname "$JSON_OUT")"
+  local payload_file="${TMP_DIR}/report-payload.json"
+  local next_snap_file="${TMP_DIR}/json-out-next-snap.txt"
+  printf '%s\n' "$payload" >"$payload_file"
+  python3 - "$JSON_OUT" "$payload_file" "$JSON_OUT_SNAPSHOT" "$next_snap_file" <<'PY'
+import hashlib, json, os, stat, sys, tempfile, time
+
+dest, src, expected_snap, next_snap_file = sys.argv[1:5]
+
+LEGACY_KEYS = frozenset({
+    "generated_at", "mode", "scan_root", "min_age_hours", "triage_hours",
+    "filesystem_before", "filesystem_after", "reclaimed_bytes_fs_avail_delta",
+    "reclaimed_bytes_worktrees_apparent", "totals", "repos",
+    "worktrees_removed", "worktrees_would_remove", "worktrees_remove_failed",
+    "worktrees_skipped_ignored", "worktrees_missing_folder",
+    "branches_deleted_list", "branches_would_delete_list",
+    "branches_deleted_count_by_repo", "branches_would_delete_count_by_repo",
+    "branches_refused_count_by_repo", "triage_overdue_worktrees",
+})
+OWNED_KEYS = LEGACY_KEYS | frozenset({"tool", "report_version", "branch_recovery_records", "content_sha256"})
+TOTAL_KEYS = frozenset({
+    "repos_scanned", "linked_worktrees_before", "linked_worktrees_after",
+    "worktrees_removed", "worktrees_would_remove", "worktrees_remove_failed",
+    "worktrees_skipped_ignored", "worktrees_missing_folder",
+    "branches_deleted", "branches_would_delete", "branches_refused_or_head_lag",
+    "triage_overdue_worktrees",
+})
+
+def inspect_dest(path: str):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return "absent", None, None
+    except OSError as exc:
+        raise SystemExit(f"ERROR: {path} is not a report of this script ({exc}).")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f"ERROR: {path} is not a regular file.")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read()
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        raise SystemExit(f"ERROR: {path} is not a report of this script.")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not isinstance(data, dict):
+        raise SystemExit(f"ERROR: {path} is not a report of this script.")
+    totals = data.get("totals")
+    shape_ok = (
+        data.get("mode") in ("dry-run", "apply")
+        and isinstance(data.get("scan_root"), str)
+        and isinstance(totals, dict)
+        and frozenset(totals.keys()) == TOTAL_KEYS
+    )
+    if not shape_ok:
+        raise SystemExit(f"ERROR: {path} is not a report of this script.")
+    raw_sha = hashlib.sha256(raw).hexdigest()
+    keys = frozenset(data.keys())
+    meta = (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
+    if keys == OWNED_KEYS and data.get("tool") == "proactive-worktree-cleanup" and data.get("report_version") == 1:
+        body = {k: v for k, v in data.items() if k != "content_sha256"}
+        want = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        if data.get("content_sha256") != want:
+            raise SystemExit(f"ERROR: {path} was edited and is not replaced.")
+        return f"owned|{st.st_dev}|{st.st_ino}|{st.st_uid}|{st.st_gid}|{stat.S_IMODE(st.st_mode)}|{raw_sha}", raw, meta
+    if keys in (LEGACY_KEYS, LEGACY_KEYS | frozenset({"branch_recovery_records"})):
+        return f"legacy|{st.st_dev}|{st.st_ino}|{st.st_uid}|{st.st_gid}|{stat.S_IMODE(st.st_mode)}|{raw_sha}", raw, meta
+    raise SystemExit(f"ERROR: {path} is edited or not a report of this script.")
+
+def backup_legacy(path: str, raw: bytes) -> str:
+    parent = os.path.dirname(os.path.abspath(path))
+    base = os.path.basename(path)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    for idx in range(1, 101):
+        name = f"{base}.legacy-backup-{stamp}" if idx == 1 else f"{base}.legacy-backup-{stamp}-{idx}"
+        backup = os.path.join(parent, name)
+        try:
+            bfd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            with os.fdopen(bfd, "wb") as bfh:
+                bfd = -1
+                bfh.write(raw)
+                bfh.flush()
+                os.fchmod(bfh.fileno(), 0o600)
+                os.fsync(bfh.fileno())
+        finally:
+            if bfd >= 0:
+                os.close(bfd)
+        dfd = os.open(parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+        return backup
+    raise SystemExit(f"ERROR: cannot allocate legacy backup beside {path}")
+
+with open(src, "rb") as sfh:
+    content_bytes = sfh.read()
+parent = os.path.dirname(os.path.abspath(dest))
+fd, tmp_path = tempfile.mkstemp(prefix=".cleanup-report-", suffix=".tmp", dir=parent)
+try:
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(content_bytes)
+        fh.flush()
+        os.fsync(fh.fileno())
+    cur_snap, cur_raw, cur_meta = inspect_dest(dest)
+    if expected_snap and cur_snap != expected_snap:
+        raise SystemExit(f"ERROR: {dest} changed during run; refusing to overwrite.")
+    if cur_snap == "absent":
+        try:
+            os.link(tmp_path, dest)
+        except FileExistsError:
+            raise SystemExit(f"ERROR: {dest} appeared during run; refusing to overwrite.")
+        os.unlink(tmp_path)
+        tmp_path = ""
+    else:
+        backed_up_raw = None
+        for attempt in range(2):
+            if cur_meta is not None:
+                old_uid, old_gid, old_mode = cur_meta
+                tmp_st = os.lstat(tmp_path)
+                if (old_uid, old_gid) != (tmp_st.st_uid, tmp_st.st_gid):
+                    os.chown(tmp_path, old_uid, old_gid)
+                os.chmod(tmp_path, old_mode)
+                tfd = os.open(tmp_path, os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(tfd)
+                finally:
+                    os.close(tfd)
+            if cur_snap.startswith("legacy|") and cur_raw is not None and cur_raw != backed_up_raw:
+                backup = backup_legacy(dest, cur_raw)
+                backed_up_raw = cur_raw
+                sys.stderr.write(f"KEPT legacy copy of {dest} at {backup}\n")
+            # The check of the live file comes last, directly before the rename,
+            # after rights and old copy are done.
+            final_snap, final_raw, final_meta = inspect_dest(dest)
+            if final_snap == "absent":
+                raise SystemExit(f"ERROR: {dest} disappeared before rename; refusing to overwrite.")
+            if final_snap == cur_snap:
+                os.replace(tmp_path, dest)
+                tmp_path = ""
+                break
+            if attempt == 0:
+                cur_snap, cur_raw, cur_meta = final_snap, final_raw, final_meta
+                continue
+            raise SystemExit(f"ERROR: {dest} changed again before rename; refusing to overwrite.")
+    st_after = os.lstat(dest)
+    new_sha = hashlib.sha256(content_bytes).hexdigest()
+    with open(next_snap_file, "w", encoding="utf-8") as nfh:
+        nfh.write(
+            f"owned|{st_after.st_dev}|{st_after.st_ino}|{st_after.st_uid}|{st_after.st_gid}|{stat.S_IMODE(st_after.st_mode)}|{new_sha}\n"
+        )
+    dir_fd = os.open(parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+except BaseException:
+    if tmp_path:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+    raise
+PY
+  if [[ -f "$next_snap_file" ]]; then
+    JSON_OUT_SNAPSHOT=$(< "$next_snap_file")
+  fi
 }
 
 is_excluded_path() {
@@ -537,7 +1144,8 @@ while IFS= read -r repo || [[ -n "$repo" ]]; do
     fi
 
     if [[ ! -d "$wt_path" || "$wt_prunable" -eq 1 ]]; then
-      emit_event "kind=wt_prunable" "repo=${repo}" "worktree=${wt_path}" "branch=${wt_branch}"
+      emit_event "kind=wt_prunable" "repo=${repo}" "worktree=${wt_path}" "branch=${wt_branch}" \
+        "head=${wt_head}" "reason=folder_missing_left_alone"
       return 0
     fi
 
@@ -604,55 +1212,11 @@ while IFS= read -r repo || [[ -n "$repo" ]]; do
     fi
 
     # Protect non-build ignored files (such as .env, credentials, or local notes)
-    # that `git worktree remove` would otherwise delete silently.
-    local ignored_check ignored_cnt ignored_sample
-    ignored_check=$(python3 - "$wt_path" <<'PY'
-import os, subprocess, sys
-
-wt = sys.argv[1]
-res = subprocess.run(
-    ["git", "-C", wt, "status", "--porcelain", "-z", "--ignored=matching"],
-    capture_output=True,
-    check=False,
-)
-if res.returncode != 0:
-    print("ERR\tgit_status_ignored_failed")
-    sys.exit(0)
-
-SAFE_DIRS = {
-    "node_modules", "target", "build", "dist", ".next", ".turbo", ".nuxt",
-    ".cache", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-    ".venv", "venv", "coverage", ".gradle", "Pods", ".parcel-cache",
-    ".svelte-kit", ".vite", ".angular", "out",
-}
-SAFE_FILES = {".DS_Store", "Thumbs.db"}
-SAFE_SUFFIXES = (".pyc", ".pyo", ".o", ".a", ".so", ".dylib", ".class")
-
-def is_safe_build_artifact(rel_path: str) -> bool:
-    norm = rel_path.rstrip("/")
-    parts = [p for p in norm.split("/") if p and p != "."]
-    if not parts:
-        return False
-    if any(p in SAFE_DIRS for p in parts):
-        return True
-    base = parts[-1]
-    if base in SAFE_FILES:
-        return True
-    return any(base.endswith(suf) for suf in SAFE_SUFFIXES)
-
-non_build = []
-for entry in res.stdout.split(b"\0"):
-    if not entry.startswith(b"!! "):
-        continue
-    rel = entry[3:].decode("utf-8", errors="replace")
-    if not is_safe_build_artifact(rel):
-        non_build.append(rel)
-
-print(f"{len(non_build)}\t{','.join(non_build[:5])}")
-PY
-)
-    ignored_cnt="${ignored_check%%$'\t'*}"
-    ignored_sample="${ignored_check#*$'\t'}"
+    # that `git worktree remove` would otherwise delete silently. Name the
+    # ignored build output that would go with the worktree.
+    local ignored_check ignored_cnt ignored_sample build_cnt build_names
+    ignored_check=$(classify_ignored "$wt_path")
+    IFS=$'\x1f' read -r ignored_cnt ignored_sample build_cnt build_names <<<"$ignored_check"
     if [[ "$ignored_cnt" == "ERR" ]]; then
       emit_event "kind=wt_skip" "repo=${repo}" "worktree=${wt_path}" "branch=${wt_branch}" \
         "reason=git_status_ignored_failed" "age_hours_float=${age_h}" "last_commit_date=${last_commit_date}"
@@ -677,13 +1241,40 @@ PY
     size_bytes=$(get_dir_bytes "$wt_path")
 
     if [[ "$MODE" == "dry-run" ]]; then
+      if [[ "$build_cnt" =~ ^[1-9][0-9]*$ ]]; then
+        printf 'PREVIEW would remove worktree %s (marked tool folders deleted as a whole: %s)\n' \
+          "$wt_path" "$build_names" >&2
+      fi
       emit_event "kind=wt_would_remove" "repo=${repo}" "worktree=${wt_path}" "branch=${wt_branch}" \
-        "head=${wt_head}" "base=${base_ref}" "size_bytes=${size_bytes}" "age_hours_float=${age_h}"
+        "head=${wt_head}" "base=${base_ref}" "size_bytes=${size_bytes}" "age_hours_float=${age_h}" \
+        "ignored_build_count_int=${build_cnt}" "ignored_build_names=${build_names}"
     else
+      # Recheck clean status and ignored files right before deletion so a
+      # file added while inspecting the worktree is not removed.
+      local recheck_status recheck_ign recheck_cnt recheck_sample
+      if ! recheck_status=$(git -C "$wt_path" status --porcelain 2>/dev/null) || [[ -n "$recheck_status" ]]; then
+        emit_event "kind=wt_skip" "repo=${repo}" "worktree=${wt_path}" "branch=${wt_branch}" \
+          "reason=changed_before_remove" "age_hours_float=${age_h}" "last_commit_date=${last_commit_date}"
+        return 0
+      fi
+      recheck_ign=$(classify_ignored "$wt_path")
+      IFS=$'\x1f' read -r recheck_cnt recheck_sample _ _ <<<"$recheck_ign"
+      if [[ "$recheck_cnt" =~ ^[1-9][0-9]*$ ]]; then
+        emit_event "kind=wt_skip" "repo=${repo}" "worktree=${wt_path}" "branch=${wt_branch}" \
+          "reason=ignored_files_present" "ignored_non_build_int=${recheck_cnt}" \
+          "ignored_sample=${recheck_sample}" "age_hours_float=${age_h}" "last_commit_date=${last_commit_date}"
+        return 0
+      fi
+      if [[ "$recheck_cnt" != "0" ]]; then
+        emit_event "kind=wt_skip" "repo=${repo}" "worktree=${wt_path}" "branch=${wt_branch}" \
+          "reason=git_status_ignored_failed" "age_hours_float=${age_h}" "last_commit_date=${last_commit_date}"
+        return 0
+      fi
       local rm_err=""
       if rm_err=$(git -C "$repo" worktree remove "$wt_path" 2>&1); then
         emit_event "kind=wt_removed" "repo=${repo}" "worktree=${wt_path}" "branch=${wt_branch}" \
-          "head=${wt_head}" "base=${base_ref}" "size_bytes=${size_bytes}" "age_hours_float=${age_h}"
+          "head=${wt_head}" "base=${base_ref}" "size_bytes=${size_bytes}" "age_hours_float=${age_h}" \
+          "ignored_build_count_int=${build_cnt}" "ignored_build_names=${build_names}"
       else
         emit_event "kind=wt_remove_failed" "repo=${repo}" "worktree=${wt_path}" "branch=${wt_branch}" \
           "error=${rm_err}"
@@ -712,11 +1303,12 @@ PY
   done < "$WT_LIST_FILE"
   process_worktree
 
-  if [[ "$MODE" == "apply" ]]; then
-    git -C "$repo" worktree prune >/dev/null 2>&1 || true
-  fi
+  # No `git worktree prune`: `git worktree remove` already clears the Git data
+  # of each worktree it removes, and prune would also drop the data of a
+  # worktree whose folder is only missing for now, such as on a disk that is
+  # not connected. Such a worktree is reported and left alone.
 
-  # Count remaining linked worktrees after removal/prune.
+  # Count remaining linked worktrees after removal.
   linked_after=$(git -C "$repo" worktree list --porcelain 2>/dev/null | grep -c '^worktree ' || true)
   if [[ "$linked_after" -gt 0 ]]; then
     linked_after=$((linked_after - 1))
@@ -728,6 +1320,7 @@ PY
   # Merged local branch cleanup (ONLY strictly merged into base_ref, lowercase -d only).
   if [[ "$SKIP_BRANCHES" -eq 0 ]]; then
     BR_LIST_FILE="${TMP_DIR}/branches.txt"
+    br_seq=0
     base_tip_sha=$(git -C "$repo" rev-parse --verify "${base_ref}^{commit}" 2>/dev/null || true)
     git_common_dir=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
     if git -C "$repo" branch --merged "$base_ref" --format='%(refname:short)|%(worktreepath)' >"$BR_LIST_FILE" 2>/dev/null; then
@@ -783,18 +1376,63 @@ PY
             fi
           fi
         fi
+        # The last commit of the branch goes into the report before deletion:
+        # after the delete, the name and its reflog are gone, and this is the
+        # way back to it. Delete only if the ref still points to that exact tip.
+        branch_head=$(git -C "$repo" rev-parse --verify "refs/heads/${bname}^{commit}" 2>/dev/null || echo unknown)
         if [[ "$MODE" == "dry-run" ]]; then
-          if git -C "$repo" merge-base --is-ancestor "refs/heads/${bname}" HEAD >/dev/null 2>&1; then
-            emit_event "kind=branch_would_delete" "repo=${repo}" "branch=${bname}" "base=${base_ref}"
+          if [[ "$branch_head" =~ ^[0-9a-f]{40,64}$ ]] && \
+             git -C "$repo" merge-base --is-ancestor "$branch_head" HEAD >/dev/null 2>&1; then
+            emit_event "kind=branch_would_delete" "repo=${repo}" "branch=${bname}" "head=${branch_head}" "base=${base_ref}"
           else
-            emit_event "kind=branch_blocked_head_lag" "repo=${repo}" "branch=${bname}" "base=${base_ref}"
+            emit_event "kind=branch_blocked_head_lag" "repo=${repo}" "branch=${bname}" "head=${branch_head}" "base=${base_ref}"
           fi
         else
+          if [[ ! "$branch_head" =~ ^[0-9a-f]{40,64}$ ]]; then
+            emit_event "kind=branch_refused_d" "repo=${repo}" "branch=${bname}" "head=${branch_head}" "base=${base_ref}" "error=unresolvable_branch_head"
+            continue
+          fi
+          if [[ "$(git -C "$repo" symbolic-ref -q HEAD 2>/dev/null || true)" == "refs/heads/${bname}" ]] || \
+             git -C "$repo" worktree list --porcelain 2>/dev/null | grep -Fxq "branch refs/heads/${bname}"; then
+            emit_event "kind=branch_skip_checked_out" "repo=${repo}" "branch=${bname}" "worktree=checked_out"
+            continue
+          fi
+          if ! git -C "$repo" merge-base --is-ancestor "$branch_head" "$base_ref" >/dev/null 2>&1 || \
+             ! git -C "$repo" merge-base --is-ancestor "$branch_head" HEAD >/dev/null 2>&1; then
+            emit_event "kind=branch_blocked_head_lag" "repo=${repo}" "branch=${bname}" "head=${branch_head}" "base=${base_ref}"
+            continue
+          fi
+          br_seq=$((br_seq + 1))
+          recovery_ref="refs/agent-workstation-kit/deleted-branches/$(date -u +%Y%m%dT%H%M%SZ)-$$-${br_seq}/${bname}"
+          if ! ref_err=$(git -C "$repo" update-ref "$recovery_ref" "$branch_head" "" 2>&1); then
+            emit_event "kind=branch_refused_d" "repo=${repo}" "branch=${bname}" "head=${branch_head}" "base=${base_ref}" "error=recovery_ref_failed:${ref_err}"
+            continue
+          fi
+          emit_event "kind=branch_recovery_record" "repo=${repo}" "branch=${bname}" "head=${branch_head}" "recovery_ref=${recovery_ref}" "base=${base_ref}"
+          printf 'RECOVERY branch=%s head=%s recovery_ref=%s repo=%s\n' "$bname" "$branch_head" "$recovery_ref" "$repo" >&2
+          if [[ -n "$JSON_OUT" ]]; then
+            pre_del_json=$(build_summary_json "$(get_fs_stats_json "$SCAN_ROOT")")
+            if ! write_json_out_atomic "$pre_del_json"; then
+              git -C "$repo" update-ref -d "$recovery_ref" "$branch_head" >/dev/null 2>&1 || true
+              echo "ERROR: failed to write branch recovery record to $JSON_OUT before deleting $bname" >&2
+              exit 1
+            fi
+          fi
+          # Recheck checkout status right before atomic CAS deletion against
+          # the exact pinned tip (`git update-ref -d <ref> <old>`). If the
+          # branch moved meanwhile, Git refuses the delete and leaves it alone.
+          if [[ "$(git -C "$repo" symbolic-ref -q HEAD 2>/dev/null || true)" == "refs/heads/${bname}" ]] || \
+             git -C "$repo" worktree list --porcelain 2>/dev/null | grep -Fxq "branch refs/heads/${bname}"; then
+            git -C "$repo" update-ref -d "$recovery_ref" "$branch_head" >/dev/null 2>&1 || true
+            emit_event "kind=branch_skip_checked_out" "repo=${repo}" "branch=${bname}" "worktree=checked_out"
+            continue
+          fi
           br_err=""
-          if br_err=$(git -C "$repo" branch -d "$bname" 2>&1); then
-            emit_event "kind=branch_deleted" "repo=${repo}" "branch=${bname}" "base=${base_ref}"
+          if br_err=$(git -C "$repo" update-ref -d "refs/heads/${bname}" "$branch_head" 2>&1); then
+            emit_event "kind=branch_deleted" "repo=${repo}" "branch=${bname}" "head=${branch_head}" "recovery_ref=${recovery_ref}" "base=${base_ref}"
           else
-            emit_event "kind=branch_refused_d" "repo=${repo}" "branch=${bname}" "base=${base_ref}" "error=${br_err}"
+            git -C "$repo" update-ref -d "$recovery_ref" "$branch_head" >/dev/null 2>&1 || true
+            emit_event "kind=branch_refused_d" "repo=${repo}" "branch=${bname}" "head=${branch_head}" "base=${base_ref}" "error=${br_err}"
           fi
         fi
       done < "$BR_LIST_FILE"
@@ -803,103 +1441,9 @@ PY
 done < "$DISCOVERED_REPOS_FILE"
 
 FS_AFTER_JSON=$(get_fs_stats_json "$SCAN_ROOT")
-
-SUMMARY_JSON=$(python3 - "$MODE" "$SCAN_ROOT" "$TRIAGE_HOURS" "$MIN_AGE_HOURS" "$FS_BEFORE_JSON" "$FS_AFTER_JSON" "$EVENTS_FILE" <<'PY'
-import json, sys, time
-
-mode, scan_root, triage_h, min_age_h, fs_before_s, fs_after_s, events_path = sys.argv[1:8]
-fs_before = json.loads(fs_before_s)
-fs_after = json.loads(fs_after_s)
-
-events = []
-with open(events_path, "r", encoding="utf-8") as fh:
-    for line in fh:
-        line = line.strip()
-        if line:
-            events.append(json.loads(line))
-
-repos = {}
-wt_removed = []
-wt_would_remove = []
-wt_remove_failed = []
-wt_skipped_ignored = []
-wt_triage = []
-br_deleted = []
-br_would_delete = []
-br_refused = []
-
-for ev in events:
-    k = ev["kind"]
-    if k == "repo_counts":
-        repos[ev["repo"]] = {
-            "base": ev["base"],
-            "linked_before": ev["linked_before"],
-            "linked_after": ev["linked_after"],
-        }
-    elif k == "wt_removed":
-        wt_removed.append(ev)
-    elif k == "wt_would_remove":
-        wt_would_remove.append(ev)
-    elif k == "wt_remove_failed":
-        wt_remove_failed.append(ev)
-    elif k == "wt_skip" and ev.get("reason") == "ignored_files_present":
-        wt_skipped_ignored.append(ev)
-    elif k == "wt_skip" and ev.get("triage_overdue"):
-        wt_triage.append(ev)
-    elif k == "branch_deleted":
-        br_deleted.append(ev)
-    elif k == "branch_would_delete":
-        br_would_delete.append(ev)
-    elif k in ("branch_refused_d", "branch_blocked_head_lag"):
-        br_refused.append(ev)
-
-reclaimed_du = sum(int(x.get("size_bytes", 0)) for x in (wt_removed if mode == "apply" else wt_would_remove))
-
-out = {
-    "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-    "mode": mode,
-    "scan_root": scan_root,
-    "min_age_hours": int(min_age_h),
-    "triage_hours": int(triage_h),
-    "filesystem_before": fs_before,
-    "filesystem_after": fs_after,
-    "reclaimed_bytes_fs_avail_delta": fs_after["avail_bytes"] - fs_before["avail_bytes"],
-    "reclaimed_bytes_worktrees_apparent": reclaimed_du,
-    "totals": {
-        "repos_scanned": len(repos),
-        "linked_worktrees_before": sum(v["linked_before"] for v in repos.values()),
-        "linked_worktrees_after": sum(v["linked_after"] for v in repos.values()),
-        "worktrees_removed": len(wt_removed),
-        "worktrees_would_remove": len(wt_would_remove),
-        "worktrees_remove_failed": len(wt_remove_failed),
-        "worktrees_skipped_ignored": len(wt_skipped_ignored),
-        "branches_deleted": len(br_deleted),
-        "branches_would_delete": len(br_would_delete),
-        "branches_refused_or_head_lag": len(br_refused),
-        "triage_overdue_worktrees": len(wt_triage),
-    },
-    "repos": repos,
-    "worktrees_removed": wt_removed,
-    "worktrees_would_remove": wt_would_remove,
-    "worktrees_remove_failed": wt_remove_failed,
-    "worktrees_skipped_ignored": wt_skipped_ignored,
-    "branches_deleted_count_by_repo": dict(sorted(
-        ((r, sum(1 for b in br_deleted if b["repo"] == r)) for r in {b["repo"] for b in br_deleted})
-    )),
-    "branches_would_delete_count_by_repo": dict(sorted(
-        ((r, sum(1 for b in br_would_delete if b["repo"] == r)) for r in {b["repo"] for b in br_would_delete})
-    )),
-    "branches_refused_count_by_repo": dict(sorted(
-        ((r, sum(1 for b in br_refused if b["repo"] == r)) for r in {b["repo"] for b in br_refused})
-    )),
-    "triage_overdue_worktrees": wt_triage,
-}
-print(json.dumps(out, indent=2))
-PY
-)
+SUMMARY_JSON=$(build_summary_json "$FS_AFTER_JSON")
 
 if [[ -n "$JSON_OUT" ]]; then
-  mkdir -p "$(dirname "$JSON_OUT")"
-  printf '%s\n' "$SUMMARY_JSON" > "$JSON_OUT"
+  write_json_out_atomic "$SUMMARY_JSON"
 fi
 printf '%s\n' "$SUMMARY_JSON"

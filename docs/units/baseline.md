@@ -41,7 +41,7 @@ whether the baseline is whole, and exits with status 3.
 command accepts `--json`. Apply checks both files itself before it reports
 success.
 
-## What an approval value allows
+## Scope of an approval value
 
 A value fits one saved preview. `wskit` refuses it and changes nothing when:
 
@@ -65,7 +65,7 @@ failed and was put back, the same value works again.
 The public receipt holds the date, the label and a checksum of the recorded state.
 It has no account name and no file name.
 
-## What the record holds
+## Contents of the record
 
 | Area | macOS | Ubuntu |
 |---|---|---|

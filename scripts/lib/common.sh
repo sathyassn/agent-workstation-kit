@@ -139,6 +139,407 @@ ufw_default_policies_are_safe() {
     grep -Eq '^[[:space:]]*DEFAULT_FORWARD_POLICY="?DROP"?[[:space:]]*$' <<<"$defaults"
 }
 
+# Print the default for outgoing traffic in the text of /etc/default/ufw:
+# ACCEPT, DROP or REJECT. Print nothing when the text does not set it.
+ufw_output_policy() {
+  sed -nE 's/^[[:space:]]*DEFAULT_OUTPUT_POLICY="?([A-Z]+)"?[[:space:]]*$/\1/p' <<<"$1" | tail -n 1
+}
+
+# Files that the scripts of the kit replace as root.
+#
+# One rule holds for every such file: the script first checks all of them,
+# then shows the difference, keeps a copy of a file that it replaces with its
+# owner and mode, and stops at a file with content that the kit did not write.
+# A record of what the kit wrote tells its own file from an edit of a person.
+# These are plain assignments, so no caller's environment can move them; a
+# test sets them after it loads this library.
+KIT_BACKUP_ROOT=/var/lib/agent-workstation-kit/backups
+KIT_RECORD_ROOT=/var/lib/agent-workstation-kit/written
+# Set to true by an option such as --replace-changed: replace a file with
+# other content after keeping its copy.
+KIT_REPLACE_CHANGED=false
+KIT_BACKUP_DIR=''
+
+kit_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -- "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 -- "$1" | cut -d' ' -f1
+  fi
+}
+
+# Print the permission bits of a file in octal, on Linux and on a Mac.
+kit_file_mode() {
+  stat -c %a -- "$1" 2>/dev/null || stat -f %Lp -- "$1"
+}
+
+kit_record_path() {
+  printf '%s%s.sha256\n' "$KIT_RECORD_ROOT" "$1"
+}
+
+kit_is_os_root_link() {
+  local dir=$1
+  [[ $(command uname -s) == Darwin ]] || return 1
+  case "$dir" in
+    /var|/tmp|/etc)
+      [[ "$(readlink "$dir" 2>/dev/null || true)" == "private/${dir#/}" ]]
+      return
+      ;;
+  esac
+  return 1
+}
+
+# Print the first parent directory of PATH that is a symbolic link, or return 1.
+kit_parent_has_symlink() {
+  local dir
+  dir=$(dirname -- "$1")
+  while [[ "$dir" != / && "$dir" != . ]]; do
+    if [[ -L "$dir" ]] && ! kit_is_os_root_link "$dir"; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+    dir=$(dirname -- "$dir")
+  done
+  return 1
+}
+
+# kit_file_state TARGET NEW prints what TARGET is compared with the file NEW:
+#   unsafe_parent  a parent folder of TARGET is a symbolic link
+#   link           TARGET itself is a symbolic link
+#   nonregular     TARGET exists and is not a regular file (e.g. pipe, directory)
+#   absent         TARGET does not exist
+#   same           TARGET has the content of NEW
+#   kit            TARGET has the content that the kit wrote last time
+#   other          TARGET is a regular file with content the kit did not write
+#   unreadable     this account cannot read TARGET; the apply as root compares it
+kit_file_state() {
+  local target=$1 new=$2 record
+  if kit_parent_has_symlink "$target" >/dev/null; then
+    printf 'unsafe_parent\n'
+    return 0
+  fi
+  if [[ -L "$target" ]]; then
+    printf 'link\n'
+    return 0
+  fi
+  if [[ ! -e "$target" ]]; then
+    printf 'absent\n'
+    return 0
+  fi
+  if [[ ! -f "$target" ]]; then
+    printf 'nonregular\n'
+    return 0
+  fi
+  if [[ ! -r "$target" ]]; then
+    printf 'unreadable\n'
+    return 0
+  fi
+  if cmp -s -- "$target" "$new"; then
+    printf 'same\n'
+    return 0
+  fi
+  record=$(kit_record_path "$target")
+  if [[ -f "$record" && "$(cat -- "$record")" == "$(kit_sha256 "$target")" ]]; then
+    printf 'kit\n'
+    return 0
+  fi
+  printf 'other\n'
+}
+
+# kit_check_file TARGET NEW shows what the change of TARGET to the content of
+# NEW would do, with the difference. It fails for a file with other content
+# unless KIT_REPLACE_CHANGED is true, and always refuses links, non-regular
+# files, and symlinked parent folders without reading them. It changes nothing.
+kit_check_file() {
+  local target=$1 new=$2 state bad_parent
+  state=$(kit_file_state "$target" "$new")
+  case "$state" in
+    unsafe_parent)
+      bad_parent=$(kit_parent_has_symlink "$target" || true)
+      warn "STOP $target has a symbolic link in a parent folder ($bad_parent). Nothing was changed."
+      return 1
+      ;;
+    link)
+      warn "STOP $target is a symbolic link. Refusing to read or replace it, even with --replace-changed."
+      return 1
+      ;;
+    nonregular)
+      warn "STOP $target is not a regular file. Refusing to read or replace it, even with --replace-changed."
+      return 1
+      ;;
+    absent)
+      log "NEW $target"
+      ;;
+    same)
+      log "SAME $target: no change"
+      ;;
+    unreadable)
+      log "CHECK $target: this account cannot read it; the apply compares it first"
+      ;;
+    kit|other)
+      log "REPLACE $target (mode $(kit_file_mode "$target")); the difference:"
+      diff -u -L "$target (now)" -L "$target (new)" -- "$target" "$new" || true
+      if [[ "$state" == other ]]; then
+        if [[ "$KIT_REPLACE_CHANGED" != true ]]; then
+          warn "STOP $target has content that the kit did not write. Nothing was changed. Keep what you need from it, or run again with --replace-changed to replace it after a copy is kept."
+          return 1
+        fi
+        log "$target has content that the kit did not write; --replace-changed replaces it after a copy is kept."
+      fi
+      ;;
+  esac
+}
+
+# Print stable file identity (dev:ino:uid:gid:mode:size:mtime) without following links.
+kit_file_identity() {
+  stat -c '%d:%i:%u:%g:%a:%s:%Y' -- "$1" 2>/dev/null || stat -f '%d:%i:%u:%g:%Lp:%z:%m' -- "$1"
+}
+
+kit_fsync_file() {
+  local path=$1
+  "${KIT_PYTHON[@]}" - "$path" <<'PY' || return 1
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+PY
+}
+
+kit_fsync_dir() {
+  local dir=$1
+  "${KIT_PYTHON[@]}" - "$dir" <<'PY' || return 1
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+PY
+}
+
+# Create DIR (and any missing ancestors) with mode 0700 without changing the mode
+# of any directory that already exists and without following symbolic links.
+kit_mkdir_private_if_missing() {
+  local dir=$1 cur parent
+  local -a missing=()
+  cur=$dir
+  while [[ "$cur" != / && "$cur" != . ]]; do
+    if [[ -L "$cur" ]]; then
+      if kit_is_os_root_link "$cur"; then
+        break
+      fi
+      die "Refusing to traverse symbolic link folder: $cur"
+    fi
+    if [[ -d "$cur" ]]; then
+      break
+    fi
+    if [[ -e "$cur" ]]; then
+      die "$cur exists and is not a folder."
+    fi
+    missing+=("$cur")
+    cur=$(dirname -- "$cur")
+  done
+  local idx
+  for ((idx = ${#missing[@]} - 1; idx >= 0; idx--)); do
+    cur=${missing[idx]}
+    mkdir -m 0700 -- "$cur" || die "Cannot create folder $cur."
+    chmod 0700 "$cur" || die "Cannot set mode 0700 on $cur."
+    parent=$(dirname -- "$cur")
+    kit_fsync_dir "$parent" || die "Cannot sync folder $parent."
+  done
+}
+
+# kit_make_backup_dir NAME sets KIT_BACKUP_DIR to the folder for the copies of
+# this run, and makes it on the first call: KIT_BACKUP_ROOT/NAME/TIME-PID, mode
+# 0700. Existing parent backup folders keep their current mode. Call it
+# directly, not in $( ), so the name stays for the next copy.
+kit_make_backup_dir() {
+  local name=$1 base candidate seq=1
+  [[ -z "$KIT_BACKUP_DIR" ]] || return 0
+  kit_mkdir_private_if_missing "$KIT_BACKUP_ROOT/$name"
+  base="$KIT_BACKUP_ROOT/$name/$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  candidate=$base
+  while ! mkdir -m 0700 -- "$candidate" 2>/dev/null; do
+    if [[ -e "$candidate" || -L "$candidate" ]]; then
+      seq=$((seq + 1))
+      ((seq <= 100)) || die "Cannot create a unique backup folder under $KIT_BACKUP_ROOT/$name."
+      candidate="${base}-${seq}"
+      continue
+    fi
+    die "Cannot create backup folder $candidate."
+  done
+  chmod 0700 "$candidate" || die "Cannot set mode 0700 on $candidate."
+  kit_fsync_dir "$KIT_BACKUP_ROOT/$name" || die "Cannot sync backup parent folder $KIT_BACKUP_ROOT/$name."
+  KIT_BACKUP_DIR=$candidate
+}
+
+# kit_keep_copy NAME FILE copies FILE, with owner, mode and times, into the
+# backup folder of this run under its full path, syncs the backup file and its
+# folder to disk, and says where the copy is. Any copy error stops the run.
+kit_keep_copy() {
+  local name=$1 file=$2 bad_parent backup_dest backup_parent backup_tmp
+  if bad_parent=$(kit_parent_has_symlink "$file"); then
+    die "Refusing to back up $file through symlinked parent folder $bad_parent."
+  fi
+  if [[ -L "$file" ]]; then
+    die "Refusing to back up symbolic link $file."
+  fi
+  [[ -e "$file" ]] || return 0
+  [[ -f "$file" ]] || die "Refusing to back up non-regular file $file."
+  kit_make_backup_dir "$name" || die "Cannot prepare backup folder for $name."
+  backup_dest="$KIT_BACKUP_DIR$file"
+  backup_parent=$(dirname -- "$backup_dest")
+  kit_mkdir_private_if_missing "$backup_parent" || die "Cannot create backup folder $backup_parent."
+  backup_tmp=$(mktemp "$backup_parent/.backup.XXXXXX") || die "Cannot create temporary backup file in $backup_parent."
+  if ! cp -p -- "$file" "$backup_tmp"; then
+    rm -f -- "$backup_tmp"
+    die "Failed to copy $file to backup $backup_dest."
+  fi
+  if ! kit_fsync_file "$backup_tmp"; then
+    rm -f -- "$backup_tmp"
+    die "Failed to sync backup copy of $file."
+  fi
+  if ! mv -f -- "$backup_tmp" "$backup_dest"; then
+    rm -f -- "$backup_tmp"
+    die "Failed to publish backup copy $backup_dest."
+  fi
+  kit_fsync_dir "$backup_parent" || die "Failed to sync backup folder $backup_parent."
+  log "KEPT a copy of $file (mode $(kit_file_mode "$file")) at $backup_dest"
+}
+
+# kit_record_written TARGET [SHA256] records the hash of what the kit wrote to
+# TARGET. When SHA256 is supplied, it records that staged digest rather than
+# re-reading TARGET after publication.
+kit_record_written() {
+  local target=$1 digest=${2:-} record record_dir tmp_record
+  record=$(kit_record_path "$target")
+  record_dir=$(dirname -- "$record")
+  kit_mkdir_private_if_missing "$record_dir"
+  [[ -n "$digest" ]] || digest=$(kit_sha256 "$target")
+  tmp_record=$(mktemp "$record_dir/.sha256.XXXXXX") || die "Cannot create record temp file in $record_dir."
+  if ! printf '%s\n' "$digest" >"$tmp_record" || ! kit_fsync_file "$tmp_record" || ! mv -f -- "$tmp_record" "$record"; then
+    rm -f -- "$tmp_record"
+    die "Failed to write record $record."
+  fi
+  kit_fsync_dir "$record_dir" || die "Failed to sync record folder $record_dir."
+}
+
+# kit_install_file NAME NEW TARGET OWNER GROUP MODE puts the content of NEW at
+# TARGET after verifying TARGET's type, parent folders, and approved state right
+# before atomic replacement. A file with the same content is left as it is.
+# Before it replaces a file, it keeps and syncs a copy.
+kit_install_file() {
+  local name=$1 new=$2 target=$3 owner=$4 group=$5 mode=$6
+  local state new_hash before_hash='' before_identity='' parent staged staged_hash recheck_state
+  new_hash=$(kit_sha256 "$new")
+  state=$(kit_file_state "$target" "$new")
+  case "$state" in
+    unsafe_parent)
+      die "STOP $target has a symbolic link in a parent folder ($(kit_parent_has_symlink "$target" || true))."
+      ;;
+    link)
+      die "STOP $target is a symbolic link; refusing to replace it."
+      ;;
+    nonregular)
+      die "STOP $target is not a regular file; refusing to replace it."
+      ;;
+    unreadable)
+      die "STOP $target is unreadable; refusing to replace it."
+      ;;
+    same)
+      kit_record_written "$target" "$new_hash"
+      return 0
+      ;;
+    other)
+      [[ "$KIT_REPLACE_CHANGED" == true ]] || \
+        die "STOP $target has content that the kit did not write; refusing to replace without --replace-changed."
+      ;;
+    absent|kit) ;;
+  esac
+
+  if [[ "$state" != absent ]]; then
+    before_identity=$(kit_file_identity "$target") || die "Cannot inspect $target before backup."
+    before_hash=$(kit_sha256 "$target") || die "Cannot read $target before backup."
+    kit_keep_copy "$name" "$target" || die "Failed to keep a copy of $target."
+  fi
+
+  parent=$(dirname -- "$target")
+  staged=$(mktemp "$parent/.kit-stage.XXXXXX") || die "Cannot create staging file in $parent."
+  if ! install -o "$owner" -g "$group" -m "$mode" -- "$new" "$staged"; then
+    rm -f -- "$staged"
+    die "Failed to stage $target."
+  fi
+  if ! kit_fsync_file "$staged"; then
+    rm -f -- "$staged"
+    die "Failed to sync staged file for $target."
+  fi
+  staged_hash=$(kit_sha256 "$staged")
+
+  recheck_state=$(kit_file_state "$target" "$new")
+  case "$recheck_state" in
+    unsafe_parent|link|nonregular|unreadable)
+      rm -f -- "$staged"
+      die "STOP $target changed to unsafe state ($recheck_state) before replacement."
+      ;;
+    other)
+      if [[ "$KIT_REPLACE_CHANGED" != true ]]; then
+        rm -f -- "$staged"
+        die "STOP $target changed before replacement and has content that the kit did not write."
+      fi
+      ;;
+    absent|kit|same) ;;
+  esac
+  if [[ -z "$before_hash" ]]; then
+    # Publish a new file with no-clobber link(2) so a file created after
+    # preflight is never overwritten.
+    if ! ln -- "$staged" "$target" 2>/dev/null; then
+      rm -f -- "$staged"
+      die "STOP $target appeared before publication; refusing to overwrite without a copy."
+    fi
+    rm -f -- "$staged"
+  else
+    if [[ ! -f "$target" || -L "$target" ]] || \
+       [[ "$(kit_file_identity "$target" 2>/dev/null || printf '')" != "$before_identity" ]] || \
+       [[ "$(kit_sha256 "$target" 2>/dev/null || printf '')" != "$before_hash" ]]; then
+      rm -f -- "$staged"
+      die "STOP $target changed after its backup copy was taken; refusing to overwrite."
+    fi
+    if ! mv -f -- "$staged" "$target"; then
+      rm -f -- "$staged"
+      die "Failed to replace $target."
+    fi
+  fi
+  kit_fsync_dir "$parent" || die "Failed to sync target folder $parent."
+  kit_record_written "$target" "$staged_hash"
+}
+
+# agentctl_config_other_account FILE ACCOUNT prints the agent account that the
+# agentctl settings FILE serves when that is not ACCOUNT, and nothing otherwise.
+agentctl_config_other_account() {
+  local file=$1 account=$2 served
+  [[ -f "$file" && -r "$file" ]] || return 0
+  served=$(sed -nE "s/^AGENTCTL_ACCOUNT='?([^']*)'?[[:space:]]*$/\\1/p" "$file" | tail -n 1)
+  [[ -z "$served" || "$served" == "$account" ]] || printf '%s\n' "$served"
+}
+
+# kit_ensure_dir DIR OWNER GROUP MODE makes a missing folder with OWNER, GROUP
+# and MODE. A folder that exists keeps its owner and mode.
+kit_ensure_dir() {
+  local dir=$1 owner=$2 group=$3 mode=$4 bad_parent
+  if bad_parent=$(kit_parent_has_symlink "$dir"); then
+    die "$dir has a symbolic link in a parent folder ($bad_parent); the kit does not follow it."
+  fi
+  [[ ! -L "$dir" ]] || die "$dir is a link; the kit does not follow it."
+  if [[ -d "$dir" ]]; then
+    log "Folder exists and keeps its mode $(kit_file_mode "$dir"): $dir"
+    return 0
+  fi
+  [[ ! -e "$dir" ]] || die "$dir exists and is not a folder."
+  run install -d -o "$owner" -g "$group" -m "$mode" -- "$dir"
+}
+
 sudo_policy_has_command_grants() {
   grep -Fq 'may run the following commands' <<<"$1"
 }

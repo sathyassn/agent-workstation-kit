@@ -72,7 +72,7 @@ func (e *Engine) atomicWrite(path string, spec fileSpec) error {
 // before rename. Symbolic links, directories and hard-linked targets are
 // refused. When path does not exist, defaultPerm is used.
 func ReplaceFilePreservingMetadata(path string, data []byte, defaultPerm fs.FileMode) error {
-	return (&Engine{}).replaceFilePreservingMetadata(path, data, defaultPerm)
+	return (&Engine{}).replaceFilePreservingMetadataChecked(path, data, defaultPerm, false, nil)
 }
 
 // ReplaceFileIfUnchanged atomically writes data to path like
@@ -81,6 +81,10 @@ func ReplaceFilePreservingMetadata(path string, data []byte, defaultPerm fs.File
 // beforeDigest is empty, using RenameNoReplace). If a concurrent save happened
 // right before the swap, it puts the moved-away save back (or preserves it on
 // disk if another save landed meanwhile) and returns ErrTargetChanged.
+//
+// When the digest fits, the old file is dropped and no copy of it stays. The
+// caller must hold the way back itself before it calls: a copy of the file, or
+// a journal that records every value that the new content changes.
 func ReplaceFileIfUnchanged(path string, beforeDigest contract.Digest, data []byte, defaultPerm fs.FileMode) error {
 	return (&Engine{}).replaceFileIfUnchanged(path, beforeDigest, data, defaultPerm, nil, nil)
 }
@@ -89,6 +93,10 @@ func ReplaceFileIfUnchanged(path string, beforeDigest contract.Digest, data []by
 // beforeDigest. It moves path aside before unlinking, verifies the moved-away
 // copy, and restores it (or preserves it on disk) if a concurrent write
 // modified it right before the move.
+//
+// When the digest fits, the file is unlinked and no copy of it stays. The
+// caller must hold the way back itself before it calls: a copy of the file, or
+// proof that the file holds nothing that a person could miss.
 func RemoveFileIfUnchanged(path string, beforeDigest contract.Digest) error {
 	return (&Engine{}).removeFileIfUnchanged(path, beforeDigest, nil, nil)
 }
@@ -393,32 +401,84 @@ func (e *Engine) replaceFileAtChecked(p parent, beforeDigest contract.Digest, da
 }
 
 func (e *Engine) replaceFilePreservingMetadata(path string, data []byte, defaultPerm fs.FileMode) error {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return fmt.Errorf("resolve %q: %w", path, err)
-	}
-	dir, base := filepath.Split(abs)
-	if base == "" || base == "." || base == ".." {
-		return fmt.Errorf("%w: %q has no final name", ErrPathLink, path)
-	}
-	canonDir, err := canonical(filepath.Clean(dir))
-	if err != nil {
-		return err
-	}
-	p, err := openParent(filepath.Join(canonDir, base))
+	return e.replaceFilePreservingMetadataChecked(path, data, defaultPerm, false, nil)
+}
+
+// ReplaceFilePreservingMetadataChecked publishes data to path like
+// ReplaceFilePreservingMetadata while enforcing createOnly (atomic no-clobber
+// rename when the target must be absent) and invoking beforeRename right before
+// the final rename so the caller can recheck a previously captured snapshot.
+func ReplaceFilePreservingMetadataChecked(
+	path string,
+	data []byte,
+	defaultPerm fs.FileMode,
+	createOnly bool,
+	beforeRename func() error,
+) error {
+	return (&Engine{}).replaceFilePreservingMetadataChecked(path, data, defaultPerm, createOnly, beforeRename)
+}
+
+func (e *Engine) replaceFilePreservingMetadataChecked(
+	path string,
+	data []byte,
+	defaultPerm fs.FileMode,
+	createOnly bool,
+	beforeRename func() error,
+) error {
+	p, err := openReplaceParent(path)
 	if err != nil {
 		return err
 	}
 	defer p.close()
-	return e.replaceFileAt(p, data, defaultPerm)
+	return e.replaceFileAtGuarded(p, data, defaultPerm, createOnly, beforeRename)
 }
 
-func (e *Engine) replaceFileAt(p parent, data []byte, defaultPerm fs.FileMode) error {
+// StatCtime returns the status-change time (ctime) from st. When a system gives
+// no ctime (both sec and nsec are zero), ok is false.
+func StatCtime(st unix.Stat_t) (sec, nsec int64, ok bool) {
+	sec, nsec = st.Ctim.Unix()
+	return sec, nsec, sec != 0 || nsec != 0
+}
+
+func (e *Engine) ctime(st unix.Stat_t) (int64, int64, bool) {
+	if e != nil && e.opts.statCtime != nil {
+		return e.opts.statCtime(st)
+	}
+	return StatCtime(st)
+}
+
+// replaceFileAtGuarded writes data at p, keeping owner, mode and metadata of a
+// live file. createOnly refuses a file that appears meanwhile; beforeRename
+// runs right before the final rename, followed by a recheck of the live file's
+// identity, ctime, and extended metadata (attributes and ACL) so any metadata
+// change made while staging stops the rename.
+func (e *Engine) replaceFileAtGuarded(
+	p parent,
+	data []byte,
+	defaultPerm fs.FileMode,
+	createOnly bool,
+	beforeRename func() error,
+) error {
+	if createOnly {
+		create := true
+		return e.atomicWriteAt(p, fileSpec{
+			data:         data,
+			perm:         defaultPerm & modeBits,
+			beforeRename: beforeRename,
+			create:       &create,
+		})
+	}
 	st, err := p.lstat()
 	if errors.Is(err, fs.ErrNotExist) {
+		if beforeRename != nil {
+			if berr := beforeRename(); berr != nil {
+				return berr
+			}
+		}
 		return e.atomicWriteAt(p, fileSpec{
-			data: data,
-			perm: defaultPerm & modeBits,
+			data:         data,
+			perm:         defaultPerm & modeBits,
+			beforeRename: beforeRename,
 		})
 	}
 	if err != nil {
@@ -436,12 +496,52 @@ func (e *Engine) replaceFileAt(p parent, data []byte, defaultPerm fs.FileMode) e
 	if metaErr != nil {
 		return fmt.Errorf("read metadata of %q: %w", p.path(), metaErr)
 	}
+	ctimeSec, ctimeNsec, hasCtime := e.ctime(fst)
 	owner := contract.Owner{UID: int(fst.Uid), GID: int(fst.Gid)}
+	guardedBeforeRename := func() error {
+		if beforeRename != nil {
+			if berr := beforeRename(); berr != nil {
+				return berr
+			}
+		}
+		curSt, lerr := p.lstat()
+		if lerr != nil {
+			if errors.Is(lerr, fs.ErrNotExist) {
+				return fmt.Errorf("%w: %q disappeared before rename", ErrTargetChanged, p.path())
+			}
+			return lerr
+		}
+		if rerr := p.refuseUnsafeTarget(); rerr != nil {
+			return rerr
+		}
+		curF, curFst, oerr := p.openChecked(curSt)
+		if oerr != nil {
+			return oerr
+		}
+		curSec, curNsec, curHasCtime := e.ctime(curFst)
+		if curFst.Dev != fst.Dev || curFst.Ino != fst.Ino ||
+			curFst.Uid != fst.Uid || curFst.Gid != fst.Gid ||
+			unixMode(curFst) != unixMode(fst) ||
+			curHasCtime != hasCtime || (hasCtime && (curSec != ctimeSec || curNsec != ctimeNsec)) {
+			_ = curF.Close()
+			return fmt.Errorf("%w: %q changed before rename", ErrTargetChanged, p.path())
+		}
+		curMeta, merr := e.meta().Read(curF)
+		_ = curF.Close()
+		if merr != nil {
+			return fmt.Errorf("recheck metadata of %q: %w", p.path(), merr)
+		}
+		if !EqualFileMetadata(curMeta, meta) {
+			return fmt.Errorf("%w: %q metadata changed before rename", ErrTargetChanged, p.path())
+		}
+		return nil
+	}
 	return e.atomicWriteAt(p, fileSpec{
-		data:  data,
-		perm:  unixMode(fst),
-		owner: &owner,
-		meta:  &meta,
+		data:         data,
+		perm:         unixMode(fst),
+		owner:        &owner,
+		meta:         &meta,
+		beforeRename: guardedBeforeRename,
 	})
 }
 

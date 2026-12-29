@@ -73,7 +73,7 @@ In this version the commands take no options: `--config` is refused, so
 the installed Node.js only if it activates mise. The [shell part](shell.md) does
 that for zsh.
 
-## What `runtimes` manages
+## Scope of the part
 
 - **`~/.config/mise/config.toml`:** Sets `min_version`, `lockfile = true`,
   `minimum_release_age`, and exact `X.Y.Z` versions under `[tools]`.
@@ -169,7 +169,7 @@ upstream source withdraws an artifact (`ErrPinUnavailable`) or serves a
 mismatched digest (`ErrChecksumMismatch`), the unit stops immediately before
 writing files or invoking `mise`.
 
-## How to verify and undo
+## Verify and undo
 
 - **Verify:** `wskit runtimes verify` checks both files, and that mise starts
   the pinned version in the home folder. It reads the checksum list of Node.js

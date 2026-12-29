@@ -40,7 +40,7 @@ waiting for downloads. Nobody has measured it. The first backup can run longer.
 **If the Mac belongs to an organisation,** ask who manages it before step 1. A
 management program can lock some of the settings below. Do not work around it.
 
-### How to read the commands
+### Reading the commands
 
 - Type commands into the program **Terminal**. Press Command and Space, type
   `Terminal` and press Return.
@@ -1047,7 +1047,7 @@ command ends with status 4. **Do not start other parts, and delete nothing.**
 - **`power` or `baseline`:** run its preview again. It says that a run was
   interrupted and shows the command that closes it.
 
-### What the undo does not take back
+### Limits of the undo
 
 | What | How to take it back |
 |---|---|
@@ -1064,7 +1064,7 @@ This **deletes everything on this Mac:** all accounts, programs and files. Check
 backup first. Open **System Settings**, **General**, **Transfer or Reset**, and choose
 **Erase All Content and Settings**. The Mac restarts, and you begin at step 1.
 
-## What to report after the first run
+## Report after the first run
 
 - Each step that worked, and each one that did not, with its message.
 - Each place where a menu or an output is different from this page.

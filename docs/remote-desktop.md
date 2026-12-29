@@ -51,7 +51,7 @@ changed file. Download the server only from the page of the maker.
 The server is open to every network that reaches the machine from its installation until
 the firewall is active. So apply `firewall` before you install the server.
 
-## What it changes
+## Changes
 
 | What | Where |
 |---|---|
@@ -76,7 +76,7 @@ A rule of yours for the private network stays, and the kit then adds none. If a 
 yours keeps out some or all of the remote desktop, the preview stops and names it. That
 is also so for a wider rule such as `deny 4000`, and for one about a single address.
 
-### What it does not do
+### Limits
 
 - **It does not limit which device of the private network gets in.** Tailscale can let in
   everything on its interface before UFW is asked. Set the limits in the
@@ -164,7 +164,7 @@ the first machine that has a licensed one.
 
 - The guide of the maker does not name the service for systemd. The kit expects
   `nxserver.service` and stops if the machine does not have it.
-- The [safety timer](safety-timer.md#what-counts-as-a-new-connection) knows the server by
+- The [safety timer](safety-timer.md#a-new-connection) knows the server by
   its account `nx` and its programs in `/usr/NX/bin`. If a real server uses other ones, a
   connection to it does not confirm a change, and the change goes back.
 - The kit does not look into the application profiles of UFW, such as `allow OpenSSH`. If

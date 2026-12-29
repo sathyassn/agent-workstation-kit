@@ -21,9 +21,9 @@ grep -Fq 'this script never creates, changes, or locks passwords' <<<"$preview"
 for account in agent-01 alice admin-01; do
   grep -Fq "chmod 0700 /home/$account" <<<"$preview"
 done
-# K1: the polkit deny rule for agent-* accounts is installed root-owned.
-grep -Fq 'install -o root -g root -m 0644' <<<"$preview"
-grep -Fq '/etc/polkit-1/rules.d/10-agent-workstation-deny.rules' <<<"$preview"
+# K1: the polkit deny rule for agent-* accounts is installed; the preview
+# says whether it is new, the same, or replaced with the difference shown.
+grep -Eq '(NEW|SAME|REPLACE|CHECK) /etc/polkit-1/rules.d/10-agent-workstation-deny.rules' <<<"$preview"
 
 # An inherited variable must never bypass the explicit --apply boundary.
 hostile_preview=$(APPLY_CHANGES=true PATH="$fixture_dir:$PATH" \
@@ -239,12 +239,12 @@ rm -f "$fixture_dir/apt.log"
 STUB_DEB_PACKAGE=nomachine STUB_UFW_STATUS='Status: active' \
   STUB_UFW_DEFAULTS="$fixture_dir/ufw-defaults-safe" STUB_APT_LOG="$fixture_dir/apt.log" \
   run_deb_apply_as_root_stub >/dev/null
-grep -Fq "install -y -- $expected_deb_path" "$fixture_dir/apt.log"
+grep -Fq "install -y --no-remove -- $expected_deb_path" "$fixture_dir/apt.log"
 
 rm -f "$fixture_dir/apt.log"
 STUB_DEB_PACKAGE=example STUB_UFW_STATUS='Status: inactive' STUB_APT_LOG="$fixture_dir/apt.log" \
   run_deb_apply_as_root_stub >/dev/null
-grep -Fq "install -y -- $expected_deb_path" "$fixture_dir/apt.log"
+grep -Fq "install -y --no-remove -- $expected_deb_path" "$fixture_dir/apt.log"
 
 # Firewall and sudo parsers must fail closed on the cases missed by the first
 # implementation, while accepting the exact tailnet-only and outbound forms.
@@ -358,6 +358,19 @@ for group in XDG MISE; do
   done
   apply_tooling "$fixture_dir/tooling-home-$group" "${kept[@]}"
 done
+# A18: a mise folder that exists keeps its mode; only a new one gets 0755.
+mise_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+if [[ $(mise_mode "$tooling_home/.config/mise") != 755 ]]; then
+  printf 'The tooling apply made the mise folder with mode %s, not 0755.\n' "$(mise_mode "$tooling_home/.config/mise")" >&2
+  exit 1
+fi
+mkdir -p "$fixture_dir/tooling-home-kept/.config/mise"
+chmod 0700 "$fixture_dir/tooling-home-kept/.config/mise"
+apply_tooling "$fixture_dir/tooling-home-kept"
+if [[ $(mise_mode "$fixture_dir/tooling-home-kept/.config/mise") != 700 ]]; then
+  printf 'The tooling apply changed the mode of an existing mise folder to %s.\n' "$(mise_mode "$fixture_dir/tooling-home-kept/.config/mise")" >&2
+  exit 1
+fi
 for name in "${folder_names[@]}"; do
   # Neither the script nor its helper reads the two variables for settings.
   if [[ $name != *_CONFIG_* && -z $(ls -A "$account_folders/$name") ]]; then

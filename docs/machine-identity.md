@@ -5,7 +5,7 @@
 The part `machine-identity` (`EPC-014`) gives a machine its names. An administrator
 runs it. It needs the [baseline](units/baseline.md).
 
-## What it changes
+## Changes
 
 | Name | On Ubuntu | On a Mac |
 |---|---|---|
@@ -64,7 +64,7 @@ A second apply changes nothing. The preview stops with a reason in these cases:
   underscore.
 - The block in `/etc/hosts` was changed by hand.
 
-## What a person should know
+## Notes for a person
 
 - Programs that run already show the old name until they start again, such as an open
   terminal.

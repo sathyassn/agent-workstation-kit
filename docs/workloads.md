@@ -18,7 +18,7 @@ account is in it, also as its main group, the preview stops with a reason.
 
 ## On Ubuntu
 
-### What it changes
+### Changes
 
 - **Programs with `apt`:** `podman`, `podman-docker`, `podman-compose`, `uidmap`,
   `fuse-overlayfs`, `slirp4netns`, `chromium-browser` and `xvfb`. Only what is missing is
@@ -79,7 +79,7 @@ numbers stay.** The preview names the programs, and `sudo apt-get remove NAME` r
 
 ## On a Mac
 
-### What it changes
+### Changes
 
 One file, `~/Library/LaunchAgents/wskit.workloads.colima.plist`. With it, macOS starts
 Colima when this account signs in at the screen, and stops it at the sign-out. The part

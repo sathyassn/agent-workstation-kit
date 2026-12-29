@@ -87,7 +87,7 @@ owner setup with it.
 - **Caches.** setup-go restores main's module and build cache on a pull
   request; a clean rerun starts without them.
 
-## What CodeFlow and Lore need besides
+## Other needs of CodeFlow and Lore
 
 From their own files in their repositories.
 

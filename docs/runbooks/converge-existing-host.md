@@ -16,7 +16,7 @@ Use this runbook to bring an already configured Linux or macOS workstation under
 an **as-found baseline** so earlier hand changes are recorded and preserved
 rather than reverted.
 
-## What convergence does and does not do
+## Scope of convergence
 
 - **Records the as-found baseline:** Before changing any managed file or system
   state, the `baseline` unit captures the host's current state and its match
@@ -211,7 +211,7 @@ For each stage:
    and doctor outcome in the private fleet host record (`records/HOST.toml`,
    via `wskit fleet host record` or `wskit propose-change` with kind `machine`).
 
-## How to undo
+## Undo
 
 Close programs that write the files in question. Then run this under each
 account whose changes you want to undo, without `sudo`. `VALUE` is what the

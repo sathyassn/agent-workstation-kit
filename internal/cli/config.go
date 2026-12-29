@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -66,6 +67,11 @@ type configSetResponse struct {
 	OldValue      any        `json:"old_value,omitempty"`
 	HadOld        bool       `json:"had_old"`
 	NewValue      any        `json:"new_value"`
+	// KeptCopy is the copy of the old file that an apply kept beside it.
+	KeptCopy string `json:"kept_copy,omitempty"`
+	// Rewrites says that the file exists and is written again from its values,
+	// so that its comments, blank lines and key order are lost.
+	Rewrites bool `json:"rewrites_file"`
 }
 
 type configValidateResponse struct {
@@ -158,23 +164,31 @@ func newConfigSetCommand(opts Options, shared *sharedFlags, cfgFlags *configFlag
 				}
 			}
 
+			target, err := resolveConfigTarget(targetPath)
+			if err != nil {
+				return err
+			}
+			snap, err := target.readSnapshot()
+			if err != nil {
+				return err
+			}
+			old := snap.data
 			doc := make(map[string]any)
 			const defaultPerm = fs.FileMode(0o600)
-			_, statErr := os.Lstat(targetPath)
 			switch {
-			case statErr == nil:
-				loaded, loadErr := schema.LoadRawFile(targetPath)
+			case snap.existed:
+				loaded, loadErr := schema.LoadRawTOML(old)
 				if loadErr != nil {
-					return mapSchemaError(loadErr)
+					return mapSchemaError(fmt.Errorf("cannot load %s: %w", targetPath, loadErr))
 				}
 				if dupErr := schema.CheckNoDuplicateKeys(loaded); dupErr != nil {
 					return mapSchemaError(dupErr)
 				}
 				doc = loaded
-			case errors.Is(statErr, os.ErrNotExist) && targetLayer == schema.LayerUser:
+			case targetLayer == schema.LayerUser:
 				// User override files may be created on first --apply.
 			default:
-				return &Error{Class: ClassFailed, Err: fmt.Errorf("stat %s: %w", targetPath, statErr)}
+				return &Error{Class: ClassFailed, Err: fmt.Errorf("stat %s: %w", targetPath, os.ErrNotExist)}
 			}
 
 			oldVal, hadOld := schema.SetValueInMap(doc, key, parsed)
@@ -186,9 +200,10 @@ func newConfigSetCommand(opts Options, shared *sharedFlags, cfgFlags *configFlag
 			if err != nil {
 				return &Error{Class: ClassFailed, Err: err}
 			}
+			kept := ""
 			if shared.apply {
-				if err := schema.AtomicWriteFile(targetPath, rendered, defaultPerm); err != nil {
-					return &Error{Class: ClassFailed, Err: err}
+				if kept, err = writeConfigSet(cmd, opts, target, snap, rendered, defaultPerm); err != nil {
+					return err
 				}
 			}
 
@@ -202,15 +217,92 @@ func newConfigSetCommand(opts Options, shared *sharedFlags, cfgFlags *configFlag
 				OldValue:      safeOld,
 				HadOld:        hadOld,
 				NewValue:      safeNew,
+				KeptCopy:      kept,
+				Rewrites:      old != nil,
 			}
 			verb := "PREVIEW"
 			if shared.apply {
 				verb = "SET"
 			}
 			line := fmt.Sprintf("%s %s = %s in %s", verb, key, formatConfigValue(safeNew), targetPath)
+			switch {
+			case kept != "":
+				line += "\nKEPT the old file as " + kept
+			case old != nil && !shared.apply:
+				line += "\n" + configRewriteNote
+			}
 			return writeConfigResult(configRenderer(cmd, shared.json), resp, line)
 		}),
 	}
+}
+
+// acquireConfigSetLock takes the account lock in writeConfigSet. Tests may wrap
+// it to simulate an editor saving the file between readSnapshot and the
+// pre-backup snapshot check.
+var acquireConfigSetLock = holdConfigLock
+
+// publishConfigSetFile is the snapshot-checked publisher used by writeConfigSet.
+// Tests may wrap or replace it to simulate a write/sync error or a concurrent
+// edit during backup.
+var publishConfigSetFile = func(target configTarget, snap configSnapshot, rendered []byte, perm fs.FileMode) error {
+	return target.publishSnapshot(snap, rendered, perm)
+}
+
+// keepConfigSetCopy is the backup helper used by writeConfigSet. Tests may wrap
+// it to simulate an editor saving the file while the backup copy is being written.
+var keepConfigSetCopy = func(target configTarget, old []byte, now time.Time) (string, error) {
+	return target.keepCopy(old, now)
+}
+
+// writeConfigSet writes rendered under the lock of the account. It first checks
+// that the file still has the snapshot snap that config set read, then keeps a
+// copy of an existing file beside it, and then publishes against the checked
+// snapshot (no-clobber for a new file, rechecked before atomic rename for an
+// existing file). It returns the path of the copy, or "" for a new file.
+func writeConfigSet(
+	cmd *cobra.Command,
+	opts Options,
+	target configTarget,
+	snap configSnapshot,
+	rendered []byte,
+	defaultPerm fs.FileMode,
+) (string, error) {
+	release, err := acquireConfigSetLock(cmd.Context(), opts, cmd.ErrOrStderr())
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	if err := target.checkUnchangedSnapshot(snap); err != nil {
+		return "", err
+	}
+	kept := ""
+	if snap.existed {
+		if kept, err = keepConfigSetCopy(target, snap.data, time.Now()); err != nil {
+			return "", err
+		}
+	}
+	if err := publishConfigSetFile(target, snap, rendered, defaultPerm); err != nil {
+		var cliErr *Error
+		if kept != "" {
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "KEPT the old file as %s\n", kept)
+			if errors.As(err, &cliErr) {
+				return kept, &Error{
+					Class: cliErr.Class,
+					Rule:  cliErr.Rule,
+					Err:   fmt.Errorf("%w (kept a copy of the old file at %s)", cliErr.Err, kept),
+				}
+			}
+			return kept, &Error{
+				Class: ClassFailed,
+				Err:   fmt.Errorf("%w (kept a copy of the old file at %s)", err, kept),
+			}
+		}
+		if errors.As(err, &cliErr) {
+			return "", cliErr
+		}
+		return "", &Error{Class: ClassFailed, Err: err}
+	}
+	return kept, nil
 }
 
 func validateConfigSetResult(

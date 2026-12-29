@@ -229,6 +229,30 @@ func equalXattrs(a, b []XattrEntry) bool {
 	return true
 }
 
+// ReadFileMetadata captures the extended attributes and ACL of an open file.
+func ReadFileMetadata(f *os.File) (FileMetadata, error) {
+	return readFileMetadata(f)
+}
+
+// EqualFileMetadata reports whether a and b hold the same captured extended
+// attributes, dropped OS attribute names, and ACL state.
+func EqualFileMetadata(a, b FileMetadata) bool {
+	if a.XattrsStatus != b.XattrsStatus || a.ACLStatus != b.ACLStatus {
+		return false
+	}
+	if !equalXattrs(a.Xattrs, b.Xattrs) || !equalACL(a.ACL, b.ACL) {
+		return false
+	}
+	if len(a.DroppedXattrs) != len(b.DroppedXattrs) {
+		return false
+	}
+	da := slices.Clone(a.DroppedXattrs)
+	db := slices.Clone(b.DroppedXattrs)
+	slices.Sort(da)
+	slices.Sort(db)
+	return slices.Equal(da, db)
+}
+
 func equalACL(a, b *FileACL) bool {
 	if a == nil && b == nil {
 		return true

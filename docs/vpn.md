@@ -105,7 +105,7 @@ change, connects and shows a code. Confirm it at the machine as the
 [safety timer](safety-timer.md#make-the-change-and-keep-it) describes. If the gateway
 does not take your sign-in, the change goes back at once.
 
-### What it changes
+### Changes
 
 | File | What it is for |
 |---|---|
@@ -118,7 +118,7 @@ does not take your sign-in, the change goes back at once.
 It also turns on `strongswan.service`, `wskit-vpn.service` and
 `wskit-vpn-refresh.timer`, now and at each start.
 
-### Which addresses get a route
+### Addresses with a route
 
 - Only public addresses. A private, local or reserved address gets none, so an answer
   from a wrong DNS server cannot take over your own network.
@@ -128,7 +128,7 @@ It also turns on `strongswan.service`, `wskit-vpn.service` and
 
 `verify` names each host without a route and the reason.
 
-### When an address changes
+### A changed address
 
 The job looks the names up every 10 minutes. It adds the new routes first. An old route
 goes only when all of this is true:
@@ -143,7 +143,7 @@ this wait once all new routes stand, unless another host of the list has the sam
 
 If a name has no answer, its routes stay.
 
-### When the VPN is down
+### A VPN that is down
 
 This machine then does not reach the hosts that you named, because their routes still
 lead to the interface of the kit. Nothing goes out unprotected over these routes. The
@@ -153,7 +153,7 @@ job tries once every 10 minutes to connect again. To try at once:
 sudo systemctl start wskit-vpn-refresh.service
 ```
 
-### When traffic can still go out without the VPN
+### Traffic that goes out without the VPN
 
 A host is behind the VPN only while its address has a route. It has none:
 

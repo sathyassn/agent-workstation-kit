@@ -28,7 +28,7 @@ not finished installing. Then `verify` ends with exit 1 and `status` with exit 6
 Without the baseline the first command ends with exit 2, shows no approval value, and
 names the command for the baseline.
 
-## What it changes
+## Changes
 
 - **Only what is missing is installed.** The preview names the programs that are
   there already. They are not changed and not updated.

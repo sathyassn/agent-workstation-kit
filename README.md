@@ -10,7 +10,7 @@ the [public-release checklist](docs/13-public-release-checklist.md) are still
 open. The [changelog](CHANGELOG.md) lists the changes and every point that no real
 machine has shown yet.
 
-## What it is
+## Overview
 
 - **Scripts** that install and verify a workstation. Each previews by default
   and changes the machine only with `--apply`.
@@ -28,7 +28,7 @@ machine has shown yet.
 `wskit` replaces the scripts step by step. To install it, follow
 [Install `wskit`](docs/runbooks/bootstrap-wskit.md).
 
-### What it does today
+### Current abilities
 
 This describes 1.0.0-rc.1. The version before it, 1.0.0-alpha.1, has only two parts,
 `agent-placement` and the GNOME settings of `agent-settings`.
@@ -90,7 +90,7 @@ the program at `/opt/agent-workstation-kit/bin/wskit`, and
   when memory is critically short. [`wskit repository-test`](docs/repository-test.md)
   runs a repository's own full test and keeps the result.
 
-### What it cannot do
+### Limits
 
 - **What a person installs or decides:** Homebrew, Tailscale, the NoMachine server,
   every sign-in, passwords, disk encryption and the list Search Privacy of a Mac. The
@@ -110,7 +110,7 @@ the program at `/opt/agent-workstation-kit/bin/wskit`, and
 - **Other commands:** `interview`, `status`, `migrate`, `adopt` and `unmanage`
   change nothing and exit with status 2.
 
-### What no real machine has shown yet
+### Not yet shown on a real machine
 
 The automated tests use temporary home folders and made-up machines. Five parts also ran
 in a throwaway Ubuntu 26.04, in an earlier build and with forced stops and power cuts:
@@ -134,7 +134,7 @@ the picture of the remote desktop, and Ubuntu on a physical machine. The section
 proven yet" in [Parts that `wskit` can apply](docs/parts.md#not-proven-yet) lists the
 points of each part.
 
-## How it fits together
+## Structure
 
 ```text
   agent-workstation-kit (public)   your private fleet repository

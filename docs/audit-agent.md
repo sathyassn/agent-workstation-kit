@@ -33,7 +33,7 @@ Run them as the account in which the agents work, not as root.
 `wskit setup` comes to this part after the parts that it asks. [`wskit doctor`](doctor.md)
 asks it like every other part once it is applied.
 
-## When something is wrong
+## Problems found
 
 - **The preview names each part** that is not in place, what was found, and the command
   that leads on. `apply --apply` then exits with status 2 and changes nothing.
@@ -75,7 +75,7 @@ require_checks = ["agent-settings", "shell", "tools"]
 - **If `agent` under `[accounts]` in the same file names another account,** the check
   stops and says so.
 
-## What it changes
+## Changes
 
 It writes one file, `~/.local/state/agent-workstation-kit/audit-agent.json`, or the same
 file below `XDG_STATE_HOME`. Only the account can read it. It holds the name of the
@@ -96,7 +96,7 @@ The undo removes the record. The four parts stay as they are. If somebody change
 record since, or a link or a folder stands in its place, the undo changes nothing and
 names it. A second undo finds nothing to do.
 
-## What comes after it
+## Next parts
 
 When this check passes, a person can mark the machine as [`stable`](stable-point.md). The
 command for that asks the parts of this account again and does not use the record.

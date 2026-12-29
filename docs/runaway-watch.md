@@ -104,7 +104,7 @@ When the watch stops a program for its memory, `status` and the log name memory
 as the reason. If the program belonged to a heavy job, `status` says so too, and
 how long the shortage had lasted.
 
-## What it can stop, and what it leaves alone
+## Programs it stops and leaves alone
 
 It can stop only build, test and tool programs from a fixed list, such as
 `node`, `python3`, `cargo` and `git`, and shells that another program started.
@@ -131,7 +131,7 @@ All of them are in the account's home folder.
 | `~/Library/Logs/agent-workstation-kit/watch-status.json` | Shows that the watch is alive | kept |
 | `~/.local/share/agent-workstation-kit/runaway-watch/watch-errors.log` | Error messages of the program | kept |
 
-## When a person has to act
+## Steps for a person
 
 `apply --apply` stops with exit 3 and changes nothing when:
 
@@ -151,7 +151,10 @@ did not write. Look at that file and move it away.
   the Mac's screen.
 - **Warnings** appear in the log and in `status`. Nobody gets a message.
 - **Other disks:** the watch looks at the Mac's own disk only.
-- **The log** is never shortened. `status` reads its last mebibyte.
+- **The log** is never shortened. `status` reads its last mebibyte. Each append
+  takes a short exclusive lock around write and rollback; if the lock is held
+  longer than a short time, nothing is written and stderr says so. A short write
+  is cut back only when the file still ends right where that run's write ended.
 - **Linux:** the command refuses with exit 2. There, the program and its
   service file `config/systemd/user/agent-runaway-watchdog.service` exist, and
   nothing installs them yet.

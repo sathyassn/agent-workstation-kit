@@ -65,7 +65,7 @@ When the journal knows of no apply, for example because somebody moved it away,
 `wskit git-identity verify` then fails too, because it asks Git in these folders. A
 message about an error in `workspace.toml` names the line and not what stands there.
 
-### How to undo the folders
+### Undo the folders
 
 ```sh
 wskit workspace revert
@@ -87,7 +87,7 @@ wskit workspace revert --apply --approve-plan VALUE
 
 `wskit revert --to baseline` undoes this part too.
 
-## What the code behind it can do
+## Abilities of the code behind it
 
 The rest of this page describes code that no command uses yet, because its undo
 works only in the command that applied it.

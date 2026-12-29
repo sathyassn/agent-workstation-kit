@@ -9,7 +9,7 @@ when agents need more than the machine has.
 The part sets the limit. The part `agent-placement` starts the agents inside it.
 Without `agent-placement`, agents run beside the limit, and the check names them.
 
-## What it changes
+## Changes
 
 | What | Value without options | Where |
 |---|---|---|

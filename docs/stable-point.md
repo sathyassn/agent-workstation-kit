@@ -29,7 +29,7 @@ agent = "AGENT"
 
 When one account does everything, name it as `setup` with `purpose = "developer"`.
 
-## What has to be in place
+## Requirements
 
 | Who is asked | What has to be true |
 |---|---|
@@ -68,7 +68,7 @@ These stop nothing, and the command names them:
 | 3 | It needs an administrator |
 | 4 | A change of a part for administrators is open or waits for a confirmation |
 
-## What it writes
+## Files it writes
 
 It writes one point into the journal of the administrator, and the list of all points
 into the folder that every account may read:
@@ -145,7 +145,7 @@ program as another account. They need a virtual machine:
 - **`XDG_STATE_HOME`.** An account that sets it in its own shell looks as if it had no
   apply, and then no mark is made.
 
-## What is not there yet
+## Missing pieces
 
 - **A command that does the steps itself,** also for parts that were applied again. It is
   planned in [EPC-022](../project-management/epics/EPC-022.md).

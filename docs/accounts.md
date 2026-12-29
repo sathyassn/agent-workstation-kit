@@ -15,7 +15,7 @@ reads them, and what it cannot establish stops its preview. The apply writes onl
 It works only with separate accounts (`topology = "separate"`). On a machine with one
 account for everything it does nothing and says so.
 
-## What the part checks
+## Checks of the part
 
 | What | On Ubuntu | On a Mac |
 |---|---|---|
@@ -218,7 +218,7 @@ say "pending" either. Read `status` only after an apply has ended with its check
 interruption, run the same apply command again, as [After an interruption](#after-an-interruption)
 says, and then `accounts verify`.
 
-## What the check cannot tell
+## Limits of the check
 
 - **Who has a name:** the part looks at accounts and groups by their names. It cannot tell
   whether the account with a name is the one that a person meant.

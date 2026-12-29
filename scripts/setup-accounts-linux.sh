@@ -8,6 +8,21 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$script_dir/lib/common.sh"
 
+# Plain assignment so caller environment cannot move system paths; tests set it
+# after sourcing this file before calling main.
+ACCOUNTS_HOST_ROOT=''
+
+accounts_home_uid() {
+  stat -c %u -- "$1" 2>/dev/null || stat -f %u -- "$1"
+}
+
+accounts_home_dev_ino() {
+  stat -c '%d:%i' -- "$1" 2>/dev/null || stat -f '%d:%i' -- "$1"
+}
+
+# main runs the script. A test loads the file without running it and calls
+# main with stand-ins for the commands that change the machine.
+main() {
 agent_account=''
 humans=()
 admins=()
@@ -24,12 +39,19 @@ while (($#)); do
     --operator) operators+=("${2:?Missing operator account}"); shift 2 ;;
     --viewer) viewers+=("${2:?Missing viewer account}"); shift 2 ;;
     --service) services+=("${2:?Missing service account}"); shift 2 ;;
+    --replace-changed) KIT_REPLACE_CHANGED=true; shift ;;
     --help|-h)
       cat <<'EOF'
 Usage: setup-accounts-linux.sh --agent agent-01 [--human USER] [--admin USER]
-       [--operator USER] [--viewer USER] [--service svc-purpose] [--apply]
+       [--operator USER] [--viewer USER] [--service svc-purpose]
+       [--replace-changed] [--apply]
 
 Preview is the default. The script never sets passwords or installs SSH keys.
+The preview shows the old mode of each home that becomes private, and the
+difference in the polkit rule. The apply keeps the old modes and a copy of a
+replaced rule under /var/lib/agent-workstation-kit/backups/accounts/. It stops
+at a polkit rule with content that the kit did not write; --replace-changed
+replaces it after its copy is kept.
 EOF
       exit 0
       ;;
@@ -86,6 +108,17 @@ ensure_group() {
   fi
 }
 
+# account_exists_or_planned ACCOUNT succeeds when ACCOUNT exists or this run
+# creates it.
+account_exists_or_planned() {
+  local wanted=$1 planned
+  id "$wanted" >/dev/null 2>&1 && return 0
+  for planned in "$agent_account" "${humans[@]}" "${admins[@]}" "${services[@]}"; do
+    [[ "$planned" != "$wanted" ]] || return 0
+  done
+  return 1
+}
+
 ensure_user() {
   local account=$1 kind=$2
   if id "$account" >/dev/null 2>&1; then
@@ -106,6 +139,147 @@ ensure_user() {
   fi
 }
 
+# First every check. Nothing changes before all of them pass.
+#
+# An operator or viewer must exist, or be an account that this run creates.
+for account in "${operators[@]}"; do
+  account_exists_or_planned "$account" || die "Operator does not exist: $account. Nothing was changed."
+done
+for account in "${viewers[@]}"; do
+  account_exists_or_planned "$account" || die "Viewer does not exist: $account. Nothing was changed."
+done
+# Interactive homes become private to their owner (mode 0700), so one account
+# cannot read another's files, tokens or sign-ins. A home that is missing,
+# symlinked, or owned by another UID is refused instead of followed. The old
+# mode and directory identity are recorded here and verified again at chmod.
+home_modes=()
+recorded_home_accounts=()
+recorded_home_paths=()
+recorded_home_uids=()
+recorded_home_dev_inos=()
+recorded_home_old_modes=()
+for account in "$agent_account" "${humans[@]}" "${admins[@]}"; do
+  id "$account" >/dev/null 2>&1 || continue
+  acct_uid=$(id -u "$account")
+  home=$(getent passwd "$account" 2>/dev/null | cut -d: -f6) || home=''
+  [[ -n "$home" ]] || home="/home/$account"
+  if bad_parent=$(kit_parent_has_symlink "$home"); then
+    die "Home of $account has a symlinked parent folder ($bad_parent): $home. Nothing was changed."
+  fi
+  [[ -d "$home" && ! -L "$home" ]] || die "Home of $account is missing or a symlink: $home. Nothing was changed."
+  home_owner_uid=$(accounts_home_uid "$home")
+  if [[ "$home_owner_uid" != "$acct_uid" ]]; then
+    if [[ "$APPLY_CHANGES" == true ]]; then
+      die "Home of $account ($home) is owned by uid $home_owner_uid, not $acct_uid. Nothing was changed."
+    fi
+    warn "Home of $account ($home) is owned by uid $home_owner_uid, not $acct_uid; apply will refuse to chmod it."
+  fi
+  old_mode=$(kit_file_mode "$home")
+  home_dev_ino=$(accounts_home_dev_ino "$home")
+  recorded_home_accounts+=("$account")
+  recorded_home_paths+=("$home")
+  recorded_home_uids+=("$acct_uid")
+  recorded_home_dev_inos+=("$home_dev_ino")
+  recorded_home_old_modes+=("$old_mode")
+  if [[ "$old_mode" == 700 ]]; then
+    log "Home of $account is already private (mode 0700): $home"
+  else
+    log "Home of $account changes from mode $old_mode to 0700: $home"
+    home_modes+=("$home $old_mode")
+  fi
+done
+# polkit refuses system actions (network, DNS, system units, packages, users,
+# disks, power, time) to every agent-* account; other accounts keep the
+# distribution defaults. Without polkit there is no such action to refuse.
+polkit_rule="$script_dir/../config/polkit/10-agent-workstation-deny.rules"
+polkit_dir="${ACCOUNTS_HOST_ROOT}/etc/polkit-1/rules.d"
+polkit_target="${polkit_dir}/10-agent-workstation-deny.rules"
+[[ -f "$polkit_rule" && ! -L "$polkit_rule" ]] || die "Missing polkit rule: $polkit_rule"
+polkit_present=false
+[[ ! -d "$polkit_dir" ]] || polkit_present=true
+if [[ "$polkit_present" == true || "$APPLY_CHANGES" != true ]]; then
+  kit_check_file "$polkit_target" "$polkit_rule" || die 'Nothing was changed.'
+fi
+
+# Persist rollback information (old home modes, home identities, prior group
+# memberships, and planned account/group changes) before the very first account
+# or group mutation.
+if [[ "$APPLY_CHANGES" == true ]]; then
+  kit_make_backup_dir accounts || die 'Cannot prepare backup folder. Nothing was changed.'
+  rollback_tmp=$(mktemp "$KIT_BACKUP_DIR/.rollback-plan.XXXXXX") || die 'Cannot create rollback plan temp file.'
+  rollback_groups=("$operator_group" "$viewer_group")
+  if ((${#admins[@]} > 0)); then
+    rollback_groups+=(sudo)
+  fi
+  declare -A seen_rollback_accounts=()
+  declare -A rollback_user_groups=()
+  rollback_accounts=()
+  for account in "$agent_account" "${humans[@]}" "${admins[@]}" "${services[@]}" "${operators[@]}" "${viewers[@]}"; do
+    [[ -n "$account" ]] || continue
+    [[ -z "${seen_rollback_accounts[$account]:-}" ]] || continue
+    seen_rollback_accounts[$account]=1
+    rollback_accounts+=("$account")
+    if id "$account" >/dev/null 2>&1; then
+      acct_groups=$(id -nG "$account" | tr ' ' ',') || {
+        rm -f -- "$rollback_tmp"
+        die "Cannot read group memberships of $account. Nothing was changed."
+      }
+      rollback_user_groups[$account]=$acct_groups
+    fi
+  done
+  {
+    printf 'kind\tname\tdetail\n'
+    for group in "${rollback_groups[@]}"; do
+      if group_line=$(getent group "$group" 2>/dev/null); then
+        group_members=$(cut -d: -f4 <<<"$group_line")
+        printf 'group_existing\t%s\tmembers=%s\n' "$group" "${group_members:-}"
+      else
+        printf 'group_create\t%s\t-\n' "$group"
+      fi
+    done
+    for account in "${rollback_accounts[@]}"; do
+      if id "$account" >/dev/null 2>&1; then
+        printf 'user_existing\t%s\tuid=%s groups=%s\n' "$account" "$(id -u "$account")" "${rollback_user_groups[$account]}"
+      else
+        printf 'user_create\t%s\t-\n' "$account"
+      fi
+    done
+    for account in "${admins[@]}"; do
+      [[ -n "$account" ]] || continue
+      printf 'group_member_add\t%s\tgroup=sudo\n' "$account"
+    done
+    for account in "${operators[@]}"; do
+      [[ -n "$account" ]] || continue
+      printf 'group_member_add\t%s\tgroup=%s\n' "$account" "$operator_group"
+    done
+    for account in "${viewers[@]}"; do
+      [[ -n "$account" ]] || continue
+      printf 'group_member_add\t%s\tgroup=%s\n' "$account" "$viewer_group"
+    done
+    for idx in "${!recorded_home_accounts[@]}"; do
+      printf 'home_before\t%s\tpath=%s uid=%s dev_ino=%s mode=%s\n' \
+        "${recorded_home_accounts[$idx]}" "${recorded_home_paths[$idx]}" \
+        "${recorded_home_uids[$idx]}" "${recorded_home_dev_inos[$idx]}" \
+        "${recorded_home_old_modes[$idx]}"
+    done
+  } >"$rollback_tmp"
+  if ! kit_fsync_file "$rollback_tmp" || ! mv -f -- "$rollback_tmp" "$KIT_BACKUP_DIR/rollback-plan.tsv"; then
+    rm -f -- "$rollback_tmp"
+    die 'Failed to persist rollback plan before account changes. Nothing was changed.'
+  fi
+  if ((${#home_modes[@]} > 0)); then
+    modes_tmp=$(mktemp "$KIT_BACKUP_DIR/.home-modes.XXXXXX") || die 'Cannot create home-modes temp file.'
+    printf '%s\n' "${home_modes[@]}" >"$modes_tmp"
+    if ! kit_fsync_file "$modes_tmp" || ! mv -f -- "$modes_tmp" "$KIT_BACKUP_DIR/home-modes.txt"; then
+      rm -f -- "$modes_tmp"
+      die 'Failed to persist home modes before account changes. Nothing was changed.'
+    fi
+    log "KEPT the old modes of the homes in $KIT_BACKUP_DIR/home-modes.txt"
+  fi
+  kit_fsync_dir "$KIT_BACKUP_DIR" || die 'Failed to sync accounts backup folder. Nothing was changed.'
+  log "KEPT the accounts rollback plan in $KIT_BACKUP_DIR/rollback-plan.tsv"
+fi
+
 ensure_group "$operator_group"
 ensure_group "$viewer_group"
 ensure_user "$agent_account" agent
@@ -115,38 +289,46 @@ for account in "${services[@]}"; do ensure_user "$account" service; done
 for account in "${admins[@]}"; do
   run usermod --append --groups sudo "$account"
 done
-# Interactive homes are private to their owner (mode 0700), so one account
-# cannot read another's files, tokens or sign-ins. A home that is missing or a
-# symlink is refused instead of followed.
 for account in "$agent_account" "${humans[@]}" "${admins[@]}"; do
   home=$(getent passwd "$account" 2>/dev/null | cut -d: -f6) || home=''
   [[ -n "$home" ]] || home="/home/$account"
   if [[ "$APPLY_CHANGES" == true ]]; then
+    acct_uid=$(id -u "$account")
+    if bad_parent=$(kit_parent_has_symlink "$home"); then
+      die "Home of $account has a symlinked parent folder ($bad_parent): $home"
+    fi
     [[ -d "$home" && ! -L "$home" ]] || die "Home of $account is missing or a symlink: $home"
+    home_owner_uid=$(accounts_home_uid "$home")
+    [[ "$home_owner_uid" == "$acct_uid" ]] || \
+      die "Home of $account ($home) is owned by uid $home_owner_uid, not $acct_uid; refusing to chmod."
+    for idx in "${!recorded_home_accounts[@]}"; do
+      if [[ "${recorded_home_accounts[$idx]}" == "$account" ]]; then
+        [[ "$home" == "${recorded_home_paths[$idx]}" ]] || \
+          die "Home path of $account changed from ${recorded_home_paths[$idx]} to $home before chmod."
+        [[ "$acct_uid" == "${recorded_home_uids[$idx]}" ]] || \
+          die "UID of $account changed from ${recorded_home_uids[$idx]} to $acct_uid before chmod."
+        [[ "$(accounts_home_dev_ino "$home")" == "${recorded_home_dev_inos[$idx]}" ]] || \
+          die "Home directory identity of $account ($home) changed before chmod."
+        [[ "$(kit_file_mode "$home")" == "${recorded_home_old_modes[$idx]}" ]] || \
+          die "Home mode of $account ($home) changed from ${recorded_home_old_modes[$idx]} before chmod."
+        break
+      fi
+    done
   fi
+  [[ ! -d "$home" || "$(kit_file_mode "$home")" != 700 ]] || continue
   run chmod 0700 "$home"
 done
-# polkit refuses system actions (network, DNS, system units, packages, users,
-# disks, power, time) to every agent-* account; other accounts keep the
-# distribution defaults. Without polkit there is no such action to refuse.
-polkit_rule="$script_dir/../config/polkit/10-agent-workstation-deny.rules"
-polkit_target=/etc/polkit-1/rules.d/10-agent-workstation-deny.rules
-[[ -f "$polkit_rule" && ! -L "$polkit_rule" ]] || die "Missing polkit rule: $polkit_rule"
-if [[ -d /etc/polkit-1/rules.d || "$APPLY_CHANGES" != true ]]; then
-  run install -o root -g root -m 0644 "$polkit_rule" "$polkit_target"
-else
-  warn 'polkit is not installed (no /etc/polkit-1/rules.d); no agent rule was written.'
+if [[ "$APPLY_CHANGES" == true ]]; then
+  if [[ "$polkit_present" == true ]]; then
+    kit_install_file accounts "$polkit_rule" "$polkit_target" root root 0644
+  else
+    warn 'polkit is not installed (no /etc/polkit-1/rules.d); no agent rule was written.'
+  fi
 fi
 for account in "${operators[@]}"; do
-  if [[ "$APPLY_CHANGES" == true ]]; then
-    id "$account" >/dev/null 2>&1 || die "Operator does not exist: $account"
-  fi
   run usermod --append --groups "$operator_group" "$account"
 done
 for account in "${viewers[@]}"; do
-  if [[ "$APPLY_CHANGES" == true ]]; then
-    id "$account" >/dev/null 2>&1 || die "Viewer does not exist: $account"
-  fi
   run usermod --append --groups "$viewer_group" "$account"
 done
 
@@ -162,3 +344,8 @@ Review after apply:
 - Install agentctl for $agent_account.
 - Configure NoMachine trusted users independently; trusted does not mean OS administrator.
 EOF
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

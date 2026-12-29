@@ -17,7 +17,9 @@ under the agent account's user manager, gives its parent agent.slice a lower
 CPU weight, enables systemd-oomd for it, and applies the swap, zram and /tmp
 policy. Preview by default; --apply changes the machine. Apply backs up every
 file it touches and writes a receipt; --revert restores exactly what the
-receipt lists.
+receipt lists. If an empty state folder cannot be removed (for example because
+it is a mount point), --revert still succeeds and leaves that empty folder in
+place.
 
 Reserve-based sizing is the default (read at run time):
   Memory reserve = fixed part (16 GiB desktop >= 32 GiB RAM, 8 GiB smaller desktop, 2 GiB headless) + 2% of RAM
@@ -246,17 +248,21 @@ check_trusted_dir() {
 }
 
 # check_trusted_lock_file PATH: an existing lock file must be a regular file
-# owned by root (UID 0), never a symlink or special file.
+# owned by root (UID 0) with one name, never a symlink or special file. The
+# script never changes an existing lock file, so a second name elsewhere
+# would let the lock reach a file it does not own.
 check_trusted_lock_file() {
-  local path=$1 target stat_out owner ftype
+  local path=$1 target stat_out owner ftype links
   target=$(host_path "$path")
   [[ ! -L "$target" ]] || die "$path is a symbolic link; the resource-policy state must not be. Review it by hand."
   [[ ! -d "$target" ]] || die "$path is a directory; review it by hand."
-  stat_out=$(stat -c '%u %F' -- "$target") || die "Cannot inspect $path; review it by hand."
-  IFS=' ' read -r owner ftype <<<"$stat_out"
+  stat_out=$(stat -c '%u %h %F' -- "$target") || die "Cannot inspect $path; review it by hand."
+  IFS=' ' read -r owner links ftype <<<"$stat_out"
   [[ "$ftype" == 'regular file' || "$ftype" == 'regular empty file' ]] ||
     die "$path is not a regular file ($ftype); review it by hand."
   [[ "$owner" == 0 ]] || die "$path is owned by UID $owner, not root (0); review it by hand."
+  [[ "$links" == 1 ]] ||
+    die "$path has $links hard links; the lock file must have only this name. Nothing was changed. Review it by hand."
 }
 
 # verify_lock_fd EXPECTED_PATH: after opening fd 9, confirm through
@@ -335,11 +341,106 @@ lock_state() {
   umask "$old_umask"
   verify_lock_fd "$expected_path"
   flock -n 9 || { exec 9>&-; die "Another apply or revert holds the lock on $lock_file; wait for it to finish."; }
-  chmod 0600 "$target"
+  # Only a lock file that this run made gets its mode; an existing one stays
+  # as it is.
   if [[ "$created_lock" == true ]]; then
+    chmod 0600 "$target"
     sync -- "$target" "$(dirname -- "$target")"
   fi
   lock_held=true
+}
+
+# managed_file_nonplain_reason PATH prints a reason and returns 1 when PATH
+# exists as a symlink or anything other than a plain regular file (pipe,
+# device, folder, socket) without opening it. Returns 0 when absent or plain.
+managed_file_nonplain_reason() {
+  local path=$1 target
+  target=$(host_path "$path")
+  if [[ -L "$target" ]]; then
+    printf '%s is a symbolic link\n' "$path"
+    return 1
+  fi
+  if [[ -e "$target" && ! -f "$target" ]]; then
+    printf '%s exists and is not a plain file\n' "$path"
+    return 1
+  fi
+  return 0
+}
+
+# check_plain_or_absent_file PATH: refuse a symlink or anything other than a
+# plain regular file (pipe, device, folder, socket) before anything opens it.
+check_plain_or_absent_file() {
+  local reason
+  if ! reason=$(managed_file_nonplain_reason "$1"); then
+    die "$reason; review it by hand."
+  fi
+}
+
+# file_meta_sig PATH prints dev:ino:uid:gid:mode without following symlinks.
+file_meta_sig() {
+  stat -c '%d:%i:%u:%g:%a' -- "$1" 2>/dev/null || return 1
+}
+
+# file_rights_sig PATH prints uid:gid:mode without following symlinks.
+file_rights_sig() {
+  stat -c '%u:%g:%a' -- "$1" 2>/dev/null || return 1
+}
+
+# files_match_content_and_rights LEFT RIGHT succeeds when both are plain
+# regular files with identical owner, group, mode, and byte content.
+files_match_content_and_rights() {
+  local left=$1 right=$2 left_rights right_rights
+  [[ ! -L "$left" && -f "$left" && ! -L "$right" && -f "$right" ]] || return 1
+  left_rights=$(file_rights_sig "$left") || return 1
+  right_rights=$(file_rights_sig "$right") || return 1
+  [[ "$left_rights" == "$right_rights" ]] || return 1
+  cmp -s -- "$left" "$right" 2>/dev/null
+}
+
+# stage_atomic_file SOURCE DEST [MODE]: stage SOURCE into DEST's sibling temp
+# file and sync it to disk without publishing DEST yet.
+stage_atomic_file() {
+  local source=$1 dest=$2 mode=${3:-} tmp
+  tmp=$dest$tmp_suffix
+  if [[ -e "$tmp" || -L "$tmp" ]]; then
+    die "$tmp exists. Nothing was written to $dest. Look at it and move it away; after a run that was cut off it is the temporary file of that run."
+  fi
+  if [[ -n "$mode" ]]; then
+    install -m "$mode" "${owner_args[@]}" "$source" "$tmp"
+  else
+    cp -p -- "$source" "$tmp"
+  fi
+  sync -- "$tmp"
+}
+
+# publish_staged_create DEST: publish the synced sibling temp file at DEST
+# without overwriting an existing file (no-clobber via link(2)).
+publish_staged_create() {
+  local dest=$1 tmp=$1$tmp_suffix
+  if ! "${KIT_PYTHON[@]}" -c 'import os, sys; os.link(sys.argv[1], sys.argv[2])' "$tmp" "$dest" 2>/dev/null; then
+    rm -f -- "$tmp"
+    die "$dest appeared before publication; refusing to overwrite."
+  fi
+  rm -f -- "$tmp"
+  sync -- "${dest%/*}"
+}
+
+# publish_staged_replace PATH DEST BACKUP [EXPECTED_META] [STEP_ID]: directly
+# before renaming the synced sibling temp file over DEST, compare live DEST
+# with BACKUP (and EXPECTED_META when given). If it differs or is no longer a
+# plain file, remove the staged file, mark the intention skipped in the receipt,
+# replace nothing, and stop.
+publish_staged_replace() {
+  local path=$1 dest=$2 backup=$3 expected_meta=${4:-} step_id=${5:-} tmp=$2$tmp_suffix
+  if ! managed_file_nonplain_reason "$path" >/dev/null || [[ ! -f "$dest" ]] || \
+     [[ -L "$backup" || ! -f "$backup" ]] || ! cmp -s -- "$backup" "$dest" || \
+     { [[ -n "$expected_meta" ]] && [[ "$(file_meta_sig "$dest" 2>/dev/null || printf '')" != "$expected_meta" ]]; }; then
+    rm -f -- "$tmp"
+    [[ -z "$step_id" ]] || record skipped "$step_id"
+    die "$path changed after its backup was taken; nothing was replaced and the staged file was removed."
+  fi
+  mv -T -- "$tmp" "$dest"
+  sync -- "${dest%/*}"
 }
 
 # write_atomic SOURCE DEST [MODE]: copy SOURCE to a temporary file in DEST's
@@ -348,7 +449,17 @@ lock_state() {
 write_atomic() {
   local source=$1 dest=$2 mode=${3:-} tmp
   tmp=$dest$tmp_suffix
-  rm -f -- "$tmp"
+  [[ ! -L "$source" && -f "$source" ]] || die "$source is not a plain file; review it by hand."
+  [[ ! -L "$dest" && ( ! -e "$dest" || -f "$dest" ) ]] || die "$dest exists and is not a plain file; review it by hand."
+  # Outside its own state folder, a file with this name is not deleted: it can
+  # hold work of a person. After a cut-off run it is the temporary file of that
+  # run. Inside the state folder only this script writes.
+  if [[ -e "$tmp" || -L "$tmp" ]]; then
+    case "$dest" in
+      "$(host_path "$state_dir")"/*) rm -f -- "$tmp" ;;
+      *) die "$tmp exists. Nothing was written to $dest. Look at it and move it away; after a run that was cut off it is the temporary file of that run." ;;
+    esac
+  fi
   if [[ -n "$mode" ]]; then
     install -m "$mode" "${owner_args[@]}" "$source" "$tmp"
   else
@@ -364,6 +475,198 @@ record() {
   local IFS=$'\t' file=$fs_root$receipt
   { [[ ! -f "$file" ]] || cat -- "$file"; printf '%s\n' "$*"; } >"$work_dir/receipt"
   write_atomic "$work_dir/receipt" "$file" 0600
+}
+
+# changed_since_apply ID succeeds when a setting that step ID changed no longer
+# has the value that the apply set. The undo then leaves it as it is, because
+# somebody chose it since.
+changed_since_apply() {
+  local id=$1 now now_enabled now_active
+  case "${step_kind[$id]}" in
+    sysctl)
+      now=$(cat "$(host_path /proc/sys/vm/swappiness)" 2>/dev/null) || now=''
+      [[ "$now" != "${step_backup[$id]}" ]]
+      ;;
+    linger) [[ ! -e "$(host_path "/var/lib/systemd/linger/${step_path[$id]}")" ]] ;;
+    service)
+      case "${step_action[$id]}" in
+        enable|enable-only)
+          now_enabled=$(systemctl is-enabled "${step_path[$id]}" 2>/dev/null) || true
+          [[ "$now_enabled" != enabled ]]
+          ;;
+        start|start-only)
+          ! systemctl is-active --quiet "${step_path[$id]}" 2>/dev/null
+          ;;
+        enabled|enable-now|*)
+          now_enabled=$(systemctl is-enabled "${step_path[$id]}" 2>/dev/null) || true
+          if systemctl is-active --quiet "${step_path[$id]}" 2>/dev/null; then
+            now_active=active
+          else
+            now_active=inactive
+          fi
+          [[ "$now_enabled" != enabled || "$now_active" != active ]]
+          ;;
+      esac
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# create_backup_no_clobber SOURCE BASE_KEY PATH: copy SOURCE to a backup under
+# $state_dir/backups/ without ever overwriting an existing backup. Uses atomic
+# link(2) without a pre-check; if BASE_KEY exists with different bytes, owner,
+# group, or mode, tries BASE_KEY.1, BASE_KEY.2, ... and warns once that an
+# older copy lies there. Sets global backup_key and backup_copy.
+create_backup_no_clobber() {
+  local source=$1 base_key=$2 path=$3 backups_dir tmp result status chosen
+  [[ ! -L "$source" && -f "$source" ]] || die "$source is not a plain file; review it by hand."
+  backups_dir=$(host_path "$state_dir/backups")
+  tmp=$(mktemp "$backups_dir/.backup.XXXXXX")
+  if ! cp -p -- "$source" "$tmp"; then
+    rm -f -- "$tmp"
+    die "Cannot copy $path to backup folder $state_dir/backups."
+  fi
+  sync -- "$tmp"
+  if ! result=$("${KIT_PYTHON[@]}" - "$tmp" "$backups_dir" "$base_key" <<'PY'
+import os, stat, sys
+tmp, backups_dir, base_key = sys.argv[1:4]
+tfd = os.open(tmp, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+try:
+    tst = os.fstat(tfd)
+    if not stat.S_ISREG(tst.st_mode):
+        sys.exit(1)
+    want_rights = (tst.st_uid, tst.st_gid, stat.S_IMODE(tst.st_mode))
+    with os.fdopen(tfd, "rb") as fh:
+        tfd = -1
+        want = fh.read()
+finally:
+    if tfd >= 0:
+        os.close(tfd)
+for idx in range(1000):
+    cand_key = base_key if idx == 0 else f"{base_key}.{idx}"
+    cand_path = os.path.join(backups_dir, cand_key)
+    try:
+        os.link(tmp, cand_path)
+        print(f"created\t{cand_key}")
+        sys.exit(0)
+    except FileExistsError:
+        try:
+            fd = os.open(cand_path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if (
+                stat.S_ISREG(st.st_mode)
+                and (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) == want_rights
+            ):
+                with os.fdopen(fd, "rb") as efh:
+                    fd = -1
+                    existing = efh.read()
+                if existing == want:
+                    print(f"reused\t{cand_key}")
+                    sys.exit(0)
+        except OSError:
+            pass
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        continue
+sys.exit(1)
+PY
+  ); then
+    rm -f -- "$tmp"
+    die "Cannot allocate a backup file for $path under $state_dir/backups."
+  fi
+  rm -f -- "$tmp"
+  sync -- "$backups_dir"
+  IFS=$'\t' read -r status chosen <<<"$result"
+  [[ -n "$chosen" ]] || die "Cannot determine backup name for $path."
+  backup_key=$chosen
+  backup_copy=$backups_dir/$backup_key
+  if [[ "$backup_key" != "$base_key" ]]; then
+    if [[ "$status" == created ]]; then
+      warn "An older backup of $path already lies at $state_dir/backups/$base_key; keeping it and writing the new backup to $state_dir/backups/$backup_key."
+    else
+      warn "An older backup of $path already lies at $state_dir/backups/$base_key; keeping it and using the matching backup at $state_dir/backups/$backup_key."
+    fi
+  fi
+}
+
+# delete_step_backup_if_allowed ID is the single function through which every
+# backup deletion passes. A backup is deleted only when its step was actually
+# undone (not skipped), or when the live file matches the backup in bytes,
+# owner, group, and mode.
+# Returns 0 when no backup remains for ID, 1 when the backup must stay by rule,
+# and 2 when deleting an eligible backup failed.
+delete_step_backup_if_allowed() {
+  local id=$1 bname bfile cfile
+  bname=${step_backup[$id]:--}
+  [[ "$bname" != - && "${step_kind[$id]}" == file ]] || return 0
+  bfile=$(host_path "$state_dir/backups/$bname")
+  if [[ -n ${step_undone[$id]:-} && -z ${step_skipped[$id]:-} ]]; then
+    if [[ -e "$bfile" || -L "$bfile" ]]; then
+      if ! rm -f -- "$bfile"; then
+        warn "Could not remove backup $state_dir/backups/$bname; keeping the receipt."
+        return 2
+      fi
+    fi
+    return 0
+  fi
+  cfile=$(host_path "${step_path[$id]}")
+  if managed_file_nonplain_reason "${step_path[$id]}" >/dev/null && \
+     files_match_content_and_rights "$bfile" "$cfile"; then
+    if ! rm -f -- "$bfile"; then
+      warn "Could not remove backup $state_dir/backups/$bname; keeping the receipt."
+      return 2
+    fi
+    return 0
+  fi
+  [[ ! -e "$bfile" && ! -L "$bfile" ]]
+}
+
+# remove_state_files removes copies and the receipt only when no step keeps its
+# backup or stays unresolved. Every backup deletion goes through
+# delete_step_backup_if_allowed. Returns non-zero if deleting a backup,
+# installed copy, or receipt failed (leaving the receipt in place).
+remove_state_files() {
+  local id dir left=false kept_state=false delete_failed=false rc
+  for id in "${step_ids[@]}"; do
+    rc=0
+    delete_step_backup_if_allowed "$id" || rc=$?
+    if ((rc == 2)); then
+      delete_failed=true
+      kept_state=true
+      continue
+    elif ((rc != 0)); then
+      kept_state=true
+      continue
+    fi
+    if [[ -n ${step_undone[$id]:-} ]]; then
+      if [[ "${step_installed[$id]:--}" != - ]]; then
+        if ! rm -f -- "$(host_path "$state_dir/installed/${step_installed[$id]}")"; then
+          delete_failed=true
+          kept_state=true
+        fi
+      fi
+    else
+      kept_state=true
+    fi
+  done
+  if [[ "$kept_state" == false ]]; then
+    if ! rm -f -- "$(host_path "$receipt")"; then
+      delete_failed=true
+      kept_state=true
+    fi
+  fi
+  for dir in "$state_dir/backups" "$state_dir/installed" "$state_dir"; do
+    [[ -d "$(host_path "$dir")" ]] || continue
+    rmdir -- "$(host_path "$dir")" 2>/dev/null || left=true
+  done
+  if [[ "$left" == true && "$kept_state" == false ]]; then
+    warn "$state_dir holds files that the kit did not write; they and their folder stay."
+  fi
+  [[ "$delete_failed" == false ]]
 }
 
 work_dir=$(mktemp -d)
@@ -389,7 +692,7 @@ current_formula_version=3
 earlier_receipt_msg="This host's resource policy was applied by an earlier version. Revert it with the version that applied it, then apply again."
 declare -A r_input=() r_reading=() r_value=()
 declare -A step_kind=() step_path=() step_action=() step_backup=() step_installed=() step_done=() step_undone=()
-declare -A step_reverting=()
+declare -A step_reverting=() step_meta=() step_skipped=()
 step_ids=()
 receipt_version=''
 receipt_formula=''
@@ -399,11 +702,12 @@ load_receipt() {
   local file line kind a b c d e f first_kind first_val first_extra
   r_input=() r_reading=() r_value=()
   step_kind=() step_path=() step_action=() step_backup=() step_installed=() step_done=() step_undone=()
-  step_reverting=()
+  step_reverting=() step_meta=() step_skipped=()
   step_ids=()
   receipt_version=''
   receipt_formula=''
   receipt_complete=false
+  check_plain_or_absent_file "$receipt"
   file=$(host_path "$receipt")
   mapfile -t receipt_lines <"$file"
   IFS=$'\t' read -r first_kind first_val first_extra <<<"${receipt_lines[0]:-}"
@@ -442,7 +746,10 @@ load_receipt() {
         step_ids+=("$a")
         step_kind[$a]=$b step_path[$a]=$c step_action[$a]=$d step_backup[$a]=$e step_installed[$a]=$f
         ;;
+      replaced) step_action[$a]=replaced ;;
+      skipped) step_skipped[$a]=true ;;
       done) step_done[$a]=true ;;
+      meta) step_meta[$a]=$b ;;
       reverting) step_reverting[$a]=true ;;
       undone) step_undone[$a]=true ;;
       state)
@@ -472,41 +779,133 @@ if [[ "$revert" == true ]]; then
     load_receipt
   fi
 
-  problems=()
-  for id in "${step_ids[@]}"; do
-    [[ -z ${step_undone[$id]:-} ]] || continue
+  # replacing_step_landed ID returns 0 when an interrupted replace-intention
+  # actually renamed our staged file into place before the run stopped.
+  replacing_step_landed() {
+    local id=$1 path installed current expected_meta cur_meta
+    path=${step_path[$id]}
+    installed=$(host_path "$state_dir/installed/${step_installed[$id]}")
+    current=$(host_path "$path")
+    expected_meta=${step_meta[$id]:-}
+    managed_file_nonplain_reason "$path" >/dev/null || return 1
+    [[ -f "$current" && ! -L "$installed" && -f "$installed" ]] || return 1
+    cmp -s "$installed" "$current" 2>/dev/null || return 1
+    if [[ -n "$expected_meta" ]]; then
+      cur_meta=$(file_meta_sig "$current" 2>/dev/null || printf '')
+      [[ "$cur_meta" == "$expected_meta" ]] || return 1
+    fi
+    return 0
+  }
+
+  # step_live_matches_backup ID returns 0 when the live file is a plain
+  # regular file whose bytes, owner, group, and mode match the backup of ID.
+  step_live_matches_backup() {
+    local id=$1 path backup current
+    path=${step_path[$id]}
+    backup=$(host_path "$state_dir/backups/${step_backup[$id]}")
+    current=$(host_path "$path")
+    managed_file_nonplain_reason "$path" >/dev/null || return 1
+    files_match_content_and_rights "$backup" "$current"
+  }
+
+  # verify_revert_step ID checks content, file identity (dev:ino), owner, and
+  # permission bits for a single step; prints a problem message on failure.
+  verify_revert_step() {
+    local id=$1 kind path action backup installed current finished expected_meta cur_meta reason
+    [[ -z ${step_skipped[$id]:-} ]] || return 0
     kind=${step_kind[$id]} path=${step_path[$id]} action=${step_action[$id]}
     backup=$(host_path "$state_dir/backups/${step_backup[$id]}")
     installed=$(host_path "$state_dir/installed/${step_installed[$id]}")
     current=$(host_path "$path")
-    # A step recorded but not finished, or one a stopped revert had begun to
-    # restore, may be in its earlier or later state; a finished step must
-    # still be exactly what apply left.
     finished=${step_done[$id]:-false}
     [[ -z ${step_reverting[$id]:-} ]] || finished=false
+    expected_meta=${step_meta[$id]:-}
     case "$kind" in
       file)
-        if [[ -L "$current" ]]; then
-          problems+=("$path is now a symbolic link")
+        if ! reason=$(managed_file_nonplain_reason "$path"); then
+          printf '%s\n' "$reason"
+          return 1
+        elif [[ "$action" == replacing ]]; then
+          # An interrupted replace intention whose staged inode never landed is
+          # treated as not done and skipped so earlier steps can still revert.
+          return 0
         elif [[ ! -e "$current" ]]; then
-          [[ "$action" != replaced ]] || problems+=("$path was deleted after apply")
+          if [[ "$action" == replaced ]]; then
+            printf '%s was deleted after apply\n' "$path"
+            return 1
+          fi
         elif [[ "$action" == created ]]; then
-          { [[ -f "$installed" ]] && cmp -s "$installed" "$current"; } || problems+=("$path changed after apply")
+          if [[ -L "$installed" || ! -f "$installed" ]] || ! cmp -s "$installed" "$current"; then
+            printf '%s changed after apply\n' "$path"
+            return 1
+          fi
+          if [[ -z "$expected_meta" ]]; then
+            printf '%s has no recorded published inode; refusing to remove\n' "$path"
+            return 1
+          fi
+          cur_meta=$(file_meta_sig "$current" 2>/dev/null || printf '')
+          if [[ "$cur_meta" != "$expected_meta" ]]; then
+            printf '%s identity or permissions changed after apply\n' "$path"
+            return 1
+          fi
         elif [[ "$action" == removed ]]; then
-          [[ "$finished" != true ]] && cmp -s "$backup" "$current" || problems+=("$path was recreated after apply")
+          if [[ "$finished" == true ]] || ! files_match_content_and_rights "$backup" "$current"; then
+            printf '%s was recreated after apply\n' "$path"
+            return 1
+          fi
         elif [[ "$finished" == true ]]; then
-          cmp -s "$installed" "$current" || problems+=("$path changed after apply")
+          if [[ -L "$installed" || ! -f "$installed" ]] || ! cmp -s "$installed" "$current"; then
+            printf '%s changed after apply\n' "$path"
+            return 1
+          fi
+          if [[ -n "$expected_meta" ]]; then
+            cur_meta=$(file_meta_sig "$current" 2>/dev/null || printf '')
+            if [[ "$cur_meta" != "$expected_meta" ]]; then
+              printf '%s identity or permissions changed after apply\n' "$path"
+              return 1
+            fi
+          elif [[ "$(stat -c %a -- "$current" 2>/dev/null || printf '')" != 644 ]]; then
+            printf '%s permissions changed after apply\n' "$path"
+            return 1
+          fi
         else
-          { cmp -s "$installed" "$current" 2>/dev/null || cmp -s "$backup" "$current"; } || problems+=("$path changed after apply")
+          if [[ ! -L "$installed" && -f "$installed" ]] && cmp -s "$installed" "$current" 2>/dev/null; then
+            if [[ -n "$expected_meta" ]]; then
+              cur_meta=$(file_meta_sig "$current" 2>/dev/null || printf '')
+              if [[ "$cur_meta" != "$expected_meta" ]]; then
+                printf '%s identity or permissions changed after apply\n' "$path"
+                return 1
+              fi
+            fi
+          elif ! files_match_content_and_rights "$backup" "$current"; then
+            printf '%s changed after apply\n' "$path"
+            return 1
+          fi
         fi
         ;;
       mask)
-        [[ ! -e "$current" && ! -L "$current" ]] ||
-          [[ -L "$current" && $(readlink "$current") == /dev/null ]] || problems+=("$path is no longer the mask link")
+        if [[ -e "$current" || -L "$current" ]] && [[ ! -L "$current" || $(readlink "$current") != /dev/null ]]; then
+          printf '%s is no longer the mask link\n' "$path"
+          return 1
+        fi
         ;;
       dir|sysctl|linger|service) ;;
-      *) problems+=("unknown receipt entry: $kind") ;;
+      *)
+        printf 'unknown receipt entry: %s\n' "$kind"
+        return 1
+        ;;
     esac
+    return 0
+  }
+
+  problems=()
+  for id in "${step_ids[@]}"; do
+    [[ -z ${step_undone[$id]:-} ]] || continue
+    if problem=$(verify_revert_step "$id"); then
+      :
+    else
+      problems+=("$problem")
+    fi
   done
   if ((${#problems[@]})); then
     for problem in "${problems[@]}"; do warn "$problem"; done
@@ -514,40 +913,112 @@ if [[ "$revert" == true ]]; then
   fi
 
   log "Revert of the resource policy for $agent_account, from $receipt:"
+  preview_keeps_state=false
   for ((index = ${#step_ids[@]} - 1; index >= 0; index--)); do
     id=${step_ids[index]}
     [[ -z ${step_undone[$id]:-} ]] || continue
     path=${step_path[$id]} action=${step_action[$id]}
+    if [[ -n ${step_skipped[$id]:-} ]]; then
+      if step_live_matches_backup "$id"; then
+        log "  skip $path (not replaced; live file matches its backup)"
+      else
+        preview_keeps_state=true
+        log "  leave $path as is (not replaced; keeping backup at $state_dir/backups/${step_backup[$id]} and receipt $receipt)"
+      fi
+      continue
+    fi
     case "${step_kind[$id]}:$action" in
       file:created) log "  remove $path" ;;
       file:replaced|file:removed) log "  restore $path from its backup" ;;
+      file:replacing)
+        if replacing_step_landed "$id"; then
+          log "  restore $path from its backup"
+        elif step_live_matches_backup "$id"; then
+          log "  skip $path (already matches its backup)"
+        else
+          preview_keeps_state=true
+          log "  leave $path as is (step $id is unclear after an interrupted apply; backup stays at $state_dir/backups/${step_backup[$id]} with receipt $receipt)"
+        fi
+        ;;
       mask:*) log "  unmask: remove $path" ;;
       dir:*) log "  remove the empty directory $path" ;;
-      sysctl:*) log "  set $path back to $action" ;;
-      linger:*) log "  loginctl disable-linger $path" ;;
-      service:*) log "  systemctl disable --now $path" ;;
+      sysctl:*|linger:*|service:*)
+        if changed_since_apply "$id"; then
+          log "  leave $path as it is: it changed since the apply"
+        else
+          case "${step_kind[$id]}" in
+            sysctl) log "  set $path back to $action" ;;
+            linger) log "  loginctl disable-linger $path" ;;
+            service)
+              case "$action" in
+                enable|enable-only) log "  systemctl disable $path" ;;
+                start|start-only) log "  systemctl stop $path" ;;
+                *) log "  systemctl disable --now $path" ;;
+              esac
+              ;;
+          esac
+        fi
+        ;;
     esac
   done
-  log "  remove $state_dir"
+  if [[ "$preview_keeps_state" == true ]]; then
+    log "  keep the receipt and kept backup(s) under $state_dir; remove only copies of undone steps"
+  else
+    log "  remove the receipt and the copies in $state_dir, and the folder when it is then empty"
+  fi
   if [[ "$APPLY_CHANGES" != true ]]; then
     log 'Preview only. Re-run with --apply to revert.'
     exit 0
   fi
 
+  kept_steps=0
   for ((index = ${#step_ids[@]} - 1; index >= 0; index--)); do
     id=${step_ids[index]}
     [[ -z ${step_undone[$id]:-} ]] || continue
     path=${step_path[$id]} action=${step_action[$id]}
     current=$(host_path "$path")
+    if [[ -n ${step_skipped[$id]:-} ]]; then
+      if step_live_matches_backup "$id"; then
+        record undone "$id"
+        step_undone[$id]=true
+      else
+        kept_steps=$((kept_steps + 1))
+        warn "Step $id ($path) was skipped because $path changed before replacement; leaving $path as is and keeping its backup at $state_dir/backups/${step_backup[$id]}."
+      fi
+      continue
+    fi
+    if [[ "$action" == replacing ]] && ! replacing_step_landed "$id"; then
+      if step_live_matches_backup "$id"; then
+        record undone "$id"
+        step_undone[$id]=true
+      else
+        kept_steps=$((kept_steps + 1))
+        warn "Step $id ($path) is unclear because apply stopped between rename and receipt and the file differs; leaving $path as is and keeping its backup at $state_dir/backups/${step_backup[$id]}."
+      fi
+      continue
+    fi
+    # Recheck content, identity, and permissions directly before mutating this path.
+    if ! problem=$(verify_revert_step "$id"); then
+      die "Revert stopped before $path: $problem. Review remaining steps by hand."
+    fi
     record reverting "$id"
     case "${step_kind[$id]}:$action" in
       file:created)
-        rm -f -- "$current" "$current$tmp_suffix"
+        check_plain_or_absent_file "$path"
+        if [[ -e "$current" ]]; then
+          if [[ -z "${step_meta[$id]:-}" ]] || \
+             [[ "$(file_meta_sig "$current" 2>/dev/null || printf '')" != "${step_meta[$id]}" ]]; then
+            die "Revert stopped before $path: $path is not the inode published by apply."
+          fi
+          rm -f -- "$current"
+        fi
+        [[ ! -e "$current$tmp_suffix" ]] || warn "$path$tmp_suffix stays: the undo does not delete a file that it cannot tell from work of a person."
         if [[ -d "$(dirname -- "$current")" ]]; then
           sync -- "$(dirname -- "$current")"
         fi
         ;;
-      file:replaced|file:removed)
+      file:replaced|file:removed|file:replacing)
+        check_plain_or_absent_file "$path"
         write_atomic "$(host_path "$state_dir/backups/${step_backup[$id]}")" "$current"
         ;;
       mask:*)
@@ -565,17 +1036,39 @@ if [[ "$revert" == true ]]; then
           fi
         fi
         ;;
-      sysctl:*) printf '%s\n' "$action" >"$(host_path /proc/sys/vm/swappiness)" ;;
-      linger:*) loginctl disable-linger "$path" ;;
-      service:*) systemctl disable --now "$path" ;;
+      sysctl:*|linger:*|service:*)
+        if changed_since_apply "$id"; then
+          log "Left $path as it is: it changed since the apply."
+        else
+          case "${step_kind[$id]}" in
+            sysctl) printf '%s\n' "$action" >"$(host_path /proc/sys/vm/swappiness)" ;;
+            linger) loginctl disable-linger "$path" ;;
+            service)
+              case "$action" in
+                enable|enable-only) systemctl disable "$path" ;;
+                start|start-only) systemctl stop "$path" ;;
+                *) systemctl disable --now "$path" ;;
+              esac
+              ;;
+          esac
+        fi
+        ;;
     esac
     stop_point
     record undone "$id"
+    step_undone[$id]=true
   done
   reload_managers
-  rm -rf -- "$(host_path "$state_dir")"
+  cleanup_rc=0
+  remove_state_files || cleanup_rc=$?
   sync -- "$(host_path "$state_parent")"
-  log 'Resource policy reverted. Running agent work keeps its cgroup until it restarts; zram and /tmp return to their earlier state at the next reboot.'
+  if ((cleanup_rc != 0)); then
+    die "Revert is not complete: could not remove one or more backups or state files under $state_dir; the receipt at $receipt stays."
+  elif ((kept_steps > 0)); then
+    log "Earlier resource policy steps reverted; $kept_steps step(s) left as is with backup(s) and receipt kept under $state_dir."
+  else
+    log 'Resource policy reverted. Running agent work keeps its cgroup until it restarts; zram and /tmp return to their earlier state at the next reboot.'
+  fi
   exit 0
 fi
 
@@ -637,10 +1130,14 @@ for candidate in /usr/lib/systemd/systemd-oomd /lib/systemd/systemd-oomd; do
   [[ -x "$(host_path "$candidate")" ]] && oomd_available=true
 done
 oomd_enabled=false
+oomd_active=false
 if [[ "$oomd_available" == true ]]; then
   case $(systemctl is-enabled systemd-oomd.service 2>/dev/null || true) in
     enabled|enabled-runtime|static|alias) oomd_enabled=true ;;
   esac
+  if systemctl is-active --quiet systemd-oomd.service 2>/dev/null; then
+    oomd_active=true
+  fi
 fi
 # Vendor drop-ins (Ubuntu's systemd-oomd package ships some) can let oomd act
 # on every user manager or on the root slice. A drop-in in /etc with the same
@@ -951,24 +1448,24 @@ if [[ "$mask_tmp" == true && -L "$(host_path "$tmp_mask_path")" ]]; then
   mask_tmp=false
 fi
 
-for path in "$parent_slice_dir" "$parent_slice_path" "$work_slice_dropin_dir" "$work_slice_dropin_path" \
-  "$orca_slice_dir" "$orca_slice_path" "$session_slice_dir" "$session_slice_path" \
-  "$agent_desktop_slice_dir" "$agent_desktop_slice_path" "$oomd_conf_dir" "$oomd_conf_path" \
-  "$slice_path" "$sysctl_path" "$zram_path" "$user_root_slice_dir" "$user_root_slice_path" \
-  "$user_slice_dropin" "$user_service_dropin_dir" "$user_service_dropin_path" \
+for path in "$parent_slice_path" "$work_slice_dropin_path" \
+  "$orca_slice_path" "$session_slice_path" \
+  "$agent_desktop_slice_path" "$oomd_conf_path" \
+  "$slice_path" "$sysctl_path" "$zram_path" "$user_root_slice_path" \
+  "$user_slice_dropin" "$user_service_dropin_path" \
   "${oomd_vendor_dropins[@]}"; do
-  [[ ! -L "$(host_path "$path")" ]] || die "$path is a symbolic link; review it by hand."
+  check_plain_or_absent_file "$path"
 done
 if [[ -n "$desktop_protect_path" ]]; then
-  for path in "$desktop_protect_dir" "$desktop_protect_path"; do
-    [[ ! -L "$(host_path "$path")" ]] || die "$path is a symbolic link; review it by hand."
-  done
+  [[ ! -L "$(host_path "$desktop_protect_dir")" ]] || die "$desktop_protect_dir is a symbolic link; review it by hand."
   [[ ! -e "$(host_path "$desktop_protect_dir")" || -d "$(host_path "$desktop_protect_dir")" ]] ||
     die "$desktop_protect_dir exists and is not a directory; review it by hand."
+  check_plain_or_absent_file "$desktop_protect_path"
 fi
 for dir_path in "$parent_slice_dir" "$work_slice_dropin_dir" "$orca_slice_dir" \
   "$session_slice_dir" "$agent_desktop_slice_dir" "$oomd_conf_dir" \
   "$user_root_slice_dir" "$user_service_dropin_dir"; do
+  [[ ! -L "$(host_path "$dir_path")" ]] || die "$dir_path is a symbolic link; review it by hand."
   [[ ! -e "$(host_path "$dir_path")" || -d "$(host_path "$dir_path")" ]] ||
     die "$dir_path exists and is not a directory; review it by hand."
 done
@@ -1097,11 +1594,13 @@ done
 
 changes=()
 plan_file() {
-  local path=$1 source=$2
+  local path=$1 source=$2 target
   [[ -f "$source" ]] || return 0
-  if [[ ! -e "$(host_path "$path")" ]]; then
+  check_plain_or_absent_file "$path"
+  target=$(host_path "$path")
+  if [[ ! -e "$target" ]]; then
     changes+=("file|$path|created|$source")
-  elif ! cmp -s "$source" "$(host_path "$path")"; then
+  elif ! cmp -s "$source" "$target"; then
     changes+=("file|$path|replaced|$source")
   fi
 }
@@ -1126,11 +1625,18 @@ fi
 [[ "$mask_tmp" == true ]] && changes+=("mask|$tmp_mask_path|created|-")
 [[ -n "$swappiness" && "$swappiness" != "$current_swappiness" ]] && changes+=("sysctl|vm.swappiness|$current_swappiness|$swappiness")
 [[ -e "$(host_path "/var/lib/systemd/linger/$agent_account")" ]] || changes+=("linger|$agent_account|enabled|-")
-[[ "$oomd_available" == true && "$oomd_enabled" != true ]] && changes+=("service|systemd-oomd.service|enabled|-")
+if [[ "$oomd_available" == true ]]; then
+  if [[ "$oomd_enabled" != true ]]; then
+    changes+=("service|systemd-oomd.service|enable|-")
+  fi
+  if [[ "$oomd_active" != true ]]; then
+    changes+=("service|systemd-oomd.service|start|-")
+  fi
+fi
 
 swap_summary="zram devices: $zram_swaps, disk swap areas: $disk_swaps"
 oomd_summary=unavailable
-[[ "$oomd_available" == true ]] && oomd_summary="available, $([[ "$oomd_enabled" == true ]] && echo enabled || echo not enabled)"
+[[ "$oomd_available" == true ]] && oomd_summary="available, $([[ "$oomd_enabled" == true ]] && echo enabled || echo not enabled), $([[ "$oomd_active" == true ]] && echo active || echo inactive)"
 cat <<EOF
 Agent work ceiling for $agent_account (UID $uid)
   Slice:              $slice_name in the user manager of $agent_account, under agent.slice
@@ -1203,10 +1709,27 @@ for change in "${changes[@]}"; do
     mask) log "Would mask tmp.mount: link $path to /dev/null" ;;
     sysctl) log "Would set vm.swappiness from $action to ${change##*|}" ;;
     linger) log "Would run loginctl enable-linger $path so its user manager runs at boot" ;;
-    service) log "Would run systemctl enable --now $path" ;;
+    service)
+      case "$action" in
+        enable|enable-only) log "Would run systemctl enable $path" ;;
+        start|start-only) log "Would run systemctl start $path" ;;
+        *) log "Would run systemctl enable --now $path" ;;
+      esac
+      ;;
   esac
 done
 log "Would write the receipt $receipt"
+
+# A file with the temporary name beside a file that the apply writes stops the
+# run here, before the first change: the apply never deletes it.
+for change in "${changes[@]}"; do
+  IFS='|' read -r kind path _ _ <<<"$change"
+  [[ "$kind" == file ]] || continue
+  tmp_path=$(host_path "$path")$tmp_suffix
+  if [[ -e "$tmp_path" || -L "$tmp_path" ]]; then
+    die "$path$tmp_suffix exists. Nothing was changed. Look at it and move it away; after a run that was cut off it is the temporary file of that run."
+  fi
+done
 
 if [[ "$APPLY_CHANGES" != true ]]; then
   log 'Preview only. Re-run with --apply after review.'
@@ -1259,23 +1782,34 @@ for change in "${changes[@]}"; do
   case "$kind:$action" in
     file:created)
       ensure_dir "$(dirname "$path")"
+      check_plain_or_absent_file "$path"
       [[ ! -e "$dest" && ! -L "$dest" ]] || die "$path appeared after the preview; preview again."
       write_atomic "$source" "$(host_path "$state_dir/installed/$key")" 0600
+      stage_atomic_file "$source" "$dest" 0644
+      staged_meta=$(file_meta_sig "$dest$tmp_suffix")
       step=$((step + 1))
       record begin "$step" file "$path" created - "$key"
-      write_atomic "$source" "$dest" 0644
+      record meta "$step" "$staged_meta"
+      publish_staged_create "$dest"
       ;;
     file:replaced)
-      write_atomic "$dest" "$(host_path "$state_dir/backups/$key")"
+      check_plain_or_absent_file "$path"
+      orig_meta=$(file_meta_sig "$dest")
+      create_backup_no_clobber "$dest" "$key" "$path"
       write_atomic "$source" "$(host_path "$state_dir/installed/$key")" 0600
+      stage_atomic_file "$source" "$dest" 0644
+      staged_meta=$(file_meta_sig "$dest$tmp_suffix")
       step=$((step + 1))
-      record begin "$step" file "$path" replaced "$key" "$key"
-      write_atomic "$source" "$dest" 0644
+      record begin "$step" file "$path" replacing "$backup_key" "$key"
+      record meta "$step" "$staged_meta"
+      publish_staged_replace "$path" "$dest" "$backup_copy" "$orig_meta" "$step"
+      record replaced "$step" file "$path" replaced "$backup_key" "$key"
       ;;
     file:removed)
-      write_atomic "$dest" "$(host_path "$state_dir/backups/$key")"
+      check_plain_or_absent_file "$path"
+      create_backup_no_clobber "$dest" "$key" "$path"
       step=$((step + 1))
-      record begin "$step" file "$path" removed "$key" -
+      record begin "$step" file "$path" removed "$backup_key" -
       rm -f -- "$dest"
       sync -- "$(dirname -- "$dest")"
       ;;
@@ -1298,8 +1832,12 @@ for change in "${changes[@]}"; do
       ;;
     service:*)
       step=$((step + 1))
-      record begin "$step" service "$path" enabled - -
-      systemctl enable --now "$path"
+      record begin "$step" service "$path" "$action" - -
+      case "$action" in
+        enable|enable-only) systemctl enable "$path" ;;
+        start|start-only) systemctl start "$path" ;;
+        *) systemctl enable --now "$path" ;;
+      esac
       ;;
   esac
   stop_point

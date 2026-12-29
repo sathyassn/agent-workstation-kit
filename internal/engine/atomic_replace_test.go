@@ -178,3 +178,112 @@ func TestRemoveFileIfUnchangedRestoresSaveBeforeMove(t *testing.T) {
 		t.Fatalf("file still exists after remove: %v", err)
 	}
 }
+
+type stubMetaOps struct {
+	current FileMetadata
+}
+
+func (s *stubMetaOps) Read(_ *os.File) (FileMetadata, error) {
+	return s.current, nil
+}
+
+func (s *stubMetaOps) Apply(_ *os.File, _ FileMetadata) error {
+	return nil
+}
+
+func TestReplaceFileAtGuardedDetectsCtimeAndMetadataChange(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ctime change stops rename", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		dst := filepath.Join(dir, "settings.toml")
+		if err := os.WriteFile(dst, []byte("old = 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		e := &Engine{
+			opts: Options{
+				statCtime: func(_ unix.Stat_t) (int64, int64, bool) {
+					calls++
+					return 1700000000, int64(calls), true
+				},
+			},
+		}
+		err := e.replaceFilePreservingMetadataChecked(dst, []byte("new = 2\n"), 0o600, false, nil)
+		if !errors.Is(err, ErrTargetChanged) {
+			t.Fatalf("ctime bump err = %v, want ErrTargetChanged", err)
+		}
+		got, err := os.ReadFile(dst) //nolint:gosec // temp file
+		if err != nil || string(got) != "old = 1\n" {
+			t.Fatalf("dst = (%q, %v), want %q preserved", string(got), err, "old = 1\n")
+		}
+	})
+
+	t.Run("no ctime falls back to attribute comparison", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		dst := filepath.Join(dir, "settings.toml")
+		if err := os.WriteFile(dst, []byte("old = 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		meta := &stubMetaOps{
+			current: FileMetadata{
+				XattrsStatus: MetadataCaptured,
+				ACLStatus:    MetadataCaptured,
+			},
+		}
+		e := &Engine{
+			opts: Options{
+				statCtime: func(_ unix.Stat_t) (int64, int64, bool) {
+					return 0, 0, false
+				},
+				metaOps: meta,
+			},
+		}
+		err := e.replaceFilePreservingMetadataChecked(dst, []byte("new = 2\n"), 0o600, false, func() error {
+			// Hook simulates an ACL or extended attribute added while staging
+			// on a filesystem that reports no ctime.
+			meta.current.Xattrs = []XattrEntry{{Name: []byte("user.added"), Value: []byte("1")}}
+			return nil
+		})
+		if !errors.Is(err, ErrTargetChanged) {
+			t.Fatalf("metadata change without ctime err = %v, want ErrTargetChanged", err)
+		}
+		got, err := os.ReadFile(dst) //nolint:gosec // temp file
+		if err != nil || string(got) != "old = 1\n" {
+			t.Fatalf("dst = (%q, %v), want %q preserved", string(got), err, "old = 1\n")
+		}
+	})
+
+	t.Run("real xattr change before rename stops rename", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		dst := filepath.Join(dir, "settings.toml")
+		if err := os.WriteFile(dst, []byte("old = 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const probeAttr = "user.wskit_atomic_probe"
+		if err := unix.Setxattr(dst, probeAttr, []byte("before"), 0); err != nil {
+			if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) {
+				t.Skipf("xattrs unsupported on %s: %v", dir, err)
+			}
+			t.Fatalf("setxattr probe: %v", err)
+		}
+		err := ReplaceFilePreservingMetadataChecked(dst, []byte("new = 2\n"), 0o600, false, func() error {
+			return unix.Setxattr(dst, probeAttr, []byte("changed-meanwhile"), 0)
+		})
+		if !errors.Is(err, ErrTargetChanged) {
+			t.Fatalf("xattr change err = %v, want ErrTargetChanged", err)
+		}
+		got, err := os.ReadFile(dst) //nolint:gosec // temp file
+		if err != nil || string(got) != "old = 1\n" {
+			t.Fatalf("dst = (%q, %v), want %q preserved", string(got), err, "old = 1\n")
+		}
+		buf := make([]byte, 64)
+		n, err := unix.Getxattr(dst, probeAttr, buf)
+		if err != nil || string(buf[:n]) != "changed-meanwhile" {
+			t.Fatalf("xattr = (%q, %v), want %q preserved", string(buf[:n]), err, "changed-meanwhile")
+		}
+	})
+}

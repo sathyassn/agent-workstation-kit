@@ -11,7 +11,7 @@ on your own machine and closes itself.
 
 The unit is newer than `1.0.0-alpha.1`: in that version its commands change nothing.
 
-## What you need
+## Requirements
 
 - A workstation with Ubuntu that you reach with SSH.
 - Your own machine, a Mac or Ubuntu, with a browser and `wskit`.
@@ -104,7 +104,7 @@ workstation.
 `auth` and `open` take `--time-limit SECONDS`, from 30 to 3600. It sets when the tunnel
 closes at the latest. Without it, that is after 600 seconds.
 
-## What is open, and for how long
+## Open access and its duration
 
 - **Only your own machine can use the tunnel.** It listens on `127.0.0.1`, on `::1`, or
   on both when the sign-in goes back to `localhost`. It uses the one port that the
@@ -145,7 +145,7 @@ moment, other accounts on the same machine can read it in the list of processes:
 workstation where the program calls the hook, and on your own machine where `open` or
 `xdg-open` gets it. `wskit` cannot avoid that.
 
-## What it writes
+## Files it writes
 
 | File | Where | Content |
 |---|---|---|
@@ -177,7 +177,7 @@ Run them as your own account, not as root:
 last apply. To take one half away, apply an empty value for it, for example
 `workstations = []`.
 
-## When it changes nothing
+## Cases with no change
 
 `apply` exits with status 2 and says why, when:
 
@@ -192,7 +192,7 @@ last apply. To take one half away, apply an empty value for it, for example
 It exits with status 6 when somebody changed one of its files or blocks since the
 last apply. The message names the file.
 
-## How to undo
+## Undo
 
 `wskit browser-tunnel revert` brings back exactly what was there before the first
 apply. `VALUE` comes from the preview:

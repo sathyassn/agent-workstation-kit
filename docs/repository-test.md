@@ -31,7 +31,7 @@ wskit repository-test run FOLDER --config machines/HOST.toml --apply
 A preview ends with 2, so that a script that forgets `--apply` never takes it
 for a passed test.
 
-## Who names the test command
+## Source of the test command
 
 | Order | Source | Command |
 |---|---|---|
@@ -61,7 +61,7 @@ guesses from a `Makefile` or another file.
   `--time-limit 90m`. Yours wins. When the time is over, the test and the
   processes it started are stopped.
 
-## When a result does not count
+## Results that do not count
 
 The record says `counts: false`, and the reason, when:
 
@@ -75,7 +75,7 @@ The record says `counts: false`, and the reason, when:
 that was undone before the test ended, and it does not report files that git
 ignores.
 
-## When memory is short
+## Low memory
 
 On a Mac, two parts of the kit can stop a test because of its memory:
 [`wskit resource-limits run`](units/heavy-jobs.md) and the
@@ -128,6 +128,6 @@ the test is then only saved, not shown.
 ## Limits of this version
 
 - The test starts at once. It waits for memory only when the profile names the
-  runner; see [When memory is short](#when-memory-is-short).
+  runner; see [Low memory](#low-memory).
 - The test runs with every right of your account. Run only repositories you
   trust.

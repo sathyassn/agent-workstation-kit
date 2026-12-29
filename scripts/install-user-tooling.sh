@@ -69,25 +69,142 @@ if [[ "$install_gws" == true ]]; then
 fi
 
 log "Mode: $([[ "$APPLY_CHANGES" == true ]] && printf APPLY || printf PREVIEW)"
-# A link is never replaced or followed, also when it leads nowhere.
-if [[ -L "$global_config" ]]; then
+# Never follow a symbolic link in the config path or any folder above it, and
+# never overwrite an existing file when publishing a new config.
+config_parent_link=''
+if config_parent_link=$(kit_parent_has_symlink "$global_config"); then
+  :
+fi
+if [[ -n "$config_parent_link" ]]; then
+  if [[ "$APPLY_CHANGES" == true ]]; then
+    die "$config_parent_link is a link. This script does not follow links in parent folders of $global_config."
+  fi
+  warn "$config_parent_link is a link; apply will stop until it is a real folder."
+elif [[ -L "$global_config" ]]; then
   if [[ "$APPLY_CHANGES" == true ]]; then
     die "$global_config is a link. This script does not replace it. Look where it leads, move it away, and run this script again."
   fi
   warn "$global_config is a link; apply will stop until you moved it away."
+elif [[ -e "$global_config" && ! -f "$global_config" ]]; then
+  if [[ "$APPLY_CHANGES" == true ]]; then
+    die "$global_config exists and is not a regular file; refusing to overwrite it."
+  fi
+  warn "$global_config is not a regular file; apply will stop until it is moved away."
 elif [[ -e "$global_config" ]] && ! cmp -s "$desired_config" "$global_config"; then
   if [[ "$APPLY_CHANGES" == true ]]; then
     die "$global_config already exists and differs from the reviewed fleet baseline. Merge it manually; no overwrite is allowed."
   fi
   warn "$global_config differs from the managed baseline; apply will stop until it is reviewed and merged."
 fi
-run install -d -m 0755 "$HOME/.config/mise"
-if [[ ! -e "$global_config" && ! -L "$global_config" ]]; then
-  run install -m 0644 "$desired_config" "$global_config"
+
+global_config_absent=false
+if [[ -z "$config_parent_link" && ! -e "$global_config" && ! -L "$global_config" ]]; then
+  global_config_absent=true
+fi
+
+# A folder that exists keeps its mode; only a new one gets 0755. Never create
+# through a symlinked parent.
+for config_dir in "$HOME/.config" "$HOME/.config/mise"; do
+  if [[ -L "$config_dir" ]]; then
+    if [[ "$APPLY_CHANGES" == true ]]; then
+      die "$config_dir is a link; refusing to create or traverse it."
+    fi
+    warn "$config_dir is a link; apply will stop until it is a real folder."
+    break
+  elif [[ -d "$config_dir" ]]; then
+    if [[ "$config_dir" == "$HOME/.config/mise" ]]; then
+      log "Folder exists and keeps its mode: $config_dir"
+    fi
+  elif [[ -e "$config_dir" ]]; then
+    if [[ "$APPLY_CHANGES" == true ]]; then
+      die "$config_dir exists and is not a folder."
+    fi
+    warn "$config_dir exists and is not a folder; apply will stop."
+    break
+  elif [[ -z "$config_parent_link" ]]; then
+    run install -d -m 0755 "$config_dir"
+  fi
+done
+
+python_bin=$(find_toolkit_python)
+if [[ "$global_config_absent" == true ]]; then
+  if [[ "$APPLY_CHANGES" == true ]]; then
+    "$python_bin" - "$desired_config" "$global_config" "$HOME" <<'PY' || die "Refused to overwrite existing or unsafe $global_config."
+import os, stat, sys, tempfile
+
+src, dest, home = sys.argv[1:4]
+parent = os.path.dirname(dest)
+for ancestor in (os.path.join(home, ".config"), parent):
+    st = os.lstat(ancestor)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise SystemExit(f"{ancestor} is not a real directory")
+with open(src, "rb") as sfh:
+    payload = sfh.read()
+fd, tmp_path = tempfile.mkstemp(prefix=".config.toml.", suffix=".tmp", dir=parent)
+try:
+    with os.fdopen(fd, "wb") as tfh:
+        tfh.write(payload)
+        tfh.flush()
+        os.fsync(tfh.fileno())
+    os.chmod(tmp_path, 0o644)
+    os.link(tmp_path, dest)
+    try:
+        dir_fd = os.open(parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+except FileExistsError:
+    raise SystemExit(f"{dest} already exists; refusing to overwrite")
+finally:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+PY
+  else
+    log "RUN: create new file $global_config (mode 0644, no overwrite)"
+  fi
+fi
+# mise writes mise.lock beside the config by itself (lockfile = true). A lock file that
+# is there already is kept as a copy with its mode first, unless the newest copy holds
+# the same; a link or a file of another type stops the apply.
+mise_lock="$HOME/.config/mise/mise.lock"
+if [[ -L "$mise_lock" ]]; then
+  if [[ "$APPLY_CHANGES" == true ]]; then
+    die "$mise_lock is a link. mise would write through it. Look where it leads, move it away, and run this script again."
+  fi
+  warn "$mise_lock is a link; apply will stop until you moved it away."
+elif [[ -e "$mise_lock" && ! -f "$mise_lock" ]]; then
+  if [[ "$APPLY_CHANGES" == true ]]; then
+    die "$mise_lock exists and is not a regular file; mise would replace it. Move it away first."
+  fi
+  warn "$mise_lock is not a regular file; apply will stop until it is moved away."
+elif [[ -f "$mise_lock" ]]; then
+  lock_copies=("$mise_lock".before-install-*)
+  newest_copy=''
+  [[ -e "${lock_copies[0]}" ]] && newest_copy=${lock_copies[${#lock_copies[@]}-1]}
+  if [[ -n "$newest_copy" ]] && cmp -s -- "$mise_lock" "$newest_copy"; then
+    log "SAME $mise_lock as its kept copy $newest_copy; no new copy"
+  elif [[ "$APPLY_CHANGES" == true ]]; then
+    lock_copy="$mise_lock.before-install-$(date -u +%Y%m%dT%H%M%SZ)"
+    lock_tmp=$(mktemp "$(dirname -- "$mise_lock")/.mise.lock.copy.XXXXXX") ||
+      die "Cannot make a copy of $mise_lock; mise was not run."
+    if ! cp -p -- "$mise_lock" "$lock_tmp" || ! kit_fsync_file "$lock_tmp" || ! ln -- "$lock_tmp" "$lock_copy"; then
+      rm -f -- "$lock_tmp"
+      die "Cannot keep a copy of $mise_lock at $lock_copy; mise was not run."
+    fi
+    rm -f -- "$lock_tmp"
+    kit_fsync_dir "$(dirname -- "$mise_lock")" || die "Cannot sync the folder of $lock_copy; mise was not run."
+    log "KEPT a copy of $mise_lock (mode $(kit_file_mode "$mise_lock")) at $lock_copy; mise may write it again"
+  else
+    log "KEEP a copy of $mise_lock before mise may write it again"
+  fi
 fi
 # mise sees only this one file: no project file, no variable and no trust list of the
-# person. It writes mise.lock beside the file by itself.
-python_bin=$(find_toolkit_python)
+# person.
 run "$python_bin" "$script_dir/lib/mise_tools.py" install "$global_config"
 run "$python_bin" "$script_dir/lib/mise_tools.py" check "$global_config"
 

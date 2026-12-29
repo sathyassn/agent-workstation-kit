@@ -17,7 +17,7 @@ sudo /opt/agent-workstation-kit/bin/wskit doctor
 - `wskit doctor verify` is the same check. `--json` prints the same answers as one
   JSON object.
 
-## How a part can be
+## States of a part
 
 | State in `--json` | Meaning | What to do |
 |---|---|---|
@@ -65,7 +65,7 @@ The most urgent answer decides.
 Without administrator rights the status is 3 as soon as one part can be checked by
 an administrator only.
 
-## What it does not check
+## Limits of the check
 
 - **An interrupted run:** The next preview of any part names a run that was cut off,
   and how to close it. The check cannot see that an undo is under way. So wherever a

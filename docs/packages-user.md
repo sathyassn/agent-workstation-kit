@@ -38,7 +38,7 @@ Run them as the account that owns Homebrew:
 
 The part has no options.
 
-## What it changes
+## Changes
 
 - **Only what is missing is installed.** A program that is there already is neither
   changed nor updated. That is also true for Chrome, Ghostty or Visual Studio Code in
