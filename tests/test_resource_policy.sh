@@ -2458,7 +2458,11 @@ run_group() {
     group_self_pid=${BASHPID:-$(sh -c 'echo "$PPID"')}
     # shellcheck disable=SC2329 # invoked by trap
     cleanup_group() {
-      [[ -z "$lock_pid" ]] || kill "$lock_pid" 2>/dev/null || true
+      if [[ -n "$lock_pid" ]]; then
+        kill "$lock_pid" 2>/dev/null || true
+        wait "$lock_pid" 2>/dev/null || true
+        lock_pid=''
+      fi
       : >"$root_work/$name.ended"
     }
     trap cleanup_group EXIT
