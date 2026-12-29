@@ -300,9 +300,10 @@ Every file is written to a temporary file in its destination folder, flushed
 to disk, checked against the live file directly before replacement, and then
 renamed over the destination, so a file is either the old or the new version.
 Between the last check and the rename a very short moment stays, because POSIX
-rename has no compare-and-swap on an existing file; a pre-change backup copy
-is kept so a save in that instant can be recovered. Apply and revert hold an
-exclusive lock on a persistent file,
+rename has no compare-and-swap on an existing file; a backup copy from before
+the change is kept and brings back the earlier version, but a save made in
+that moment is not in it and can be lost. Apply and revert hold an exclusive
+lock on a persistent file,
 `/var/lib/agent-workstation-kit/resource-policy.lock` (`0600` in a `0755`
 root-owned parent), which revert never removes even when it deletes
 `resource-policy/`, so two runs never interleave. Before locking, the script
