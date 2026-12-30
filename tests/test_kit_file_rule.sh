@@ -526,6 +526,8 @@ grep -Fq 'ufw default allow outgoing' "$fw_root/fw.log" || fail 'ACCEPT outgoing
 # 9a-ssh. Explicit SSH_CONNECTION guard still refuses mismatched peers and allows matching peers.
 fw_root="$work/fw-ssh-mismatch"
 setup_fw_fixture "$fw_root" 'DEFAULT_OUTPUT_POLICY="DROP"'
+before_ssh_mismatch_etc=$(snapshot "$fw_root/etc")
+before_ssh_mismatch_users=$(snapshot "$fw_root/users")
 if out=$(SSH_CONNECTION='192.0.2.10 50000 192.0.2.1 22' SSH_CLIENT='192.0.2.10 50000 22' SSH_TTY='/dev/ttys009' \
   run_fw_case "$fw_root" ok 2>&1); then
   fail 'harden-remote-access-linux.sh accepted a mismatched SSH_CONNECTION'
@@ -534,6 +536,14 @@ grep -Fq 'The supplied SSH source does not match SSH_CONNECTION.' <<<"$out" || \
   fail "mismatched SSH_CONNECTION printed unexpected output: $out"
 [[ ! -e "$fw_root/etc/ssh/sshd_config.d/00-agent-workstation.conf" ]] || \
   fail 'mismatched SSH_CONNECTION wrote sshd drop-in before stopping'
+[[ ! -s "$fw_root/fw.log" ]] || \
+  fail "mismatched SSH_CONNECTION ran firewall or service commands: $(cat "$fw_root/fw.log")"
+[[ ! -e "$fw_root/state" ]] || \
+  fail 'mismatched SSH_CONNECTION created backup or record state before stopping'
+[[ "$(snapshot "$fw_root/etc")" == "$before_ssh_mismatch_etc" ]] || \
+  fail 'mismatched SSH_CONNECTION mutated /etc fixture state before stopping'
+[[ "$(snapshot "$fw_root/users")" == "$before_ssh_mismatch_users" ]] || \
+  fail 'mismatched SSH_CONNECTION mutated user fixture state before stopping'
 
 fw_root="$work/fw-ssh-match"
 setup_fw_fixture "$fw_root" 'DEFAULT_OUTPUT_POLICY="DROP"'
