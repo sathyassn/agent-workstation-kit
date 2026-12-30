@@ -1,0 +1,11 @@
+id = "TSK-1081"
+uid = "0072fc3d-3852-41d8-a77a-971529968ce9"
+kind = "TSK"
+title = "Bind stale bus socket without listen in Linux gsettings test"
+issuer = "26560960+sathyassn@users.noreply.github.com"
+created = "2026-12-30T13:29:29Z"
+target = "main"
+introduced = "none"
+landed = "none"
+mapped = []
+mapped_by = "none"
