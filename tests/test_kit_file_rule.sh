@@ -11,6 +11,10 @@
 
 set -Eeuo pipefail
 
+# Isolate from an interactive SSH session so harden-remote-access-linux.sh
+# fixtures never inherit the caller's real SSH_CONNECTION, SSH_CLIENT, or SSH_TTY.
+unset SSH_CONNECTION SSH_CLIENT SSH_TTY
+
 repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -518,6 +522,25 @@ fw_root="$work/fw-accept-out"
 setup_fw_fixture "$fw_root" 'DEFAULT_OUTPUT_POLICY="ACCEPT"'
 out=$(run_fw_case "$fw_root" accept-out-apply 2>&1) || fail "ACCEPT outgoing apply failed: $out"
 grep -Fq 'ufw default allow outgoing' "$fw_root/fw.log" || fail 'ACCEPT outgoing apply did not keep allow outgoing'
+
+# 9a-ssh. Explicit SSH_CONNECTION guard still refuses mismatched peers and allows matching peers.
+fw_root="$work/fw-ssh-mismatch"
+setup_fw_fixture "$fw_root" 'DEFAULT_OUTPUT_POLICY="DROP"'
+if out=$(SSH_CONNECTION='192.0.2.10 50000 192.0.2.1 22' SSH_CLIENT='192.0.2.10 50000 22' SSH_TTY='/dev/ttys009' \
+  run_fw_case "$fw_root" ok 2>&1); then
+  fail 'harden-remote-access-linux.sh accepted a mismatched SSH_CONNECTION'
+fi
+grep -Fq 'The supplied SSH source does not match SSH_CONNECTION.' <<<"$out" || \
+  fail "mismatched SSH_CONNECTION printed unexpected output: $out"
+[[ ! -e "$fw_root/etc/ssh/sshd_config.d/00-agent-workstation.conf" ]] || \
+  fail 'mismatched SSH_CONNECTION wrote sshd drop-in before stopping'
+
+fw_root="$work/fw-ssh-match"
+setup_fw_fixture "$fw_root" 'DEFAULT_OUTPUT_POLICY="DROP"'
+out=$(SSH_CONNECTION='192.0.2.7 50000 192.0.2.1 22' SSH_CLIENT='192.0.2.7 50000 22' SSH_TTY='/dev/ttys009' \
+  run_fw_case "$fw_root" ok 2>&1) || fail "matching SSH_CONNECTION apply failed: $out"
+[[ -f "$fw_root/etc/ssh/sshd_config.d/00-agent-workstation.conf" ]] || \
+  fail 'matching SSH_CONNECTION did not write sshd drop-in'
 
 # 9b. Failed or unknown UFW status stops before any write.
 for bad_status in fail-status unknown-status; do
