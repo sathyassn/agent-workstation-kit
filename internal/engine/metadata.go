@@ -234,6 +234,15 @@ func ReadFileMetadata(f *os.File) (FileMetadata, error) {
 	return readFileMetadata(f)
 }
 
+// ClearFileACL removes the ACL that a new file got from its folder.
+func ClearFileACL(f *os.File) error {
+	m, err := readFileMetadata(f)
+	if err != nil || m.ACL == nil {
+		return err
+	}
+	return applyFileMetadata(f, FileMetadata{ACLStatus: MetadataCaptured})
+}
+
 // CreateFoldersNoFollow creates the missing folders of the absolute path dir
 // with owner-only rights. A link on the way is ErrPathLink and is not followed.
 func CreateFoldersNoFollow(dir string) error {

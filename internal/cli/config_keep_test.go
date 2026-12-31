@@ -8,7 +8,9 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -395,6 +397,40 @@ func TestConfigTargetMakesNoFolderThroughALink(t *testing.T) {
 	}
 	if err := target.publishSnapshot(configSnapshot{}, []byte("a = 1\n"), 0o600); err != nil {
 		t.Fatalf("missing folders without a link: %v", err)
+	}
+}
+
+// TestConfigTargetCopyInheritsNoAccessList shows that the copy stays
+// owner-only in a folder on a Mac that gives each new file an access list.
+func TestConfigTargetCopyInheritsNoAccessList(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "darwin" {
+		t.Skip("chmod +a is a command of macOS")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "user.toml")
+	if err := os.WriteFile(path, []byte("a = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("/bin/chmod", "+a", "everyone allow read,file_inherit", dir).CombinedOutput(); err != nil { //nolint:gosec // fixed /bin/chmod on a test temp folder
+		t.Fatalf("chmod +a: %v: %s", err, out)
+	}
+	target, err := resolveConfigTarget(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept, err := target.keepCopy([]byte("a = 1\n"), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(kept) //nolint:gosec // test temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	meta, err := engine.ReadFileMetadata(f)
+	if err != nil || meta.ACL != nil {
+		t.Fatalf("copy has the access list %+v (err=%v), want none", meta.ACL, err)
 	}
 }
 

@@ -307,12 +307,16 @@ func (t configTarget) keepCopy(old []byte, now time.Time) (string, error) {
 	return "", NewError(ClassFailed, fmt.Errorf("keep a copy of %s: %d copies of this second exist", t.given, configKeptTries))
 }
 
-// writeKeptCopy writes data into f, sets mode exactly, whatever the umask,
-// and makes the content durable before it closes f.
+// writeKeptCopy sets mode exactly on the new file f, whatever the umask and
+// the access list of the folder, before it writes data into f, and makes the
+// content durable before it closes f.
 func writeKeptCopy(f *os.File, data []byte, mode fs.FileMode) error {
-	_, err := f.Write(data)
+	err := engine.ClearFileACL(f)
 	if err == nil {
 		err = f.Chmod(mode.Perm())
+	}
+	if err == nil {
+		_, err = f.Write(data)
 	}
 	if err == nil {
 		err = f.Sync()
