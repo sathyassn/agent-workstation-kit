@@ -853,4 +853,23 @@ PATH="$ok_orca:$PATH" "$cleanup_script" --apply --repo "$repo_h" --base-ref main
 [[ "$(git -C "$repo_h" config --get-regexp '^branch\.' | cut -d. -f2 | sort -u)" == unpushed ]] || \
   fail 'cleanup left the config of a deleted branch behind, or removed that of a kept one'
 
+# 23. When the report cannot be written, no branch is deleted. Root can write in
+# a folder without write permission, so the case needs another account.
+if [[ "$(id -u)" -ne 0 ]]; then
+  repo_i="$work/fx-report-write/repo-i"
+  new_fixture_repo "$repo_i"
+  git -C "$repo_i" branch merged-topic main
+  no_write="$work/no-write"
+  mkdir -p "$no_write"
+  chmod 0555 "$no_write"
+  if PATH="$ok_orca:$PATH" "$cleanup_script" --apply --repo "$repo_i" --base-ref main --min-age-hours 0 \
+    --json-out "$no_write/report.json" >/dev/null 2>"$work/no-write.err"; then
+    fail 'cleanup passed although its report could not be written'
+  fi
+  git -C "$repo_i" show-ref --verify --quiet refs/heads/merged-topic || \
+    fail 'cleanup deleted a branch although its report could not be written'
+  grep -Fq 'failed to write branch recovery record' "$work/no-write.err" || \
+    fail "cleanup did not name the failed report: $(cat "$work/no-write.err")"
+fi
+
 printf 'Guardrails Phase 1 tests passed.\n'

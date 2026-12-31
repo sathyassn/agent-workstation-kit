@@ -751,8 +751,10 @@ write_json_out_atomic() {
   mkdir -p "$(dirname "$JSON_OUT")"
   local payload_file="${TMP_DIR}/report-payload.json"
   local next_snap_file="${TMP_DIR}/json-out-next-snap.txt"
-  printf '%s\n' "$payload" >"$payload_file"
-  python3 - "$JSON_OUT" "$payload_file" "$JSON_OUT_SNAPSHOT" "$next_snap_file" <<'PY'
+  # A caller that tests this function turns off set -e, so each failure returns.
+  rm -f "$next_snap_file" || return 1
+  printf '%s\n' "$payload" >"$payload_file" || return 1
+  python3 - "$JSON_OUT" "$payload_file" "$JSON_OUT_SNAPSHOT" "$next_snap_file" <<'PY' || return 1
 import hashlib, json, os, stat, sys, tempfile, time
 
 dest, src, expected_snap, next_snap_file = sys.argv[1:5]
