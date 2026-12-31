@@ -328,6 +328,12 @@ printf "AGENTCTL_TARGET='ac-ws-001'\nAGENTCTL_ACCOUNT='agent-01'\n" >"$work/targ
 [[ "$(agentctl_config_other_account "$work/target.conf" agent-02)" == agent-01 ]] || fail 'the other account was not named'
 [[ -z "$(agentctl_config_other_account "$work/target.conf" agent-01)" ]] || fail 'the same account was named'
 [[ -z "$(agentctl_config_other_account "$work/missing.conf" agent-01)" ]] || fail 'a missing file named an account'
+mkdir "$work/conf-dir"
+cp "$work/target.conf" "$work/conf-dir/target.conf"
+ln -s "$work/conf-dir" "$work/conf-dir-link"
+ln -s "$work/target.conf" "$work/conf-link"
+[[ -z "$(agentctl_config_other_account "$work/conf-link" agent-02)" ]] || fail 'the settings behind a link were read'
+[[ -z "$(agentctl_config_other_account "$work/conf-dir-link/target.conf" agent-02)" ]] || fail 'the settings behind a linked parent folder were read'
 
 # 8. The preview of each script, through its main function with stand-ins,
 #    records no change and changes no file. The accounts preview names the old

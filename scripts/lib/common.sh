@@ -518,9 +518,11 @@ kit_install_file() {
 
 # agentctl_config_other_account FILE ACCOUNT prints the agent account that the
 # agentctl settings FILE serves when that is not ACCOUNT, and nothing otherwise.
+# It never reads FILE through a link or a linked parent folder.
 agentctl_config_other_account() {
   local file=$1 account=$2 served
-  [[ -f "$file" && -r "$file" ]] || return 0
+  [[ -f "$file" && ! -L "$file" && -r "$file" ]] || return 0
+  ! kit_parent_has_symlink "$file" >/dev/null || return 0
   served=$(sed -nE "s/^AGENTCTL_ACCOUNT='?([^']*)'?[[:space:]]*$/\\1/p" "$file" | tail -n 1)
   [[ -z "$served" || "$served" == "$account" ]] || printf '%s\n' "$served"
 }
