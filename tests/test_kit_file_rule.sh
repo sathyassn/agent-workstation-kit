@@ -350,13 +350,24 @@ sudo() { printf 'Sudo version 1.9.15p5\n'; }
 mkdir -p "$work/home/agent-01" "$work/home/alice"
 chmod 0755 "$work/home/agent-01"
 chmod 0700 "$work/home/alice"
+# The previews read a prepared folder tree, never the system folders of the
+# machine that runs the test: on a build machine /usr/local/bin can be
+# writable by every account. The tree belongs to the account that runs the test.
+preview_root="$work/preview-host"
+preview_uid=$(stat -c %u "$work" 2>/dev/null || stat -f %u "$work")
+mkdir -p "$preview_root/usr/local/bin" "$preview_root/usr/local/libexec" \
+  "$preview_root/etc/agentctl" "$preview_root/etc/sudoers.d"
+chmod 0755 "$preview_root/usr/local/bin" "$preview_root/usr/local/libexec" \
+  "$preview_root/etc/agentctl" "$preview_root/etc/sudoers.d"
 : >"$changes_log"
 before=$(snapshot "$work/home")
 state_before=$(snapshot "$work/state")
+preview_before=$(snapshot "$preview_root")
 
 # shellcheck source=../scripts/setup-accounts-linux.sh
 source "$repo_dir/scripts/setup-accounts-linux.sh"
 load_library
+ACCOUNTS_HOST_ROOT="$preview_root"
 out=$( (main --agent agent-01 --human alice --admin admin-01 --operator admin-01) 2>&1 ) ||
   fail "the accounts preview failed: $out"
 grep -Fq "Home of agent-01 changes from mode 755 to 0700: $work/home/agent-01" <<<"$out" ||
@@ -371,17 +382,30 @@ grep -Fq 'Nothing was changed' <<<"$out" || fail "the stop at a missing operator
 # shellcheck source=../scripts/install-agentctl-linux.sh
 source "$repo_dir/scripts/install-agentctl-linux.sh"
 load_library
+AGENTCTL_HOST_ROOT="$preview_root"
+AGENTCTL_TRUSTED_UID="$preview_uid"
 out=$( (main --agent agent-01 --target ac-ws-001) 2>&1 ) || fail "the agentctl preview failed: $out"
 grep -Fq "AGENTCTL_TARGET='ac-ws-001'" <<<"$out" || fail "the agentctl preview printed: $out"
+# The same preview stops at a /usr/local/bin that every account can write.
+chmod 0777 "$preview_root/usr/local/bin"
+if out=$( (main --agent agent-01 --target ac-ws-001) 2>&1 ); then
+  fail 'the agentctl preview went on at a /usr/local/bin with mode 777'
+fi
+grep -Fq "STOP $preview_root/usr/local/bin must be owned by uid $preview_uid and not group/world writable (found uid $preview_uid, mode 777). Nothing was changed." <<<"$out" ||
+  fail "the agentctl preview at a /usr/local/bin with mode 777 printed: $out"
+chmod 0755 "$preview_root/usr/local/bin"
 
 # shellcheck source=../scripts/harden-remote-access-linux.sh
 source "$repo_dir/scripts/harden-remote-access-linux.sh"
 load_library
+KIT_HOST_ROOT="$preview_root"
 out=$( (main --agent agent-01 --ssh-user alice) 2>&1 ) || fail "the remote access preview failed: $out"
-grep -Fq 'Outgoing traffic:' <<<"$out" || fail "the remote access preview does not name the outgoing default: $out"
+grep -Fq 'Outgoing traffic: current default is unknown; leaving it untouched.' <<<"$out" ||
+  fail "the remote access preview read a firewall default outside the prepared tree: $out"
 
 [[ ! -s "$changes_log" ]] || fail "a preview called a command that changes the machine: $(cat "$changes_log")"
 [[ "$(snapshot "$work/state")" == "$state_before" ]] || fail 'a preview wrote into the state folder'
+[[ "$(snapshot "$preview_root")" == "$preview_before" ]] || fail 'a preview changed the prepared folder tree'
 
 # 9. Remote-access firewall apply, unknown outgoing policy, status probe,
 #    backups before first write, and rollback preserving later edits and prior
