@@ -1018,6 +1018,38 @@ policy "$host" --revert --apply >/dev/null
 assert_reverted "$host" "$before" 'pre-existing empty drop-in dir revert'
 [[ -d "$host/etc/systemd/user/agent.slice.d" ]] || fail 'revert removed a pre-existing agent.slice.d'
 
+# A version 2 receipt of an earlier script has no meta lines. A finished create
+# reverts when the file still has its installed bytes and mode 644; with another
+# mode, or without its completion, the revert is refused.
+host=$(new_host earlier-receipt 64 8 16)
+before=$(snapshot "$host")
+policy "$host" --apply >/dev/null
+receipt=$(receipt_of "$host")
+awk -F'\t' -v OFS='\t' '
+  $1 == "meta" || $1 == "replaced" { next }
+  $1 == "begin" && $5 == "replacing" { $5 = "replaced" }
+  $1 == "begin" && $3 == "service" { $5 = "enabled" }
+  { print }' "$receipt" >"$work/receipt-without-meta"
+cat "$work/receipt-without-meta" >"$receipt"
+created_id=$(awk -F'\t' '$1 == "begin" && $4 == "/etc/systemd/user/agent-work.slice" { print $2 }' "$receipt")
+[[ -n "$created_id" ]] || fail 'the receipt without meta lines lacks the created slice'
+chmod 0600 "$host/etc/systemd/user/agent-work.slice"
+edited=$(snapshot "$host")
+if policy "$host" --revert --apply >/dev/null 2>&1; then
+  fail 'revert without meta lines removed a created file with another mode'
+fi
+[[ "$(snapshot "$host")" == "$edited" ]] || fail 'a refused revert without meta lines changed the fixture host'
+chmod 0644 "$host/etc/systemd/user/agent-work.slice"
+grep -v -x -F "done"$'\t'"$created_id" "$work/receipt-without-meta" >"$receipt"
+if policy "$host" --revert --apply >/dev/null 2>&1; then
+  fail 'revert without meta lines removed a file whose create did not finish'
+fi
+cat "$work/receipt-without-meta" >"$receipt"
+if ! output=$(policy "$host" --revert --apply 2>&1); then
+  fail "revert of a receipt without meta lines was refused: $output"
+fi
+assert_reverted "$host" "$before" 'revert of a receipt without meta lines'
+
 # Old receipts (older receipt version or older/missing formula marker) are
 # refused before any change, without migration.
 earlier_msg="This host's resource policy was applied by an earlier version. Revert it with the version that applied it, then apply again."

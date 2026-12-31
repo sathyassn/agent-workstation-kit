@@ -839,13 +839,18 @@ if [[ "$revert" == true ]]; then
             printf '%s changed after apply\n' "$path"
             return 1
           fi
-          if [[ -z "$expected_meta" ]]; then
+          if [[ -n "$expected_meta" ]]; then
+            cur_meta=$(file_meta_sig "$current" 2>/dev/null || printf '')
+            if [[ "$cur_meta" != "$expected_meta" ]]; then
+              printf '%s identity or permissions changed after apply\n' "$path"
+              return 1
+            fi
+          # An earlier script recorded no inode, but it did record a finished step.
+          elif [[ -z ${step_done[$id]:-} ]]; then
             printf '%s has no recorded published inode; refusing to remove\n' "$path"
             return 1
-          fi
-          cur_meta=$(file_meta_sig "$current" 2>/dev/null || printf '')
-          if [[ "$cur_meta" != "$expected_meta" ]]; then
-            printf '%s identity or permissions changed after apply\n' "$path"
+          elif [[ "$(stat -c %a -- "$current" 2>/dev/null || printf '')" != 644 ]]; then
+            printf '%s permissions changed after apply\n' "$path"
             return 1
           fi
         elif [[ "$action" == removed ]]; then
@@ -1006,9 +1011,8 @@ if [[ "$revert" == true ]]; then
       file:created)
         check_plain_or_absent_file "$path"
         if [[ -e "$current" ]]; then
-          if [[ -z "${step_meta[$id]:-}" ]] || \
-             [[ "$(file_meta_sig "$current" 2>/dev/null || printf '')" != "${step_meta[$id]}" ]]; then
-            die "Revert stopped before $path: $path is not the inode published by apply."
+          if ! problem=$(verify_revert_step "$id"); then
+            die "Revert stopped before $path: $problem. Review remaining steps by hand."
           fi
           rm -f -- "$current"
         fi
