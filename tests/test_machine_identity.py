@@ -422,7 +422,8 @@ class MachineIdentityTests(unittest.TestCase):
         self.assertIn('-display_name = "Borealis"', text)
         self.assertIn('+display_name = "Atlas"', text)
         self.assertIn("NOTE", text)
-        self.assertIn("identity from mode 0750 to 0755", text)
+        self.assertIn("identity.toml from mode 0640 to 0644", text)
+        self.assertRegex(text, "REFUSE .*/identity has mode 0750")
         self.assertIn("PREVIEW only", text)
 
     def test_apply_keeps_old_names_and_edited_record_with_its_mode(self) -> None:
@@ -432,8 +433,8 @@ class MachineIdentityTests(unittest.TestCase):
         with private_temporary_directory() as directory:
             top = Path(directory)
             target = top / "identity" / "identity.toml"
-            target.parent.mkdir(mode=0o750)
-            target.parent.chmod(0o750)
+            target.parent.mkdir()
+            target.parent.chmod(0o755)
             target.write_text(edited, encoding="utf-8")
             target.chmod(0o640)
             with local_console(), trusted_test_owner(), \
@@ -530,18 +531,73 @@ class MachineIdentityTests(unittest.TestCase):
             self.assertEqual(orig_ino, target.stat().st_ino)
             self.assertEqual(0o644, target.stat().st_mode & 0o777)
 
-    def test_apply_repairs_owner_and_mode_of_a_matching_record_and_its_folder(self) -> None:
+    def test_apply_never_changes_the_mode_of_an_existing_folder(self) -> None:
+        names = {"static hostname": "old-host", "transient hostname": "old-host", "pretty name": "Old"}
+        for folder_mode in (0o700, 0o750):
+            for old_record in (None, self.record("Atlas"), self.record("Borealis")):
+                with self.subTest(folder=oct(folder_mode), old_record=old_record), \
+                     private_temporary_directory() as directory:
+                    top = Path(directory)
+                    target = top / "identity" / "identity.toml"
+                    target.parent.mkdir()
+                    (target.parent / "private.txt").write_text("of a person\n", encoding="utf-8")
+                    if old_record is not None:
+                        target.write_text(old_record, encoding="utf-8")
+                        target.chmod(0o644)
+                    target.parent.chmod(folder_mode)
+                    before = self.snapshot(top)
+                    with local_console(), trusted_test_owner(), \
+                         mock.patch.object(sys, "argv", self.apply_command()), \
+                         mock.patch.dict(machine_identity.TARGETS, {"linux": target}), \
+                         mock.patch.dict(machine_identity.BACKUP_ROOTS, {"linux": top / "backups"}), \
+                         mock.patch.object(machine_identity, "current_os_names", return_value=names), \
+                         mock.patch.object(machine_identity.os, "geteuid", return_value=0), \
+                         mock.patch.object(machine_identity.os, "chown"), \
+                         mock.patch.object(machine_identity, "actual_platform", return_value="linux"), \
+                         mock.patch.object(machine_identity.shutil, "which", return_value="/usr/bin/tool"), \
+                         mock.patch.object(machine_identity, "linux_hosts_conflicts", return_value=None), \
+                         mock.patch.object(machine_identity, "set_os_names") as set_names, \
+                         mock.patch.object(machine_identity, "linux_hostname_resolves_locally", return_value=True), \
+                         redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as stderr:
+                        self.assertEqual(1, machine_identity.main())
+                    set_names.assert_not_called()
+                    self.assertEqual(before, self.snapshot(top))
+                    self.assertIn(f"ERROR: {target.parent} has mode {folder_mode:04o}", stderr.getvalue())
+
+    def test_new_folder_that_also_holds_the_backups_gets_its_own_mode(self) -> None:
+        # On a Mac the backups lie in the identity folder.
+        names = {"static hostname": "old-host", "transient hostname": "old-host", "pretty name": "Old"}
+        with private_temporary_directory() as directory:
+            target = Path(directory) / "identity" / "identity.toml"
+            backups = target.parent / "backups"
+            with local_console(), trusted_test_owner(), \
+                 mock.patch.object(sys, "argv", self.apply_command()), \
+                 mock.patch.dict(machine_identity.TARGETS, {"linux": target}), \
+                 mock.patch.dict(machine_identity.BACKUP_ROOTS, {"linux": backups}), \
+                 mock.patch.object(machine_identity, "current_os_names", return_value=names), \
+                 mock.patch.object(machine_identity.os, "geteuid", return_value=0), \
+                 mock.patch.object(machine_identity.os, "chown"), \
+                 mock.patch.object(machine_identity, "actual_platform", return_value="linux"), \
+                 mock.patch.object(machine_identity.shutil, "which", return_value="/usr/bin/tool"), \
+                 mock.patch.object(machine_identity, "linux_hosts_conflicts", return_value=None), \
+                 mock.patch.object(machine_identity, "set_os_names"), \
+                 mock.patch.object(machine_identity, "linux_hostname_resolves_locally", return_value=True), \
+                 redirect_stdout(io.StringIO()):
+                self.assertEqual(0, machine_identity.main())
+            self.assertEqual(0o755, target.parent.stat().st_mode & 0o777)
+            self.assertEqual(0o700, backups.stat().st_mode & 0o777)
+
+    def test_apply_repairs_owner_and_mode_of_a_matching_record(self) -> None:
         content = self.record("Atlas")
         names = {"static hostname": "old-host", "transient hostname": "old-host", "pretty name": "Old"}
-        for record_mode, folder_mode in ((0o600, 0o755), (0o666, 0o755), (0o644, 0o700)):
-            with self.subTest(record=oct(record_mode), folder=oct(folder_mode)), \
-                 private_temporary_directory() as directory:
+        for record_mode in (0o600, 0o666):
+            with self.subTest(record=oct(record_mode)), private_temporary_directory() as directory:
                 top = Path(directory)
                 target = top / "identity" / "identity.toml"
                 target.parent.mkdir()
                 target.write_text(content, encoding="utf-8")
                 target.chmod(record_mode)
-                target.parent.chmod(folder_mode)
+                target.parent.chmod(0o755)
                 with local_console(), trusted_test_owner(), \
                      mock.patch.object(sys, "argv", self.apply_command()), \
                      mock.patch.dict(machine_identity.TARGETS, {"linux": target}), \

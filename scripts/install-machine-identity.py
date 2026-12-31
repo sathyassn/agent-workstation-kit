@@ -240,14 +240,29 @@ def record_state(target: Path, content: str) -> tuple[str, str | None]:
 
 def installed_state(target: Path, content: str) -> tuple[str, str | None]:
     """Return record_state, but "access" instead of "same" when the record is
-    not root's with mode 0644, or its folder not root's with mode 0755."""
+    not root's with mode 0644."""
     state, old = record_state(target, content)
     if state == "same":
-        for path, mode in ((target, 0o644), (target.parent, 0o755)):
-            status = path.lstat()
-            if not is_trusted_owner(status.st_uid) or stat.S_IMODE(status.st_mode) != mode:
-                return "access", old
+        status = target.lstat()
+        if not is_trusted_owner(status.st_uid) or stat.S_IMODE(status.st_mode) != 0o644:
+            return "access", old
     return state, old
+
+
+def folder_mode_refusal(folder: Path) -> str | None:
+    """Say why the record cannot go into folder when it exists with another
+    mode than 0755. That mode can protect other files, so it is never changed."""
+    try:
+        status = folder.lstat()
+    except OSError:
+        return None
+    mode = stat.S_IMODE(status.st_mode)
+    if not stat.S_ISDIR(status.st_mode) or mode == 0o755:
+        return None
+    return (
+        f"{folder} has mode {mode:04o}, but the identity record needs a folder with mode 0755; "
+        "check what else the folder holds, then change its mode by hand and run this again"
+    )
 
 
 def extract_known_fields(text: str) -> dict[str, str]:
@@ -281,7 +296,7 @@ def show_record_change(
     elif state == "same":
         print(f"SAME {target}: no change")
     elif state == "access":
-        print(f"REPLACE {target}: the content is the same; the record becomes root's with mode 0644, its folder 0755")
+        print(f"REPLACE {target}: the content is the same; the record becomes root's with mode 0644")
     elif state == "unreadable":
         print(f"CHECK {target}: this account cannot read it; the apply compares it first")
     elif state in ("link", "unsafe_link"):
@@ -748,8 +763,8 @@ def atomic_install(
             if st.st_mode & 0o022:
                 raise OSError(f"identity ancestor can be written by group or others: {ancestor}")
         mkdir_no_follow(target.parent, 0o755, set_root_owner=True)
-    elif stat.S_IMODE(verify_trusted_directory(target.parent).st_mode) != 0o755:
-        os.chmod(target.parent, 0o755)
+    else:
+        verify_trusted_directory(target.parent)
     try:
         target_stat = os.lstat(target)
     except FileNotFoundError:
@@ -831,8 +846,10 @@ def main() -> int:
     print("Names now: " + ", ".join(f"{key} {fmt_name(value)}" for key, value in names.items()))
     state, old_record = installed_state(target, content)
     show_record_change(target, state, old_record, content, backup_root=BACKUP_ROOTS[args.platform])
-    if state in ("kit", "other") and (folder_mode := stat.S_IMODE(target.parent.lstat().st_mode)) != 0o755:
-        print(f"SET {target.parent} from mode {folder_mode:04o} to 0755")
+    if state in ("kit", "other") and (record_mode := stat.S_IMODE(target.lstat().st_mode)) != 0o644:
+        print(f"SET {target} from mode {record_mode:04o} to 0644")
+    if refusal := folder_mode_refusal(target.parent):
+        print(f"REFUSE {refusal}")
     if state == "other":
         print(
             f"NOTE {target} has content that this script did not write (custom lines omitted). "
@@ -890,6 +907,9 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+    if refusal := folder_mode_refusal(target.parent):
+        print(f"ERROR: {refusal}; nothing was changed", file=sys.stderr)
+        return 1
     if state in ("same", "access"):
         try:
             verify_trusted_directory(target.parent)
@@ -898,6 +918,10 @@ def main() -> int:
             return 1
     try:
         run_dir = BACKUP_ROOTS[args.platform] / f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}"
+        if target.parent in run_dir.parents:
+            # On a Mac the backups lie in the identity folder. Make a missing
+            # one first, so it does not get the private mode of the backups.
+            mkdir_no_follow(target.parent, 0o755, set_root_owner=True)
         record_snap = keep_old_state(run_dir, target, verified_names, keep_record=state in ("kit", "other", "access"))
     except OSError as exc:
         print(f"ERROR: the names and the record from before this run could not be kept: {exc}", file=sys.stderr)
