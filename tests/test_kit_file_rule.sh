@@ -44,13 +44,15 @@ snapshot() {
   )
 }
 
-# load_library: common.sh with its state folders in the test folder.
+# load_library: common.sh with its state folders in the test folder. The test
+# does not run as root, so a stand-in reports root as the owner of each file.
 load_library() {
   # shellcheck source=../scripts/lib/common.sh
   source "$repo_dir/scripts/lib/common.sh"
   KIT_BACKUP_ROOT="$work/state/backups"
   KIT_RECORD_ROOT="$work/state/written"
   KIT_BACKUP_DIR=''
+  kit_file_access() { printf 'root:root %s\n' "$(kit_file_mode "$1")"; }
 }
 
 # Stand-ins. install copies with the mode and never changes the owner; the
@@ -908,6 +910,20 @@ out=$(run_agentctl_case "$ag_root" "$ag_uid" 2>&1) || fail "clean agentctl apply
 ag_manifest=$(find "$ag_root/state/backups/agentctl" -type f -name 'recovery-manifest.tsv' | head -n 1)
 [[ -n "$ag_manifest" && -f "$ag_manifest" ]] || fail 'clean agentctl apply did not persist recovery-manifest.tsv'
 grep -Fq '/etc/agentctl/target.conf' "$ag_manifest" || fail 'recovery-manifest.tsv missing target.conf'
+
+# A helper with the right content that the agent account cannot run is
+# installed again with its mode, after a copy is kept, and the check says so.
+ag_root="$work/ag-wrong-mode"
+mkdir -p "$ag_root/usr/local/bin" "$ag_root/usr/local/libexec" "$ag_root/etc/agentctl" "$ag_root/etc/sudoers.d"
+chmod 0755 "$ag_root/usr/local/bin" "$ag_root/usr/local/libexec" "$ag_root/etc/agentctl" "$ag_root/etc/sudoers.d"
+ag_session="$ag_root/usr/local/libexec/agentctl-session"
+cp "$repo_dir/agentctl/agentctl-session" "$ag_session"
+chmod 0700 "$ag_session"
+out=$(run_agentctl_case "$ag_root" "$ag_uid" 2>&1) || fail "agentctl apply over a 0700 helper failed: $out"
+[[ "$(kit_file_mode "$ag_session")" == 755 ]] || fail "agentctl left a helper at mode $(kit_file_mode "$ag_session")"
+grep -Fq "REPLACE $ag_session: the content is the same" <<<"$out" || fail "the check did not name the wrong mode: $out"
+ag_copy=$(find "$ag_root/state/backups/agentctl" -type f -name agentctl-session)
+[[ -n "$ag_copy" && "$(kit_file_mode "$ag_copy")" == 700 ]] || fail 'agentctl kept no copy of the 0700 helper'
 
 # Point 3: staging failure on the last file (sudoers) publishes ZERO earlier files
 # and leaves no staging temp files behind.

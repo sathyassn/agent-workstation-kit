@@ -173,6 +173,16 @@ kit_file_mode() {
   stat -c %a -- "$1" 2>/dev/null || stat -f %Lp -- "$1"
 }
 
+# Print the owner, group and permission bits of a file: "root:root 644".
+kit_file_access() {
+  stat -c '%U:%G %a' -- "$1" 2>/dev/null || stat -f '%Su:%Sg %Lp' -- "$1"
+}
+
+# kit_file_has_access FILE OWNER GROUP MODE succeeds when FILE has all three.
+kit_file_has_access() {
+  [[ "$(kit_file_access "$1")" == "$2:$3 ${4#0}" ]]
+}
+
 kit_record_path() {
   printf '%s%s.sha256\n' "$KIT_RECORD_ROOT" "$1"
 }
@@ -246,8 +256,8 @@ kit_file_state() {
   printf 'other\n'
 }
 
-# kit_check_file TARGET NEW shows what the change of TARGET to the content of
-# NEW would do, with the difference. It fails for a file with other content
+# kit_check_file TARGET NEW [OWNER GROUP MODE] shows what the change of TARGET
+# to the content of NEW would do, with the difference. It fails for a file with other content
 # unless KIT_REPLACE_CHANGED is true, without printing that content, and always
 # refuses links, non-regular files, and symlinked parent folders without
 # reading them. It changes nothing.
@@ -272,7 +282,11 @@ kit_check_file() {
       log "NEW $target"
       ;;
     same)
-      log "SAME $target: no change"
+      if (($# == 5)) && ! kit_file_has_access "$target" "$3" "$4" "$5"; then
+        log "REPLACE $target: the content is the same; owner and mode change from $(kit_file_access "$target") to $3:$4 ${5#0}"
+      else
+        log "SAME $target: no change"
+      fi
       ;;
     unreadable)
       log "CHECK $target: this account cannot read it; the apply compares it first"

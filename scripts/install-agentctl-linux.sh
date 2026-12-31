@@ -270,7 +270,7 @@ for dir in "${agentctl_dirs[@]}"; do
 done
 for entry in "${agentctl_files[@]}"; do
   IFS='|' read -r dest new mode <<<"$entry"
-  kit_check_file "$dest" "$new" || agentctl_checks_failed=true
+  kit_check_file "$dest" "$new" root root "$mode" || agentctl_checks_failed=true
   agentctl_check_existing_file_trust "$dest" "$mode" || agentctl_checks_failed=true
 done
 agentctl_other_account=$(agentctl_config_other_account "${AGENTCTL_HOST_ROOT}/etc/agentctl/target.conf" "$agent_account")
@@ -312,7 +312,11 @@ if [[ "$APPLY_CHANGES" == true ]]; then
         [[ "$KIT_REPLACE_CHANGED" == true ]] || \
           die "STOP $dest has content that the kit did not write. Nothing was published."
         ;;
-      same|absent|kit) ;;
+      same)
+        # The right content with a wrong owner or mode is installed again.
+        kit_file_has_access "$dest" root root "$mode" || state=kit
+        ;;
+      absent|kit) ;;
     esac
 
     agentctl_published[idx]=false
