@@ -183,8 +183,8 @@ fi
 # stat [-L] -c FORMAT [--] PATH: GNU-style stat for fixture tests on both
 # Linux and macOS. Reads real file type and permissions from the fixture tree,
 # while stubbing root ownership (0) for unprivileged fixtures unless a path's
-# inode matches STUB_NONROOT_PATH (reported as UID 1001), or STUB_FD9_OWNER /
-# STUB_FD9_FTYPE overrides /proc/self/fd/9 and /dev/fd/9.
+# inode matches STUB_NONROOT_PATH (reported as UID 1001 or STUB_NONROOT_UID, and
+# as group STUB_NONROOT_GID when that is set), or STUB_FD9_OWNER / STUB_FD9_FTYPE overrides /proc/self/fd/9 and /dev/fd/9.
 if [[ "$use_perl" == true ]]; then
   {
     printf '#!%s\n' "$real_perl"
@@ -237,6 +237,7 @@ if (defined $ENV{STUB_NONROOT_PATH} && length $ENV{STUB_NONROOT_PATH}) {
   my @nst = lstat($ENV{STUB_NONROOT_PATH});
   if (@nst && $nst[0] == $dev && $nst[1] == $ino) {
     $uid = (defined $ENV{STUB_NONROOT_UID} && length $ENV{STUB_NONROOT_UID}) ? int($ENV{STUB_NONROOT_UID}) : 1001;
+    $gid = int($ENV{STUB_NONROOT_GID}) if defined $ENV{STUB_NONROOT_GID} && length $ENV{STUB_NONROOT_GID};
   }
 }
 if ($is_fd9) {
@@ -309,12 +310,14 @@ else:
     ftype = "unknown"
 
 uid = 0
+gid = st.st_gid
 nonroot = os.environ.get("STUB_NONROOT_PATH", "")
 if nonroot:
     try:
         nst = os.lstat(nonroot)
         if (nst.st_dev, nst.st_ino) == (st.st_dev, st.st_ino):
             uid = int(os.environ.get("STUB_NONROOT_UID", "1001"))
+            gid = int(os.environ.get("STUB_NONROOT_GID") or gid)
     except OSError:
         pass
 if is_fd9:
@@ -328,7 +331,7 @@ out = (
     fmt.replace("%d", str(st.st_dev))
     .replace("%i", str(st.st_ino))
     .replace("%u", str(uid))
-    .replace("%g", str(st.st_gid))
+    .replace("%g", str(gid))
     .replace("%s", str(st.st_size))
     .replace("%h", str(st.st_nlink))
     .replace("%a", mode)
@@ -1019,8 +1022,8 @@ assert_reverted "$host" "$before" 'pre-existing empty drop-in dir revert'
 [[ -d "$host/etc/systemd/user/agent.slice.d" ]] || fail 'revert removed a pre-existing agent.slice.d'
 
 # A version 2 receipt of an earlier script has no meta lines. A finished create
-# reverts when the file still has its installed bytes and mode 644; with another
-# mode, or without its completion, the revert is refused.
+# reverts when the file still has its installed bytes, owner, group and mode 644;
+# with another owner, group or mode, or without its completion, it is refused.
 host=$(new_host earlier-receipt 64 8 16)
 before=$(snapshot "$host")
 policy "$host" --apply >/dev/null
@@ -1040,6 +1043,16 @@ if policy "$host" --revert --apply >/dev/null 2>&1; then
 fi
 [[ "$(snapshot "$host")" == "$edited" ]] || fail 'a refused revert without meta lines changed the fixture host'
 chmod 0644 "$host/etc/systemd/user/agent-work.slice"
+edited=$(snapshot "$host")
+for owner_and_group in 1001: 0:4242; do
+  if output=$(STUB_NONROOT_PATH="$host/etc/systemd/user/agent-work.slice" STUB_NONROOT_UID="${owner_and_group%:*}" \
+    STUB_NONROOT_GID="${owner_and_group#*:}" policy "$host" --revert --apply 2>&1); then
+    fail "revert without meta lines removed a created file with owner and group $owner_and_group"
+  fi
+  grep -Fq 'agent-work.slice owner, group or permissions changed after apply' <<<"$output" ||
+    fail "revert without meta lines at owner and group $owner_and_group printed: $output"
+  [[ "$(snapshot "$host")" == "$edited" ]] || fail 'a refused revert over another owner or group changed the fixture host'
+done
 grep -v -x -F "done"$'\t'"$created_id" "$work/receipt-without-meta" >"$receipt"
 if policy "$host" --revert --apply >/dev/null 2>&1; then
   fail 'revert without meta lines removed a file whose create did not finish'

@@ -849,8 +849,9 @@ if [[ "$revert" == true ]]; then
           elif [[ -z ${step_done[$id]:-} ]]; then
             printf '%s has no recorded published inode; refusing to remove\n' "$path"
             return 1
-          elif [[ "$(stat -c %a -- "$current" 2>/dev/null || printf '')" != 644 ]]; then
-            printf '%s permissions changed after apply\n' "$path"
+          # The same run wrote the installed copy, so both have one owner and group.
+          elif [[ "$(file_rights_sig "$current")" != "$(stat -c '%u:%g' -- "$installed" 2>/dev/null):644" ]]; then
+            printf '%s owner, group or permissions changed after apply\n' "$path"
             return 1
           fi
         elif [[ "$action" == removed ]]; then
