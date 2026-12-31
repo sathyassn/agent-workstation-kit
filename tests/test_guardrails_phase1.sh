@@ -830,7 +830,8 @@ alias_out=$(PATH="$ok_orca:$PATH" "$cleanup_script" --apply --repo "$repo_g" --m
 grep -Fq '"branches_refused_or_head_lag": 1' <<<"$alias_out" || fail 'cleanup did not report the refused symbolic ref'
 
 # 22. As with git branch -d, a branch that its upstream does not contain yet
-# stays, and the config section of a deleted branch goes with it.
+# stays. The settings of a deleted branch stay too, because a branch of that
+# name can be made again at any time, and the report names them.
 repo_h="$work/fx-upstream/repo-h"
 new_fixture_repo "$repo_h"
 base_sha=$(git -C "$repo_h" rev-parse main)
@@ -847,11 +848,17 @@ git -C "$repo_h" update-ref refs/remotes/origin/unpushed "$base_sha"
 git -C "$repo_h" update-ref refs/remotes/origin/pushed "$topic_sha"
 upstream_dry=$(PATH="$ok_orca:$PATH" "$cleanup_script" --dry-run --repo "$repo_h" --base-ref main --min-age-hours 0 2>/dev/null)
 grep -Fq '"branches_would_delete": 2' <<<"$upstream_dry" || fail 'cleanup preview would delete a branch that its upstream lacks'
-PATH="$ok_orca:$PATH" "$cleanup_script" --apply --repo "$repo_h" --base-ref main --min-age-hours 0 >/dev/null 2>&1
+git -C "$repo_h" config branch.gone.more.remote origin
+upstream_settings=$(git -C "$repo_h" config --get-regexp '^branch\.')
+upstream_apply=$(PATH="$ok_orca:$PATH" "$cleanup_script" --apply --repo "$repo_h" --base-ref main --min-age-hours 0 2>/dev/null)
 [[ "$(git -C "$repo_h" for-each-ref --format='%(refname:short)' refs/heads | tr '\n' ' ')" == 'main unpushed ' ]] || \
   fail 'cleanup did not keep exactly main and the branch that its upstream lacks'
-[[ "$(git -C "$repo_h" config --get-regexp '^branch\.' | cut -d. -f2 | sort -u)" == unpushed ]] || \
-  fail 'cleanup left the config of a deleted branch behind, or removed that of a kept one'
+[[ "$(git -C "$repo_h" config --get-regexp '^branch\.')" == "$upstream_settings" ]] || \
+  fail 'cleanup changed the settings of a branch'
+for name in pushed gone; do
+  grep -Fq "\"settings_kept\": \"branch.$name.remote,branch.$name.merge\"" <<<"$upstream_apply" || \
+    fail "the cleanup report does not name the settings that stay for $name"
+done
 
 # 23. When the report cannot be written, no branch is deleted. Root can write in
 # a folder without write permission, so the case needs another account.
@@ -925,6 +932,21 @@ if PATH="$ok_orca:$PATH" "$cleanup_script" --dry-run --root "$empty_root" --json
   fail 'cleanup replaced an edited report of its first version'
 fi
 cmp -s "$first_edited" "$work/first-version-edited-copy.json" || fail 'cleanup changed an edited report of its first version'
+# On macOS a new file takes over the access list of its folder, which mode 0600
+# does not clear. The backup must not have one: ls -le shows it as more lines.
+if [[ "$(uname -s)" == Darwin ]]; then
+  acl_dir="$work/acl-folder"
+  mkdir -p "$acl_dir"
+  /bin/chmod +a 'everyone allow read,file_inherit' "$acl_dir"
+  cp "$work/first-version-copy.json" "$acl_dir/report.json"
+  [[ "$(/bin/ls -le "$acl_dir/report.json" | wc -l)" -gt 1 ]] || fail 'the test folder passes no access list on'
+  PATH="$ok_orca:$PATH" "$cleanup_script" --dry-run --root "$empty_root" --json-out "$acl_dir/report.json" >/dev/null 2>&1 || \
+    fail 'cleanup refused a report in a folder with an access list'
+  acl_backup=$(find "$acl_dir" -name 'report.json.legacy-backup-*' | head -n 1)
+  cmp -s "$acl_backup" "$work/first-version-copy.json" || fail 'the backup in a folder with an access list differs'
+  [[ "$(/bin/ls -le "$acl_backup" | wc -l)" -eq 1 ]] || \
+    fail "the backup took over the access list of its folder: $(/bin/ls -le "$acl_backup")"
+fi
 
 # 25. A commit made in a detached worktree after the first check keeps the
 # worktree, because no branch would hold that commit after the removal.

@@ -758,7 +758,7 @@ write_json_out_atomic() {
   rm -f "$next_snap_file" || return 1
   printf '%s\n' "$payload" >"$payload_file" || return 1
   python3 - "$JSON_OUT" "$payload_file" "$JSON_OUT_SNAPSHOT" "$next_snap_file" <<'PY' || return 1
-import hashlib, json, os, stat, sys, tempfile, time
+import ctypes, errno, hashlib, json, os, stat, sys, tempfile, time
 
 dest, src, expected_snap, next_snap_file = sys.argv[1:5]
 
@@ -829,6 +829,19 @@ def inspect_dest(path: str):
         return f"legacy|{st.st_dev}|{st.st_ino}|{st.st_uid}|{st.st_gid}|{stat.S_IMODE(st.st_mode)}|{raw_sha}", raw, meta
     raise SystemExit(f"ERROR: {path} is edited or not a report of this script.")
 
+def clear_acl(fd: int) -> None:
+    """Clear the access list that a new file takes over from its folder on macOS."""
+    if sys.platform != "darwin":
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.acl_init.restype = ctypes.c_void_p
+    acl = ctypes.c_void_p(libc.acl_init(0))
+    try:
+        if libc.acl_set_fd(fd, acl) != 0 and ctypes.get_errno() != errno.ENOTSUP:
+            raise OSError(ctypes.get_errno(), "cannot clear the access list of the backup")
+    finally:
+        libc.acl_free(acl)
+
 def backup_legacy(path: str, raw: bytes) -> str:
     parent = os.path.dirname(os.path.abspath(path))
     base = os.path.basename(path)
@@ -843,6 +856,7 @@ def backup_legacy(path: str, raw: bytes) -> str:
         try:
             with os.fdopen(bfd, "wb") as bfh:
                 bfd = -1
+                clear_acl(bfh.fileno())
                 bfh.write(raw)
                 bfh.flush()
                 os.fchmod(bfh.fileno(), 0o600)
@@ -1455,8 +1469,12 @@ PY
           fi
           br_err=""
           if br_err=$(git -C "$repo" update-ref -d --no-deref "refs/heads/${bname}" "$branch_head" 2>&1); then
-            git -C "$repo" config --local --remove-section "branch.${bname}" >/dev/null 2>&1 || true
-            emit_event "kind=branch_deleted" "repo=${repo}" "branch=${bname}" "head=${branch_head}" "recovery_ref=${recovery_ref}" "base=${base_ref}"
+            # The settings stay, because a branch of this name can be made again
+            # at any time. A key without a dot after the name belongs to it.
+            settings_kept=$(git -C "$repo" config --local --name-only --list 2>/dev/null | \
+              awk -v p="branch.${bname}." 'index($0, p) == 1 && substr($0, length(p) + 1) !~ /\./' | paste -sd, - || true)
+            emit_event "kind=branch_deleted" "repo=${repo}" "branch=${bname}" "head=${branch_head}" "recovery_ref=${recovery_ref}" "base=${base_ref}" \
+              "settings_kept=${settings_kept}"
           else
             git -C "$repo" update-ref -d "$recovery_ref" "$branch_head" >/dev/null 2>&1 || true
             emit_event "kind=branch_refused_d" "repo=${repo}" "branch=${bname}" "head=${branch_head}" "base=${base_ref}" "error=${br_err}"
