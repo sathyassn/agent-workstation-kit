@@ -28,6 +28,18 @@ func acquireLock(ctx context.Context, path string, poll time.Duration) (*fileLoc
 	return acquireLockNoting(ctx, path, poll, nil)
 }
 
+// HoldLock takes the lock at path the way the commands of the engine take
+// their lock: it waits until it holds it or ctx ends, and calls held once if it
+// has to wait. The folder of path must be private. The returned function
+// releases the lock; the system also releases it when the process ends.
+func HoldLock(ctx context.Context, path string, held func()) (func(), error) {
+	l, err := acquireLockNoting(ctx, path, DefaultLockPoll, held)
+	if err != nil {
+		return nil, err
+	}
+	return l.release, nil
+}
+
 // acquireLockNoting is acquireLock that calls held once if somebody else has the
 // lock and this call has to wait for it.
 func acquireLockNoting(ctx context.Context, path string, poll time.Duration, held func()) (*fileLock, error) {

@@ -85,7 +85,7 @@ planner or portable executor. The source planner needs Python 3.11+; staged Mac
 privileged execution uses the OS-owned Python 3.9+ after Xcode tools are present.
 Never run a privileged Python process through a user-owned Homebrew runtime.
 
-## What is automated
+## Automated steps
 
 | Scope | Ubuntu | macOS |
 |---|---|---|

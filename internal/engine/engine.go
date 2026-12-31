@@ -176,6 +176,9 @@ type Options struct {
 	// metaOps, set only by tests in this package, overrides OS metadata
 	// capture and application (for example to simulate ENOTSUP).
 	metaOps metadataOps
+	// statCtime, set only by tests in this package, overrides StatCtime
+	// (for example to simulate a system that gives no ctime).
+	statCtime func(unix.Stat_t) (int64, int64, bool)
 	// extraPackageDBPaths, set only by tests in this package, adds real
 	// directories whose (dev, ino) identities are treated as package-DB roots.
 	extraPackageDBPaths []string

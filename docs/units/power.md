@@ -34,7 +34,7 @@ A person can also make the change by hand with the two commands that
 `wskit power plan` prints. Write down the two commands under "To go back by
 hand" first: the kit does not record values that it did not change.
 
-## When it acts
+## Triggers
 
 It acts only when all of these are true:
 
@@ -66,7 +66,7 @@ sudo /opt/agent-workstation-kit/bin/wskit power apply
 sudo /opt/agent-workstation-kit/bin/wskit power apply --apply --approve-plan VALUE
 ```
 
-[What an approval value allows](baseline.md#what-an-approval-value-allows) says
+[Scope of an approval value](baseline.md#scope-of-an-approval-value) says
 when `wskit` refuses a value.
 
 The unit first writes the earlier values to

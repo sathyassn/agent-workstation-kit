@@ -23,7 +23,7 @@ do not confirm it over a new connection within 10 minutes, everything goes back.
 - Run the command in an SSH connection or at the machine itself. In `tmux`, in `screen`
   or in an agent, `wskit` cannot tell how you are connected.
 
-## What it changes on Ubuntu
+## Changes on Ubuntu
 
 It changes the firewall UFW and the service Avahi, in this order:
 
@@ -58,7 +58,7 @@ comes in over IPv6. If the machine has an address for IPv6, the preview stops un
 stays open for every device there. Connect over the private network later and run the same
 change again: the rule goes away.
 
-### What UFW may not limit
+### Limits of UFW
 
 Do not count on UFW to limit what devices of the private network reach on this machine.
 Tailscale adds a rule of its own that lets in everything on its interface, and it can
@@ -75,7 +75,7 @@ sudo iptables -S ts-input
 
 If `ts-input` comes before the lines with `ufw`, the rule of Tailscale decides.
 
-## What it changes on a Mac
+## Changes on a Mac
 
 It turns on the application firewall and its stealth mode. In stealth mode the Mac does
 not answer somebody who looks for open ports.

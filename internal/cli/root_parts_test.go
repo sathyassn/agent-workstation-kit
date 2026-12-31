@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,7 +52,7 @@ type partsLab struct {
 	root, journal string
 	name          string
 	admin         bool
-	opened        int
+	opened        atomic.Int64
 	parts         RootParts
 	// part is the part of the journey.
 	part contract.UnitID
@@ -153,7 +154,7 @@ func newPartsLab(t *testing.T) *partsLab {
 	}
 	open := func(_ context.Context, u engine.RootUnit, set func(*engine.Options)) (*engine.Engine, error) {
 		if u != nil {
-			lab.opened++
+			lab.opened.Add(1)
 		}
 		if !lab.admin {
 			return nil, engine.ErrRootApprovalRequired
@@ -512,9 +513,9 @@ func TestSetupUnitUsesTheSamePath(t *testing.T) {
 	lab.want(t, contract.ExitDone, "baseline is applied and checked", "setup", "--unit", "baseline", "--apply", "--approve-plan", doc.ApprovalPhrase)
 	lab.assertBaseline(t, true)
 
-	opened := lab.opened
+	opened := lab.opened.Load()
 	lab.want(t, contract.ExitRefused, "", "setup", "--unit", "baseline", "--plan-file", "plan.json")
-	if lab.opened != opened {
+	if lab.opened.Load() != opened {
 		t.Error("the shared path took a command with a plan file")
 	}
 }
@@ -578,8 +579,8 @@ func TestPartsThatAreNotOffered(t *testing.T) {
 			}
 		}
 	}
-	if lab.opened != 0 {
-		t.Errorf("a refused part opened the engine %d times", lab.opened)
+	if lab.opened.Load() != 0 {
+		t.Errorf("a refused part opened the engine %d times", lab.opened.Load())
 	}
 	// These keep the commands that they have.
 	if err := Execute(t.Context(), []string{"indexing", "apply"}, lab.opts); !errors.Is(err, ErrNotImplemented) {
@@ -647,8 +648,8 @@ func TestReadCommandsOnAFreshMachineCreateNothing(t *testing.T) {
 	read(contract.ExitDone, "create "+labRecordPath, contract.VerbPlan)
 	read(contract.ExitDone, "To save it and get the approval value, run: sudo", contract.VerbPlan)
 	read(contract.ExitFailed, "is missing", contract.VerbVerify)
-	if lab.opened != 0 {
-		t.Errorf("the read commands opened the engine %d times", lab.opened)
+	if lab.opened.Load() != 0 {
+		t.Errorf("the read commands opened the engine %d times", lab.opened.Load())
 	}
 	lab.admin = false
 	read(contract.ExitPersonMustAct, "baseline verify", contract.VerbVerify)

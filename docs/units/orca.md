@@ -6,7 +6,7 @@ The `orca` unit (`EPC-013`, agent scope, depends on `agent-placement`) sets up
 the Orca desktop app for one account on a Mac. It needs no administrator
 rights. No preset selects it.
 
-## What it does and what a person does
+## Steps of the kit and of a person
 
 | Part | Who | How one sees it |
 |---|---|---|
@@ -70,7 +70,7 @@ person must act, 4 an earlier run was interrupted, 6 something on disk is not
 as requested, or somebody edited the start entry. An edited start entry stays:
 keep what you need from it, move it away and run the command again.
 
-## How the app is installed
+## Installation of the app
 
 1. The `.zip` of the named version comes from the maker's release page into
    the kit's private state folder.

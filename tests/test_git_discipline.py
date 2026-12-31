@@ -295,6 +295,7 @@ GIT_REPOSITORY_SELECTORS = (
     "GIT_CONFIG_COUNT",
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_SYSTEM",
+    "GIT_NO_REPLACE_OBJECTS",
 )
 
 
@@ -542,6 +543,10 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
                 discipline.command_ci(arguments, self.policy)
 
     def test_pre_push_runs_gate_and_rejects_non_fast_forward(self) -> None:
+        (self.repo / "tests").mkdir(exist_ok=True)
+        (self.repo / "tests/check_public_release.py").write_text(
+            "import sys\nsys.exit(0)\n", encoding="utf-8"
+        )
         self._git("switch", "-q", "-c", "docs/pre-push-check")
         local_oid = self._commit(
             "docs/push.md", "# Push\n", "docs: add push fixture"
@@ -562,6 +567,8 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
             )
 
     def test_pre_push_gate_has_a_bounded_runtime(self) -> None:
+        (self.repo / "tests").mkdir(exist_ok=True)
+        (self.repo / "tests/check_public_release.py").write_text("", encoding="utf-8")
         update = (
             f"refs/heads/docs/timeout-check {self.base} "
             f"refs/heads/docs/timeout-check {'0' * 40}\n"
@@ -597,27 +604,47 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
                 self._git("worktree", "remove", str(worktree))
 
     def test_pre_push_gate_does_not_inherit_hook_git_context(self) -> None:
+        (self.repo / "tests").mkdir(exist_ok=True)
+        (self.repo / "tests/check_public_release.py").write_text("", encoding="utf-8")
         update = (
             f"refs/heads/docs/environment-check {self.base} "
             f"refs/heads/docs/environment-check {'0' * 40}\n"
         )
-        completed = subprocess.CompletedProcess(["make", "ci-check"], 0)
+        real_run = subprocess.run
+        make_envs: list[dict[str, str]] = []
+        scan_envs: list[dict[str, str]] = []
+        git_calls: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd and cmd[0] == "git":
+                git_calls.append(list(cmd))
+                return real_run(cmd, *args, **kwargs)
+            if cmd and cmd[0] == "make":
+                make_envs.append(dict(kwargs["env"]))
+            else:
+                scan_envs.append(dict(kwargs["env"]))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
         inherited = {
-            "GIT_DIR": "/unsafe/git-dir",
-            "GIT_WORK_TREE": "/unsafe/work-tree",
-            "GIT_INDEX_FILE": "/unsafe/index",
+            "GIT_DIR": str(self.repo / ".git"),
+            "GIT_WORK_TREE": str(self.repo),
+            "GIT_INDEX_FILE": str(self.repo / ".git/index"),
             "PRESERVE_ME": "yes",
         }
         with mock.patch.dict(os.environ, inherited, clear=False):
             with mock.patch.object(
-                discipline.subprocess, "run", return_value=completed
-            ) as run:
+                discipline.subprocess, "run", side_effect=fake_run
+            ):
                 discipline.run_pre_push(io.StringIO(update), self.policy)
-        gate_env = run.call_args.kwargs["env"]
-        self.assertNotIn("GIT_DIR", gate_env)
-        self.assertNotIn("GIT_WORK_TREE", gate_env)
-        self.assertNotIn("GIT_INDEX_FILE", gate_env)
-        self.assertEqual(gate_env["PRESERVE_ME"], "yes")
+        self.assertTrue(git_calls)
+        self.assertEqual(len(make_envs), 1)
+        self.assertEqual(len(scan_envs), 1)
+        for gate_env in (make_envs[0], scan_envs[0]):
+            self.assertNotIn("GIT_DIR", gate_env)
+            self.assertNotIn("GIT_WORK_TREE", gate_env)
+            self.assertNotIn("GIT_INDEX_FILE", gate_env)
+            self.assertEqual(gate_env["PRESERVE_ME"], "yes")
+            self.assertEqual(gate_env["GIT_NO_REPLACE_OBJECTS"], "1")
 
     def test_task_and_plan_branches_pass_every_entry_point(self) -> None:
         zero = "0" * 40
@@ -815,7 +842,12 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
         with mock.patch.object(discipline.subprocess, "run", side_effect=recording_run):
             self.assertEqual([self.base], discipline._destination_commits(url))
         [(cmd, kwargs)] = [call for call in calls if "ls-remote" in call[0]]
-        self.assertEqual(["git", "ls-remote", "--heads", "--tags", url], cmd)
+        self.assertEqual(
+            ["git", *discipline.REMOTE_GIT_PREFIX, "ls-remote", "--heads", "--tags", url],
+            cmd,
+        )
+        self.assertIn("--no-replace-objects", cmd)
+        self.assertEqual("1", kwargs["env"]["GIT_NO_REPLACE_OBJECTS"])
         self.assertEqual("0", kwargs["env"]["GIT_TERMINAL_PROMPT"])
         self.assertEqual(discipline.LS_REMOTE_TIMEOUT_SECONDS, kwargs["timeout"])
 
@@ -1370,6 +1402,572 @@ class GitDisciplineIntegrationTests(unittest.TestCase):
         )
         self.assertNotEqual(0, invalid_fallback.returncode)
         self.assertIn("invalid Python", invalid_fallback.stderr)
+
+    def test_staged_scan_ignores_textconv_ext_diff_and_repo_programs(self) -> None:
+        # Point 1: textconv, external diff, fsmonitor, gpg.program, color, and
+        # .gitattributes -diff must never hide staged bytes or launch a program.
+        self._git("switch", "-q", "-c", "fix/staged-bytes")
+        marker = self.repo / "repo-config-ran"
+        (self.repo / ".gitattributes").write_text(
+            "*.secret diff=evil\n*.nodiff -diff\n", encoding="utf-8"
+        )
+        (self.repo / "foo.secret").write_text(
+            "AKIA" + "1234567890ABCDEF\n", encoding="utf-8"
+        )
+        self._git("add", ".gitattributes", "foo.secret")
+        # Install hostile repository config after staging.
+        self._git("config", "diff.evil.textconv", f"sh -c 'touch {marker}.textconv; echo clean'")
+        self._git("config", "diff.evil.command", f"sh -c 'touch {marker}.cmd; true'")
+        self._git("config", "diff.external", f"sh -c 'touch {marker}.ext; true'")
+        self._git("config", "core.fsmonitor", f"sh -c 'touch {marker}.fsm; true'")
+        self._git("config", "log.showSignature", "true")
+        self._git("config", "gpg.program", f"sh -c 'touch {marker}.gpg; true'")
+        self._git("config", "color.diff", "always")
+        self._git("config", "color.ui", "always")
+
+        with self.assertRaisesRegex(discipline.DisciplineError, "secret-shaped"):
+            discipline.validate_staged_secrets()
+        self.assertEqual([], list(self.repo.glob("repo-config-ran*")))
+
+        # Also verify .gitattributes -diff cannot hide a staged secret.
+        self._git("-c", "core.fsmonitor=false", "rm", "-q", "--cached", "foo.secret")
+        (self.repo / "bar.nodiff").write_text(
+            "ghp_" + "123456789012345678901234567890123456\n", encoding="utf-8"
+        )
+        self._git("-c", "core.fsmonitor=false", "add", "bar.nodiff")
+        with self.assertRaisesRegex(discipline.DisciplineError, "secret-shaped"):
+            discipline.validate_staged_secrets()
+        self.assertEqual([], list(self.repo.glob("repo-config-ran*")))
+
+        # Reading a stored commit with log.showSignature=true must not invoke gpg.program.
+        self._git("-c", "core.fsmonitor=false", "rm", "-q", "--cached", "bar.nodiff")
+        (self.repo / "docs").mkdir(exist_ok=True)
+        (self.repo / "docs/safe.md").write_text("# Safe\n", encoding="utf-8")
+        self._git("-c", "core.fsmonitor=false", "add", "docs/safe.md")
+        self._git("-c", "core.fsmonitor=false", "commit", "-q", "-m", "docs: add safe doc")
+        head = self._git("-c", "core.fsmonitor=false", "rev-parse", "HEAD").strip()
+        discipline.validate_commit_range(self.base, head, self.policy)
+        self.assertEqual([], list(self.repo.glob("repo-config-ran*")))
+
+    def test_policy_and_scanner_symlinks_are_refused(self) -> None:
+        # Point 2: symlinks for policy.json, .codeflow, scanner, or tests are refused.
+        real_policy_text = (ROOT / ".codeflow/policy.json").read_text(encoding="utf-8")
+        other_policy = self.repo / "other-policy.json"
+        other_policy.write_text(real_policy_text, encoding="utf-8")
+        (self.repo / ".codeflow").mkdir()
+        policy_link = self.repo / ".codeflow/policy.json"
+        policy_link.symlink_to(other_policy)
+        with self.assertRaisesRegex(discipline.DisciplineError, "symbolic link"):
+            discipline.load_policy(policy_link)
+        with self.assertRaisesRegex(discipline.DisciplineError, "symbolic link"):
+            discipline.load_hook_policy()
+
+        # Symlink in HEAD:.codeflow/policy.json is also refused by hooks.
+        self._git("add", "other-policy.json", ".codeflow/policy.json")
+        self._git("commit", "-q", "-m", "chore: commit symlink policy")
+        policy_link.unlink()
+        policy_link.write_text(real_policy_text, encoding="utf-8")
+        with self.assertRaisesRegex(discipline.DisciplineError, "symbolic link"):
+            discipline.load_hook_policy()
+
+        # Symlink for .codeflow directory itself is refused.
+        shutil.rmtree(self.repo / ".codeflow")
+        other_dir = self.repo / "real-codeflow"
+        other_dir.mkdir()
+        (other_dir / "policy.json").write_text(real_policy_text, encoding="utf-8")
+        (self.repo / ".codeflow").symlink_to(other_dir)
+        with self.assertRaisesRegex(discipline.DisciplineError, "symbolic link"):
+            discipline.load_policy(self.repo / ".codeflow/policy.json")
+
+        # Symlink for tests/check_public_release.py is refused in pre-push.
+        target_scanner = self.repo / "fake_scanner.py"
+        target_scanner.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests/check_public_release.py").symlink_to(target_scanner)
+        update = (
+            f"refs/heads/docs/symlink-scan {self.base} "
+            f"refs/heads/docs/symlink-scan {'0' * 40}\n"
+        )
+        with self.assertRaisesRegex(discipline.DisciplineError, "symbolic link"):
+            discipline.run_pre_push(io.StringIO(update), self.policy)
+
+        # Symlink for tests/ directory itself is also refused in pre-push.
+        shutil.rmtree(self.repo / "tests")
+        real_tests = self.repo / "real_tests"
+        real_tests.mkdir()
+        (real_tests / "check_public_release.py").write_text(
+            "import sys\nsys.exit(0)\n", encoding="utf-8"
+        )
+        (self.repo / "tests").symlink_to(real_tests)
+        with self.assertRaisesRegex(discipline.DisciplineError, "symbolic link"):
+            discipline.run_pre_push(io.StringIO(update), self.policy)
+
+    def test_hooks_read_policy_from_head_and_note_on_first_commit(self) -> None:
+        # Point 2: hooks read HEAD:.codeflow/policy.json, ignoring working-tree
+        # tampering; on a first commit (unborn HEAD) they fall back with a note.
+        real_policy_text = (ROOT / ".codeflow/policy.json").read_text(encoding="utf-8")
+        (self.repo / ".codeflow").mkdir()
+        (self.repo / ".codeflow/policy.json").write_text(
+            real_policy_text, encoding="utf-8"
+        )
+        self._git("add", ".codeflow/policy.json")
+        self._git("commit", "-q", "-m", "chore: commit valid policy")
+
+        # Tamper with working-tree policy: weaken protected_branches and corrupt JSON.
+        raw = discipline.json.loads(real_policy_text)
+        raw["git"]["protected_branches"] = ["other"]
+        raw["git"]["secret_scan"] = "off"
+        (self.repo / ".codeflow/policy.json").write_text(
+            discipline.json.dumps(raw), encoding="utf-8"
+        )
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            loaded = discipline.load_hook_policy()
+        self.assertIn("main", loaded.protected_branches)
+        self.assertEqual("", stderr.getvalue())
+
+        # Even invalid JSON in the working tree does not affect hooks while HEAD is valid.
+        (self.repo / ".codeflow/policy.json").write_text("{broken", encoding="utf-8")
+        self._git("switch", "-q", "-c", "fix/head-policy-cli")
+        with (
+            mock.patch.object(sys, "argv", ["check_git_discipline.py", "pre-commit"]),
+            mock.patch.object(sys, "stderr", io.StringIO()) as cli_err,
+        ):
+            self.assertEqual(0, discipline.main(), cli_err.getvalue())
+
+        # First commit (unborn HEAD): falls back to working tree and notes it on stderr.
+        with tempfile.TemporaryDirectory() as unborn_dir:
+            unborn = Path(unborn_dir)
+            subprocess.run(
+                ["git", "init", "-q", "-b", "feat/first-commit"],
+                cwd=unborn,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            (unborn / ".codeflow").mkdir()
+            (unborn / ".codeflow/policy.json").write_text(
+                real_policy_text, encoding="utf-8"
+            )
+            saved_root = discipline.ROOT
+            discipline.ROOT = unborn
+            try:
+                note_err = io.StringIO()
+                with (
+                    mock.patch.object(sys, "argv", ["check_git_discipline.py", "pre-commit"]),
+                    mock.patch.object(sys, "stderr", note_err),
+                ):
+                    self.assertEqual(0, discipline.main(), note_err.getvalue())
+                self.assertIn("no HEAD commit yet", note_err.getvalue())
+            finally:
+                discipline.ROOT = saved_root
+
+    def test_nul_separated_paths_and_double_plus_additions(self) -> None:
+        # Point 3: NUL-separated paths prevent quote/newline filename bypasses,
+        # and added lines starting with '++' are still scanned.
+        self._git("switch", "-q", "-c", "fix/nul-and-plusplus")
+        weird_dir = self.repo / 'dir"quote\nline'
+        weird_dir.mkdir()
+        (weird_dir / ".env").write_text("SAFE=1\n", encoding="utf-8")
+        self._git("add", "-f", 'dir"quote\nline/.env')
+        with self.assertRaisesRegex(discipline.DisciplineError, "credential-like"):
+            discipline.validate_staged_secrets()
+        self._git("rm", "-q", "--cached", 'dir"quote\nline/.env')
+
+        (weird_dir / "secret.pem").write_text("not-empty\n", encoding="utf-8")
+        self._git("add", "-f", 'dir"quote\nline/secret.pem')
+        with self.assertRaisesRegex(discipline.DisciplineError, "credential-like"):
+            discipline.validate_staged_secrets()
+        self._git("rm", "-q", "--cached", 'dir"quote\nline/secret.pem')
+
+        # Added line starting with '++' (appears as '+++' in unified diff).
+        fake_key = "AKIA" + "1234567890ABCDEF"
+        (self.repo / "plusplus.txt").write_text(
+            f"++{fake_key}\n", encoding="utf-8"
+        )
+        self._git("add", "plusplus.txt")
+        with self.assertRaisesRegex(discipline.DisciplineError, "secret-shaped"):
+            discipline.validate_staged_secrets()
+        self._git("rm", "-q", "--cached", "plusplus.txt")
+
+        # File header '+++ b/AKIA...' outside a hunk must NOT trigger a false positive.
+        (self.repo / f"{fake_key}.txt").write_text(
+            "harmless content\n", encoding="utf-8"
+        )
+        self._git("add", f"{fake_key}.txt")
+        discipline.validate_staged_secrets()
+
+    def test_ordinary_merge_subject_checked_and_stored_hash_lines_enforced(self) -> None:
+        # Point 4: ordinary commits starting with 'Merge ' get full checks;
+        # only true multi-parent merges skip format checks; stored commits keep '#' lines.
+        with self.assertRaisesRegex(discipline.DisciplineError, r"type\(scope\)"):
+            discipline.validate_message("Merge fake subject\n", self.policy)
+
+        self._git("switch", "-q", "-c", "fix/merge-and-hash")
+        msg_file = self.repo / ".git/TEST_MERGE_MSG"
+        msg_file.write_text("Merge fake subject\n", encoding="utf-8")
+        with self.assertRaisesRegex(discipline.DisciplineError, r"type\(scope\)"):
+            discipline.command_commit_msg(
+                Namespace(message_file=str(msg_file)), self.policy
+            )
+
+        # Stored single-parent commit whose subject starts with 'Merge ' fails range check.
+        fake_merge = self._commit("docs/fake.md", "# Fake\n", "Merge fake subject")
+        with self.assertRaisesRegex(discipline.DisciplineError, r"type\(scope\)"):
+            discipline.validate_commit_range(self.base, fake_merge, self.policy)
+
+        # Stored commit with '#' line (via --cleanup=verbatim) is enforced, not stripped.
+        self._git("switch", "-q", "-c", "fix/hash-in-stored", self.base)
+        (self.repo / "docs").mkdir(exist_ok=True)
+        (self.repo / "docs/hash.md").write_text("# Hash\n", encoding="utf-8")
+        self._git("add", "docs/hash.md")
+        self._git(
+            "commit",
+            "-q",
+            "--cleanup=verbatim",
+            "-m",
+            "docs: keep hash line\n\n# Co-Authored-By: Claude <bot@example.invalid>\n",
+        )
+        hash_commit = self._git("rev-parse", "HEAD").strip()
+        with self.assertRaisesRegex(discipline.DisciplineError, "AI attribution"):
+            discipline.validate_commit_range(self.base, hash_commit, self.policy)
+
+        # Real 2-parent merge commit: accepted during merge (MERGE_HEAD present) and in range.
+        self._git("switch", "-q", "-c", "fix/side-branch", self.base)
+        side = self._commit("docs/side.md", "# Side\n", "docs: add side change")
+        self._git("switch", "-q", "-c", "fix/real-merge", self.base)
+        self._commit("docs/mainline.md", "# Mainline\n", "docs: add mainline change")
+        self._git("merge", "-q", "--no-ff", "--no-commit", side)
+        merge_msg = self.repo / ".git/TEST_REAL_MERGE_MSG"
+        merge_msg.write_text("Merge branch 'fix/side-branch'\n", encoding="utf-8")
+        discipline.command_commit_msg(
+            Namespace(message_file=str(merge_msg)), self.policy
+        )
+        self._git("commit", "-q", "-m", "Merge branch 'fix/side-branch'")
+        merged_head = self._git("rev-parse", "HEAD").strip()
+        discipline.validate_commit_range(self.base, merged_head, self.policy)
+
+    def test_replacement_refs_are_ignored(self) -> None:
+        # Point 5: git replace refs must not hide bad commits from checks.
+        self._git("switch", "-q", "-c", "fix/replace-ref-check")
+        bad = self._commit("docs/bad.md", "# Bad\n", "bad unformatted message")
+        self._git("switch", "-q", "-c", "fix/clean-replacement", self.base)
+        good = self._commit("docs/bad.md", "# Bad\n", "docs: clean message")
+        self._git("replace", bad, good)
+        # Confirm git without --no-replace-objects actually sees the replacement.
+        self.assertEqual(
+            "docs: clean message",
+            self._git("show", "-s", "--format=%s", bad).strip(),
+        )
+        with self.assertRaisesRegex(discipline.DisciplineError, r"type\(scope\)"):
+            discipline.validate_commit_range(self.base, bad, self.policy)
+
+        # Also verify _is_ancestor reaches real git and ignores replacement refs.
+        self._git("switch", "-q", "-c", "fix/replace-ancestor-side", self.base)
+        unrelated = self._commit("docs/other.md", "# Other\n", "docs: add other")
+        child_of_unrelated = self._commit(
+            "docs/other2.md", "# Other 2\n", "docs: add second other"
+        )
+        # Replace 'bad' with a child of 'unrelated' so git with replace objects
+        # thinks 'unrelated' is an ancestor of 'bad'; _is_ancestor must see False.
+        self._git("replace", "-f", bad, child_of_unrelated)
+        self.assertEqual(
+            0,
+            subprocess.run(
+                ["git", "merge-base", "--is-ancestor", unrelated, bad],
+                cwd=self.repo,
+                check=False,
+            ).returncode,
+        )
+        self.assertFalse(discipline._is_ancestor(unrelated, bad))
+
+    def test_failed_tag_lookup_and_missing_scanner_fail_closed(self) -> None:
+        # Point 6: failed tag lookup is an error, and missing scanner stops pre-push.
+        with self.assertRaises(discipline.DisciplineError):
+            discipline._collect_tag_objects("f" * 40)
+
+        # Annotated tag pointing to a missing object must raise, not stop silently.
+        missing_oid = "a" * 40
+        dangling_tag = subprocess.run(
+            ["git", "hash-object", "-t", "tag", "-w", "--stdin", "--literally"],
+            cwd=self.repo,
+            input=(
+                f"object {missing_oid}\n"
+                "type commit\n"
+                "tag v0.0.0-broken\n"
+                "tagger Test Operator <operator@example.invalid> 1700000000 +0000\n\n"
+                "broken tag\n"
+            ),
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        with self.assertRaises(discipline.DisciplineError):
+            discipline._collect_tag_objects(dangling_tag)
+
+        # Valid annotated tag still resolves cleanly.
+        self._git("tag", "-a", "v0.0.1-ok", "-m", "ok tag", self.base)
+        valid_tag = self._git("rev-parse", "v0.0.1-ok").strip()
+        self.assertEqual([valid_tag], discipline._collect_tag_objects(valid_tag))
+
+        # Missing tests/check_public_release.py stops pre-push with a clear sentence.
+        update = (
+            f"refs/heads/docs/missing-scanner {self.base} "
+            f"refs/heads/docs/missing-scanner {'0' * 40}\n"
+        )
+        with self.assertRaisesRegex(
+            discipline.DisciplineError,
+            r"privacy scanner is missing: tests/check_public_release\.py; refusing to skip",
+        ):
+            discipline.run_pre_push(io.StringIO(update), self.policy)
+
+        # Legitimate annotated tag push passes pre-push and scans the tag object.
+        [tag_cmd] = self._scan_commands(
+            f"refs/tags/v0.0.1-ok {valid_tag} refs/tags/v0.0.1-ok {'0' * 40}\n"
+        )
+        self.assertIn("--tag-objects", tag_cmd)
+        self.assertIn(valid_tag, tag_cmd)
+
+    def test_docs_only_license_rule_requires_exact_license_or_text_ending(self) -> None:
+        # Small item: LICENSE and LICENSE.<text ending> only, not arbitrary LICENSE*.
+        for allowed in (
+            ["LICENSE"],
+            ["LICENSE.txt"],
+            ["LICENSE.md"],
+            ["LICENSE.rst"],
+            ["LICENSE.adoc"],
+            ["docs/LICENSE.txt"],
+        ):
+            with self.subTest(allowed=allowed):
+                self.assertTrue(discipline._is_docs_only(allowed))
+
+        for disallowed in (
+            ["LICENSE.py"],
+            ["LICENSE.sh"],
+            ["LICENSE_helper.go"],
+            ["LICENSE-backdoor"],
+            ["scripts/LICENSE"],
+            ["scripts/LICENSE.txt"],
+            ["scripts/LICENSE.sh"],
+        ):
+            with self.subTest(disallowed=disallowed):
+                self.assertFalse(discipline._is_docs_only(disallowed))
+
+        # Verify through command_ci that LICENSE.py requires a Testing section.
+        self._git("switch", "-q", "-c", "docs/license-py-check")
+        head = self._commit("LICENSE.py", "print('code')\n", "docs: add license script")
+        body = "## Summary\nFixture.\n\n## Changes\n- Add file.\n"
+        with mock.patch.dict(os.environ, {"PR_BODY": body}, clear=False):
+            with self.assertRaisesRegex(discipline.DisciplineError, "Testing"):
+                discipline.command_ci(
+                    Namespace(
+                        base=self.base,
+                        head=head,
+                        branch="docs/license-py-check",
+                        pr_body_env="PR_BODY",
+                    ),
+                    self.policy,
+                )
+
+    def test_staged_scan_inter_hunk_bare_cr_and_type_change(self) -> None:
+        # Round 2 point 1: --inter-hunk-context=0, raw-bytes LF-only splitting
+        # (bare CR cannot desynchronize hunk counts), and --diff-filter=ACMRT.
+        self._git("switch", "-q", "-c", "fix/staged-bytes-edges")
+        self._commit(
+            "notes.txt",
+            "line1\nline2\nline3\nline4\n",
+            "docs: add baseline notes",
+        )
+        self._git("config", "diff.interHunkContext", "5")
+        fake_key = "AKIA" + "1234567890ABCDEF"
+        # Two hunks separated by unchanged context + a bare CR line before secret.
+        (self.repo / "notes.txt").write_bytes(
+            b"changed1\nline2\nline3\nfirst\rsecond\n" + fake_key.encode() + b"\n"
+        )
+        self._git("add", "notes.txt")
+        with self.assertRaisesRegex(discipline.DisciplineError, "secret-shaped"):
+            discipline.validate_staged_secrets()
+        self._git("checkout", "--", "notes.txt")
+        self._git("reset", "-q", "HEAD", "--", "notes.txt")
+
+        # Type change (T): symlink replaced by regular file with forbidden suffix.
+        (self.repo / "cred.pem").symlink_to("README.md")
+        self._git("add", "cred.pem")
+        self._git("commit", "-q", "-m", "chore: commit symlink fixture")
+        (self.repo / "cred.pem").unlink()
+        (self.repo / "cred.pem").write_text("regular file now\n", encoding="utf-8")
+        self._git("add", "cred.pem")
+        with self.assertRaisesRegex(discipline.DisciplineError, "credential-like"):
+            discipline.validate_staged_secrets()
+
+    def test_staged_policy_change_validated_while_head_rules_enforce(self) -> None:
+        # Round 2 point 2: staged .codeflow/policy.json is validated for form
+        # before commit, while HEAD's policy still judges the commit itself.
+        real_policy_text = (ROOT / ".codeflow/policy.json").read_text(encoding="utf-8")
+        (self.repo / ".codeflow").mkdir()
+        (self.repo / ".codeflow/policy.json").write_text(
+            real_policy_text, encoding="utf-8"
+        )
+        self._git("add", ".codeflow/policy.json")
+        self._git("commit", "-q", "-m", "chore: commit baseline policy")
+        self._git("switch", "-q", "-c", "chore/edit-policy")
+        head_policy = discipline.load_hook_policy()
+
+        # Broken JSON staged must be refused before commit.
+        (self.repo / ".codeflow/policy.json").write_text("{broken", encoding="utf-8")
+        self._git("add", ".codeflow/policy.json")
+        with self.assertRaisesRegex(discipline.DisciplineError, "invalid policy JSON"):
+            discipline.command_pre_commit(Namespace(), head_policy)
+
+        # Weakened rule staged must be refused before commit.
+        weak = discipline.json.loads(real_policy_text)
+        weak["git"]["secret_scan"] = "off"
+        (self.repo / ".codeflow/policy.json").write_text(
+            discipline.json.dumps(weak), encoding="utf-8"
+        )
+        self._git("add", ".codeflow/policy.json")
+        with self.assertRaisesRegex(discipline.DisciplineError, "must remain 'block'"):
+            discipline.command_pre_commit(Namespace(), head_policy)
+
+        # Staged symlink at .codeflow/policy.json must be refused before commit.
+        other = self.repo / "other.json"
+        other.write_text(real_policy_text, encoding="utf-8")
+        (self.repo / ".codeflow/policy.json").unlink()
+        (self.repo / ".codeflow/policy.json").symlink_to(other)
+        self._git("add", ".codeflow/policy.json")
+        with self.assertRaisesRegex(discipline.DisciplineError, "symbolic link"):
+            discipline.command_pre_commit(Namespace(), head_policy)
+
+        # Staged deletion of .codeflow/policy.json must be refused before commit.
+        (self.repo / ".codeflow/policy.json").unlink()
+        self._git("rm", "-q", "--cached", ".codeflow/policy.json")
+        with self.assertRaisesRegex(discipline.DisciplineError, "must not be removed"):
+            discipline.command_pre_commit(Namespace(), head_policy)
+
+        # Valid staged policy adding a new prefix ('spike/'): passes on an
+        # allowed branch, but HEAD's policy still refuses branch 'spike/test'.
+        extended = discipline.json.loads(real_policy_text)
+        extended["git"]["branch_prefixes"].append("spike/")
+        (self.repo / ".codeflow/policy.json").write_text(
+            discipline.json.dumps(extended, indent=2) + "\n", encoding="utf-8"
+        )
+        self._git("add", ".codeflow/policy.json")
+        discipline.command_pre_commit(Namespace(), head_policy)
+        self._git("switch", "-q", "-c", "spike/not-in-head-yet")
+        with self.assertRaisesRegex(discipline.DisciplineError, "must start with one of"):
+            discipline.command_pre_commit(Namespace(), head_policy)
+
+    def test_missing_or_symlink_scanner_fails_before_running_gate(self) -> None:
+        # Round 2 point 3: scanner check runs BEFORE the long make ci-check gate.
+        update = (
+            f"refs/heads/docs/scanner-first {self.base} "
+            f"refs/heads/docs/scanner-first {'0' * 40}\n"
+        )
+        real_run = subprocess.run
+        make_calls: list[list[str]] = []
+
+        def tracking_run(cmd, *args, **kwargs):
+            if cmd and cmd[0] == "git":
+                return real_run(cmd, *args, **kwargs)
+            if cmd and cmd[0] == "make":
+                make_calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.object(discipline.subprocess, "run", side_effect=tracking_run):
+            with self.assertRaisesRegex(
+                discipline.DisciplineError, "privacy scanner is missing"
+            ):
+                discipline.run_pre_push(io.StringIO(update), self.policy)
+        self.assertEqual([], make_calls)
+
+        # Also refused before make when scanner is a symlink.
+        target = self.repo / "real_scanner.py"
+        target.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+        (self.repo / "tests").mkdir(exist_ok=True)
+        (self.repo / "tests/check_public_release.py").symlink_to(target)
+        with mock.patch.object(discipline.subprocess, "run", side_effect=tracking_run):
+            with self.assertRaisesRegex(discipline.DisciplineError, "symbolic link"):
+                discipline.run_pre_push(io.StringIO(update), self.policy)
+        self.assertEqual([], make_calls)
+
+    def test_amending_merge_commit_passes_while_non_merge_head_refuses(self) -> None:
+        # Round 2 point 4: amending a 2-parent merge commit with a 'Merge '
+        # subject passes even without MERGE_HEAD; word alone on 1-parent HEAD fails.
+        self._git("switch", "-q", "-c", "fix/amend-side", self.base)
+        side = self._commit("docs/amend-side.md", "# Side\n", "docs: add amend side")
+        self._git("switch", "-q", "-c", "fix/amend-main", self.base)
+        self._commit("docs/amend-main.md", "# Main\n", "docs: add amend main")
+
+        # On a 1-parent HEAD, 'Merge ' subject is still refused.
+        msg_file = self.repo / ".git/TEST_AMEND_MSG"
+        msg_file.write_text("Merge branch 'fix/amend-side'\n", encoding="utf-8")
+        with self.assertRaisesRegex(discipline.DisciplineError, r"type\(scope\)"):
+            discipline.command_commit_msg(
+                Namespace(message_file=str(msg_file)), self.policy
+            )
+
+        # Complete a real 2-parent merge commit (so MERGE_HEAD is gone afterward).
+        self._git("merge", "-q", "--no-ff", "-m", "Merge branch 'fix/amend-side'", side)
+        self.assertFalse((self.repo / ".git/MERGE_HEAD").exists())
+
+        # Amending the 2-parent merge commit with its 'Merge ' message passes.
+        discipline.command_commit_msg(
+            Namespace(message_file=str(msg_file)), self.policy
+        )
+
+        # Amending a 2-parent merge commit with a non-'Merge ' invalid message fails.
+        bad_msg = self.repo / ".git/TEST_AMEND_BAD_MSG"
+        bad_msg.write_text("not a merge or conventional subject\n", encoding="utf-8")
+        with self.assertRaisesRegex(discipline.DisciplineError, r"type\(scope\)"):
+            discipline.command_commit_msg(
+                Namespace(message_file=str(bad_msg)), self.policy
+            )
+
+    def test_pre_merge_commit_validates_staged_policy(self) -> None:
+        # Round 3 point 1: an automatic merge invokes pre-merge-commit (not
+        # pre-commit), so pre-merge-commit must validate staged .codeflow/policy.json.
+        real_policy_text = (ROOT / ".codeflow/policy.json").read_text(encoding="utf-8")
+        (self.repo / ".codeflow").mkdir()
+        (self.repo / ".codeflow/policy.json").write_text(
+            real_policy_text, encoding="utf-8"
+        )
+        self._git("add", ".codeflow/policy.json")
+        self._git("commit", "-q", "-m", "chore: commit baseline policy")
+        base_with_policy = self._git("rev-parse", "HEAD").strip()
+
+        # Side branch commits a broken policy (no hooks installed yet).
+        self._git("switch", "-q", "-c", "fix/broken-policy-side", base_with_policy)
+        (self.repo / ".codeflow/policy.json").write_text("{broken", encoding="utf-8")
+        self._git("add", ".codeflow/policy.json")
+        self._git("commit", "-q", "-m", "chore: break policy on side")
+        broken_side = self._git("rev-parse", "HEAD").strip()
+
+        # Second side branch commits a valid policy edit.
+        self._git("switch", "-q", "-c", "fix/valid-policy-side", base_with_policy)
+        extended = discipline.json.loads(real_policy_text)
+        extended["git"]["branch_prefixes"].append("spike/")
+        (self.repo / ".codeflow/policy.json").write_text(
+            discipline.json.dumps(extended, indent=2) + "\n", encoding="utf-8"
+        )
+        self._git("add", ".codeflow/policy.json")
+        self._git("commit", "-q", "-m", "chore: extend policy on side")
+        valid_side = self._git("rev-parse", "HEAD").strip()
+
+        # Feature branch diverges on another file so merge is a clean auto-merge.
+        self._git("switch", "-q", "-c", "fix/merge-target", base_with_policy)
+        self._commit("docs/target.md", "# Target\n", "docs: add target doc")
+        head_policy = discipline.load_hook_policy()
+
+        # Automatic merge bringing broken policy is refused by command_pre_merge.
+        self._git("merge", "-q", "--no-ff", "--no-commit", broken_side)
+        with self.assertRaisesRegex(discipline.DisciplineError, "invalid policy JSON"):
+            discipline.command_pre_merge(Namespace(), head_policy)
+        self._git("merge", "--abort")
+
+        # Automatic merge bringing a valid policy passes command_pre_merge.
+        self._git("merge", "-q", "--no-ff", "--no-commit", valid_side)
+        discipline.command_pre_merge(Namespace(), head_policy)
+        self._git("merge", "--abort")
 
 
 if __name__ == "__main__":

@@ -75,7 +75,8 @@ EOF
     if is_nomachine_package "$package_name"; then
       require_active_firewall
     fi
-    run apt-get install -y -- "$package_file"
+    # --no-remove: apt stops instead of removing a package that conflicts.
+    run apt-get install -y --no-remove -- "$package_file"
   else
     if is_nomachine_package "$package_name"; then
       log 'NoMachine package detected: apply requires an active UFW firewall with DROP default policies.'

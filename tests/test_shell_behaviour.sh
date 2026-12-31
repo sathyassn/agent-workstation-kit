@@ -3,31 +3,65 @@
 set -Eeuo pipefail
 
 repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-fixture_dir=$(mktemp -d)
+fixture_dir=$(cd -- "$(mktemp -d)" && pwd -P)
 trap 'rm -r "$fixture_dir"' EXIT
+fake_host="$fixture_dir/host"
+mkdir -p "$fake_host"
 
-# The account and hardening scripts only need OS identity mocked for preview;
-# no host state or privileged command is touched by these tests.
+# The account and hardening scripts only need OS identity mocked for preview,
+# and run against a made-up host root so they never inspect the real /etc or
+# /usr/local of the machine running the test.
 printf '%s\n' '#!/bin/sh' 'if [ "${1:-}" = "-s" ]; then echo Linux; else /usr/bin/uname "$@"; fi' >"$fixture_dir/uname"
 printf '%s\n' '#!/bin/sh' 'exit 1' >"$fixture_dir/getent"
 printf '%s\n' '#!/bin/sh' 'exit 1' >"$fixture_dir/id"
 chmod 0755 "$fixture_dir/uname" "$fixture_dir/getent" "$fixture_dir/id"
 
-preview=$(PATH="$fixture_dir:$PATH" "$repo_dir/scripts/setup-accounts-linux.sh" \
-  --agent agent-01 --human alice --admin admin-01 --operator alice)
+run_setup_accounts() {
+  (
+    PATH="$fixture_dir:$PATH"
+    # shellcheck source=../scripts/setup-accounts-linux.sh
+    source "$repo_dir/scripts/setup-accounts-linux.sh"
+    # shellcheck disable=SC2034
+    ACCOUNTS_HOST_ROOT="$fake_host"
+    main "$@"
+  )
+}
+
+run_harden_remote_access() {
+  (
+    PATH="$fixture_dir:$PATH"
+    # shellcheck source=../scripts/harden-remote-access-linux.sh
+    source "$repo_dir/scripts/harden-remote-access-linux.sh"
+    # shellcheck disable=SC2034
+    KIT_HOST_ROOT="$fake_host"
+    main "$@"
+  )
+}
+
+run_install_agentctl() {
+  (
+    PATH="$fixture_dir:$PATH"
+    # shellcheck source=../scripts/install-agentctl-linux.sh
+    source "$repo_dir/scripts/install-agentctl-linux.sh"
+    # shellcheck disable=SC2034
+    AGENTCTL_HOST_ROOT="$fake_host"
+    main "$@"
+  )
+}
+
+preview=$(run_setup_accounts --agent agent-01 --human alice --admin admin-01 --operator alice)
 grep -Fq 'usermod --append --groups agent-01-operators alice' <<<"$preview"
 grep -Fq 'this script never creates, changes, or locks passwords' <<<"$preview"
 # K4: every interactive home is private to its owner.
 for account in agent-01 alice admin-01; do
   grep -Fq "chmod 0700 /home/$account" <<<"$preview"
 done
-# K1: the polkit deny rule for agent-* accounts is installed root-owned.
-grep -Fq 'install -o root -g root -m 0644' <<<"$preview"
-grep -Fq '/etc/polkit-1/rules.d/10-agent-workstation-deny.rules' <<<"$preview"
+# K1: the polkit deny rule for agent-* accounts is installed; the preview
+# says whether it is new, the same, or replaced with the difference shown.
+grep -Eq "(NEW|SAME|REPLACE|CHECK) ${fake_host}/etc/polkit-1/rules.d/10-agent-workstation-deny.rules" <<<"$preview"
 
 # An inherited variable must never bypass the explicit --apply boundary.
-hostile_preview=$(APPLY_CHANGES=true PATH="$fixture_dir:$PATH" \
-  "$repo_dir/scripts/setup-accounts-linux.sh" --agent agent-01 --human alice \
+hostile_preview=$(APPLY_CHANGES=true run_setup_accounts --agent agent-01 --human alice \
   --admin admin-01 --operator alice)
 grep -Fq 'useradd --create-home' <<<"$hostile_preview"
 if grep -Fq 'Apply mode requires root' <<<"$hostile_preview"; then
@@ -35,25 +69,21 @@ if grep -Fq 'Apply mode requires root' <<<"$hostile_preview"; then
   exit 1
 fi
 
-if PATH="$fixture_dir:$PATH" "$repo_dir/scripts/setup-accounts-linux.sh" \
-  --agent agent-01 --admin agent-01 >/dev/null 2>&1; then
+if run_setup_accounts --agent agent-01 --admin agent-01 >/dev/null 2>&1; then
   printf 'Expected agent/admin overlap to be rejected.\n' >&2
   exit 1
 fi
 
-hardening_preview=$(PATH="$fixture_dir:$PATH" "$repo_dir/scripts/harden-remote-access-linux.sh" \
-  --agent agent-01 --ssh-user alice --ssh-user admin-01)
+hardening_preview=$(run_harden_remote_access --agent agent-01 --ssh-user alice --ssh-user admin-01)
 grep -Fq 'AllowUsers admin-01 alice' <<<"$hardening_preview"
 grep -Fq 'DenyUsers agent-01' <<<"$hardening_preview"
 
-if PATH="$fixture_dir:$PATH" "$repo_dir/scripts/harden-remote-access-linux.sh" \
-  --agent agent-01 --ssh-user agent-01 >/dev/null 2>&1; then
+if run_harden_remote_access --agent agent-01 --ssh-user agent-01 >/dev/null 2>&1; then
   printf 'Expected direct SSH for the agent account to be rejected.\n' >&2
   exit 1
 fi
 
-if PATH="$fixture_dir:$PATH" "$repo_dir/scripts/harden-remote-access-linux.sh" \
-  --agent agent-01 --ssh-user alice --ssh-user alice >/dev/null 2>&1; then
+if run_harden_remote_access --agent agent-01 --ssh-user alice --ssh-user alice >/dev/null 2>&1; then
   printf 'Expected duplicate SSH users to be rejected.\n' >&2
   exit 1
 fi
@@ -88,8 +118,7 @@ printf '%s\n' '#!/bin/sh' \
   >"$fixture_dir/id"
 printf '%s\n' '#!/bin/sh' 'exit 0' >"$fixture_dir/getent"
 chmod 0755 "$fixture_dir/id" "$fixture_dir/getent"
-agentctl_preview=$(PATH="$fixture_dir:$PATH" "$repo_dir/scripts/install-agentctl-linux.sh" \
-  --agent agent-01 --target ac-ws-001)
+agentctl_preview=$(run_install_agentctl --agent agent-01 --target ac-ws-001)
 grep -Fq '%agent-01-operators ALL=(agent-01) NOPASSWD: /usr/local/libexec/agentctl-session *' <<<"$agentctl_preview"
 grep -Fq '%agent-01-viewers ALL=(agent-01) NOPASSWD: /usr/local/libexec/agentctl-observe *' <<<"$agentctl_preview"
 if grep -Fq '%agent-01-viewers ALL=(agent-01) NOPASSWD: /usr/local/libexec/agentctl-session *' <<<"$agentctl_preview"; then
@@ -125,8 +154,7 @@ fi
 # display and Kerberos variables. sudo-rs has no env_delete, so it gets none.
 printf '%s\n' '#!/bin/sh' 'echo "sudo-rs 0.2.13-0ubuntu1"' >"$fixture_dir/sudo"
 chmod 0755 "$fixture_dir/sudo"
-rs_preview=$(PATH="$fixture_dir:$PATH" "$repo_dir/scripts/install-agentctl-linux.sh" \
-  --agent agent-alice --target ac-ws-001)
+rs_preview=$(run_install_agentctl --agent agent-alice --target ac-ws-001)
 grep -Fq 'Defaults>agent-alice use_pty' <<<"$rs_preview"
 grep -Fq '%agent-alice-operators ALL=(agent-alice) NOPASSWD: /usr/local/libexec/agentctl-session *' <<<"$rs_preview"
 if grep -Fq 'env_delete' <<<"$rs_preview"; then
@@ -134,16 +162,23 @@ if grep -Fq 'env_delete' <<<"$rs_preview"; then
   exit 1
 fi
 printf '%s\n' '#!/bin/sh' 'echo "Sudo version 1.9.15p5"' >"$fixture_dir/sudo"
-classic_preview=$(PATH="$fixture_dir:$PATH" "$repo_dir/scripts/install-agentctl-linux.sh" \
-  --agent agent-alice --target ac-ws-001)
+classic_preview=$(run_install_agentctl --agent agent-alice --target ac-ws-001)
 grep -Fq 'Defaults>agent-alice use_pty' <<<"$classic_preview"
 grep -Fq 'Defaults>agent-alice env_delete+="DISPLAY XAUTHORITY KRB5CCNAME"' <<<"$classic_preview"
 rm "$fixture_dir/sudo"
 
 # A documented helper must also resolve its repository when invoked by a bare
 # filename from scripts/, not only through a path containing a slash.
-bare_agentctl_preview=$(cd "$repo_dir/scripts" && PATH="$fixture_dir:$PATH" \
-  bash install-agentctl-linux.sh --agent agent-01 --target ac-ws-001)
+bare_agentctl_preview=$(
+  cd "$repo_dir/scripts"
+  shopt -u sourcepath
+  PATH="$fixture_dir:$PATH"
+  # shellcheck disable=SC1091
+  source install-agentctl-linux.sh
+  # shellcheck disable=SC2034
+  AGENTCTL_HOST_ROOT="$fake_host"
+  main --agent agent-01 --target ac-ws-001
+)
 grep -Fq "AGENTCTL_TARGET='ac-ws-001'" <<<"$bare_agentctl_preview"
 
 # A local .deb path must be normalized before apt could consume it.
@@ -239,12 +274,12 @@ rm -f "$fixture_dir/apt.log"
 STUB_DEB_PACKAGE=nomachine STUB_UFW_STATUS='Status: active' \
   STUB_UFW_DEFAULTS="$fixture_dir/ufw-defaults-safe" STUB_APT_LOG="$fixture_dir/apt.log" \
   run_deb_apply_as_root_stub >/dev/null
-grep -Fq "install -y -- $expected_deb_path" "$fixture_dir/apt.log"
+grep -Fq "install -y --no-remove -- $expected_deb_path" "$fixture_dir/apt.log"
 
 rm -f "$fixture_dir/apt.log"
 STUB_DEB_PACKAGE=example STUB_UFW_STATUS='Status: inactive' STUB_APT_LOG="$fixture_dir/apt.log" \
   run_deb_apply_as_root_stub >/dev/null
-grep -Fq "install -y -- $expected_deb_path" "$fixture_dir/apt.log"
+grep -Fq "install -y --no-remove -- $expected_deb_path" "$fixture_dir/apt.log"
 
 # Firewall and sudo parsers must fail closed on the cases missed by the first
 # implementation, while accepting the exact tailnet-only and outbound forms.
@@ -358,6 +393,19 @@ for group in XDG MISE; do
   done
   apply_tooling "$fixture_dir/tooling-home-$group" "${kept[@]}"
 done
+# A18: a mise folder that exists keeps its mode; only a new one gets 0755.
+mise_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+if [[ $(mise_mode "$tooling_home/.config/mise") != 755 ]]; then
+  printf 'The tooling apply made the mise folder with mode %s, not 0755.\n' "$(mise_mode "$tooling_home/.config/mise")" >&2
+  exit 1
+fi
+mkdir -p "$fixture_dir/tooling-home-kept/.config/mise"
+chmod 0700 "$fixture_dir/tooling-home-kept/.config/mise"
+apply_tooling "$fixture_dir/tooling-home-kept"
+if [[ $(mise_mode "$fixture_dir/tooling-home-kept/.config/mise") != 700 ]]; then
+  printf 'The tooling apply changed the mode of an existing mise folder to %s.\n' "$(mise_mode "$fixture_dir/tooling-home-kept/.config/mise")" >&2
+  exit 1
+fi
 for name in "${folder_names[@]}"; do
   # Neither the script nor its helper reads the two variables for settings.
   if [[ $name != *_CONFIG_* && -z $(ls -A "$account_folders/$name") ]]; then

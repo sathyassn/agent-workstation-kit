@@ -48,7 +48,7 @@ are [Setup](../setup.md), [Homebrew programs](../packages-user.md), [Tools](../t
 After each apply, do three things: `verify`, the same apply once more (it must say that
 there is nothing to change), and a look at what you expected to see.
 
-## When to stop
+## Reasons to stop
 
 Stop the whole test, change nothing more, and report it, when one of these happens:
 
@@ -401,7 +401,7 @@ paragraph out.
 - If a finding needs more than this day, name it in the known limits, and leave the part out
   of the setup of real Macs until it is repaired.
 
-## What to write down
+## Notes to write down
 
 For each step: passed or not, the exact words of a failure, the time, and the version of
 macOS and of `wskit`. Leave out passwords, keys, addresses, and the names of people and

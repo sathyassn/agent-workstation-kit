@@ -11,7 +11,7 @@ use LVM.
 
 A snapshot is no backup: it is on the same disk and goes with it.
 
-## What it does
+## Behaviour
 
 | File system | Snapshot | What is in it |
 |---|---|---|

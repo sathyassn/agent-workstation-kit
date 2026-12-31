@@ -18,7 +18,7 @@ longer could after the change, the preview stops and says what to do.
 - The parts `packages`, `accounts` and `firewall` are applied.
 - Each administrator who comes in over SSH has the public key of the other device in
   `.ssh/authorized_keys` in the home folder. Passwords no longer work after the change.
-  [Which keys count](#which-keys-count) says when the kit relies on a key.
+  [Keys that count](#keys-that-count) says when the kit relies on a key.
 - You can open a second connection over the private network.
 
 ## Options
@@ -64,7 +64,7 @@ The first command shows the change and the approval value. The second one makes 
 change, shows a code and waits for you. Confirm it as the
 [safety timer](safety-timer.md#make-the-change-and-keep-it) describes.
 
-## What it changes
+## Changes
 
 | | Ubuntu | macOS |
 |---|---|---|
@@ -83,7 +83,7 @@ On a machine without incoming access, the kit writes the file and leaves the ser
 as it is. If the server is off, no safety timer runs. If it is on, the file still decides
 who gets in, so the timer runs there too.
 
-## Which keys count
+## Keys that count
 
 After the change, a key is the only way in. So the kit counts a key only if it is sure to
 work, and in doubt it does not count. The preview names the file, the line and the reason.
@@ -103,7 +103,7 @@ work, and in doubt it does not count. The preview names the file, the line and t
 
 If your only key has such an option, add a second one without it.
 
-## When the preview stops
+## Stops in the preview
 
 | It says | What to do |
 |---|---|
@@ -128,7 +128,7 @@ ends; to keep it, add its name to `allow_users`. It cannot know whether an admin
 password: for one who has no key and is not named, the preview only says that the password
 no longer works.
 
-## What it does not cover
+## Limits
 
 - **Tailscale has an SSH server of its own.** It does not read these settings. The part
   [`mesh-vpn`](mesh-vpn.md) leaves it off unless you turn it on. If you do, the access

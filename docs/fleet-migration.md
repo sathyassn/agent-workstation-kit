@@ -14,7 +14,7 @@ and hosts from the frozen Python and shell tooling (`scripts/fleetctl.py`,
 `scripts/validate-fleet.py`, `scripts/setup-workstation.sh`, and custom fleet
 VPN scripts) to `wskit fleet` and `wskit vpn` (`EPC-032`, ADR 0005 section 2b).
 
-## What changes in a private fleet
+## Changes in a private fleet
 
 | Frozen tooling (`0.2.0-rc` line) | Go kit (`wskit` 1.0.0+) |
 |---|---|

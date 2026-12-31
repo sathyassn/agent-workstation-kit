@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import fcntl
 import importlib.util
 import io
 import json
@@ -14,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -879,6 +882,281 @@ class TestInstalledMacWatch(unittest.TestCase):
             self.assertIn("cannot write the log", errors.getvalue())
             self.assertIn("made up", errors.getvalue())
             self.assertIn("cannot write the status file", errors.getvalue())
+
+    def test_the_log_keeps_the_mode_of_an_existing_folder(self) -> None:
+        # A18: only a folder that the watch makes gets mode 0700.
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = Path(tmp) / "shared"
+            shared.mkdir()
+            shared.chmod(0o750)
+            wd.append_incident_log(shared / "kills.jsonl", {"reason": "made up"})
+            self.assertEqual(0o750, shared.stat().st_mode & 0o777)
+            made = Path(tmp) / "made" / "logs"
+            wd.append_incident_log(made / "kills.jsonl", {"reason": "made up"})
+            self.assertEqual(0o700, made.stat().st_mode & 0o777)
+            self.assertEqual(0o600, (made / "kills.jsonl").stat().st_mode & 0o777)
+            self.assertIn("made up", (made / "kills.jsonl").read_text(encoding="utf-8"))
+
+    def test_append_incident_log_refuses_symlinks_and_non_private_logs(self) -> None:
+        # Point 18: refuse a log that is a link or non-private, and create new
+        # logs owner-only (0600) even under a permissive umask.
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp)
+            target = top / "target.jsonl"
+            target.write_text("original\n", encoding="utf-8")
+            target.chmod(0o600)
+            link = top / "link.jsonl"
+            link.symlink_to(target)
+
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                wd.append_incident_log(link, {"reason": "via-link"})
+            self.assertIn("cannot write the log", errors.getvalue())
+            self.assertEqual("original\n", target.read_text(encoding="utf-8"))
+
+            wide = top / "wide.jsonl"
+            wide.write_text("existing\n", encoding="utf-8")
+            wide.chmod(0o644)
+            errors2 = io.StringIO()
+            with contextlib.redirect_stderr(errors2):
+                wd.append_incident_log(wide, {"reason": "to-wide"})
+            self.assertIn("cannot write the log", errors2.getvalue())
+            self.assertEqual("existing\n", wide.read_text(encoding="utf-8"))
+
+            old_umask = os.umask(0o002)
+            try:
+                fresh = top / "fresh.jsonl"
+                wd.append_incident_log(fresh, {"reason": "owner-only"})
+            finally:
+                os.umask(old_umask)
+            self.assertEqual(0o600, fresh.stat().st_mode & 0o777)
+            self.assertIn("owner-only", fresh.read_text(encoding="utf-8"))
+
+            # Appending to an existing private (0600) log of this watchdog succeeds.
+            wd.append_incident_log(fresh, {"reason": "second-line"})
+            self.assertIn("second-line", fresh.read_text(encoding="utf-8"))
+
+            # Point 8: refuse an ancestor symlink above an existing real subdirectory.
+            real_base = top / "real-base"
+            real_sub = real_base / "sub"
+            real_sub.mkdir(parents=True)
+            linked_ancestor = top / "linked-ancestor"
+            linked_ancestor.symlink_to(real_base)
+            errors3 = io.StringIO()
+            with contextlib.redirect_stderr(errors3):
+                wd.append_incident_log(linked_ancestor / "sub" / "kills.jsonl", {"reason": "via-ancestor-link"})
+            self.assertIn("cannot write the log", errors3.getvalue())
+            self.assertFalse((real_sub / "kills.jsonl").exists())
+
+            # Point 8 & final point 10: refuse a FIFO without blocking (bounded by a timeout).
+            fifo_path = top / "pipe.jsonl"
+            os.mkfifo(fifo_path)
+            fifo_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import importlib.util, pathlib, sys; "
+                        "spec = importlib.util.spec_from_file_location('wd', sys.argv[1]); "
+                        "mod = importlib.util.module_from_spec(spec); "
+                        "sys.modules[spec.name] = mod; "
+                        "spec.loader.exec_module(mod); "
+                        "mod.append_incident_log(pathlib.Path(sys.argv[2]), {'reason': 'to-fifo'})"
+                    ),
+                    str(SCRIPT_PATH),
+                    str(fifo_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            self.assertEqual(0, fifo_proc.returncode)
+            self.assertIn("cannot write the log", fifo_proc.stderr)
+
+            # Final point 10: a last log line without a trailing newline must get
+            # a newline first so the next record never spoils it.
+            no_nl = top / "no-newline.jsonl"
+            first_rec = json.dumps({"schema": wd.SCHEMA_VERSION, "reason": "first"}, sort_keys=True, separators=(",", ":"))
+            no_nl.write_text(first_rec, encoding="utf-8")
+            no_nl.chmod(0o600)
+            wd.append_incident_log(no_nl, {"reason": "second"})
+            lines_no_nl = no_nl.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(2, len(lines_no_nl), lines_no_nl)
+            self.assertEqual("first", json.loads(lines_no_nl[0])["reason"])
+            self.assertEqual("second", json.loads(lines_no_nl[1])["reason"])
+            wd.append_incident_log(no_nl, {"reason": "third"})
+            lines_after = no_nl.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(3, len(lines_after), lines_after)
+            self.assertEqual("third", json.loads(lines_after[2])["reason"])
+
+            # Point 8: refuse an existing owner-private (0600) file that is not our log.
+            foreign_private = top / "private-key.txt"
+            foreign_private.write_text("PRIVATE KEY CONTENT\n", encoding="utf-8")
+            foreign_private.chmod(0o600)
+            errors5 = io.StringIO()
+            with contextlib.redirect_stderr(errors5):
+                wd.append_incident_log(foreign_private, {"reason": "corrupt-private"})
+            self.assertIn("cannot write the log", errors5.getvalue())
+            self.assertEqual("PRIVATE KEY CONTENT\n", foreign_private.read_text(encoding="utf-8"))
+
+            foreign_json = top / "other-tool.jsonl"
+            foreign_json.write_text('{"schema": "other-tool/1", "x": 1}\n', encoding="utf-8")
+            foreign_json.chmod(0o600)
+            errors6 = io.StringIO()
+            with contextlib.redirect_stderr(errors6):
+                wd.append_incident_log(foreign_json, {"reason": "corrupt-json"})
+            self.assertIn("cannot write the log", errors6.getvalue())
+            self.assertEqual('{"schema": "other-tool/1", "x": 1}\n', foreign_json.read_text(encoding="utf-8"))
+
+    def test_append_incident_log_survives_a_cut_record(self) -> None:
+        # A record cut by a stop in the middle of an append, or by a power cut,
+        # stays in the log, and later runs still append.
+        def record(reason: str) -> str:
+            return json.dumps({"schema": wd.SCHEMA_VERSION, "reason": reason}, sort_keys=True, separators=(",", ":"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp)
+            cut = top / "cut.jsonl"
+            cut_tail = record("half")[:20]
+            cut.write_text(record("first") + "\n" + cut_tail, encoding="utf-8")
+            cut.chmod(0o600)
+            for reason in ("after-cut", "later-run"):
+                errors = io.StringIO()
+                with contextlib.redirect_stderr(errors):
+                    wd.append_incident_log(cut, {"reason": reason})
+                self.assertEqual("", errors.getvalue())
+            lines = cut.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(4, len(lines), lines)
+            self.assertEqual("first", json.loads(lines[0])["reason"])
+            self.assertEqual(cut_tail, lines[1])
+            after = json.loads(lines[2])
+            self.assertEqual("after-cut", after["reason"])
+            self.assertTrue(after["cut_line_before"])
+            self.assertEqual("later-run", json.loads(lines[3])["reason"])
+
+            # A broken line in the middle that no record of the watchdog vouches
+            # for is no log of this watchdog.
+            broken = top / "broken.jsonl"
+            broken_text = record("first") + "\nnot json\n" + record("second") + "\n"
+            broken.write_text(broken_text, encoding="utf-8")
+            broken.chmod(0o600)
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                wd.append_incident_log(broken, {"reason": "refused"})
+            self.assertIn("cannot write the log", errors.getvalue())
+            self.assertEqual(broken_text, broken.read_text(encoding="utf-8"))
+
+            # A short write is taken back, so no half record stays behind.
+            short = top / "short.jsonl"
+            short.write_text(record("first") + "\n", encoding="utf-8")
+            short.chmod(0o600)
+            real_write = os.write
+
+            def half_write(fd: int, data: bytes) -> int:
+                return real_write(fd, data[: len(data) // 2])
+
+            errors = io.StringIO()
+            with mock.patch.object(wd.os, "write", half_write), contextlib.redirect_stderr(errors):
+                wd.append_incident_log(short, {"reason": "short"})
+            self.assertIn("cannot write the log", errors.getvalue())
+            self.assertEqual(record("first") + "\n", short.read_text(encoding="utf-8"))
+            wd.append_incident_log(short, {"reason": "next"})
+            self.assertEqual("next", json.loads(short.read_text(encoding="utf-8").splitlines()[1])["reason"])
+
+    def test_append_incident_log_locks_and_guards_rollback(self) -> None:
+        # KTR112 point 6: one exclusive lock covers inspect, write, and rollback;
+        # without the lock in a short time nothing is written and stderr says so;
+        # rollback cuts only when the file ends right where this run's write ended.
+        def record(reason: str) -> str:
+            return json.dumps({"schema": wd.SCHEMA_VERSION, "reason": reason}, sort_keys=True, separators=(",", ":"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp)
+
+            # 1. Held lock: timeout expires without writing, and stderr says why.
+            locked_log = top / "locked.jsonl"
+            initial = record("first") + "\n"
+            locked_log.write_text(initial, encoding="utf-8")
+            locked_log.chmod(0o600)
+            hold_fd = os.open(str(locked_log), os.O_RDWR)
+            try:
+                fcntl.flock(hold_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                errors = io.StringIO()
+                with contextlib.redirect_stderr(errors):
+                    wd.append_incident_log(locked_log, {"reason": "blocked"}, lock_timeout=0.0)
+            finally:
+                try:
+                    fcntl.flock(hold_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(hold_fd)
+            self.assertIn("cannot write the log", errors.getvalue())
+            self.assertIn("could not lock log file in time", errors.getvalue())
+            self.assertEqual(initial, locked_log.read_text(encoding="utf-8"))
+
+            # 2. Guarded rollback: if another writer appended bytes after our
+            # short write (so st_size != size_before + written), rollback must
+            # NOT truncate away the other writer's bytes.
+            raced_log = top / "raced-rollback.jsonl"
+            raced_log.write_text(initial, encoding="utf-8")
+            raced_log.chmod(0o600)
+            other_record = (record("from-other-writer") + "\n").encode("utf-8")
+            real_write = os.write
+            truncate_calls: list[int] = []
+            real_ftruncate = os.ftruncate
+
+            def short_write_then_other_append(fd: int, data: bytes) -> int:
+                half = len(data) // 2
+                n = real_write(fd, data[:half])
+                other_fd = os.open(str(raced_log), os.O_WRONLY | os.O_APPEND)
+                try:
+                    real_write(other_fd, other_record)
+                finally:
+                    os.close(other_fd)
+                return n
+
+            def spy_ftruncate(fd: int, length: int) -> None:
+                truncate_calls.append(length)
+                real_ftruncate(fd, length)
+
+            errors2 = io.StringIO()
+            with mock.patch.object(wd.os, "write", short_write_then_other_append), \
+                mock.patch.object(wd.os, "ftruncate", spy_ftruncate), \
+                contextlib.redirect_stderr(errors2):
+                wd.append_incident_log(raced_log, {"reason": "short-raced"})
+            self.assertIn("cannot write the log", errors2.getvalue())
+            self.assertEqual([], truncate_calls)
+            self.assertIn(other_record, raced_log.read_bytes())
+
+            # 3. KTR118 point 4: lock fails on the very first append after
+            # creating an empty 0600 log file; the next run must accept the
+            # empty plain file of the right owner and rights and write cleanly.
+            first_empty = top / "first-lock-fail.jsonl"
+
+            def fail_lock(_fd: int, _op: int) -> None:
+                raise BlockingIOError(errno.EAGAIN, "locked")
+
+            errors3 = io.StringIO()
+            with mock.patch.object(wd.fcntl, "flock", side_effect=fail_lock), \
+                contextlib.redirect_stderr(errors3):
+                wd.append_incident_log(first_empty, {"reason": "first-blocked"}, lock_timeout=0.0)
+            self.assertIn("cannot write the log", errors3.getvalue())
+            self.assertIn("could not lock log file in time", errors3.getvalue())
+            self.assertTrue(first_empty.exists())
+            self.assertEqual(0, first_empty.stat().st_size)
+            self.assertEqual(0o600, first_empty.stat().st_mode & 0o777)
+
+            errors4 = io.StringIO()
+            with contextlib.redirect_stderr(errors4):
+                wd.append_incident_log(first_empty, {"reason": "next-run-writes"})
+            self.assertEqual("", errors4.getvalue())
+            raw_after = first_empty.read_text(encoding="utf-8")
+            self.assertFalse(raw_after.startswith("\n"), raw_after)
+            lines_after = raw_after.splitlines()
+            self.assertEqual(1, len(lines_after), lines_after)
+            parsed = json.loads(lines_after[0])
+            self.assertEqual("next-run-writes", parsed["reason"])
+            self.assertNotIn(wd.CUT_LINE_MARK, parsed)
 
     def test_new_flags_reach_the_rules(self) -> None:
         def config(*flags: str) -> wd.WatchdogConfig:

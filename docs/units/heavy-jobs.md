@@ -13,7 +13,7 @@ wskit resource-limits run -- make ci-check
 Everything after `--` is the job. Its output and its exit code are passed on
 unchanged.
 
-## What happens at each memory level
+## Memory levels
 
 macOS reports how short memory is as one of three levels.
 
@@ -71,7 +71,7 @@ on standard error, when it stopped a job or did not start it.
 | `--quiet` | off | Do not say that the job waits. A stop is always reported |
 | `--verbose` | off | Also say how many heavy jobs may run, and why |
 
-## How many heavy jobs run at the same time
+## Number of heavy jobs at once
 
 ```bash
 wskit resource-limits jobs
@@ -101,7 +101,7 @@ profile from `--config FILE`. For one account you can also set the variable
 `WSKIT_RESOURCES_HEAVY_JOBS`. To go back to the derived number, remove the
 setting; the next heavy job uses it.
 
-## Where the state is kept
+## Place of the state
 
 There is no background service. The runners of one account share the folder
 `~/.local/state/agent-workstation-kit/heavy-jobs` (or the same path below

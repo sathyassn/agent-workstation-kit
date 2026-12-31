@@ -51,7 +51,7 @@ The file names all servers: one that is not in it goes out. Later commands need 
 `--config`, because `apply` keeps your choice in
 `~/.local/state/agent-workstation-kit/mcp.toml`, or below `XDG_STATE_HOME`.
 
-## What it changes
+## Changes
 
 | Program | The servers | It counts as set up when this folder is there |
 |---|---|---|
@@ -164,7 +164,7 @@ After an interrupted run, every command that changes something exits with status
 | 4 | An earlier run was interrupted |
 | 6 | Nothing was changed: somebody edited an entry or `mcp.toml` since the last apply |
 
-## What is not proven
+## Not proven yet
 
 - No agent program has read the entries yet. The tests check the files, and the form of
   the entries comes from the documentation of each program.

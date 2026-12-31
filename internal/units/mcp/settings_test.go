@@ -131,6 +131,26 @@ func TestSettingsMakeAndRemoveEachPlace(t *testing.T) {
 	}
 }
 
+// RemoveFileIfUnchanged keeps no copy, so the part removes only a settings file
+// that holds nothing: a comment of a person keeps the file, byte for byte.
+func TestSettingsKeepAFileWithAComment(t *testing.T) {
+	t.Parallel()
+	l := newSettingsLab(t)
+	for _, c := range []struct{ name, text string }{
+		{"config.toml", "# my notes\n"},
+		{agyFile, "{} \n// my notes\n"},
+	} {
+		path := l.write(t, c.name, c.text)
+		err := l.Write(t.Context(), place{kind: placeFile, path: path}.key(), contract.State{Value: valueNone})
+		if !errors.Is(err, ErrPlanDrifted) {
+			t.Errorf("%s: removing a file with a comment: %v, want ErrPlanDrifted", c.name, err)
+		}
+		if got := text(t, path); got != c.text {
+			t.Errorf("%s = %q, want it unchanged %q", c.name, got, c.text)
+		}
+	}
+}
+
 // The journal keeps what Snapshot gives it, so no secret of a person may be there.
 func TestSnapshotHoldsNoContentOfAPerson(t *testing.T) {
 	t.Parallel()

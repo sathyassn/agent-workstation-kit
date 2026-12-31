@@ -46,7 +46,7 @@ scanning provides an additional gate; neither replaces operator discipline.
 The implementation details in this chapter were checked against vendor primary
 documentation on 2026-08-25; recheck the source register before each fleet release.
 
-## Where administration happens
+## Place of administration
 
 An existing organization owner/admin creates and grants each provider identity
 from their own trusted administrative workstation. They do **not** need to sign

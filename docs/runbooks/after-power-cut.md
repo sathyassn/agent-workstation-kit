@@ -78,7 +78,7 @@ because an upgrade can change how the Mac starts.
 5. **Start the agents again**, and look first at the work that the power cut
    interrupted.
 
-## When it does not work
+## If it does not work
 
 | What you see | What to do |
 |---|---|

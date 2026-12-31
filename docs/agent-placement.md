@@ -162,7 +162,7 @@ tmux keeps a dead pane (`remain-on-exit`) or a hook of tmux adds another pane.
 `agentctl start TARGET SESSION shell` without agent-placement says that the shell
 runs without the limits.
 
-### What the hook does not reach
+### Limits of the hook
 
 - A shell started with `--norc`, `--noprofile` or `zsh -f`.
 - A shell other than zsh or bash, such as `sh`, `dash` or `fish`.

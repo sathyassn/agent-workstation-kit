@@ -34,7 +34,7 @@ change can block. If it names none, no timer runs.
 
 An undo with `revert` works the same way.
 
-## What counts as a new connection
+## A new connection
 
 | Way in | What proves it |
 |---|---|
@@ -54,7 +54,7 @@ These do not count:
 - A command without a person at a terminal, for example one of an agent. An agent
   shows you the code and the command, and you confirm.
 
-### What it does not prove
+### Limits of the proof
 
 - **It does not prove who opened the connection to the remote desktop.** A program on
   the screen does not say how you see that screen. While somebody is connected over the
@@ -75,7 +75,7 @@ These do not count:
 - **It says nothing about another way in.** A new SSH connection does not show that the
   remote desktop works. The command names only ways that the change can block.
 
-## When the change goes back
+## Return of the change
 
 - Nobody confirms within 10 minutes.
 - The machine starts again before that.
@@ -132,7 +132,7 @@ in at the machine itself:
    sudo mv FOLDER FOLDER.broken
    ```
 
-## What it leaves on the machine
+## Files left on the machine
 
 While a change waits, the system has one job for it. The job is removed when the
 change is confirmed or back.

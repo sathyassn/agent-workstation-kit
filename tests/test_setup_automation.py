@@ -40,7 +40,7 @@ class PackageAutomationTests(unittest.TestCase):
             run.assert_not_called()
         with mock.patch.object(package_setup.sys, "platform", "linux"), mock.patch.object(package_setup.os, "geteuid", return_value=0), mock.patch.object(package_setup, "require_staged_root"), mock.patch.object(package_setup, "inventory", side_effect=[{"apt": {"git": "1.0"}}, {"apt": {"git": "1.0", "jq": "2.0"}}]), mock.patch.object(package_setup, "run", return_value=subprocess.CompletedProcess([], 0)) as run, mock.patch("sys.stdout", new=io.StringIO()):
             self.assertEqual(0, package_setup.provision("linux", packages, apply=True))
-            self.assertEqual(["apt-get", "install", "-y", "jq"], run.call_args_list[1].args[0])
+            self.assertEqual(["apt-get", "install", "-y", "--no-remove", "jq"], run.call_args_list[1].args[0])
         with mock.patch.object(package_setup.sys, "platform", "linux"), mock.patch.object(package_setup.os, "geteuid", return_value=0), mock.patch.object(package_setup, "require_staged_root"), mock.patch.object(package_setup, "inventory", return_value={"apt": {"git": "1.0", "jq": "2.0"}}), mock.patch.object(package_setup, "run") as run, mock.patch("sys.stdout", new=io.StringIO()):
             self.assertEqual(0, package_setup.provision("linux", packages, apply=True))
             run.assert_not_called()

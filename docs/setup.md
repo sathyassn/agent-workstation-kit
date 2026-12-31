@@ -39,7 +39,7 @@ runs the first command for its own parts.
 If the second program is not there yet, see
 [Bootstrap `wskit`](runbooks/bootstrap-wskit.md).
 
-## What it does with each part
+## Steps for each part
 
 Setup runs the commands of the part, such as `wskit shell apply`. It has no other way to
 change something or to approve it.

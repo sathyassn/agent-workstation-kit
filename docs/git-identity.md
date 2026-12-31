@@ -31,7 +31,7 @@ than `1.0.0-alpha.1`: in that version its commands change nothing.
 `wskit` never guesses a name. Without `--config`, `apply` keeps the values that it
 wrote before. If there are none, it changes nothing and exits with status 2.
 
-## What it writes
+## Files it writes
 
 | File | Content |
 |---|---|
@@ -40,7 +40,7 @@ wrote before. If there are none, it changes nothing and exits with status 2.
 
 `wskit` reads and writes these files itself.
 
-## How it knows which name Git uses
+## The name that Git uses
 
 A file that another one includes can set another name, and an include can hold only
 for some folders. So `plan`, `apply`, `verify` and `status` ask Git which name and
@@ -97,7 +97,7 @@ Run them as the account that you want to change, not as root:
 of no apply, for example because somebody moved the journal away. The files alone
 do not show who wrote them.
 
-## When it changes nothing
+## Cases with no change
 
 `apply` exits with status 2 and names the file, and the line where there is one,
 when:
@@ -130,7 +130,7 @@ the change back first.
 It does not look into the repositories in your project folders, or at variables such
 as `GIT_AUTHOR_NAME`. Each of these can still give a commit another name.
 
-## How to undo
+## Undo
 
 `wskit git-identity revert` brings back exactly what was there before the first
 apply. `VALUE` comes from the preview:

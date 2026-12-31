@@ -167,6 +167,7 @@ unit-non-privacy-check: bash-check
 	@"$(BASH_BIN)" tests/test_shell_behaviour.sh
 	@"$(BASH_BIN)" tests/test_resource_policy.sh
 	@"$(BASH_BIN)" tests/test_guardrails_phase1.sh
+	@"$(BASH_BIN)" tests/test_kit_file_rule.sh
 	@$(SHELL) tests/test_bootstrap.sh
 
 unit-public-scan-check:

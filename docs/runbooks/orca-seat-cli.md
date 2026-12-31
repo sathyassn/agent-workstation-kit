@@ -6,7 +6,7 @@
 Claude Code's sandbox, and nothing else. `orca-seat-cli-install` installs,
 verifies and reverts it. Both run on Linux and macOS.
 
-## Why
+## Purpose
 
 Claude Code's sandbox blocks the Orca CLI's local socket, so the Orca CLI must
 run outside it. Excluding `orca *` from the sandbox lets a sandboxed session
@@ -18,7 +18,7 @@ The managed Claude settings (`internal/units/agentsettings`) now also exclude
 stays, the wrapper adds a narrow option but narrows nothing. Each exclusion in
 that package carries its reason and undo.
 
-## What it allows
+## Allowed commands
 
 The first two arguments must be one of these pairs, exactly. Each flag may
 appear once and must be on the pair's list; anything else exits 2 before the
@@ -51,7 +51,7 @@ exception is `--body-file`, whose only accepted value is a single `-` (read the
 body from stdin). Flags before the subcommand, `--flag=value` forms,
 positional arguments, `--` and NUL bytes are refused.
 
-## How it runs the Orca CLI
+## Running the Orca CLI
 
 - It replaces itself with the Orca CLI through `execve`. There is no shell, so
   `$(...)`, `;`, `|` and quotes in a value reach Orca as text.

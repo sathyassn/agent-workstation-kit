@@ -108,8 +108,10 @@ hook refuses dots in a branch name.
    A release section is always assembled from all of its sources, so the script
    refuses a version that `CHANGELOG.md` already has. To assemble it again, for
    example because `main` gained fragments before the release merged or a run
-   stopped halfway, restore the sources from `main` first. Then redo any wording
-   edits:
+   stopped halfway, restore the sources from `main` first. The restore also
+   discards every uncommitted edit in these files, and it deletes each fragment in
+   `changelog.d` that exists only on the release branch. Run `git status` first,
+   and commit or copy what you need. Then redo any wording edits:
 
    ```bash
    git merge origin/main
@@ -183,7 +185,7 @@ the commit and `VERSION`, then run both gates on that checkout before tagging.
 )
 ```
 
-## What GitHub does with the tag
+## Work of GitHub on the tag
 
 The tag starts the workflow **Release wskit** (`.github/workflows/release.yml`).
 It has two jobs:

@@ -37,7 +37,7 @@ deletes afterwards.
 If Claude Code does not answer within a minute, the preview says that it did not answer in
 time, and `apply` changes nothing. That can be a busy computer: run the command again later.
 
-## What it changes
+## Changes
 
 - **It writes `~/.config/mise/conf.d/wskit-tools.toml`** with the content of the list,
   and makes the folder if it is missing. If the file exists with other content and

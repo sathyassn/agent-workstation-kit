@@ -186,7 +186,8 @@ def provision(platform: str, packages: dict[str, list[str]], *, apply: bool = Fa
     if platform == "linux" and any(spec.partition("=")[0] == "openssh-server" for spec in missing["apt"]):
         guard_new_ssh_install(apply=apply)
     if platform == "linux" and missing["apt"]:
-        commands = [["apt-get", "update"], ["apt-get", "install", "-y", *missing["apt"]]]
+        # --no-remove: apt stops instead of removing a package that conflicts.
+        commands = [["apt-get", "update"], ["apt-get", "install", "-y", "--no-remove", *missing["apt"]]]
     if platform == "macos":
         for kind, flag in (("formulae", "--formula"), ("casks", "--cask")):
             if missing[kind]:

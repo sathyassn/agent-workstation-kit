@@ -5,7 +5,7 @@
 The `shell` unit (EPC-008) installs the kit's zsh baseline as a marked managed
 block in `~/.zshrc` and copies `~/.zsh_plugins.txt` from the embedded dotfiles.
 
-## What `shell` manages
+## Scope of the part
 
 - **`~/.zshrc` (`# BEGIN wskit-shell` .. `# END wskit-shell`):** Added or
   updated via `EnsureBlock`. All pre-existing content and other tools' blocks
@@ -95,7 +95,7 @@ Run them as the account that you want to change, not as root:
   `~/.local/state` is still missing, the command makes it too, because another
   program such as `mise` could make it first and leave it open.
 
-## How to undo
+## Undo
 
 `wskit shell revert` brings back exactly what was there before the first apply:
 content, permissions, owner and attributes. `VALUE` comes from the preview:
@@ -124,7 +124,7 @@ It changes nothing, names the file and exits with status 6 when:
 `wskit revert --to baseline` undoes `shell` too. With changes of more than one
 part it names a command for each, in the order in which they work.
 
-## How to test the block
+## Test the block
 
 - **In isolation:** To test the managed block without running unrelated lines
   from your `~/.zshrc`:

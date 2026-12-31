@@ -11,7 +11,7 @@ needs the password of the agent account. An administrator installs the part afte
 It works only with separate accounts (`topology = "separate"`). On a machine with one
 account for everything it does nothing and says so. There is no such part for a Mac.
 
-## Who may do what
+## Rights of each person
 
 The part `accounts` decides who is in which group.
 
@@ -37,7 +37,7 @@ shell as agent-01, without administrator rights
 - **The system log** names the person for each `status`, `shell`, `start`, `attach`,
   `observe`, `stop` and `keyring-unlock`: `journalctl -t agentctl`.
 
-## What it changes
+## Changes
 
 | Path | What it is |
 |---|---|

@@ -16,7 +16,7 @@ admin account `admin-01`, an old unused agent account `agent-01` and the host
 `acme-ws-001`. Real names live in the private fleet repository. The design is
 in the [minimal agent account plan](../plan/minimal-agent-account.md).
 
-## Who does each step
+## Owner of each step
 
 Agents do every step unless a rule makes it the person's. Each person step
 names that rule:
@@ -279,4 +279,5 @@ If the person chooses it, set the firmware power mode at the console.
 - The polkit rule: remove `/etc/polkit-1/rules.d/10-agent-workstation-deny.rules`.
 - Tokens: revoke them on the forge; this takes effect at once.
 - The account: `agentctl stop` each session, then from `admin-01`
-  `systemctl stop user@<uid>.service`.
+  `systemctl stop user@<uid>.service`. This ends every program in these sessions and in
+  the service. Save the work there first.

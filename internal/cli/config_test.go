@@ -296,7 +296,7 @@ func TestConfigGetSetAndValidate(t *testing.T) {
 	}
 
 	// With --apply: writes atomically and config get reads the new value from user layer.
-	rApply := execute(t, "config", "set", "backup.retention_days", "60", "--user-config", userFile, "--apply", "--json")
+	rApply := executeConfigApply(t, t.TempDir(), "config", "set", "backup.retention_days", "60", "--user-config", userFile, "--apply", "--json")
 	if rApply.err != nil || rApply.stderr != "" {
 		t.Fatalf("config set --apply failed: err=%v stderr=%q", rApply.err, rApply.stderr)
 	}
@@ -662,6 +662,7 @@ func TestConfigSetAcceptsAsiaTimezonesAndLabels(t *testing.T) {
 	t.Parallel()
 
 	userFile := filepath.Join(t.TempDir(), "user.toml")
+	home := t.TempDir()
 	for _, tc := range []struct {
 		key string
 		val string
@@ -671,7 +672,7 @@ func TestConfigSetAcceptsAsiaTimezonesAndLabels(t *testing.T) {
 		{key: "backup.target", val: "Asia-Office"},
 		{key: "backup.retention_days", val: "45"},
 	} {
-		r := execute(t, "config", "set", tc.key, tc.val, "--user-config", userFile, "--apply")
+		r := executeConfigApply(t, home, "config", "set", tc.key, tc.val, "--user-config", userFile, "--apply")
 		if r.err != nil {
 			t.Fatalf("config set %s=%s failed: err=%v stderr=%q", tc.key, tc.val, r.err, r.stderr)
 		}
@@ -863,7 +864,7 @@ func TestExistingProfileWithSlackTokenFailsValidateAndUnrelatedSet(t *testing.T)
 			ExitCodeFor(rVal.err), rVal.stdout, rVal.stderr)
 	}
 
-	rSet := execute(t, "config", "set", "backup.retention_days", "45", "--config", profilePath, "--apply")
+	rSet := executeConfigApply(t, t.TempDir(), "config", "set", "backup.retention_days", "45", "--config", profilePath, "--apply")
 	if ExitCodeFor(rSet.err) != contract.ExitRefused {
 		t.Fatalf("unrelated config set succeeded on profile with xoxb token: exit=%d stdout=%q stderr=%q",
 			ExitCodeFor(rSet.err), rSet.stdout, rSet.stderr)
@@ -932,8 +933,9 @@ func TestConfigSetAcceptsBenignTokenLookalikes(t *testing.T) {
 	t.Parallel()
 
 	userFile := filepath.Join(t.TempDir(), "user.toml")
+	home := t.TempDir()
 	for _, label := range []string{"xoxb-dev", "npm_cli", "tskey-docs"} {
-		r := execute(t, "config", "set", "source_control.github_principal", label, "--user-config", userFile, "--apply")
+		r := executeConfigApply(t, home, "config", "set", "source_control.github_principal", label, "--user-config", userFile, "--apply")
 		if r.err != nil {
 			t.Fatalf("config set github_principal=%s failed: err=%v stderr=%q", label, r.err, r.stderr)
 		}
