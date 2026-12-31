@@ -183,7 +183,7 @@ func (t configTarget) readSnapshot() (configSnapshot, error) {
 	ctimeSec, ctimeNsec, hasCtime := t.ctime(st)
 	return configSnapshot{
 		existed:   true,
-		dev:       uint64(st.Dev),
+		dev:       platform.FileIDFromStat(st).Dev,
 		ino:       uint64(st.Ino),
 		uid:       st.Uid,
 		gid:       st.Gid,
