@@ -926,4 +926,31 @@ if PATH="$ok_orca:$PATH" "$cleanup_script" --dry-run --root "$empty_root" --json
 fi
 cmp -s "$first_edited" "$work/first-version-edited-copy.json" || fail 'cleanup changed an edited report of its first version'
 
+# 25. A commit made in a detached worktree after the first check keeps the
+# worktree, because no branch would hold that commit after the removal.
+repo_j="$work/fx-late-commit/repo-j"
+new_fixture_repo "$repo_j"
+late_wt="$repo_j/.worktrees/wt-detached"
+git -C "$repo_j" worktree add --detach "$late_wt" main >/dev/null 2>&1
+late_wrap="$work/late-commit-wrap"
+mkdir -p "$late_wrap"
+cat >"$late_wrap/git" <<EOF
+#!/usr/bin/env bash
+if [[ "\$#" -eq 4 && "\$2" == "$late_wt" && "\$3 \$4" == 'status --porcelain' ]]; then
+  printf 'x' >>"$work/late-status-calls"
+  if [[ "\$(cat "$work/late-status-calls")" == xx ]]; then
+    "$real_git" "\$@"
+    "$real_git" -C "$late_wt" commit --allow-empty -m "late" >/dev/null 2>&1
+    exit 0
+  fi
+fi
+exec "$real_git" "\$@"
+EOF
+chmod +x "$late_wrap/git"
+late_out=$(PATH="$late_wrap:$ok_orca:$PATH" "$cleanup_script" --apply --repo "$repo_j" --base-ref main --min-age-hours 0 2>/dev/null)
+[[ "$(cat "$work/late-status-calls")" == xx ]] || fail 'the late commit was not made at the second status check'
+[[ "$(git -C "$late_wt" log -1 --format=%s 2>/dev/null || true)" == late ]] || \
+  fail 'cleanup removed a detached worktree with a commit made after the first check'
+grep -Fq '"worktrees_removed": 0' <<<"$late_out" || fail 'cleanup reported a removal of the detached worktree'
+
 printf 'Guardrails Phase 1 tests passed.\n'

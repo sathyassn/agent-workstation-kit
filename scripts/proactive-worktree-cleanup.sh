@@ -1278,6 +1278,12 @@ while IFS= read -r repo || [[ -n "$repo" ]]; do
           "reason=git_status_ignored_failed" "age_hours_float=${age_h}" "last_commit_date=${last_commit_date}"
         return 0
       fi
+      # A commit made meanwhile would be lost with a detached worktree.
+      if ! git -C "$wt_path" merge-base --is-ancestor HEAD "$base_ref" >/dev/null 2>&1; then
+        emit_event "kind=wt_skip" "repo=${repo}" "worktree=${wt_path}" "branch=${wt_branch}" \
+          "reason=changed_before_remove" "age_hours_float=${age_h}" "last_commit_date=${last_commit_date}"
+        return 0
+      fi
       local rm_err=""
       if rm_err=$(git -C "$repo" worktree remove "$wt_path" 2>&1); then
         emit_event "kind=wt_removed" "repo=${repo}" "worktree=${wt_path}" "branch=${wt_branch}" \
