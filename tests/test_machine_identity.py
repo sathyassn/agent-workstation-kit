@@ -49,10 +49,12 @@ def private_temporary_directory() -> tempfile.TemporaryDirectory[str]:
         for folder in (base.parent, base):
             if folder.is_symlink():
                 raise RuntimeError(f"refusing a link as the test folder: {folder}")
+        made_here = not base.exists()
         base.mkdir(mode=0o700, parents=True, exist_ok=True)
         if base.is_symlink() or not base.is_dir():
             raise RuntimeError(f"the test folder is not a real folder: {base}")
-        base.chmod(0o700)
+        if made_here:
+            base.chmod(0o700)
         if not owner_only_chain(base):
             raise RuntimeError(f"no folder for the test that only its owners may write: {base}")
     return tempfile.TemporaryDirectory(dir=base)
@@ -105,6 +107,23 @@ class MachineIdentityTests(unittest.TestCase):
             "--connection-context", "local-console",
             "--apply",
         ]
+
+    def test_existing_test_folder_keeps_its_mode(self) -> None:
+        with private_temporary_directory() as directory:
+            top = Path(directory)
+            shared = top / "shared"
+            shared.mkdir()
+            shared.chmod(0o777)
+            kept = top / "target" / "test-tmp"
+            kept.mkdir(parents=True)
+            kept.chmod(0o755)
+            with mock.patch.dict(globals(), {"ROOT": top}), \
+                 mock.patch.object(tempfile, "gettempdir", return_value=str(shared)):
+                private_temporary_directory().cleanup()
+                self.assertEqual(0o755, kept.stat().st_mode & 0o777)
+                kept.rmdir()
+                private_temporary_directory().cleanup()
+                self.assertEqual(0o700, kept.stat().st_mode & 0o777)
 
     def test_preview_renders_non_secret_identity_without_mutation(self) -> None:
         result = subprocess.run(self.command("Atlas"), check=True, capture_output=True, text=True)
