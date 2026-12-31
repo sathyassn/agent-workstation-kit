@@ -853,6 +853,9 @@ def main(argv: list[str] | None = None) -> int:
                 expected_status=out_status,
                 expected_snapshot=out_snap,
             )
+        if args.out is None or args.stdout:
+            sys.stdout.write(json.dumps(report, indent=2) + "\n")
+            sys.stdout.flush()
         if args.state_file:
             write_json_atomic(
                 args.state_file,
@@ -864,8 +867,6 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         sys.stderr.write(f"ERROR: {exc}\n")
         return 1
-    if args.out is None or args.stdout:
-        sys.stdout.write(json.dumps(report, indent=2) + "\n")
     return 0
 
 

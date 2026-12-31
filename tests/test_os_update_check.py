@@ -418,6 +418,32 @@ class OsUpdateCheckTests(unittest.TestCase):
             self.assertEqual(0, rc)
             self.assertEqual([out2, state2], order)
 
+    def test_state_stays_when_nobody_reads_the_printed_report(self):
+        # The reader of the pipe is gone: the state must not record an alert
+        # that nobody saw, or the next run hides it.
+        import contextlib
+        import io
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            read_end, write_end = os.pipe()
+            os.close(read_end)
+            closed_pipe = os.fdopen(write_end, "w", encoding="utf-8")
+            errors = io.StringIO()
+            try:
+                with mock.patch.object(mod, "collect_live_status", return_value=(
+                    self._sample_report(fingerprint="fp3", action_needed=True),
+                    self._sample_state(fingerprint="fp3"),
+                )), contextlib.redirect_stdout(closed_pipe), contextlib.redirect_stderr(errors):
+                    rc = mod.main(["--state-file", str(state)])
+            finally:
+                with contextlib.suppress(BrokenPipeError):
+                    closed_pipe.close()
+            self.assertFalse(state.exists())
+            self.assertEqual(1, rc)
+            self.assertIn("ERROR: ", errors.getvalue())
+
     def test_report_preserves_owner_and_mode_and_stops_on_backup_dir_sync_error(self):
         # Final point 8: replacing an existing report preserves its owner and mode,
         # and failing to sync the legacy backup folder stops before replacing.
