@@ -143,7 +143,7 @@ grep -Fq "KEPT a copy of $target (mode 640) at $copy" <<<"$out" || fail "the ins
 
 # 4. A file that a person changed: the check stops, changes nothing and does not
 #    print the content, which can hold a token; with --replace-changed the check
-#    shows the difference, and the install keeps a copy with its mode.
+#    says only that the file differs, and the install keeps a copy with its mode.
 printf 'value = 2\n# a note of a person\n' >"$target"
 chmod 0600 "$target"
 KIT_BACKUP_DIR=''
@@ -156,8 +156,8 @@ grep -Fq 'a note of a person' <<<"$out" && fail "the stop printed the content of
 [[ "$(snapshot "$work")" == "$before" ]] || fail 'the stop changed a file'
 KIT_REPLACE_CHANGED=true
 out=$(kit_check_file "$target" "$work/new-2") || fail '--replace-changed did not let the check pass'
-grep -Fq '+# a note of a person' <<<"$out" && fail 'the difference shows the wrong direction'
-grep -Fq -- '-# a note of a person' <<<"$out" || fail "--replace-changed did not show the difference: $out"
+grep -Fq 'a note of a person' <<<"$out" && fail "--replace-changed printed the content of a file that the kit did not write: $out"
+grep -Fq "REPLACE $target (mode 600): it differs" <<<"$out" || fail "--replace-changed did not name the file that differs: $out"
 kit_install_file test "$work/new-2" "$target" root root 0640 >/dev/null
 copy=$(find "$KIT_BACKUP_DIR" -type f -name settings.conf)
 grep -Fq '# a note of a person' "$copy" || fail 'the copy of the changed file lost the note'
@@ -914,6 +914,28 @@ if out=$(run_agentctl_case "$ag_root" "$ag_uid" 2>&1); then
   fail 'install-agentctl-linux.sh accepted a byte-identical group-writable target.conf'
 fi
 grep -Fq 'unsafe owner or permissions' <<<"$out" || fail "unexpected message for unsafe target.conf: $out"
+
+# A refused target.conf is not read for an account name. One that the kit wrote
+# for another account stops the run, and the stop names no value from the file.
+ag_root="$work/ag-other-account"
+mkdir -p "$ag_root/usr/local/bin" "$ag_root/usr/local/libexec" "$ag_root/etc/agentctl" "$ag_root/etc/sudoers.d"
+chmod 0755 "$ag_root/usr/local/bin" "$ag_root/usr/local/libexec" "$ag_root/etc/agentctl" "$ag_root/etc/sudoers.d"
+ag_conf="$ag_root/etc/agentctl/target.conf"
+printf "AGENTCTL_ACCOUNT='value-of-a-person'\n" >"$ag_conf"
+chmod 0644 "$ag_conf"
+if out=$(run_agentctl_case "$ag_root" "$ag_uid" 2>&1); then
+  fail 'install-agentctl-linux.sh replaced a target.conf that the kit did not write'
+fi
+grep -Fq "STOP $ag_conf has content that the kit did not write" <<<"$out" || fail "unexpected message for a foreign target.conf: $out"
+grep -Fq 'value-of-a-person' <<<"$out" && fail "a value from a refused target.conf was printed: $out"
+grep -Fq 'serves another agent account' <<<"$out" && fail "a refused target.conf was read for its account: $out"
+mkdir -p "$ag_root/state/written$ag_root/etc/agentctl"
+kit_sha256 "$ag_conf" >"$ag_root/state/written$ag_conf.sha256"
+if out=$(run_agentctl_case "$ag_root" "$ag_uid" 2>&1); then
+  fail 'install-agentctl-linux.sh replaced the target.conf of another agent account'
+fi
+ag_stop=$(grep -F "STOP $ag_conf serves another agent account." <<<"$out") || fail "unexpected message for the target.conf of another account: $out"
+grep -Fq 'value-of-a-person' <<<"$ag_stop" && fail "the stop printed a value from target.conf: $ag_stop"
 
 # Writable directory (/usr/local/libexec mode 0775) must be refused.
 ag_root="$work/ag-writable-dir"

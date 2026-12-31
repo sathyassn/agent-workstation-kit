@@ -116,12 +116,11 @@ while (($#)); do
 Usage: install-agentctl-linux.sh --agent agent-01 --target acme-ws-001
        [--replace-changed] [--apply]
 
-Preview is the default. It shows the difference for each file. The apply keeps
-a copy of each file that it replaces, under
+Preview is the default. It shows the difference for each file that the kit
+wrote. The apply keeps a copy of each file that it replaces, under
 /var/lib/agent-workstation-kit/backups/agentctl/. It stops at a file with
-content that the kit did not write, and does not print that content;
---replace-changed shows the difference and replaces such a file after its copy
-is kept.
+content that the kit did not write, and never prints that content;
+--replace-changed replaces such a file after its copy is kept.
 EOF
       exit 0
       ;;
@@ -273,9 +272,10 @@ for entry in "${agentctl_files[@]}"; do
   kit_check_file "$dest" "$new" root root "$mode" || agentctl_checks_failed=true
   agentctl_check_existing_file_trust "$dest" "$mode" || agentctl_checks_failed=true
 done
-agentctl_other_account=$(agentctl_config_other_account "${AGENTCTL_HOST_ROOT}/etc/agentctl/target.conf" "$agent_account")
-if [[ -n "$agentctl_other_account" && "$KIT_REPLACE_CHANGED" != true ]]; then
-  warn "STOP ${AGENTCTL_HOST_ROOT}/etc/agentctl/target.conf serves the agent account $agentctl_other_account. agentctl serves one account per machine; replacing it would stop agentctl for $agentctl_other_account. Run again with --replace-changed to replace it after a copy is kept."
+# A refused file is not read again, and no value from the file is printed.
+if [[ "$agentctl_checks_failed" == false && "$KIT_REPLACE_CHANGED" != true ]] && \
+   [[ -n "$(agentctl_config_other_account "${AGENTCTL_HOST_ROOT}/etc/agentctl/target.conf" "$agent_account")" ]]; then
+  warn "STOP ${AGENTCTL_HOST_ROOT}/etc/agentctl/target.conf serves another agent account. agentctl serves one account per machine; replacing it would stop agentctl for that account. Run again with --replace-changed to replace it after a copy is kept."
   agentctl_checks_failed=true
 fi
 if [[ "$APPLY_CHANGES" == true ]] && ! visudo -cf "$agentctl_work/sudoers" >/dev/null; then
