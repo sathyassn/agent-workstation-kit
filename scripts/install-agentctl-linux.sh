@@ -119,8 +119,9 @@ Usage: install-agentctl-linux.sh --agent agent-01 --target acme-ws-001
 Preview is the default. It shows the difference for each file. The apply keeps
 a copy of each file that it replaces, under
 /var/lib/agent-workstation-kit/backups/agentctl/. It stops at a file with
-content that the kit did not write; --replace-changed replaces such a file
-after its copy is kept.
+content that the kit did not write, and does not print that content;
+--replace-changed shows the difference and replaces such a file after its copy
+is kept.
 EOF
       exit 0
       ;;

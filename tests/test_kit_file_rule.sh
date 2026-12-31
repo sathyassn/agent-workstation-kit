@@ -120,8 +120,9 @@ copy=$(find "$KIT_BACKUP_ROOT/test" -type f -name settings.conf)
 grep -Fq "KEPT a copy of $target (mode 640) at $copy" <<<"$out" || fail "the install did not say where the copy is: $out"
 [[ "$(cat "$target")" == 'value = 2' ]] || fail 'the install did not replace the file'
 
-# 4. A file that a person changed: the check stops and changes nothing; with
-#    --replace-changed the install keeps a copy with its mode and replaces it.
+# 4. A file that a person changed: the check stops, changes nothing and does not
+#    print the content, which can hold a token; with --replace-changed the check
+#    shows the difference, and the install keeps a copy with its mode.
 printf 'value = 2\n# a note of a person\n' >"$target"
 chmod 0600 "$target"
 KIT_BACKUP_DIR=''
@@ -130,11 +131,12 @@ if out=$(kit_check_file "$target" "$work/new-2" 2>&1); then
   fail 'the check did not stop at a file that a person changed'
 fi
 grep -Fq "STOP $target has content that the kit did not write" <<<"$out" || fail "the stop printed: $out"
-grep -Fq '+# a note of a person' <<<"$out" && fail 'the difference shows the wrong direction'
-grep -Fq -- '-# a note of a person' <<<"$out" || fail "the stop did not show the difference: $out"
+grep -Fq 'a note of a person' <<<"$out" && fail "the stop printed the content of a file that the kit did not write: $out"
 [[ "$(snapshot "$work")" == "$before" ]] || fail 'the stop changed a file'
 KIT_REPLACE_CHANGED=true
-kit_check_file "$target" "$work/new-2" >/dev/null || fail '--replace-changed did not let the check pass'
+out=$(kit_check_file "$target" "$work/new-2") || fail '--replace-changed did not let the check pass'
+grep -Fq '+# a note of a person' <<<"$out" && fail 'the difference shows the wrong direction'
+grep -Fq -- '-# a note of a person' <<<"$out" || fail "--replace-changed did not show the difference: $out"
 kit_install_file test "$work/new-2" "$target" root root 0640 >/dev/null
 copy=$(find "$KIT_BACKUP_DIR" -type f -name settings.conf)
 grep -Fq '# a note of a person' "$copy" || fail 'the copy of the changed file lost the note'

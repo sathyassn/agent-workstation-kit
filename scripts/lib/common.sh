@@ -248,8 +248,9 @@ kit_file_state() {
 
 # kit_check_file TARGET NEW shows what the change of TARGET to the content of
 # NEW would do, with the difference. It fails for a file with other content
-# unless KIT_REPLACE_CHANGED is true, and always refuses links, non-regular
-# files, and symlinked parent folders without reading them. It changes nothing.
+# unless KIT_REPLACE_CHANGED is true, without printing that content, and always
+# refuses links, non-regular files, and symlinked parent folders without
+# reading them. It changes nothing.
 kit_check_file() {
   local target=$1 new=$2 state bad_parent
   state=$(kit_file_state "$target" "$new")
@@ -277,13 +278,13 @@ kit_check_file() {
       log "CHECK $target: this account cannot read it; the apply compares it first"
       ;;
     kit|other)
+      if [[ "$state" == other && "$KIT_REPLACE_CHANGED" != true ]]; then
+        warn "STOP $target has content that the kit did not write. Nothing was changed. Keep what you need from it, or run again with --replace-changed to see the difference and replace it after a copy is kept."
+        return 1
+      fi
       log "REPLACE $target (mode $(kit_file_mode "$target")); the difference:"
       diff -u -L "$target (now)" -L "$target (new)" -- "$target" "$new" || true
       if [[ "$state" == other ]]; then
-        if [[ "$KIT_REPLACE_CHANGED" != true ]]; then
-          warn "STOP $target has content that the kit did not write. Nothing was changed. Keep what you need from it, or run again with --replace-changed to replace it after a copy is kept."
-          return 1
-        fi
         log "$target has content that the kit did not write; --replace-changed replaces it after a copy is kept."
       fi
       ;;

@@ -50,8 +50,9 @@ Preview is the default. The script never sets passwords or installs SSH keys.
 The preview shows the old mode of each home that becomes private, and the
 difference in the polkit rule. The apply keeps the old modes and a copy of a
 replaced rule under /var/lib/agent-workstation-kit/backups/accounts/. It stops
-at a polkit rule with content that the kit did not write; --replace-changed
-replaces it after its copy is kept.
+at a polkit rule with content that the kit did not write, and does not print
+that content; --replace-changed shows the difference and replaces the rule
+after its copy is kept.
 EOF
       exit 0
       ;;
