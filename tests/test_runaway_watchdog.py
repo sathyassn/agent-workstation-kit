@@ -1064,6 +1064,41 @@ class TestInstalledMacWatch(unittest.TestCase):
             wd.append_incident_log(short, {"reason": "next"})
             self.assertEqual("next", json.loads(short.read_text(encoding="utf-8").splitlines()[1])["reason"])
 
+    def test_append_incident_log_survives_a_cut_first_record(self) -> None:
+        # A power cut in the very first append leaves one incomplete record and
+        # nothing else. Later runs keep it and still append.
+        warning = {"mode": "warning", "dimension": "disk", "comm": "", "reason": "disk"}
+        whole = json.dumps({"schema": wd.SCHEMA_VERSION, **warning}, sort_keys=True, separators=(",", ":"))
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp)
+            for size in (1, 5, 30, len(whole) - 1):
+                with self.subTest(size=size):
+                    cut = top / f"cut-{size}.jsonl"
+                    cut.write_text(whole[:size], encoding="utf-8")
+                    cut.chmod(0o600)
+                    for reason in ("after-cut", "later-run"):
+                        errors = io.StringIO()
+                        with contextlib.redirect_stderr(errors):
+                            wd.append_incident_log(cut, {**warning, "reason": reason})
+                        self.assertEqual("", errors.getvalue())
+                    lines = cut.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(3, len(lines), lines)
+                    self.assertEqual(whole[:size], lines[0])
+                    self.assertTrue(json.loads(lines[1])[wd.CUT_LINE_MARK])
+                    self.assertEqual("later-run", json.loads(lines[2])["reason"])
+
+            # One line without a newline that begins like no record stays foreign.
+            for name, text in (("key.txt", "PRIVATE KEY CONTENT"), ("other.json", '{"schema":"other-tool/1"')):
+                with self.subTest(name=name):
+                    foreign = top / name
+                    foreign.write_text(text, encoding="utf-8")
+                    foreign.chmod(0o600)
+                    errors = io.StringIO()
+                    with contextlib.redirect_stderr(errors):
+                        wd.append_incident_log(foreign, {**warning, "reason": "refused"})
+                    self.assertIn("not a log of this watchdog", errors.getvalue())
+                    self.assertEqual(text, foreign.read_text(encoding="utf-8"))
+
     def test_append_incident_log_locks_and_guards_rollback(self) -> None:
         # KTR112 point 6: one exclusive lock covers inspect, write, and rollback;
         # without the lock in a short time nothing is written and stderr says so;

@@ -1590,6 +1590,8 @@ def _ensure_log_parent_dir(parent: Path) -> None:
 
 
 CUT_LINE_MARK = "cut_line_before"
+# Keys are written in order, and each record of the watch has "comm" as its first.
+RECORD_START = b'{"comm":'
 
 
 def _own_record(raw_line: bytes) -> dict[str, object] | None:
@@ -1631,7 +1633,8 @@ def _inspect_watchdog_log(fd: int) -> tuple[bool, bool, bool]:
             saw_record = True
             continue
         if index == len(lines) - 1 and not ends_with_newline:
-            return saw_record, False, True
+            # A cut first record is known by how every record begins.
+            return saw_record or line.startswith(RECORD_START) or RECORD_START.startswith(line), False, True
         following = _own_record(lines[index + 1]) if index + 1 < len(lines) else None
         if following is None or following.get(CUT_LINE_MARK) is not True:
             return False, ends_with_newline, False
