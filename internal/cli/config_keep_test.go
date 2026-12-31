@@ -86,10 +86,10 @@ func TestConfigSetPreviewChangesNothingAndNamesTheLoss(t *testing.T) {
 	t.Parallel()
 	dir, home := t.TempDir(), t.TempDir()
 	userFile := filepath.Join(dir, "user.toml")
-	if err := os.WriteFile(userFile, []byte(commentedUserConfig), 0o640); err != nil {
+	if err := os.WriteFile(userFile, []byte(commentedUserConfig), 0o640); err != nil { //nolint:gosec // the test checks that a group-readable mode is kept
 		t.Fatal(err)
 	}
-	if err := os.Chmod(userFile, 0o640); err != nil {
+	if err := os.Chmod(userFile, 0o640); err != nil { //nolint:gosec // the test checks that a group-readable mode is kept
 		t.Fatal(err)
 	}
 	beforeDir, beforeHome := snapshotTree(t, dir), snapshotTree(t, home)
@@ -117,10 +117,10 @@ func TestConfigSetKeepsTheOldFileBesideTheNewOne(t *testing.T) {
 	t.Parallel()
 	dir, home := t.TempDir(), t.TempDir()
 	userFile := filepath.Join(dir, "user.toml")
-	if err := os.WriteFile(userFile, []byte(commentedUserConfig), 0o640); err != nil {
+	if err := os.WriteFile(userFile, []byte(commentedUserConfig), 0o640); err != nil { //nolint:gosec // the test checks that a group-readable mode is kept
 		t.Fatal(err)
 	}
-	if err := os.Chmod(userFile, 0o640); err != nil {
+	if err := os.Chmod(userFile, 0o640); err != nil { //nolint:gosec // the test checks that a group-readable mode is kept
 		t.Fatal(err)
 	}
 
@@ -476,10 +476,10 @@ func TestConfigSetPreservesModeAndXattr(t *testing.T) {
 	t.Parallel()
 	dir, home := t.TempDir(), t.TempDir()
 	userFile := filepath.Join(dir, "user.toml")
-	if err := os.WriteFile(userFile, []byte(commentedUserConfig), 0o640); err != nil {
+	if err := os.WriteFile(userFile, []byte(commentedUserConfig), 0o640); err != nil { //nolint:gosec // the test checks that a group-readable mode is kept
 		t.Fatal(err)
 	}
-	if err := os.Chmod(userFile, 0o640); err != nil {
+	if err := os.Chmod(userFile, 0o640); err != nil { //nolint:gosec // the test checks that a group-readable mode is kept
 		t.Fatal(err)
 	}
 	const attrName = "user.wskit_config_set_keep"

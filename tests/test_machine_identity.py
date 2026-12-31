@@ -31,11 +31,56 @@ def local_console() -> Iterator[None]:
         yield
 
 
+def owner_only_chain(folder: Path) -> bool:
+    """Say whether no folder from / down to folder may be written by group or others."""
+    return not any(part.stat().st_mode & 0o022 for part in (folder, *folder.parents))
+
+
+def private_temporary_directory() -> tempfile.TemporaryDirectory[str]:
+    """Make a temporary folder below folders that only their owners may write.
+
+    The install refuses an identity folder below a folder that group or others may
+    write. On Linux the system's temporary folder is /tmp (mode 1777), so the tests
+    then use target/test-tmp in the checkout, which git ignores.
+    """
+    base = Path(tempfile.gettempdir())
+    if not owner_only_chain(base):
+        base = ROOT / "target" / "test-tmp"
+        for folder in (base.parent, base):
+            if folder.is_symlink():
+                raise RuntimeError(f"refusing a link as the test folder: {folder}")
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if base.is_symlink() or not base.is_dir():
+            raise RuntimeError(f"the test folder is not a real folder: {base}")
+        base.chmod(0o700)
+        if not owner_only_chain(base):
+            raise RuntimeError(f"no folder for the test that only its owners may write: {base}")
+    return tempfile.TemporaryDirectory(dir=base)
+
+
 @contextmanager
 def trusted_test_owner() -> Iterator[None]:
     """Accept both root and the current test user's uid for TemporaryDirectory fixtures."""
     uid = machine_identity.os.getuid()
     with mock.patch.object(machine_identity, "is_trusted_owner", side_effect=lambda owner: owner in (0, uid)):
+        yield
+
+
+@contextmanager
+def ancestors_owned_by_root(folder: Path) -> Iterator[None]:
+    """Report root as the owner of the folders above folder, and of nothing else."""
+    ancestors = {str(parent) for parent in folder.parents}
+    real_lstat = machine_identity.os.lstat
+
+    def lstat(path: object, *args: object, **kwargs: object) -> object:
+        result = real_lstat(path, *args, **kwargs)
+        if machine_identity.os.fspath(path) in ancestors:
+            fields = list(result[:10])
+            fields[4] = 0
+            return machine_identity.os.stat_result(fields)
+        return result
+
+    with mock.patch.object(machine_identity.os, "lstat", side_effect=lstat):
         yield
 
 
@@ -156,7 +201,7 @@ class MachineIdentityTests(unittest.TestCase):
 
     def test_atomic_install_hardens_directory_and_file(self) -> None:
         with self.subTest("permissions"):
-            with tempfile.TemporaryDirectory() as directory:
+            with private_temporary_directory() as directory:
                 target = Path(directory) / "identity" / "identity.toml"
                 with trusted_test_owner(), mock.patch.object(machine_identity.os, "chown") as chown:
                     machine_identity.atomic_install(target, "schema_version = 1\n")
@@ -183,7 +228,7 @@ class MachineIdentityTests(unittest.TestCase):
     def test_manifest_survives_os_naming_failure(self) -> None:
         argv = self.apply_command()
         names = {"static hostname": "old-host", "transient hostname": "old-host", "pretty name": ""}
-        with tempfile.TemporaryDirectory() as directory:
+        with private_temporary_directory() as directory:
             target = Path(directory) / "identity" / "identity.toml"
             with local_console(), trusted_test_owner(), \
                  mock.patch.object(sys, "argv", argv), \
@@ -195,8 +240,11 @@ class MachineIdentityTests(unittest.TestCase):
                  mock.patch.object(machine_identity, "actual_platform", return_value="linux"), \
                  mock.patch.object(machine_identity.shutil, "which", return_value="/usr/bin/hostnamectl"), \
                  mock.patch.object(machine_identity, "linux_hosts_conflicts", return_value=None), \
-                 mock.patch.object(machine_identity, "set_os_names", side_effect=subprocess.CalledProcessError(1, ["hostnamectl"])):
+                 mock.patch.object(machine_identity, "set_os_names", side_effect=subprocess.CalledProcessError(1, ["hostnamectl"])), \
+                 redirect_stderr(io.StringIO()) as stderr:
                 self.assertEqual(1, machine_identity.main())
+            self.assertIn("local identity was installed but OS naming did not complete", stderr.getvalue())
+            self.assertIn("RECOVERY: keep console access, repair the failed naming command", stderr.getvalue())
             self.assertTrue(target.is_file())
             self.assertIn('display_name = "Atlas"', target.read_text(encoding="utf-8"))
 
@@ -204,7 +252,7 @@ class MachineIdentityTests(unittest.TestCase):
         argv = self.apply_command()
         names = {"static hostname": "old-host", "transient hostname": "old-host", "pretty name": ""}
         stderr = io.StringIO()
-        with tempfile.TemporaryDirectory() as directory, local_console(), \
+        with private_temporary_directory() as directory, local_console(), \
              mock.patch.object(sys, "argv", argv), \
              mock.patch.dict(machine_identity.TARGETS, {"linux": Path(directory) / "identity" / "identity.toml"}), \
              mock.patch.dict(machine_identity.BACKUP_ROOTS, {"linux": Path(directory) / "backups"}), \
@@ -221,7 +269,7 @@ class MachineIdentityTests(unittest.TestCase):
         self.assertIn("no OS naming command was attempted", stderr.getvalue())
 
     def test_linux_hosts_conflict_is_detected(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
+        with private_temporary_directory() as directory:
             hosts = Path(directory) / "hosts"
             hosts.write_text("127.0.1.1 old-host old-host.local\n", encoding="utf-8")
             with mock.patch.object(machine_identity.socket, "gethostname", return_value="old-host"):
@@ -275,7 +323,7 @@ class MachineIdentityTests(unittest.TestCase):
     def test_post_rename_resolution_failure_returns_recovery_status(self) -> None:
         argv = self.apply_command()
         names = {"static hostname": "old-host", "transient hostname": "old-host", "pretty name": ""}
-        with tempfile.TemporaryDirectory() as directory:
+        with private_temporary_directory() as directory:
             target = Path(directory) / "identity" / "identity.toml"
             with local_console(), trusted_test_owner(), \
                  mock.patch.object(sys, "argv", argv), \
@@ -288,8 +336,11 @@ class MachineIdentityTests(unittest.TestCase):
                  mock.patch.object(machine_identity.shutil, "which", return_value="/usr/bin/tool"), \
                  mock.patch.object(machine_identity, "linux_hosts_conflicts", return_value=None), \
                  mock.patch.object(machine_identity, "set_os_names"), \
-                 mock.patch.object(machine_identity, "linux_hostname_resolves_locally", return_value=False):
+                 mock.patch.object(machine_identity, "linux_hostname_resolves_locally", return_value=False), \
+                 redirect_stderr(io.StringIO()) as stderr:
                 self.assertEqual(1, machine_identity.main())
+            self.assertIn("the new hostname does not resolve", stderr.getvalue())
+            self.assertIn("RECOVERY: keep console access, repair /etc/hosts", stderr.getvalue())
             self.assertTrue(target.is_file())
 
     # A10: the old names and the old record are shown and kept; an edited
@@ -311,7 +362,7 @@ class MachineIdentityTests(unittest.TestCase):
         self.assertEqual('At"las', machine_identity.kit_record_values(quoted)["display_name"])
 
     def test_record_state_tells_new_same_kit_and_other(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
+        with private_temporary_directory() as directory:
             target = Path(directory) / "identity.toml"
             content = self.record("Atlas")
             self.assertEqual("new", machine_identity.record_state(target, content)[0])
@@ -333,7 +384,7 @@ class MachineIdentityTests(unittest.TestCase):
         argv = ["install-machine-identity.py", *self.command("Atlas")[1:]]
         names = {"static hostname": "old-host", "transient hostname": "old-host", "pretty name": "Old"}
         stdout = io.StringIO()
-        with tempfile.TemporaryDirectory() as directory:
+        with private_temporary_directory() as directory:
             top = Path(directory)
             target = top / "identity" / "identity.toml"
             target.parent.mkdir(mode=0o750)
@@ -358,7 +409,7 @@ class MachineIdentityTests(unittest.TestCase):
         argv = self.apply_command()
         names = {"static hostname": "old-host", "transient hostname": "old-host", "pretty name": "Old"}
         edited = self.record("Borealis") + "# kept for the audit\n"
-        with tempfile.TemporaryDirectory() as directory:
+        with private_temporary_directory() as directory:
             top = Path(directory)
             target = top / "identity" / "identity.toml"
             target.parent.mkdir(mode=0o750)
@@ -390,11 +441,12 @@ class MachineIdentityTests(unittest.TestCase):
             self.assertIn("static hostname: old-host", (runs[0] / "os-names.txt").read_text(encoding="utf-8"))
 
     def test_atomic_install_refuses_a_folder_that_others_can_write(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
+        with private_temporary_directory() as directory:
             target = Path(directory) / "identity" / "identity.toml"
             target.parent.mkdir()
             target.parent.chmod(0o777)
-            with trusted_test_owner(), mock.patch.object(machine_identity.os, "chown"), self.assertRaises(OSError):
+            with trusted_test_owner(), mock.patch.object(machine_identity.os, "chown"), \
+                 self.assertRaisesRegex(OSError, "identity directory can be written by group or others"):
                 machine_identity.atomic_install(target, "schema_version = 1\n")
             self.assertFalse(target.exists())
             self.assertEqual(0o777, target.parent.stat().st_mode & 0o777)
@@ -404,7 +456,7 @@ class MachineIdentityTests(unittest.TestCase):
     def test_apply_refuses_unreadable_record_without_replacing(self) -> None:
         argv = self.apply_command()
         names = {"static hostname": "old-host", "transient hostname": "old-host", "pretty name": "Old"}
-        with tempfile.TemporaryDirectory() as directory:
+        with private_temporary_directory() as directory:
             top = Path(directory)
             target = top / "identity" / "identity.toml"
             target.parent.mkdir(mode=0o750)
@@ -421,15 +473,16 @@ class MachineIdentityTests(unittest.TestCase):
                  mock.patch.object(machine_identity, "linux_hosts_conflicts", return_value=None), \
                  mock.patch.object(machine_identity, "atomic_install") as install, \
                  mock.patch.object(machine_identity, "set_os_names") as set_names, \
-                 redirect_stderr(io.StringIO()):
+                 redirect_stderr(io.StringIO()) as stderr:
                 self.assertEqual(1, machine_identity.main())
+            self.assertIn("(state=unreadable)", stderr.getvalue())
             install.assert_not_called()
             set_names.assert_not_called()
             self.assertEqual("original-unreadable\n", target.read_text(encoding="utf-8"))
 
     def test_apply_leaves_exact_matching_record_alone_and_treats_crlf_as_different(self) -> None:
         content = self.record("Atlas")
-        with tempfile.TemporaryDirectory() as directory:
+        with private_temporary_directory() as directory:
             top = Path(directory)
             target = top / "identity" / "identity.toml"
             target.parent.mkdir(mode=0o750)
@@ -461,25 +514,27 @@ class MachineIdentityTests(unittest.TestCase):
     def test_atomic_install_refuses_non_root_owned_0700_directory(self) -> None:
         if machine_identity.os.getuid() == 0:
             self.skipTest("requires non-root runner to create a non-root directory")
-        with tempfile.TemporaryDirectory() as directory:
+        with private_temporary_directory() as directory:
             target = Path(directory) / "identity" / "identity.toml"
             target.parent.mkdir(mode=0o700)
             target.parent.chmod(0o700)
-            with self.assertRaises(OSError):
+            with ancestors_owned_by_root(target.parent), \
+                 self.assertRaisesRegex(OSError, "identity directory must be owned by root"):
                 machine_identity.atomic_install(target, "schema_version = 1\n")
             self.assertFalse(target.exists())
 
     def test_no_link_followed_in_record_state_backup_or_install(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
+        with private_temporary_directory() as directory:
             top = Path(directory)
             secret = top / "secret.txt"
             secret.write_text("PRIVATE_DATA\n", encoding="utf-8")
             linked_record = top / "identity.toml"
             linked_record.symlink_to(secret)
             self.assertEqual(("link", None), machine_identity.record_state(linked_record, self.record("Atlas")))
-            with self.assertRaises(OSError):
+            with self.assertRaisesRegex(OSError, "symbolic link"):
                 machine_identity.keep_old_state(top / "backups" / "run1", linked_record, {"HostName": "a"}, keep_record=True)
-            with trusted_test_owner(), mock.patch.object(machine_identity.os, "chown"), self.assertRaises(OSError):
+            with trusted_test_owner(), mock.patch.object(machine_identity.os, "chown"), \
+                 self.assertRaisesRegex(OSError, "refusing to replace non-plain identity record"):
                 machine_identity.atomic_install(linked_record, self.record("Atlas"))
             self.assertEqual("PRIVATE_DATA\n", secret.read_text(encoding="utf-8"))
 
@@ -488,7 +543,8 @@ class MachineIdentityTests(unittest.TestCase):
             linked_dir = top / "linked-dir"
             linked_dir.symlink_to(real_dir)
             self.assertEqual(("unsafe_link", None), machine_identity.record_state(linked_dir / "identity.toml", self.record("Atlas")))
-            with trusted_test_owner(), mock.patch.object(machine_identity.os, "chown"), self.assertRaises(OSError):
+            with trusted_test_owner(), mock.patch.object(machine_identity.os, "chown"), \
+                 self.assertRaisesRegex(OSError, "symbolic link|Not a directory"):
                 machine_identity.atomic_install(linked_dir / "identity.toml", self.record("Atlas"))
 
     # Point 12: show only known identity fields, never a person's custom lines.
@@ -496,7 +552,7 @@ class MachineIdentityTests(unittest.TestCase):
         argv = ["install-machine-identity.py", *self.command("Atlas")[1:]]
         names = {"static hostname": "old-host", "transient hostname": "old-host", "pretty name": "Old"}
         stdout = io.StringIO()
-        with tempfile.TemporaryDirectory() as directory:
+        with private_temporary_directory() as directory:
             top = Path(directory)
             target = top / "identity" / "identity.toml"
             target.parent.mkdir(mode=0o750)
@@ -548,7 +604,7 @@ class MachineIdentityTests(unittest.TestCase):
         stderr = io.StringIO()
         stdout = io.StringIO()
         failed_names = {"static hostname": "old-host", "transient hostname": None, "pretty name": ""}
-        with tempfile.TemporaryDirectory() as directory:
+        with private_temporary_directory() as directory:
             top = Path(directory)
             target = top / "identity" / "identity.toml"
             with local_console(), trusted_test_owner(), \
@@ -572,7 +628,7 @@ class MachineIdentityTests(unittest.TestCase):
     # Point 7c: recheck backed-up record and prior names at commit, publish new
     # record no-clobber, and journal each naming step.
     def test_atomic_install_refuses_record_changed_after_backup_and_appeared_new_file(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
+        with private_temporary_directory() as directory:
             top = Path(directory)
             target = top / "identity" / "identity.toml"
             target.parent.mkdir(mode=0o750)
@@ -582,19 +638,21 @@ class MachineIdentityTests(unittest.TestCase):
             # Edit record after backup -> atomic_install must refuse without overwriting.
             edited = self.record("Borealis") + "# edited after backup\n"
             target.write_text(edited, encoding="utf-8")
-            with trusted_test_owner(), mock.patch.object(machine_identity.os, "chown"), self.assertRaises(OSError):
+            with trusted_test_owner(), mock.patch.object(machine_identity.os, "chown"), \
+                 self.assertRaisesRegex(OSError, "identity record changed after backup"):
                 machine_identity.atomic_install(target, self.record("Atlas"), expected_snapshot=snap)
             self.assertEqual(edited, target.read_text(encoding="utf-8"))
 
             # Absent target appearing before publication -> no-clobber link refuses.
             new_target = top / "identity" / "fresh.toml"
             new_target.write_text("# appeared concurrently\n", encoding="utf-8")
-            with trusted_test_owner(), mock.patch.object(machine_identity.os, "chown"), self.assertRaises(OSError):
+            with trusted_test_owner(), mock.patch.object(machine_identity.os, "chown"), \
+                 self.assertRaisesRegex(OSError, "identity record appeared before publication"):
                 machine_identity.atomic_install(new_target, self.record("Atlas"), expect_absent=True)
             self.assertEqual("# appeared concurrently\n", new_target.read_text(encoding="utf-8"))
 
     def test_keep_old_state_syncs_folders_and_keeps_extended_attributes(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
+        with private_temporary_directory() as directory:
             top = Path(directory)
             target = top / "identity" / "identity.toml"
             target.parent.mkdir(mode=0o750)
@@ -646,7 +704,7 @@ class MachineIdentityTests(unittest.TestCase):
         old_names = {"static hostname": "old-host", "transient hostname": "old-host", "pretty name": "Old"}
         changed_names = {"static hostname": "other-host", "transient hostname": "old-host", "pretty name": "Old"}
         # If OS names changed between preflight and naming commit, stop before set_os_names.
-        with tempfile.TemporaryDirectory() as directory:
+        with private_temporary_directory() as directory:
             top = Path(directory)
             target = top / "identity" / "identity.toml"
             with local_console(), trusted_test_owner(), \
@@ -660,12 +718,13 @@ class MachineIdentityTests(unittest.TestCase):
                  mock.patch.object(machine_identity.shutil, "which", return_value="/usr/bin/tool"), \
                  mock.patch.object(machine_identity, "linux_hosts_conflicts", return_value=None), \
                  mock.patch.object(machine_identity, "set_os_names") as set_names, \
-                 redirect_stderr(io.StringIO()):
+                 redirect_stderr(io.StringIO()) as stderr:
                 self.assertEqual(1, machine_identity.main())
+            self.assertIn("current OS names changed or became unreadable before naming commit", stderr.getvalue())
             set_names.assert_not_called()
 
         # Naming journal records begin/done per step and survives failure at step 2.
-        with tempfile.TemporaryDirectory() as directory:
+        with private_temporary_directory() as directory:
             top = Path(directory)
             journal = top / "naming-journal.tsv"
             args = mock.Mock(platform="linux", hostname="ac-ws-001", display_name="Atlas")
@@ -710,10 +769,10 @@ class MachineIdentityTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             raise AssertionError(f"unexpected command: {cmd}")
 
-        with tempfile.TemporaryDirectory() as directory:
+        with private_temporary_directory() as directory:
             journal = Path(directory) / "naming-journal.tsv"
             with mock.patch.object(machine_identity.subprocess, "run", side_effect=fake_run):
-                with self.assertRaises(OSError):
+                with self.assertRaisesRegex(OSError, "changed from .* right before changing it"):
                     machine_identity.set_os_names(args, journal_path=journal, prior_names=old_names)
             self.assertEqual(
                 [["hostnamectl", "set-hostname", "ac-ws-001", "--static"]],

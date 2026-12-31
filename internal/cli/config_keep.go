@@ -251,7 +251,7 @@ func (t configTarget) publishSnapshot(snap configSnapshot, rendered []byte, perm
 	}
 	var cliErr *Error
 	if errors.As(err, &cliErr) {
-		return err
+		return err //nolint:wrapcheck // our own *Error from the callback, already worded for a person
 	}
 	if errors.Is(err, engine.ErrTargetChanged) {
 		if !snap.existed {

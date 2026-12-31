@@ -284,7 +284,7 @@ func writeConfigSet(
 	if err := publishConfigSetFile(target, snap, rendered, defaultPerm); err != nil {
 		var cliErr *Error
 		if kept != "" {
-			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "KEPT the old file as %s\n", kept)
+			cmd.PrintErrln("KEPT the old file as " + kept)
 			if errors.As(err, &cliErr) {
 				return kept, &Error{
 					Class: cliErr.Class,
