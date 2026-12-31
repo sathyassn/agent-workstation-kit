@@ -872,4 +872,58 @@ if [[ "$(id -u)" -ne 0 ]]; then
     fail "cleanup did not name the failed report: $(cat "$work/no-write.err")"
 fi
 
+# 24. A report of the first version of the script, with its 19 keys and 11
+# totals, is replaced after a backup. The same report with one more key stays.
+first_rep="$work/first-version-report.json"
+cat >"$first_rep" <<'EOF'
+{
+  "generated_at": "2026-12-01T03:00:00+0000",
+  "mode": "dry-run",
+  "scan_root": "/srv/work",
+  "min_age_hours": 24,
+  "triage_hours": 48,
+  "filesystem_before": {"path": "/srv/work", "total_bytes": 100, "used_bytes": 40, "avail_bytes": 60},
+  "filesystem_after": {"path": "/srv/work", "total_bytes": 100, "used_bytes": 40, "avail_bytes": 60},
+  "reclaimed_bytes_fs_avail_delta": 0,
+  "reclaimed_bytes_worktrees_apparent": 0,
+  "totals": {
+    "repos_scanned": 1,
+    "linked_worktrees_before": 0,
+    "linked_worktrees_after": 0,
+    "worktrees_removed": 0,
+    "worktrees_would_remove": 0,
+    "worktrees_remove_failed": 0,
+    "worktrees_skipped_ignored": 0,
+    "branches_deleted": 0,
+    "branches_would_delete": 1,
+    "branches_refused_or_head_lag": 0,
+    "triage_overdue_worktrees": 0
+  },
+  "repos": {"/srv/work/repo": {"base": "main", "linked_before": 0, "linked_after": 0}},
+  "worktrees_removed": [],
+  "worktrees_would_remove": [],
+  "worktrees_remove_failed": [],
+  "worktrees_skipped_ignored": [],
+  "branches_deleted_count_by_repo": {},
+  "branches_would_delete_count_by_repo": {"/srv/work/repo": 1},
+  "branches_refused_count_by_repo": {},
+  "triage_overdue_worktrees": []
+}
+EOF
+first_edited="$work/first-version-edited.json"
+sed 's/^  "mode"/  "user_note": "keep", "mode"/' "$first_rep" >"$first_edited"
+cp "$first_rep" "$work/first-version-copy.json"
+cp "$first_edited" "$work/first-version-edited-copy.json"
+PATH="$ok_orca:$PATH" "$cleanup_script" --dry-run --root "$empty_root" --json-out "$first_rep" \
+  >/dev/null 2>"$work/first-version.err" || \
+  fail "cleanup refused a report of its first version: $(cat "$work/first-version.err")"
+grep -Fq '"report_version": 1' "$first_rep" || fail 'cleanup did not replace a report of its first version'
+first_backup=$(find "$work" -maxdepth 1 -name 'first-version-report.json.legacy-backup-*' | head -n 1)
+[[ -n "$first_backup" ]] || fail 'cleanup kept no backup of a report of its first version'
+cmp -s "$first_backup" "$work/first-version-copy.json" || fail 'the backup differs from the report of the first version'
+if PATH="$ok_orca:$PATH" "$cleanup_script" --dry-run --root "$empty_root" --json-out "$first_edited" >/dev/null 2>&1; then
+  fail 'cleanup replaced an edited report of its first version'
+fi
+cmp -s "$first_edited" "$work/first-version-edited-copy.json" || fail 'cleanup changed an edited report of its first version'
+
 printf 'Guardrails Phase 1 tests passed.\n'

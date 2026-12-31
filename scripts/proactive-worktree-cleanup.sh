@@ -171,6 +171,9 @@ TOTAL_KEYS = frozenset({
     "branches_deleted", "branches_would_delete", "branches_refused_or_head_lag",
     "triage_overdue_worktrees",
 })
+# The first version of the script wrote a report without these keys.
+FIRST_KEYS = LEGACY_KEYS - {"worktrees_missing_folder", "branches_deleted_list", "branches_would_delete_list"}
+FIRST_TOTAL_KEYS = TOTAL_KEYS - {"worktrees_missing_folder"}
 
 path = sys.argv[1]
 flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
@@ -202,7 +205,7 @@ shape_ok = (
     data.get("mode") in ("dry-run", "apply")
     and isinstance(data.get("scan_root"), str)
     and isinstance(totals, dict)
-    and frozenset(totals.keys()) == TOTAL_KEYS
+    and frozenset(totals.keys()) == (FIRST_TOTAL_KEYS if frozenset(data.keys()) == FIRST_KEYS else TOTAL_KEYS)
 )
 if not shape_ok:
     sys.exit(1)
@@ -215,7 +218,7 @@ if keys == OWNED_KEYS and data.get("tool") == "proactive-worktree-cleanup" and d
         sys.exit(1)
     print(f"owned|{st.st_dev}|{st.st_ino}|{st.st_uid}|{st.st_gid}|{stat.S_IMODE(st.st_mode)}|{raw_sha}")
     sys.exit(0)
-if keys in (LEGACY_KEYS, LEGACY_KEYS | frozenset({"branch_recovery_records"})):
+if keys in (FIRST_KEYS, LEGACY_KEYS, LEGACY_KEYS | frozenset({"branch_recovery_records"})):
     print(f"legacy|{st.st_dev}|{st.st_ino}|{st.st_uid}|{st.st_gid}|{stat.S_IMODE(st.st_mode)}|{raw_sha}")
     sys.exit(0)
 sys.exit(1)
@@ -777,6 +780,9 @@ TOTAL_KEYS = frozenset({
     "branches_deleted", "branches_would_delete", "branches_refused_or_head_lag",
     "triage_overdue_worktrees",
 })
+# The first version of the script wrote a report without these keys.
+FIRST_KEYS = LEGACY_KEYS - {"worktrees_missing_folder", "branches_deleted_list", "branches_would_delete_list"}
+FIRST_TOTAL_KEYS = TOTAL_KEYS - {"worktrees_missing_folder"}
 
 def inspect_dest(path: str):
     flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
@@ -806,7 +812,7 @@ def inspect_dest(path: str):
         data.get("mode") in ("dry-run", "apply")
         and isinstance(data.get("scan_root"), str)
         and isinstance(totals, dict)
-        and frozenset(totals.keys()) == TOTAL_KEYS
+        and frozenset(totals.keys()) == (FIRST_TOTAL_KEYS if frozenset(data.keys()) == FIRST_KEYS else TOTAL_KEYS)
     )
     if not shape_ok:
         raise SystemExit(f"ERROR: {path} is not a report of this script.")
@@ -819,7 +825,7 @@ def inspect_dest(path: str):
         if data.get("content_sha256") != want:
             raise SystemExit(f"ERROR: {path} was edited and is not replaced.")
         return f"owned|{st.st_dev}|{st.st_ino}|{st.st_uid}|{st.st_gid}|{stat.S_IMODE(st.st_mode)}|{raw_sha}", raw, meta
-    if keys in (LEGACY_KEYS, LEGACY_KEYS | frozenset({"branch_recovery_records"})):
+    if keys in (FIRST_KEYS, LEGACY_KEYS, LEGACY_KEYS | frozenset({"branch_recovery_records"})):
         return f"legacy|{st.st_dev}|{st.st_ino}|{st.st_uid}|{st.st_gid}|{stat.S_IMODE(st.st_mode)}|{raw_sha}", raw, meta
     raise SystemExit(f"ERROR: {path} is edited or not a report of this script.")
 
