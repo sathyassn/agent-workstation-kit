@@ -829,4 +829,28 @@ alias_out=$(PATH="$ok_orca:$PATH" "$cleanup_script" --apply --repo "$repo_g" --m
   fail 'cleanup deleted or changed a symbolic ref'
 grep -Fq '"branches_refused_or_head_lag": 1' <<<"$alias_out" || fail 'cleanup did not report the refused symbolic ref'
 
+# 22. As with git branch -d, a branch that its upstream does not contain yet
+# stays, and the config section of a deleted branch goes with it.
+repo_h="$work/fx-upstream/repo-h"
+new_fixture_repo "$repo_h"
+base_sha=$(git -C "$repo_h" rev-parse main)
+git -C "$repo_h" commit --allow-empty -m "topic" >/dev/null 2>&1
+topic_sha=$(git -C "$repo_h" rev-parse main)
+git -C "$repo_h" config remote.origin.url "$work/fx-upstream/no-remote"
+git -C "$repo_h" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+for name in unpushed pushed gone; do
+  git -C "$repo_h" branch "$name" "$topic_sha"
+  git -C "$repo_h" config "branch.$name.remote" origin
+  git -C "$repo_h" config "branch.$name.merge" "refs/heads/$name"
+done
+git -C "$repo_h" update-ref refs/remotes/origin/unpushed "$base_sha"
+git -C "$repo_h" update-ref refs/remotes/origin/pushed "$topic_sha"
+upstream_dry=$(PATH="$ok_orca:$PATH" "$cleanup_script" --dry-run --repo "$repo_h" --base-ref main --min-age-hours 0 2>/dev/null)
+grep -Fq '"branches_would_delete": 2' <<<"$upstream_dry" || fail 'cleanup preview would delete a branch that its upstream lacks'
+PATH="$ok_orca:$PATH" "$cleanup_script" --apply --repo "$repo_h" --base-ref main --min-age-hours 0 >/dev/null 2>&1
+[[ "$(git -C "$repo_h" for-each-ref --format='%(refname:short)' refs/heads | tr '\n' ' ')" == 'main unpushed ' ]] || \
+  fail 'cleanup did not keep exactly main and the branch that its upstream lacks'
+[[ "$(git -C "$repo_h" config --get-regexp '^branch\.' | cut -d. -f2 | sort -u)" == unpushed ]] || \
+  fail 'cleanup left the config of a deleted branch behind, or removed that of a kept one'
+
 printf 'Guardrails Phase 1 tests passed.\n'

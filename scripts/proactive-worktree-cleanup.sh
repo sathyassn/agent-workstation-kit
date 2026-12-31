@@ -1385,6 +1385,13 @@ PY
         # after the delete, the name and its reflog are gone, and this is the
         # way back to it. Delete only if the ref still points to that exact tip.
         branch_head=$(git -C "$repo" rev-parse --verify "refs/heads/${bname}^{commit}" 2>/dev/null || echo unknown)
+        # As git branch -d does, keep a branch that its upstream does not contain.
+        upstream_ref=$(git -C "$repo" for-each-ref --format='%(upstream)' "refs/heads/${bname}")
+        if [[ -n "$upstream_ref" ]] && git -C "$repo" rev-parse -q --verify "${upstream_ref}^{commit}" >/dev/null 2>&1 && \
+           ! git -C "$repo" merge-base --is-ancestor "$branch_head" "$upstream_ref" >/dev/null 2>&1; then
+          emit_event "kind=branch_refused_d" "repo=${repo}" "branch=${bname}" "head=${branch_head}" "base=${base_ref}" "error=not_merged_to_upstream:${upstream_ref}"
+          continue
+        fi
         if [[ "$MODE" == "dry-run" ]]; then
           if [[ "$branch_head" =~ ^[0-9a-f]{40,64}$ ]] && \
              git -C "$repo" merge-base --is-ancestor "$branch_head" HEAD >/dev/null 2>&1; then
@@ -1434,6 +1441,7 @@ PY
           fi
           br_err=""
           if br_err=$(git -C "$repo" update-ref -d --no-deref "refs/heads/${bname}" "$branch_head" 2>&1); then
+            git -C "$repo" config --local --remove-section "branch.${bname}" >/dev/null 2>&1 || true
             emit_event "kind=branch_deleted" "repo=${repo}" "branch=${bname}" "head=${branch_head}" "recovery_ref=${recovery_ref}" "base=${base_ref}"
           else
             git -C "$repo" update-ref -d "$recovery_ref" "$branch_head" >/dev/null 2>&1 || true
