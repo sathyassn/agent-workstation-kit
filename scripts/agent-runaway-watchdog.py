@@ -1590,8 +1590,10 @@ def _ensure_log_parent_dir(parent: Path) -> None:
 
 
 CUT_LINE_MARK = "cut_line_before"
-# Keys are written in order, and each record of the watch has "comm" as its first.
-RECORD_START = b'{"comm":'
+# Keys are written in order, so each record of the watch begins with these three.
+RECORD_START = re.compile(
+    rb'\{"comm":"[A-Za-z0-9._+-]{0,64}","dimension":"(?:cpu_fork|disk|memory|swap)","(?:identity_check|metrics)":'
+)
 
 
 def _own_record(raw_line: bytes) -> dict[str, object] | None:
@@ -1602,6 +1604,20 @@ def _own_record(raw_line: bytes) -> dict[str, object] | None:
     if not isinstance(parsed, dict) or parsed.get("schema") != SCHEMA_VERSION:
         return None
     return parsed
+
+
+def _is_cut_record(line: bytes) -> bool:
+    """Return True only when line surely is a record of this watchdog that a
+    stop left incomplete: it begins like one, and no complete JSON starts it."""
+    if RECORD_START.match(line) is None:
+        return False
+    try:
+        json.JSONDecoder().raw_decode(line.decode("ascii"))
+    except UnicodeDecodeError:
+        return False
+    except ValueError:
+        return True
+    return False
 
 
 def _inspect_watchdog_log(fd: int) -> tuple[bool, bool, bool]:
@@ -1633,8 +1649,7 @@ def _inspect_watchdog_log(fd: int) -> tuple[bool, bool, bool]:
             saw_record = True
             continue
         if index == len(lines) - 1 and not ends_with_newline:
-            # A cut first record is known by how every record begins.
-            return saw_record or line.startswith(RECORD_START) or RECORD_START.startswith(line), False, True
+            return saw_record or _is_cut_record(line), False, True
         following = _own_record(lines[index + 1]) if index + 1 < len(lines) else None
         if following is None or following.get(CUT_LINE_MARK) is not True:
             return False, ends_with_newline, False

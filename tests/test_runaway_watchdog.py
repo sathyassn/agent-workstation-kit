@@ -1067,11 +1067,12 @@ class TestInstalledMacWatch(unittest.TestCase):
     def test_append_incident_log_survives_a_cut_first_record(self) -> None:
         # A power cut in the very first append leaves one incomplete record and
         # nothing else. Later runs keep it and still append.
-        warning = {"mode": "warning", "dimension": "disk", "comm": "", "reason": "disk"}
+        warning = {"mode": "warning", "dimension": "disk", "comm": "", "metrics": {"free_gib": 1.5}, "reason": "disk"}
         whole = json.dumps({"schema": wd.SCHEMA_VERSION, **warning}, sort_keys=True, separators=(",", ":"))
+        known_from = whole.index('"metrics":') + len('"metrics":')
         with tempfile.TemporaryDirectory() as tmp:
             top = Path(tmp)
-            for size in (1, 5, 30, len(whole) - 1):
+            for size in (known_from, known_from + 5, len(whole) - 1):
                 with self.subTest(size=size):
                     cut = top / f"cut-{size}.jsonl"
                     cut.write_text(whole[:size], encoding="utf-8")
@@ -1087,8 +1088,20 @@ class TestInstalledMacWatch(unittest.TestCase):
                     self.assertTrue(json.loads(lines[1])[wd.CUT_LINE_MARK])
                     self.assertEqual("later-run", json.loads(lines[2])["reason"])
 
-            # One line without a newline that begins like no record stays foreign.
-            for name, text in (("key.txt", "PRIVATE KEY CONTENT"), ("other.json", '{"schema":"other-tool/1"')):
+            # One line without a newline that is not surely a cut record of the
+            # watch stays as it is: other content, complete JSON with the same
+            # first keys, and a piece too short to tell.
+            same_keys = whole.replace(wd.SCHEMA_VERSION, "other-tool/1")
+            for name, text in (
+                ("key.txt", "PRIVATE KEY CONTENT"),
+                ("other.json", '{"schema":"other-tool/1"'),
+                ("complete.json", '{"comm":"other tool","x":1}'),
+                ("same-keys.json", same_keys),
+                ("same-keys-more.json", same_keys + ","),
+                ("cut-other.json", '{"comm":"other tool","x":'),
+                ("brace.json", "{"),
+                ("short.json", whole[: known_from - 1]),
+            ):
                 with self.subTest(name=name):
                     foreign = top / name
                     foreign.write_text(text, encoding="utf-8")
