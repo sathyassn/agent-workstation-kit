@@ -403,6 +403,7 @@ class MachineIdentityTests(unittest.TestCase):
         self.assertIn('-display_name = "Borealis"', text)
         self.assertIn('+display_name = "Atlas"', text)
         self.assertIn("NOTE", text)
+        self.assertIn("identity from mode 0750 to 0755", text)
         self.assertIn("PREVIEW only", text)
 
     def test_apply_keeps_old_names_and_edited_record_with_its_mode(self) -> None:
@@ -431,7 +432,7 @@ class MachineIdentityTests(unittest.TestCase):
                  redirect_stderr(io.StringIO()):
                 self.assertEqual(0, machine_identity.main())
             self.assertIn('display_name = "Atlas"', target.read_text(encoding="utf-8"))
-            self.assertEqual(0o750, target.parent.stat().st_mode & 0o777)
+            self.assertEqual(0o755, target.parent.stat().st_mode & 0o777)
             self.assertNotIn(mock.call(target.parent, 0, 0), chown.call_args_list)
             runs = list((top / "backups").iterdir())
             self.assertEqual(1, len(runs))
@@ -490,7 +491,8 @@ class MachineIdentityTests(unittest.TestCase):
             self.assertEqual("other", machine_identity.record_state(target, content)[0])
 
             target.write_bytes(content.encode("utf-8"))
-            target.chmod(0o640)
+            target.chmod(0o644)
+            target.parent.chmod(0o755)
             orig_ino = target.stat().st_ino
             argv = self.apply_command()
             names = {"static hostname": "old-host", "transient hostname": "old-host", "pretty name": "Old"}
@@ -507,7 +509,51 @@ class MachineIdentityTests(unittest.TestCase):
                  mock.patch.object(machine_identity, "linux_hostname_resolves_locally", return_value=True):
                 self.assertEqual(0, machine_identity.main())
             self.assertEqual(orig_ino, target.stat().st_ino)
-            self.assertEqual(0o640, target.stat().st_mode & 0o777)
+            self.assertEqual(0o644, target.stat().st_mode & 0o777)
+
+    def test_apply_repairs_owner_and_mode_of_a_matching_record_and_its_folder(self) -> None:
+        content = self.record("Atlas")
+        names = {"static hostname": "old-host", "transient hostname": "old-host", "pretty name": "Old"}
+        for record_mode, folder_mode in ((0o600, 0o755), (0o666, 0o755), (0o644, 0o700)):
+            with self.subTest(record=oct(record_mode), folder=oct(folder_mode)), \
+                 private_temporary_directory() as directory:
+                top = Path(directory)
+                target = top / "identity" / "identity.toml"
+                target.parent.mkdir()
+                target.write_text(content, encoding="utf-8")
+                target.chmod(record_mode)
+                target.parent.chmod(folder_mode)
+                with local_console(), trusted_test_owner(), \
+                     mock.patch.object(sys, "argv", self.apply_command()), \
+                     mock.patch.dict(machine_identity.TARGETS, {"linux": target}), \
+                     mock.patch.dict(machine_identity.BACKUP_ROOTS, {"linux": top / "backups"}), \
+                     mock.patch.object(machine_identity, "current_os_names", return_value=names), \
+                     mock.patch.object(machine_identity.os, "geteuid", return_value=0), \
+                     mock.patch.object(machine_identity.os, "chown") as chown, \
+                     mock.patch.object(machine_identity, "actual_platform", return_value="linux"), \
+                     mock.patch.object(machine_identity.shutil, "which", return_value="/usr/bin/tool"), \
+                     mock.patch.object(machine_identity, "linux_hosts_conflicts", return_value=None), \
+                     mock.patch.object(machine_identity, "set_os_names"), \
+                     mock.patch.object(machine_identity, "linux_hostname_resolves_locally", return_value=True), \
+                     redirect_stdout(io.StringIO()) as stdout:
+                    self.assertEqual(0, machine_identity.main())
+                self.assertEqual(0o644, target.stat().st_mode & 0o777)
+                self.assertEqual(0o755, target.parent.stat().st_mode & 0o777)
+                self.assertTrue(any(call.args[1:] == (0, 0) for call in chown.call_args_list))
+                self.assertIn(f"REPLACE {target}: the content is the same", stdout.getvalue())
+
+    def test_matching_record_of_another_owner_is_not_the_same(self) -> None:
+        if machine_identity.os.getuid() == 0:
+            self.skipTest("requires a non-root runner to own the record")
+        with private_temporary_directory() as directory:
+            target = Path(directory) / "identity" / "identity.toml"
+            target.parent.mkdir()
+            target.parent.chmod(0o755)
+            target.write_text(self.record("Atlas"), encoding="utf-8")
+            target.chmod(0o644)
+            self.assertEqual("access", machine_identity.installed_state(target, self.record("Atlas"))[0])
+            with trusted_test_owner():
+                self.assertEqual("same", machine_identity.installed_state(target, self.record("Atlas"))[0])
 
     # Point 11: directory must belong to root (even if mode 0700), and links are
     # never followed when inspecting, backing up, or installing.

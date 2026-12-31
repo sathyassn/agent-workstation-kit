@@ -238,6 +238,18 @@ def record_state(target: Path, content: str) -> tuple[str, str | None]:
     return "other", text
 
 
+def installed_state(target: Path, content: str) -> tuple[str, str | None]:
+    """Return record_state, but "access" instead of "same" when the record is
+    not root's with mode 0644, or its folder not root's with mode 0755."""
+    state, old = record_state(target, content)
+    if state == "same":
+        for path, mode in ((target, 0o644), (target.parent, 0o755)):
+            status = path.lstat()
+            if not is_trusted_owner(status.st_uid) or stat.S_IMODE(status.st_mode) != mode:
+                return "access", old
+    return state, old
+
+
 def extract_known_fields(text: str) -> dict[str, str]:
     """Extract only recognized RECORD_FIELDS from an identity file, ignoring any
     custom comments or user-added lines."""
@@ -268,6 +280,8 @@ def show_record_change(
         print(f"NEW {target}")
     elif state == "same":
         print(f"SAME {target}: no change")
+    elif state == "access":
+        print(f"REPLACE {target}: the content is the same; the record becomes root's with mode 0644, its folder 0755")
     elif state == "unreadable":
         print(f"CHECK {target}: this account cannot read it; the apply compares it first")
     elif state in ("link", "unsafe_link"):
@@ -734,8 +748,8 @@ def atomic_install(
             if st.st_mode & 0o022:
                 raise OSError(f"identity ancestor can be written by group or others: {ancestor}")
         mkdir_no_follow(target.parent, 0o755, set_root_owner=True)
-    else:
-        verify_trusted_directory(target.parent)
+    elif stat.S_IMODE(verify_trusted_directory(target.parent).st_mode) != 0o755:
+        os.chmod(target.parent, 0o755)
     try:
         target_stat = os.lstat(target)
     except FileNotFoundError:
@@ -815,8 +829,10 @@ def main() -> int:
             return "(unreadable)"
         return val or "(not set)"
     print("Names now: " + ", ".join(f"{key} {fmt_name(value)}" for key, value in names.items()))
-    state, old_record = record_state(target, content)
+    state, old_record = installed_state(target, content)
     show_record_change(target, state, old_record, content, backup_root=BACKUP_ROOTS[args.platform])
+    if state in ("kit", "other") and (folder_mode := stat.S_IMODE(target.parent.lstat().st_mode)) != 0o755:
+        print(f"SET {target.parent} from mode {folder_mode:04o} to 0755")
     if state == "other":
         print(
             f"NOTE {target} has content that this script did not write (custom lines omitted). "
@@ -867,14 +883,14 @@ def main() -> int:
         return 1
     verified_names = {key: value for key, value in names.items() if value is not None}
     # The apply may run as root after a preview as another account: compare again.
-    state, _ = record_state(target, content)
+    state, _ = installed_state(target, content)
     if state in ("unreadable", "link", "nonregular", "hardlink", "unsafe_link"):
         print(
             f"ERROR: refusing to replace {target} (state={state}); inspect and repair it before rerunning",
             file=sys.stderr,
         )
         return 1
-    if state == "same":
+    if state in ("same", "access"):
         try:
             verify_trusted_directory(target.parent)
         except OSError as exc:
@@ -882,7 +898,7 @@ def main() -> int:
             return 1
     try:
         run_dir = BACKUP_ROOTS[args.platform] / f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}"
-        record_snap = keep_old_state(run_dir, target, verified_names, keep_record=state in ("kit", "other"))
+        record_snap = keep_old_state(run_dir, target, verified_names, keep_record=state in ("kit", "other", "access"))
     except OSError as exc:
         print(f"ERROR: the names and the record from before this run could not be kept: {exc}", file=sys.stderr)
         print("RECOVERY: nothing was changed; repair the backup folder, then rerun this phase", file=sys.stderr)
