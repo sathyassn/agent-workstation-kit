@@ -63,6 +63,10 @@ type configTarget struct {
 // to root, such as /var and /tmp on a Mac, are part of the system and stay
 // allowed: only root can make or change them.
 func resolveConfigTarget(path string) (configTarget, error) {
+	// Abs drops such an end and would name the file of the same name instead.
+	if _, name := filepath.Split(path); name == "" || name == "." || name == ".." {
+		return configTarget{}, configTarget{given: path}.notPlainErr(nil)
+	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return configTarget{}, NewError(ClassFailed, fmt.Errorf("resolve %s: %w", path, err))

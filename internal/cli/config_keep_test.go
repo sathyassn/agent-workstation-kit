@@ -353,6 +353,25 @@ func TestConfigTargetKeepsEveryCopy(t *testing.T) {
 	}
 }
 
+// TestConfigSetRefusesPathThatNamesAFolder shows that a path written as a
+// folder never leads to the file of the same name.
+func TestConfigSetRefusesPathThatNamesAFolder(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	userFile := filepath.Join(dir, "user.toml")
+	if err := os.WriteFile(userFile, []byte(commentedUserConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotTree(t, dir)
+	for _, end := range []string{"/", "//", "/."} {
+		r := executeConfigApply(t, t.TempDir(), "config", "set", "backup.retention_days", "60", "--user-config", userFile+end, "--apply")
+		if ExitCodeFor(r.err) != contract.ExitRefused {
+			t.Errorf("user.toml%s: err=%v, want a refusal", end, r.err)
+		}
+	}
+	sameTree(t, "refused set", before, snapshotTree(t, dir))
+}
+
 // TestConfigSetReportsKeptCopyWhenReplaceFails covers Point 9: once the backup
 // copy is durable, a replacement error still names the exact path of the copy.
 func TestConfigSetReportsKeptCopyWhenReplaceFails(t *testing.T) {
