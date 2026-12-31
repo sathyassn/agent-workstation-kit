@@ -288,8 +288,9 @@ func (t configTarget) keepCopy(old []byte, now time.Time) (string, error) {
 	defer func() { _ = dir.Close() }()
 	base := filepath.Base(t.real) + configKeptInfix + now.UTC().Format("20060102T150405Z")
 	// The copy gets its name only when it is complete, so that a stop on the
-	// way leaves no cut file that looks like a copy.
-	unnamed := "." + base + "-" + rand.Text()
+	// way leaves no cut file that looks like a copy. Until then its name is
+	// short, so that it fits wherever the name of the copy fits.
+	unnamed := configKeptInfix + rand.Text()
 	fd, err := unix.Openat(int(dir.Fd()), unnamed,
 		unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(keptPerm))
 	if err != nil {

@@ -474,6 +474,32 @@ func TestConfigTargetNamesOnlyACompleteCopy(t *testing.T) {
 	}
 }
 
+// TestConfigSetUpdatesAFileWithALongName shows that the unfinished copy needs
+// no longer name than the copy itself, up to the longest name whose copy fits
+// into 255 bytes.
+func TestConfigSetUpdatesAFileWithALongName(t *testing.T) {
+	t.Parallel()
+	for _, size := range []int{210, 227} {
+		dir := t.TempDir()
+		userFile := filepath.Join(dir, strings.Repeat("a", size-len(".toml"))+".toml")
+		if err := os.WriteFile(userFile, []byte(commentedUserConfig), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r := executeConfigApply(t, t.TempDir(), "config", "set", "backup.retention_days", "60", "--user-config", userFile, "--apply")
+		if r.err != nil {
+			t.Errorf("name of %d bytes: %v", size, r.err)
+			continue
+		}
+		copies, err := filepath.Glob(userFile + configKeptInfix + "*")
+		if err != nil || len(copies) != 1 {
+			t.Errorf("name of %d bytes: copies %v (err=%v), want one", size, copies, err)
+		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 2 {
+			t.Errorf("name of %d bytes: folder holds %v (err=%v), want the file and its copy", size, entries, err)
+		}
+	}
+}
+
 // TestConfigSetReportsKeptCopyWhenReplaceFails covers Point 9: once the backup
 // copy is durable, a replacement error still names the exact path of the copy.
 func TestConfigSetReportsKeptCopyWhenReplaceFails(t *testing.T) {
