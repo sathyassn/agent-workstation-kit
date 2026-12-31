@@ -482,6 +482,8 @@ run_fw_case() {
     tailscale() { return 0; }
     sshd() {
       if [[ "${1:-}" == -t ]]; then
+        # Another run writes its rule and enables the firewall meanwhile.
+        [[ "$mode" != other-run-enabled ]] || printf '# rule of another run\n' >>"$root/etc/ufw/user.rules"
         [[ "$mode" != fail-sshd ]]
         return
       fi
@@ -525,7 +527,7 @@ SSHD
           case "$mode" in
             fail-status) return 1 ;;
             unknown-status) printf 'Status: weird\n'; return 0 ;;
-            fail-inactive-rollback)
+            fail-inactive-rollback|other-run-enabled)
               [[ "${LC_ALL:-}" == C ]] && printf 'Status: inactive\n' || printf 'Etat : inactif\n'
               return 0
               ;;
@@ -673,6 +675,19 @@ set -e
   fail 'inactive rollback did not restore /etc/ufw/user.rules'
 grep -Fq 'ufw --force disable' "$fw_root/fw.log" || \
   fail 'inactive rollback did not disable previously inactive firewall'
+
+# 9e2. Two runs both saw an inactive firewall. The one that stops at the edits
+#      of the other, before it enabled anything, does not disable the firewall.
+fw_root="$work/fw-other-run"
+setup_fw_fixture "$fw_root" 'DEFAULT_OUTPUT_POLICY="DROP"'
+if out=$(run_fw_case "$fw_root" other-run-enabled 2>&1); then
+  fail 'the apply went on over the firewall edits of another run'
+fi
+grep -Fq 'changed outside this run before: ufw default deny incoming' <<<"$out" || \
+  fail "the stop at the edits of another run printed: $out"
+grep -Fq '# rule of another run' "$fw_root/etc/ufw/user.rules" || fail 'the rule of another run was lost'
+grep -Fq 'ufw --force disable' "$fw_root/fw.log" && \
+  fail 'a run that changed nothing disabled the firewall of another run'
 
 # 9f. Point 7a: drop-in publishes no-clobber, rollback keeps an edited drop-in,
 #     and prior SSH service state is recorded before enablement.

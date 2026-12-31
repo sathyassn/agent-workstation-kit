@@ -86,6 +86,7 @@ tmp=''
 ufw_backup_dir=''
 ufw_snapshot_dir=''
 ufw_touched=false
+ufw_enable_ran=false
 ufw_was_active=''
 ssh_guard="${KIT_HOST_ROOT}/etc/agent-workstation-kit/ssh-install-guard.json"
 ssh_guard_released=false
@@ -187,6 +188,7 @@ apply_ufw_cmd() {
       cp -- "$path" "$snap_file" || die "Cannot snapshot $path before: $*"
     fi
   done
+  [[ "$*" != 'ufw --force enable' ]] || ufw_enable_ran=true
   "$@" || rc=$?
   for idx in "${!ufw_files[@]}"; do
     path=${ufw_files[$idx]}
@@ -275,7 +277,8 @@ cleanup() {
     if [[ "$ufw_was_active" == true ]]; then
       ufw --force reload >/dev/null 2>&1 || true
     elif [[ "$ufw_was_active" == false ]]; then
-      ufw --force disable >/dev/null 2>&1 || true
+      # A firewall that this run did not enable is active through someone else.
+      [[ "$ufw_enable_ran" != true ]] || ufw --force disable >/dev/null 2>&1 || true
     else
       warn 'Original UFW active state was unknown; leaving UFW enable state unchanged.'
     fi
