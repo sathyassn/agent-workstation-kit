@@ -1329,6 +1329,11 @@ while IFS= read -r repo || [[ -n "$repo" ]]; do
         case "$bname" in
           main|master|develop|staging|integration/*|codeflow/*|release/*|hotfix/*) continue ;;
         esac
+        # A symbolic ref is another name for a branch, which can be a protected one.
+        if git -C "$repo" symbolic-ref -q "refs/heads/${bname}" >/dev/null 2>&1; then
+          emit_event "kind=branch_refused_d" "repo=${repo}" "branch=${bname}" "base=${base_ref}" "error=symbolic_ref"
+          continue
+        fi
         if [[ -n "${bwt:-}" ]]; then
           emit_event "kind=branch_skip_checked_out" "repo=${repo}" "branch=${bname}" "worktree=${bwt}"
           continue
@@ -1428,7 +1433,7 @@ PY
             continue
           fi
           br_err=""
-          if br_err=$(git -C "$repo" update-ref -d "refs/heads/${bname}" "$branch_head" 2>&1); then
+          if br_err=$(git -C "$repo" update-ref -d --no-deref "refs/heads/${bname}" "$branch_head" 2>&1); then
             emit_event "kind=branch_deleted" "repo=${repo}" "branch=${bname}" "head=${branch_head}" "recovery_ref=${recovery_ref}" "base=${base_ref}"
           else
             git -C "$repo" update-ref -d "$recovery_ref" "$branch_head" >/dev/null 2>&1 || true

@@ -422,7 +422,7 @@ if [[ "\${3:-}" == update-ref && "\${4:-}" == refs/agent-workstation-kit/deleted
   "$real_git" -C "$repo_d" worktree add "$fx4_late_wt" late-checkout-branch >/dev/null 2>&1
   exit \$rc
 fi
-if [[ "\${3:-}" == update-ref && "\${4:-}" == -d && "\${5:-}" == refs/heads/steady-branch ]]; then
+if [[ "\${3:-}" == update-ref && "\${4:-}" == -d && "\${5:-}" == --no-deref && "\${6:-}" == refs/heads/steady-branch ]]; then
   rec_refs=\$("$real_git" -C "$repo_d" for-each-ref --format='%(objectname)' 'refs/agent-workstation-kit/deleted-branches/*/steady-branch')
   if [[ -f "$fx4_report" ]] && grep -Fq "$steady_sha" "$fx4_report" && [[ "\$rec_refs" == "$steady_sha" ]]; then
     printf 'recorded-before-delete\n' >"$fx4_marker"
@@ -680,7 +680,7 @@ cat >"$cas_git_wrap/git" <<EOF
 #!/usr/bin/env bash
 if [[ "\${3:-}" == branch && "\${4:-}" == -d && "\${5:-}" == raced-cas-branch ]]; then
   "$real_git" -C "$repo_f" update-ref refs/heads/raced-cas-branch "$raced_new_sha" "$raced_old_sha"
-elif [[ "\${3:-}" == update-ref && "\${4:-}" == -d && "\${5:-}" == refs/heads/raced-cas-branch ]]; then
+elif [[ "\${3:-}" == update-ref && "\${4:-}" == -d && "\${5:-}" == --no-deref && "\${6:-}" == refs/heads/raced-cas-branch ]]; then
   "$real_git" -C "$repo_f" update-ref refs/heads/raced-cas-branch "$raced_new_sha" "$raced_old_sha"
 fi
 exec "$real_git" "\$@"
@@ -807,5 +807,26 @@ if AWK_RECHECK_TARGET="$recheck_twice" PYTHONPATH="$py_recheck_twice" PATH="$ok_
 fi
 grep -Fq 'changed again before rename' "$work/recheck-twice.err" || \
   fail "unexpected error on double live change: $(cat "$work/recheck-twice.err")"
+
+# 21. A branch name that is a symbolic ref to a protected branch is refused, and
+# the branch that it points to stays.
+new_fixture_repo() {
+  mkdir -p "$1"
+  git -C "$1" init -b main >/dev/null 2>&1
+  git -C "$1" config user.name "Test User"
+  git -C "$1" config user.email "test@example.com"
+  git -C "$1" commit --allow-empty -m "base" >/dev/null 2>&1
+}
+repo_g="$work/fx-alias/repo-g"
+new_fixture_repo "$repo_g"
+alias_main_sha=$(git -C "$repo_g" rev-parse refs/heads/main)
+git -C "$repo_g" checkout --detach >/dev/null 2>&1
+git -C "$repo_g" symbolic-ref refs/heads/main-alias refs/heads/main
+alias_out=$(PATH="$ok_orca:$PATH" "$cleanup_script" --apply --repo "$repo_g" --min-age-hours 0 2>/dev/null)
+[[ "$(git -C "$repo_g" rev-parse --verify -q refs/heads/main || true)" == "$alias_main_sha" ]] || \
+  fail 'cleanup deleted main through a symbolic ref'
+[[ "$(git -C "$repo_g" symbolic-ref -q refs/heads/main-alias || true)" == refs/heads/main ]] || \
+  fail 'cleanup deleted or changed a symbolic ref'
+grep -Fq '"branches_refused_or_head_lag": 1' <<<"$alias_out" || fail 'cleanup did not report the refused symbolic ref'
 
 printf 'Guardrails Phase 1 tests passed.\n'
