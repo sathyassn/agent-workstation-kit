@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -53,6 +54,10 @@ type configTarget struct {
 	// the rename. A test sets it to put a file there in that instant; it is nil
 	// in the program.
 	afterLastCheck func()
+	// beforeKeptName runs when the copy of the old file is complete, right
+	// before it gets its name. A test sets it to look at the folder in that
+	// instant; it is nil in the program.
+	beforeKeptName func() error
 	// statCtime overrides engine.StatCtime in tests (for example to simulate a
 	// system that gives no ctime); nil uses engine.StatCtime.
 	statCtime func(unix.Stat_t) (int64, int64, bool)
@@ -282,29 +287,51 @@ func (t configTarget) keepCopy(old []byte, now time.Time) (string, error) {
 	}
 	defer func() { _ = dir.Close() }()
 	base := filepath.Base(t.real) + configKeptInfix + now.UTC().Format("20060102T150405Z")
+	// The copy gets its name only when it is complete, so that a stop on the
+	// way leaves no cut file that looks like a copy.
+	unnamed := "." + base + "-" + rand.Text()
+	fd, err := unix.Openat(int(dir.Fd()), unnamed,
+		unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(keptPerm))
+	if err != nil {
+		return "", NewError(ClassFailed, fmt.Errorf("keep a copy of %s: %w", t.given, err))
+	}
+	err = writeKeptCopy(os.NewFile(uintptr(fd), unnamed), old, keptPerm)
+	if err == nil && t.beforeKeptName != nil {
+		err = t.beforeKeptName()
+	}
+	name := ""
+	if err == nil {
+		name, err = nameKeptCopy(int(dir.Fd()), unnamed, base)
+	}
+	if unlinkErr := unix.Unlinkat(int(dir.Fd()), unnamed, 0); err == nil {
+		err = unlinkErr
+	}
+	if err != nil {
+		return "", NewError(ClassFailed, fmt.Errorf("keep a copy of %s: %w", t.given, err))
+	}
+	if err := dir.Sync(); err != nil {
+		return "", NewError(ClassFailed, fmt.Errorf("keep a copy of %s: sync folder: %w", t.given, err))
+	}
+	return filepath.Join(filepath.Dir(t.given), name), nil
+}
+
+// nameKeptCopy links the complete copy unnamed to base, or to base with a
+// number when that name is taken, and returns the name. It replaces no file.
+func nameKeptCopy(dirFD int, unnamed, base string) (string, error) {
 	for i := 1; i <= configKeptTries; i++ {
 		name := base
 		if i > 1 {
 			name = fmt.Sprintf("%s-%d", base, i)
 		}
-		fd, err := unix.Openat(int(dir.Fd()), name,
-			unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(keptPerm))
-		if errors.Is(err, unix.EEXIST) {
-			continue
+		err := unix.Linkat(dirFD, unnamed, dirFD, name, 0)
+		if err == nil {
+			return name, nil
 		}
-		if err != nil {
-			return "", NewError(ClassFailed, fmt.Errorf("keep a copy of %s: %w", t.given, err))
+		if !errors.Is(err, unix.EEXIST) {
+			return "", fmt.Errorf("name the copy %s: %w", name, err)
 		}
-		if err := writeKeptCopy(os.NewFile(uintptr(fd), name), old, keptPerm); err != nil {
-			_ = unix.Unlinkat(int(dir.Fd()), name, 0)
-			return "", NewError(ClassFailed, fmt.Errorf("keep a copy of %s: %w", t.given, err))
-		}
-		if err := dir.Sync(); err != nil {
-			return "", NewError(ClassFailed, fmt.Errorf("keep a copy of %s: sync folder: %w", t.given, err))
-		}
-		return filepath.Join(filepath.Dir(t.given), name), nil
 	}
-	return "", NewError(ClassFailed, fmt.Errorf("keep a copy of %s: %d copies of this second exist", t.given, configKeptTries))
+	return "", fmt.Errorf("%d copies of this second exist", configKeptTries)
 }
 
 // writeKeptCopy sets mode exactly on the new file f, whatever the umask and

@@ -434,6 +434,46 @@ func TestConfigTargetCopyInheritsNoAccessList(t *testing.T) {
 	}
 }
 
+// TestConfigTargetNamesOnlyACompleteCopy shows that a stop before the copy is
+// complete leaves no file with the name of a copy, and that an error there
+// leaves nothing at all.
+func TestConfigTargetNamesOnlyACompleteCopy(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "user.toml")
+	if err := os.WriteFile(path, []byte("a = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target, err := resolveConfigTarget(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errStop := errors.New("stopped before the name")
+	stopped := map[string]string{}
+	target.beforeKeptName = func() error {
+		stopped = snapshotTree(t, dir)
+		return errStop
+	}
+	if _, err := target.keepCopy([]byte("a = 1\n"), time.Now()); !errors.Is(err, errStop) {
+		t.Errorf("err=%v, want the stop", err)
+	}
+	complete := 0
+	for name, entry := range stopped {
+		if strings.HasPrefix(filepath.Base(name), "user.toml"+configKeptInfix) {
+			t.Errorf("at the stop, %s is there with %q", filepath.Base(name), entry)
+		}
+		if name != path && strings.HasSuffix(entry, " a = 1\n") {
+			complete++
+		}
+	}
+	if complete != 1 {
+		t.Errorf("at the stop, the folder holds %v, want one complete copy without its name", stopped)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Errorf("after the error the folder holds %v (err=%v), want only user.toml", entries, err)
+	}
+}
+
 // TestConfigSetReportsKeptCopyWhenReplaceFails covers Point 9: once the backup
 // copy is durable, a replacement error still names the exact path of the copy.
 func TestConfigSetReportsKeptCopyWhenReplaceFails(t *testing.T) {
