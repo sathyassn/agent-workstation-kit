@@ -316,16 +316,13 @@ def show_record_change(
             )
         )
     else:
-        print(f"REPLACE {target}; known field changes (custom lines omitted):")
+        print(f"REPLACE {target}; the known fields that differ, with their new values (old values and custom lines omitted):")
         new_fields = extract_known_fields(content)
         old_fields = extract_known_fields(old) if old is not None else {}
         shown = False
         for key in RECORD_FIELDS:
-            old_val = old_fields.get(key)
             new_val = new_fields.get(key, "")
-            if old_val != new_val:
-                if old_val is not None:
-                    print(f"-{key} = {toml_string(old_val)}")
+            if old_fields.get(key) != new_val:
                 print(f"+{key} = {toml_string(new_val)}")
                 shown = True
         if not shown:

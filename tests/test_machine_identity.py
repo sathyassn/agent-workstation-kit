@@ -419,7 +419,7 @@ class MachineIdentityTests(unittest.TestCase):
             self.assertEqual(before, self.snapshot(top))
         text = stdout.getvalue()
         self.assertIn("Names now: static hostname old-host, transient hostname old-host, pretty name Old", text)
-        self.assertIn('-display_name = "Borealis"', text)
+        self.assertNotIn("Borealis", text)
         self.assertIn('+display_name = "Atlas"', text)
         self.assertIn("NOTE", text)
         self.assertIn("identity.toml from mode 0640 to 0644", text)
@@ -668,7 +668,8 @@ class MachineIdentityTests(unittest.TestCase):
                  self.assertRaisesRegex(OSError, "symbolic link|Not a directory"):
                 machine_identity.atomic_install(linked_dir / "identity.toml", self.record("Atlas"))
 
-    # Point 12: show only known identity fields, never a person's custom lines.
+    # Point 12: name only the known identity fields that differ, never an old
+    # value or a custom line of a record that the kit did not write.
     def test_preview_omits_custom_user_lines_and_shows_only_known_fields(self) -> None:
         argv = ["install-machine-identity.py", *self.command("Atlas")[1:]]
         names = {"static hostname": "old-host", "transient hostname": "old-host", "pretty name": "Old"}
@@ -688,7 +689,7 @@ class MachineIdentityTests(unittest.TestCase):
                  redirect_stdout(stdout):
                 self.assertEqual(0, machine_identity.main())
         text = stdout.getvalue()
-        self.assertIn('-display_name = "Borealis"', text)
+        self.assertNotIn("Borealis", text)
         self.assertIn('+display_name = "Atlas"', text)
         self.assertNotIn("SECRET_OWNER_NOTE", text)
         self.assertNotIn("custom_secret", text)
