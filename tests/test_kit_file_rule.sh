@@ -105,8 +105,27 @@ kit_install_file test "$work/new-1" "$target" root root 0640 >/dev/null
 before=$(snapshot "$work/etc")
 out=$(kit_check_file "$target" "$work/new-1")
 grep -Fq "SAME $target" <<<"$out" || fail "the check of the same content printed: $out"
-kit_install_file test "$work/new-1" "$target" root root 0644 >/dev/null
+kit_install_file test "$work/new-1" "$target" root root 0640 >/dev/null
 [[ "$(snapshot "$work/etc")" == "$before" ]] || fail 'the install of the same content changed the file or its mode'
+
+# 2b. The same content with a wrong mode or owner is installed again, after a
+#     copy is kept: its owner could otherwise change the file later.
+access_target="$work/etc/app/access.rules"
+cp "$work/new-1" "$access_target"
+chmod 0666 "$access_target"
+(
+  KIT_BACKUP_ROOT="$work/access-backups"
+  kit_install_file test "$work/new-1" "$access_target" root root 0644 >/dev/null
+)
+[[ "$(kit_file_mode "$access_target")" == 644 ]] || fail "the same content kept mode $(kit_file_mode "$access_target")"
+[[ -n "$(find "$work/access-backups" -type f -name access.rules)" ]] || fail 'no copy was kept of the file with the wrong mode'
+: >"$changes_log"
+(
+  KIT_BACKUP_ROOT="$work/access-backups"
+  kit_file_access() { printf 'agent-01:agent-01 644\n'; }
+  kit_install_file test "$work/new-1" "$access_target" root root 0644 >/dev/null
+)
+grep -Fq 'install -o root -g root -m 0644' "$changes_log" || fail 'the same content of another owner was left as it is'
 
 # 3. A file that the kit wrote, with new content from the kit: the check shows
 #    the difference and passes; the install keeps a copy with its mode.
@@ -974,6 +993,11 @@ fi
 ac_root="$work/ac-order"
 mkdir -p "$ac_root/home/agent-01" "$ac_root/etc/polkit-1/rules.d"
 chmod 0755 "$ac_root/home/agent-01"
+# The deny rule has the right content, but every account can write it.
+ac_rule="$ac_root/etc/polkit-1/rules.d/10-agent-workstation-deny.rules"
+cp "$repo_dir/config/polkit/10-agent-workstation-deny.rules" "$ac_rule"
+chmod 0666 "$ac_rule"
+ac_out="$work/ac-order.out"
 ac_order_log="$work/ac-order.log"
 : >"$ac_order_log"
 (
@@ -1011,8 +1035,10 @@ ac_order_log="$work/ac-order.log"
   }
   useradd() { return 0; }
   usermod() { return 0; }
-  main --agent agent-01 --apply >/dev/null
+  main --agent agent-01 --apply >"$ac_out"
 )
+[[ "$(kit_file_mode "$ac_rule")" == 644 ]] || fail "setup-accounts-linux.sh left the polkit rule at mode $(kit_file_mode "$ac_rule")"
+grep -Fq "REPLACE $ac_rule: the content is the same" "$ac_out" || fail "the check did not name the wrong mode of the polkit rule: $(cat "$ac_out")"
 grep -Fq 'rollback-before-groupadd' "$ac_order_log" || \
   fail "setup-accounts-linux.sh did not persist rollback info before groupadd: $(cat "$ac_order_log")"
 grep -Fq 'missing-rollback-before-groupadd' "$ac_order_log" && \

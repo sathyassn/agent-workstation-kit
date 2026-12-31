@@ -443,13 +443,16 @@ kit_record_written() {
 
 # kit_install_file NAME NEW TARGET OWNER GROUP MODE puts the content of NEW at
 # TARGET after verifying TARGET's type, parent folders, and approved state right
-# before atomic replacement. A file with the same content is left as it is.
-# Before it replaces a file, it keeps and syncs a copy.
+# before atomic replacement. A file with the same content, owner, group and
+# mode is left as it is. Before it replaces a file, it keeps and syncs a copy.
 kit_install_file() {
   local name=$1 new=$2 target=$3 owner=$4 group=$5 mode=$6
   local state new_hash before_hash='' before_identity='' parent staged staged_hash recheck_state
   new_hash=$(kit_sha256 "$new")
   state=$(kit_file_state "$target" "$new")
+  if [[ "$state" == same ]] && ! kit_file_has_access "$target" "$owner" "$group" "$mode"; then
+    state=kit
+  fi
   case "$state" in
     unsafe_parent)
       die "STOP $target has a symbolic link in a parent folder ($(kit_parent_has_symlink "$target" || true))."

@@ -199,7 +199,7 @@ polkit_target="${polkit_dir}/10-agent-workstation-deny.rules"
 polkit_present=false
 [[ ! -d "$polkit_dir" ]] || polkit_present=true
 if [[ "$polkit_present" == true || "$APPLY_CHANGES" != true ]]; then
-  kit_check_file "$polkit_target" "$polkit_rule" || die 'Nothing was changed.'
+  kit_check_file "$polkit_target" "$polkit_rule" root root 0644 || die 'Nothing was changed.'
 fi
 
 # Persist rollback information (old home modes, home identities, prior group
