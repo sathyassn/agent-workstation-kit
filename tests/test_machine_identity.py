@@ -748,6 +748,25 @@ class MachineIdentityTests(unittest.TestCase):
                 lines,
             )
 
+    def test_set_os_names_accepts_the_transient_name_that_its_static_step_set(self) -> None:
+        # hostnamectl set-hostname --static also sets the transient name.
+        old_names = {"static hostname": "old-host", "transient hostname": "old-host", "pretty name": "Old"}
+        args = mock.Mock(platform="linux", hostname="ac-ws-001", display_name="Atlas")
+        live = {"--static": "old-host", "--transient": "old-host", "--pretty": "Old"}
+
+        def fake_hostnamectl(cmd, **_kwargs):
+            if cmd[:2] == ["hostnamectl", "hostname"]:
+                return subprocess.CompletedProcess(cmd, 0, live[cmd[2]] + "\n", "")
+            self.assertEqual(["hostnamectl", "set-hostname"], cmd[:2])
+            live[cmd[3]] = cmd[2]
+            if cmd[3] == "--static":
+                live["--transient"] = cmd[2]
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(machine_identity.subprocess, "run", side_effect=fake_hostnamectl):
+            machine_identity.set_os_names(args, prior_names=old_names)
+        self.assertEqual({"--static": "ac-ws-001", "--transient": "ac-ws-001", "--pretty": "Atlas"}, live)
+
     def test_set_os_names_stops_on_edit_between_commands(self) -> None:
         # Final point 6: check and save each name right before changing it; an
         # edit to transient hostname between step 1 and step 2 stops before step 2.

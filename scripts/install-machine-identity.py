@@ -574,7 +574,8 @@ def set_os_names(
         if live_val is None:
             _append_journal_line(journal_path, f"unreadable\t{key}\t\t{new_val}")
             raise OSError(f"cannot read current {key} right before changing it")
-        if prior_names is not None and key in prior_names and live_val != prior_names[key]:
+        # An earlier step can already have set the new value: --static also sets --transient.
+        if prior_names is not None and key in prior_names and live_val not in (prior_names[key], new_val):
             _append_journal_line(journal_path, f"changed\t{key}\t{prior_names[key]}\t{live_val}")
             raise OSError(
                 f"{key} changed from {prior_names[key]!r} to {live_val!r} right before changing it"
