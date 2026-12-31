@@ -231,8 +231,10 @@ func (t configTarget) checkUnchangedSnapshot(snap configSnapshot) error {
 // files), verifying snap right before publication and using atomic no-clobber
 // creation when the target was absent.
 func (t configTarget) publishSnapshot(snap configSnapshot, rendered []byte, perm fs.FileMode) error {
-	parent := filepath.Dir(t.real)
-	if err := os.MkdirAll(parent, 0o700); err != nil {
+	if err := engine.CreateFoldersNoFollow(filepath.Dir(t.real)); err != nil {
+		if errors.Is(err, engine.ErrPathLink) {
+			return t.notPlainErr(err)
+		}
 		return fmt.Errorf("create folder for %s: %w", t.given, err)
 	}
 	err := engine.ReplaceFilePreservingMetadataChecked(

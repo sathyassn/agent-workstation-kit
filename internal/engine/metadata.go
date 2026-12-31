@@ -234,6 +234,12 @@ func ReadFileMetadata(f *os.File) (FileMetadata, error) {
 	return readFileMetadata(f)
 }
 
+// CreateFoldersNoFollow creates the missing folders of the absolute path dir
+// with owner-only rights. A link on the way is ErrPathLink and is not followed.
+func CreateFoldersNoFollow(dir string) error {
+	return (&Engine{}).createTargetParents(dir)
+}
+
 // EqualFileMetadata reports whether a and b hold the same captured extended
 // attributes, dropped OS attribute names, and ACL state.
 func EqualFileMetadata(a, b FileMetadata) bool {

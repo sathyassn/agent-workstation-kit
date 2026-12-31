@@ -372,6 +372,32 @@ func TestConfigSetRefusesPathThatNamesAFolder(t *testing.T) {
 	sameTree(t, "refused set", before, snapshotTree(t, dir))
 }
 
+// TestConfigTargetMakesNoFolderThroughALink shows that a link put in the place
+// of a missing folder before publication gets no folder made behind it.
+func TestConfigTargetMakesNoFolderThroughALink(t *testing.T) {
+	t.Parallel()
+	base, outside := t.TempDir(), t.TempDir()
+	target, err := resolveConfigTarget(filepath.Join(base, "a", "b", "user.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(base, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.publishSnapshot(configSnapshot{}, []byte("a = 1\n"), 0o600); ExitCodeFor(err) != contract.ExitRefused {
+		t.Errorf("err=%v, want a refusal", err)
+	}
+	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+		t.Fatalf("folder behind the link holds %v (err=%v), want nothing", entries, err)
+	}
+	if err := os.Remove(filepath.Join(base, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.publishSnapshot(configSnapshot{}, []byte("a = 1\n"), 0o600); err != nil {
+		t.Fatalf("missing folders without a link: %v", err)
+	}
+}
+
 // TestConfigSetReportsKeptCopyWhenReplaceFails covers Point 9: once the backup
 // copy is durable, a replacement error still names the exact path of the copy.
 func TestConfigSetReportsKeptCopyWhenReplaceFails(t *testing.T) {
