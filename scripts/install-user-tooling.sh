@@ -186,7 +186,7 @@ elif [[ -f "$mise_lock" ]]; then
   lock_copies=("$mise_lock".before-install-*)
   newest_copy=''
   [[ -e "${lock_copies[0]}" ]] && newest_copy=${lock_copies[${#lock_copies[@]}-1]}
-  if [[ -n "$newest_copy" ]] && cmp -s -- "$mise_lock" "$newest_copy"; then
+  if [[ -f "$newest_copy" && ! -L "$newest_copy" && ! "$newest_copy" -ef "$mise_lock" ]] && cmp -s -- "$mise_lock" "$newest_copy"; then
     log "SAME $mise_lock as its kept copy $newest_copy; no new copy"
   elif [[ "$APPLY_CHANGES" == true ]]; then
     lock_copy="$mise_lock.before-install-$(date -u +%Y%m%dT%H%M%SZ)"

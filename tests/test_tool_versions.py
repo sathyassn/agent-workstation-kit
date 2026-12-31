@@ -156,6 +156,24 @@ class UserToolingTests(unittest.TestCase):
                 self.assertEqual((ROOT / "config/mise.toml").read_bytes(), self.config.read_bytes())
                 self.assertIn("Claude Code 2.1.355", result.stdout)
 
+    def test_a_link_to_the_lock_file_is_no_kept_copy_of_it(self):
+        lock = self.config.with_name("mise.lock")
+        lock.parent.mkdir(parents=True)
+        lock.write_text("# lock of the person\n")
+        for kind, make in (("symbolic", Path.symlink_to), ("hard", Path.hardlink_to)):
+            with self.subTest(kind=kind):
+                for earlier in lock.parent.glob("mise.lock.before-install-*"):
+                    earlier.unlink()
+                link = lock.with_name("mise.lock.before-install-20260101T000000Z")
+                make(link, lock)
+                result = self.run_script("--apply")
+                self.assertEqual(0, result.returncode, result.stderr)
+                copies = set(lock.parent.glob("mise.lock.before-install-*")) - {link}
+                self.assertEqual(1, len(copies), result.stdout)
+                copy = copies.pop()
+                self.assertFalse(copy.is_symlink() or copy.samefile(lock))
+                self.assertEqual("# lock of the person\n", copy.read_text())
+
     def test_a_preview_asks_mise_for_nothing(self):
         result = self.run_script()
         self.assertEqual(0, result.returncode, result.stderr)
