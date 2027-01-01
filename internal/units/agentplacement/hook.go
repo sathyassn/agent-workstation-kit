@@ -199,9 +199,8 @@ func placingBody(kind shellKind, wrapper string, version blockVersion) string {
 	place := func(login string, passOn bool) string {
 		s, extraArg, extraUnset := start, "", ""
 		if version == blockAccountShell && kind == shellBash {
-			s = strings.TrimSuffix(startScript, "exec \"$3\" \"$4\"\n") +
-				"if [ -n \"${6:-}\" ]; then\n  set -- \"$1\" \"$2\" \"$3\" \"$4\" \"$(command -v -- \"$6\" 2>/dev/null)\"\n  case $5 in /*) exec \"$5\" \"$4\" ;; esac\nfi\nexec \"$3\" \"$4\"\n"
-			extraArg, extraUnset = ` "$_wskit_fallback"`, " _wskit_fallback"
+			s = strings.TrimSuffix(startScript, "exec \"$3\" \"$4\"\n") + "exec \"$6\" \"$4\"\n"
+			extraArg, extraUnset = ` "$_wskit_old"`, " _wskit_old"
 		}
 		run := "exec /bin/sh -c " + shellQuote(s) + " wskit " + shellQuote(timedStart) + " " + w +
 			" \"$_wskit_shell\" \"$_wskit_flags\" \"$SHLVL\"" + extraArg
@@ -245,53 +244,39 @@ func placingBody(kind shellKind, wrapper string, version blockVersion) string {
 		"            esac\n" +
 		"            case $_wskit_shell in /*) ;; *) _wskit_shell=$BASH ;; esac\n"
 	if version == blockAccountShell {
-		// sshd and login start the account's shell with a leading dash and set
-		// SHELL to it; bash sets BASH from the account's passwd shell before
-		// /etc/profile can reorder PATH. For -bash only, check both BASH and
-		// SHELL under three rules (absolute, same base name, executable regular
-		// file): take the path when both agree or only one holds; when both hold
-		// and differ, the PATH decides. Who sets SHELL to another bash gets it
-		// only when BASH does not name a valid bash. If the shell chosen from BASH
-		// or SHELL does not confirm its start, the second try outside the ceiling
-		// falls back to the PATH lookup. Bash without the dash and zsh stay
-		// unchanged from b0876e8a5965.
+		// Compute OLD above with the exact lines of b0876e8a5965, save it in
+		// _wskit_old, and then compute NEW for -bash only from BASH and SHELL
+		// (absolute, same base name, executable regular file: take it when both
+		// agree or only one holds; when both hold and differ, keep OLD). First
+		// try runs _wskit_shell (NEW, or OLD when no NEW); if it does not confirm
+		// its start, the second try outside the ceiling runs _wskit_old (OLD),
+		// carried along as a value with no second lookup. Bash without the dash
+		// and zsh stay unchanged from b0876e8a5965.
 		// Known limit: who starts another bash by hand as a login shell
 		// (exec -l) than the account's own can get the account's shell.
-		findBash = "            _wskit_shell=${0#-}\n" +
-			"            _wskit_fallback=\n" +
+		findBash += "            _wskit_old=$_wskit_shell\n" +
 			"            case $0 in\n" +
 			"              -/*) ;;\n" +
 			"              -*)\n" +
+			"                _wskit_name=${0#-}\n" +
 			"                _wskit_bash=\n" +
 			"                case ${BASH:-} in\n" +
-			"                  /*) [ \"${BASH##*/}\" = \"$_wskit_shell\" ] && [ -f \"$BASH\" ] && [ -x \"$BASH\" ] && _wskit_bash=$BASH ;;\n" +
+			"                  /*) [ \"${BASH##*/}\" = \"$_wskit_name\" ] && [ -f \"$BASH\" ] && [ -x \"$BASH\" ] && _wskit_bash=$BASH ;;\n" +
 			"                esac\n" +
 			"                _wskit_env=\n" +
 			"                case ${SHELL:-} in\n" +
-			"                  /*) [ \"${SHELL##*/}\" = \"$_wskit_shell\" ] && [ -f \"$SHELL\" ] && [ -x \"$SHELL\" ] && _wskit_env=$SHELL ;;\n" +
+			"                  /*) [ \"${SHELL##*/}\" = \"$_wskit_name\" ] && [ -f \"$SHELL\" ] && [ -x \"$SHELL\" ] && _wskit_env=$SHELL ;;\n" +
 			"                esac\n" +
 			"                if [ -n \"$_wskit_bash\" ] && [ -n \"$_wskit_env\" ]; then\n" +
-			"                  if [ \"$_wskit_bash\" = \"$_wskit_env\" ]; then\n" +
-			"                    _wskit_fallback=$_wskit_shell\n" +
-			"                    _wskit_shell=$_wskit_bash\n" +
-			"                  else\n" +
-			"                    _wskit_shell=$(command -v -- \"$_wskit_shell\" 2>/dev/null)\n" +
-			"                  fi\n" +
+			"                  [ \"$_wskit_bash\" = \"$_wskit_env\" ] && _wskit_shell=$_wskit_bash\n" +
 			"                elif [ -n \"$_wskit_bash\" ]; then\n" +
-			"                  _wskit_fallback=$_wskit_shell\n" +
 			"                  _wskit_shell=$_wskit_bash\n" +
 			"                elif [ -n \"$_wskit_env\" ]; then\n" +
-			"                  _wskit_fallback=$_wskit_shell\n" +
 			"                  _wskit_shell=$_wskit_env\n" +
-			"                else\n" +
-			"                  _wskit_shell=$(command -v -- \"$_wskit_shell\" 2>/dev/null)\n" +
 			"                fi\n" +
-			"                unset _wskit_bash _wskit_env\n" +
+			"                unset _wskit_name _wskit_bash _wskit_env\n" +
 			"                ;;\n" +
-			"              /*) ;;\n" +
-			"              *) _wskit_shell=$(command -v -- \"$_wskit_shell\" 2>/dev/null) ;;\n" +
-			"            esac\n" +
-			"            case $_wskit_shell in /*) ;; *) _wskit_shell=$BASH ;; esac\n"
+			"            esac\n"
 	}
 	return head +
 		"if [ -n \"${BASH_VERSION:-}\" ] && [ -z \"${POSIXLY_CORRECT+x}\" ]; then\n" +

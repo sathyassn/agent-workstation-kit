@@ -130,8 +130,9 @@ func (j *journey) wantPlaced(name, log, shell, args string) {
 	}
 }
 
-func (j *journey) wantPlacedSameFile(name, log, shell, args string) {
+func (j *journey) wantPlacedLoginSameFile(name, log, shell string) {
 	j.t.Helper()
+	const args = "-il"
 	lines := strings.Split(strings.TrimSpace(log), "\n")
 	lines = slices.DeleteFunc(lines, func(l string) bool { return strings.Contains(l, triedWord) })
 	if len(lines) != 1 || lines[0] == "" {
@@ -196,7 +197,7 @@ func testDedicatedAccountJourney(t *testing.T, osName string) {
 	// and invokes it with a leading dash.
 	bash := modernBash(t)
 	log, _ := j.shell("-bash", bash, []string{"-i"}, "SHELL="+bash, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22")
-	j.wantPlacedSameFile("bash login over SSH", log, bash, "-il")
+	j.wantPlacedLoginSameFile("bash login over SSH", log, bash)
 	// A terminal app that starts interactive non-login shells.
 	log, _ = j.shell("bash", bash, []string{"-i"})
 	j.wantPlaced("bash interactive non-login", log, bashPath(t), "-i")
@@ -326,7 +327,7 @@ func testLoginPathOrder(t *testing.T, osName string) {
 			own.stdin = "printf 'ran|%s|%s|%s\\n' \"${FAKE_CEILING:-0}\" \"${" + guardVar + ":-0}\" \"${BASH_VERSION:-}\" >" + shellQuote(ranOut) + "\nexit 0\n"
 			log, stderr := own.shell("-bash", bash, []string{"-i"}, tc.extraEnv...)
 			assertMissing(t, decoyHit)
-			own.wantPlacedSameFile(tc.name, log, bash, "-il")
+			own.wantPlacedLoginSameFile(tc.name, log, bash)
 			got, err := os.ReadFile(ranOut) //nolint:gosec // test file
 			if err != nil {
 				t.Fatalf("%s: restarted shell did not run stdin (%v; stderr=%q; log=%q)", tc.name, err, stderr, log)
@@ -343,23 +344,46 @@ func TestLoginPathOrderMac(t *testing.T)   { testLoginPathOrder(t, darwinOS) }
 func TestLoginPathOrderLinux(t *testing.T) { testLoginPathOrder(t, linuxOS) }
 
 // An account whose login shell is a wrapper named bash that starts the real
-// bash as -bash and rejects -il must still reach a working login shell: the
-// first try tries the wrapper inside the ceiling, fails to confirm its start,
-// and the second try outside the ceiling falls back to the real bash on PATH.
-// Red on dee80f56716b, green after.
+// bash as -bash and rejects -il must still reach the exact shell that
+// b0876e8a5965 would have started: the first try tries the wrapper inside the
+// ceiling, fails to confirm its start, and the second try outside the ceiling
+// runs the old shell carried along from the original bash (keeping its command
+// hash and $BASH fallback).
 func testLoginWrapperFallback(t *testing.T, osName string) {
 	bash := modernBash(t)
 	bashVerRaw, err := exec.CommandContext(t.Context(), bash, "-c", "echo $BASH_VERSION").Output() // #nosec G204 -- real shell binary
 	must(t, err)
 	wantBashVer := strings.TrimSpace(string(bashVerRaw))
+	zsh := zshPath(t)
+
+	noBashPath := func(t *testing.T, j *journey) string {
+		t.Helper()
+		noBashDir := t.TempDir()
+		for _, tool := range []string{"sleep", "cat", "id", "grep", "awk", "sed", "tr", "cut", "head", "mkdir", "rmdir", "rm", "uname"} {
+			if p, err := exec.LookPath(tool); err == nil {
+				_ = os.Symlink(p, filepath.Join(noBashDir, tool))
+			}
+		}
+		if osName == linuxOS {
+			if toolsDir, ok := strings.CutPrefix(j.env[1], "PATH="); ok {
+				return strings.Split(toolsDir, ":")[0] + ":" + noBashDir
+			}
+		}
+		return noBashDir
+	}
+
+	writeWrapper := func(t *testing.T) (string, string) {
+		t.Helper()
+		wrapDir := t.TempDir()
+		wrapBash := filepath.Join(wrapDir, "bash")
+		writeExec(t, wrapBash, "#!"+bash+"\ncase \" $* \" in\n  *\" -il \"*) exit 2 ;;\nesac\nexec -a -bash "+shellQuote(bash)+" \"$@\"\n")
+		return wrapDir, wrapBash
+	}
 
 	t.Run("real_bash_on_path", func(t *testing.T) {
 		j := newJourney(t, osName, contract.TopologySeparate)
 		j.needsPlacement()
-
-		wrapDir := t.TempDir()
-		wrapBash := filepath.Join(wrapDir, "bash")
-		writeExec(t, wrapBash, "#!"+bash+"\ncase \" $* \" in\n  *\" -il \"*) exit 2 ;;\nesac\nexec -a -bash "+shellQuote(bash)+" \"$@\"\n")
+		_, wrapBash := writeWrapper(t)
 
 		realDir := t.TempDir()
 		must(t, os.Symlink(bash, filepath.Join(realDir, "bash")))
@@ -376,7 +400,7 @@ func testLoginWrapperFallback(t *testing.T, osName string) {
 		own.t = t
 		own.stdin = "printf 'ran|%s|%s|%s\\n' \"${FAKE_CEILING:-0}\" \"${" + guardVar + ":-0}\" \"${BASH_VERSION:-}\" >" + shellQuote(ranOut) + "\nexit 0\n"
 		log, stderr := own.shell("-bash", wrapBash, []string{"-i"}, "SHELL="+wrapBash, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22")
-		own.wantPlacedSameFile("first try uses wrapper", log, wrapBash, "-il")
+		own.wantPlacedLoginSameFile("first try uses wrapper", log, wrapBash)
 		if got := strings.Count(stderr, "outside the agent-work ceiling"); got != 1 {
 			t.Fatalf("outside warning count = %d, want 1 (stderr=%q)", got, stderr)
 		}
@@ -390,6 +414,78 @@ func testLoginWrapperFallback(t *testing.T, osName string) {
 		}
 	})
 
+	// Red on 7344aae7b8bb, green after: a profile that pins bash in the original
+	// shell's command hash table must keep that hashed binary on the second try,
+	// instead of re-resolving PATH in /bin/sh and hitting another bash first on PATH.
+	t.Run("hashed", func(t *testing.T) {
+		j := newJourney(t, osName, contract.TopologySeparate)
+		j.needsPlacement()
+		_, wrapBash := writeWrapper(t)
+
+		decoyDir := t.TempDir()
+		decoyHit := filepath.Join(t.TempDir(), "decoy-hit")
+		writeExec(t, filepath.Join(decoyDir, "bash"), "#!/bin/sh\necho decoy >"+shellQuote(decoyHit)+"\nexit 99\n")
+		newPath := decoyDir + ":/usr/bin:/bin"
+		if osName == linuxOS {
+			if toolsDir, ok := strings.CutPrefix(j.env[1], "PATH="); ok {
+				newPath = decoyDir + ":" + toolsDir
+			}
+		}
+		// Set PATH first (which clears bash's hash table), then hash -p pins the
+		// real bash right before the hook runs.
+		prependFile(t, filepath.Join(j.home, ".profile"),
+			"BASH="+shellQuote(wrapBash)+"\nPATH="+shellQuote(newPath)+"; export PATH\nhash -p "+shellQuote(bash)+" bash\n")
+
+		ranOut := filepath.Join(t.TempDir(), "ran.out")
+		own := *j
+		own.t = t
+		own.stdin = "printf 'ran|%s|%s|%s\\n' \"${FAKE_CEILING:-0}\" \"${" + guardVar + ":-0}\" \"${BASH_VERSION:-}\" >" + shellQuote(ranOut) + "\nexit 0\n"
+		log, stderr := own.shell("-bash", wrapBash, []string{"-i"}, "SHELL="+wrapBash, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22")
+		assertMissing(t, decoyHit)
+		own.wantPlacedLoginSameFile("first try uses wrapper", log, wrapBash)
+		if got := strings.Count(stderr, "outside the agent-work ceiling"); got != 1 {
+			t.Fatalf("outside warning count = %d, want 1 (stderr=%q)", got, stderr)
+		}
+		got, err := os.ReadFile(ranOut) //nolint:gosec // test file
+		if err != nil {
+			t.Fatalf("fallback shell did not run stdin (%v; stderr=%q; log=%q)", err, stderr, log)
+		}
+		want := "ran|0|0|" + wantBashVer + "\n"
+		if string(got) != want {
+			t.Fatalf("fallback shell wrote %q, want %q (stderr=%q)", got, want, stderr)
+		}
+	})
+
+	// Red on 7344aae7b8bb, green after: when no bash is on PATH, SHELL names a
+	// wrapper that rejects -il, and BASH names the account's zsh, b0876e8a5965
+	// fell back to $BASH (zsh); carrying OLD along keeps that exact fallback.
+	t.Run("zsh_fallback", func(t *testing.T) {
+		j := newJourney(t, osName, contract.TopologySeparate)
+		j.needsPlacement()
+		_, wrapBash := writeWrapper(t)
+
+		prependFile(t, filepath.Join(j.home, ".profile"),
+			"BASH="+shellQuote(zsh)+"\nPATH="+shellQuote(noBashPath(t, j))+"; export PATH\n")
+
+		ranOut := filepath.Join(t.TempDir(), "ran.out")
+		own := *j
+		own.t = t
+		own.stdin = "printf 'ran|%s|%s|%s\\n' \"${FAKE_CEILING:-0}\" \"${" + guardVar + ":-0}\" \"${ZSH_VERSION:+zsh}\" >" + shellQuote(ranOut) + "\nexit 0\n"
+		log, stderr := own.shell("-bash", wrapBash, []string{"-i"}, "SHELL="+wrapBash, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22")
+		own.wantPlacedLoginSameFile("first try uses wrapper", log, wrapBash)
+		if got := strings.Count(stderr, "outside the agent-work ceiling"); got != 1 {
+			t.Fatalf("outside warning count = %d, want 1 (stderr=%q)", got, stderr)
+		}
+		got, err := os.ReadFile(ranOut) //nolint:gosec // test file
+		if err != nil {
+			t.Fatalf("fallback zsh did not run stdin (%v; stderr=%q; log=%q)", err, stderr, log)
+		}
+		const want = "ran|0|0|zsh\n"
+		if string(got) != want {
+			t.Fatalf("fallback zsh wrote %q, want %q (stderr=%q)", got, want, stderr)
+		}
+	})
+
 	for _, tc := range []struct {
 		name      string
 		sameOnBin bool
@@ -400,10 +496,7 @@ func testLoginWrapperFallback(t *testing.T, osName string) {
 		t.Run(tc.name, func(t *testing.T) {
 			j := newJourney(t, osName, contract.TopologySeparate)
 			j.needsPlacement()
-
-			wrapDir := t.TempDir()
-			wrapBash := filepath.Join(wrapDir, "bash")
-			writeExec(t, wrapBash, "#!"+bash+"\ncase \" $* \" in\n  *\" -il \"*) exit 2 ;;\nesac\nexec -a -bash "+shellQuote(bash)+" \"$@\"\n")
+			wrapDir, wrapBash := writeWrapper(t)
 
 			basePath := "/usr/bin:/bin"
 			if osName == linuxOS {
@@ -411,22 +504,9 @@ func testLoginWrapperFallback(t *testing.T, osName string) {
 					basePath = toolsDir
 				}
 			}
-			var newPath string
+			newPath := noBashPath(t, j)
 			if tc.sameOnBin {
 				newPath = wrapDir + ":" + basePath
-			} else {
-				noBashDir := t.TempDir()
-				for _, tool := range []string{"sleep", "cat", "id", "grep", "awk", "sed", "tr", "cut", "head", "mkdir", "rm", "uname"} {
-					if p, err := exec.LookPath(tool); err == nil {
-						_ = os.Symlink(p, filepath.Join(noBashDir, tool))
-					}
-				}
-				newPath = noBashDir
-				if osName == linuxOS {
-					if toolsDir, ok := strings.CutPrefix(j.env[1], "PATH="); ok {
-						newPath = strings.Split(toolsDir, ":")[0] + ":" + noBashDir
-					}
-				}
 			}
 			prependFile(t, filepath.Join(j.home, ".profile"), "BASH="+shellQuote(wrapBash)+"\nPATH="+shellQuote(newPath)+"; export PATH\n")
 
@@ -435,7 +515,7 @@ func testLoginWrapperFallback(t *testing.T, osName string) {
 			own.t = t
 			own.stdin = "echo ran >" + shellQuote(ranOut) + "\nexit 0\n"
 			log, _ := own.shell("-bash", wrapBash, []string{"-i"}, "SHELL="+wrapBash, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22")
-			own.wantPlacedSameFile("first try uses wrapper", log, wrapBash, "-il")
+			own.wantPlacedLoginSameFile("first try uses wrapper", log, wrapBash)
 			assertMissing(t, ranOut)
 		})
 	}
