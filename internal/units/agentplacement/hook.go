@@ -197,8 +197,14 @@ func placingBody(kind shellKind, wrapper string, version blockVersion) string {
 		// With a 0 the wrapper started this shell outside, and it said why.
 		"if [ -z \"${" + guardVar + ":-}\" ]; then\n" + indent("  ", outside) + "fi\n"
 	place := func(login string, passOn bool) string {
-		run := "exec /bin/sh -c " + shellQuote(start) + " wskit " + shellQuote(timedStart) + " " + w +
-			" \"$_wskit_shell\" \"$_wskit_flags\" \"$SHLVL\""
+		s, extraArg, extraUnset := start, "", ""
+		if version == blockAccountShell && kind == shellBash {
+			s = strings.TrimSuffix(startScript, "exec \"$3\" \"$4\"\n") +
+				"if [ -n \"${6:-}\" ]; then\n  set -- \"$1\" \"$2\" \"$3\" \"$4\" \"$(command -v -- \"$6\" 2>/dev/null)\"\n  case $5 in /*) exec \"$5\" \"$4\" ;; esac\nfi\nexec \"$3\" \"$4\"\n"
+			extraArg, extraUnset = ` "$_wskit_fallback"`, " _wskit_fallback"
+		}
+		run := "exec /bin/sh -c " + shellQuote(s) + " wskit " + shellQuote(timedStart) + " " + w +
+			" \"$_wskit_shell\" \"$_wskit_flags\" \"$SHLVL\"" + extraArg
 		if passOn && command != "" {
 			run = "if " + given + "; then\n      " + run + command + "\n    fi\n    " + run
 		}
@@ -214,7 +220,7 @@ func placingBody(kind shellKind, wrapper string, version blockVersion) string {
 			"  *)\n" + indent("    ", outside) +
 			"    ;;\n" +
 			"esac\n" +
-			"unset _wskit_shell _wskit_got\n"
+			"unset _wskit_shell _wskit_got" + extraUnset + "\n"
 	}
 	head := "# Starts interactive shells inside the agent-work ceiling.\n" +
 		"# Revert the agent-placement unit to remove this block.\n"
@@ -245,11 +251,14 @@ func placingBody(kind shellKind, wrapper string, version blockVersion) string {
 		// SHELL under three rules (absolute, same base name, executable regular
 		// file): take the path when both agree or only one holds; when both hold
 		// and differ, the PATH decides. Who sets SHELL to another bash gets it
-		// only when BASH does not name a valid bash. Bash without the dash and
-		// zsh stay unchanged from b0876e8a5965.
+		// only when BASH does not name a valid bash. If the shell chosen from BASH
+		// or SHELL does not confirm its start, the second try outside the ceiling
+		// falls back to the PATH lookup. Bash without the dash and zsh stay
+		// unchanged from b0876e8a5965.
 		// Known limit: who starts another bash by hand as a login shell
 		// (exec -l) than the account's own can get the account's shell.
 		findBash = "            _wskit_shell=${0#-}\n" +
+			"            _wskit_fallback=\n" +
 			"            case $0 in\n" +
 			"              -/*) ;;\n" +
 			"              -*)\n" +
@@ -263,13 +272,16 @@ func placingBody(kind shellKind, wrapper string, version blockVersion) string {
 			"                esac\n" +
 			"                if [ -n \"$_wskit_bash\" ] && [ -n \"$_wskit_env\" ]; then\n" +
 			"                  if [ \"$_wskit_bash\" = \"$_wskit_env\" ]; then\n" +
+			"                    _wskit_fallback=$_wskit_shell\n" +
 			"                    _wskit_shell=$_wskit_bash\n" +
 			"                  else\n" +
 			"                    _wskit_shell=$(command -v -- \"$_wskit_shell\" 2>/dev/null)\n" +
 			"                  fi\n" +
 			"                elif [ -n \"$_wskit_bash\" ]; then\n" +
+			"                  _wskit_fallback=$_wskit_shell\n" +
 			"                  _wskit_shell=$_wskit_bash\n" +
 			"                elif [ -n \"$_wskit_env\" ]; then\n" +
+			"                  _wskit_fallback=$_wskit_shell\n" +
 			"                  _wskit_shell=$_wskit_env\n" +
 			"                else\n" +
 			"                  _wskit_shell=$(command -v -- \"$_wskit_shell\" 2>/dev/null)\n" +

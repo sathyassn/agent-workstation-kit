@@ -342,6 +342,108 @@ func testLoginPathOrder(t *testing.T, osName string) {
 func TestLoginPathOrderMac(t *testing.T)   { testLoginPathOrder(t, darwinOS) }
 func TestLoginPathOrderLinux(t *testing.T) { testLoginPathOrder(t, linuxOS) }
 
+// An account whose login shell is a wrapper named bash that starts the real
+// bash as -bash and rejects -il must still reach a working login shell: the
+// first try tries the wrapper inside the ceiling, fails to confirm its start,
+// and the second try outside the ceiling falls back to the real bash on PATH.
+// Red on dee80f56716b, green after.
+func testLoginWrapperFallback(t *testing.T, osName string) {
+	bash := modernBash(t)
+	bashVerRaw, err := exec.CommandContext(t.Context(), bash, "-c", "echo $BASH_VERSION").Output() // #nosec G204 -- real shell binary
+	must(t, err)
+	wantBashVer := strings.TrimSpace(string(bashVerRaw))
+
+	t.Run("real_bash_on_path", func(t *testing.T) {
+		j := newJourney(t, osName, contract.TopologySeparate)
+		j.needsPlacement()
+
+		wrapDir := t.TempDir()
+		wrapBash := filepath.Join(wrapDir, "bash")
+		writeExec(t, wrapBash, "#!"+bash+"\ncase \" $* \" in\n  *\" -il \"*) exit 2 ;;\nesac\nexec -a -bash "+shellQuote(bash)+" \"$@\"\n")
+
+		realDir := t.TempDir()
+		must(t, os.Symlink(bash, filepath.Join(realDir, "bash")))
+		newPath := realDir + ":/usr/bin:/bin"
+		if osName == linuxOS {
+			if toolsDir, ok := strings.CutPrefix(j.env[1], "PATH="); ok {
+				newPath = realDir + ":" + toolsDir
+			}
+		}
+		prependFile(t, filepath.Join(j.home, ".profile"), "BASH="+shellQuote(wrapBash)+"\nPATH="+shellQuote(newPath)+"; export PATH\n")
+
+		ranOut := filepath.Join(t.TempDir(), "ran.out")
+		own := *j
+		own.t = t
+		own.stdin = "printf 'ran|%s|%s|%s\\n' \"${FAKE_CEILING:-0}\" \"${" + guardVar + ":-0}\" \"${BASH_VERSION:-}\" >" + shellQuote(ranOut) + "\nexit 0\n"
+		log, stderr := own.shell("-bash", wrapBash, []string{"-i"}, "SHELL="+wrapBash, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22")
+		own.wantPlacedSameFile("first try uses wrapper", log, wrapBash, "-il")
+		if got := strings.Count(stderr, "outside the agent-work ceiling"); got != 1 {
+			t.Fatalf("outside warning count = %d, want 1 (stderr=%q)", got, stderr)
+		}
+		got, err := os.ReadFile(ranOut) //nolint:gosec // test file
+		if err != nil {
+			t.Fatalf("fallback shell did not run stdin (%v; stderr=%q; log=%q)", err, stderr, log)
+		}
+		want := "ran|0|0|" + wantBashVer + "\n"
+		if string(got) != want {
+			t.Fatalf("fallback shell wrote %q, want %q (stderr=%q)", got, want, stderr)
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		sameOnBin bool
+	}{
+		{"same_file_on_path", true},
+		{"no_bash_on_path", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := newJourney(t, osName, contract.TopologySeparate)
+			j.needsPlacement()
+
+			wrapDir := t.TempDir()
+			wrapBash := filepath.Join(wrapDir, "bash")
+			writeExec(t, wrapBash, "#!"+bash+"\ncase \" $* \" in\n  *\" -il \"*) exit 2 ;;\nesac\nexec -a -bash "+shellQuote(bash)+" \"$@\"\n")
+
+			basePath := "/usr/bin:/bin"
+			if osName == linuxOS {
+				if toolsDir, ok := strings.CutPrefix(j.env[1], "PATH="); ok {
+					basePath = toolsDir
+				}
+			}
+			var newPath string
+			if tc.sameOnBin {
+				newPath = wrapDir + ":" + basePath
+			} else {
+				noBashDir := t.TempDir()
+				for _, tool := range []string{"sleep", "cat", "id", "grep", "awk", "sed", "tr", "cut", "head", "mkdir", "rm", "uname"} {
+					if p, err := exec.LookPath(tool); err == nil {
+						_ = os.Symlink(p, filepath.Join(noBashDir, tool))
+					}
+				}
+				newPath = noBashDir
+				if osName == linuxOS {
+					if toolsDir, ok := strings.CutPrefix(j.env[1], "PATH="); ok {
+						newPath = strings.Split(toolsDir, ":")[0] + ":" + noBashDir
+					}
+				}
+			}
+			prependFile(t, filepath.Join(j.home, ".profile"), "BASH="+shellQuote(wrapBash)+"\nPATH="+shellQuote(newPath)+"; export PATH\n")
+
+			ranOut := filepath.Join(t.TempDir(), "ran.out")
+			own := *j
+			own.t = t
+			own.stdin = "echo ran >" + shellQuote(ranOut) + "\nexit 0\n"
+			log, _ := own.shell("-bash", wrapBash, []string{"-i"}, "SHELL="+wrapBash, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22")
+			own.wantPlacedSameFile("first try uses wrapper", log, wrapBash, "-il")
+			assertMissing(t, ranOut)
+		})
+	}
+}
+
+func TestLoginWrapperFallbackMac(t *testing.T)   { testLoginWrapperFallback(t, darwinOS) }
+func TestLoginWrapperFallbackLinux(t *testing.T) { testLoginWrapperFallback(t, linuxOS) }
+
 // When $BASH or $SHELL has another base name (such as a zsh account starting -bash
 // by hand), is not absolute, is not executable, is a directory, or is missing, the
 // hook must fall back to the b0876e8a5965 PATH lookup.
