@@ -197,10 +197,10 @@ func placingBody(kind shellKind, wrapper string, version blockVersion) string {
 		// With a 0 the wrapper started this shell outside, and it said why.
 		"if [ -z \"${" + guardVar + ":-}\" ]; then\n" + indent("  ", outside) + "fi\n"
 	place := func(login string, passOn bool) string {
-		s, extraArg, extraUnset := start, "", ""
+		s, tryShell, extraArg, extraUnset := start, "$_wskit_shell", "", ""
 		if version == blockAccountShell && kind == shellBash {
 			s = strings.TrimSuffix(startScript, "exec \"$3\" \"$4\"\n") + "exec \"$6\" \"$4\"\n"
-			extraArg, extraUnset = ` "$_wskit_old"`, " _wskit_old"
+			tryShell, extraArg, extraUnset = "$_wskit_old", ` "$_wskit_old"`, " _wskit_old"
 		}
 		run := "exec /bin/sh -c " + shellQuote(s) + " wskit " + shellQuote(timedStart) + " " + w +
 			" \"$_wskit_shell\" \"$_wskit_flags\" \"$SHLVL\"" + extraArg
@@ -208,7 +208,7 @@ func placingBody(kind shellKind, wrapper string, version blockVersion) string {
 			run = "if " + given + "; then\n      " + run + command + "\n    fi\n    " + run
 		}
 		return "_wskit_got=0\n" +
-			"/bin/sh -c " + shellQuote(tryScript) + " wskit " + w + " \"$_wskit_shell\" </dev/null >/dev/null 2>&1 || _wskit_got=$?\n" +
+			"/bin/sh -c " + shellQuote(tryScript) + " wskit " + w + " \"" + tryShell + "\" </dev/null >/dev/null 2>&1 || _wskit_got=$?\n" +
 			"case $_wskit_got in\n" +
 			"  71) " + guardVar + "=1; export " + guardVar + " ;;\n" +
 			"  72)\n" +
@@ -245,16 +245,19 @@ func placingBody(kind shellKind, wrapper string, version blockVersion) string {
 		"            case $_wskit_shell in /*) ;; *) _wskit_shell=$BASH ;; esac\n"
 	if version == blockAccountShell {
 		// Compute OLD above with the exact lines of b0876e8a5965, save it in
-		// _wskit_old, and then compute NEW for -bash only from BASH and SHELL
-		// (absolute, same base name, executable regular file: take it when both
-		// agree or only one holds; when both hold and differ, keep OLD). First
-		// try runs _wskit_shell (NEW, or OLD when no NEW); if it does not confirm
+		// an unexported _wskit_old, and then compute NEW for -bash only from
+		// BASH and SHELL (absolute, same base name, executable regular file:
+		// take it when both agree or only one holds; when both hold and differ,
+		// keep OLD). tryScript checks _wskit_old, so a restart happens in
+		// exactly the cases where b0876e8a5965 restarts; the first try runs
+		// _wskit_shell (NEW, or OLD when no NEW), and if it does not confirm
 		// its start, the second try outside the ceiling runs _wskit_old (OLD),
 		// carried along as a value with no second lookup. Bash without the dash
 		// and zsh stay unchanged from b0876e8a5965.
 		// Known limit: who starts another bash by hand as a login shell
 		// (exec -l) than the account's own can get the account's shell.
-		findBash += "            _wskit_old=$_wskit_shell\n" +
+		findBash += "            unset _wskit_old\n" +
+			"            _wskit_old=$_wskit_shell\n" +
 			"            case $0 in\n" +
 			"              -/*) ;;\n" +
 			"              -*)\n" +

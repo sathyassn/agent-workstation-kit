@@ -486,6 +486,50 @@ func testLoginWrapperFallback(t *testing.T, osName string) {
 		}
 	})
 
+	// Red on 14891cd919f8, green after: when OLD is empty or not executable,
+	// b0876e8a5965 did not restart and kept the original shell open; even when
+	// SHELL names a wrapper that rejects -il, tryScript checks OLD so no restart
+	// happens and the original shell stays open outside the ceiling.
+	for _, tc := range []struct {
+		name string
+		old  string // value for BASH (becomes OLD when no bash is on PATH)
+	}{
+		{"old_empty", ""},
+		{"old_not_exec", "NONEXEC"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := newJourney(t, osName, contract.TopologySeparate)
+			j.needsPlacement()
+			_, wrapBash := writeWrapper(t)
+
+			oldVal := tc.old
+			if oldVal == "NONEXEC" {
+				oldVal = filepath.Join(t.TempDir(), "removed-bash")
+				write(t, oldVal, "#!/bin/sh\n") // mode 0600, not executable
+			}
+			prependFile(t, filepath.Join(j.home, ".profile"),
+				"BASH="+shellQuote(oldVal)+"\nPATH="+shellQuote(noBashPath(t, j))+"; export PATH\n")
+
+			ranOut := filepath.Join(t.TempDir(), "ran.out")
+			own := *j
+			own.t = t
+			own.stdin = "printf 'ran|%s|%s|%s\\n' \"${FAKE_CEILING:-0}\" \"${" + guardVar + ":-0}\" \"${BASH_VERSION:-}\" >" + shellQuote(ranOut) + "\nexit 0\n"
+			log, stderr := own.shell("-bash", wrapBash, []string{"-i"}, "SHELL="+wrapBash, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22")
+			own.wantOutside(tc.name, log)
+			if got := strings.Count(stderr, "outside the agent-work ceiling"); got != 1 {
+				t.Fatalf("outside warning count = %d, want 1 (stderr=%q)", got, stderr)
+			}
+			got, err := os.ReadFile(ranOut) //nolint:gosec // test file
+			if err != nil {
+				t.Fatalf("original shell did not stay open (%v; stderr=%q; log=%q)", err, stderr, log)
+			}
+			want := "ran|0|0|" + wantBashVer + "\n"
+			if string(got) != want {
+				t.Fatalf("original shell wrote %q, want %q (stderr=%q)", got, want, stderr)
+			}
+		})
+	}
+
 	for _, tc := range []struct {
 		name      string
 		sameOnBin bool
@@ -830,7 +874,7 @@ func TestAPlacedShellEndsAsItself(t *testing.T) {
 			j.withDash()
 		}
 		cmd := exec.CommandContext(t.Context(), s.path, "-i") // #nosec G204 -- test shells
-		cmd.Args[0], cmd.Env = s.argv0, j.env
+		cmd.Args[0], cmd.Env = s.argv0, append(slices.Clone(j.env), "_wskit_old=/outside/exported")
 		cmd.Stdin = strings.NewReader("env >" + shellQuote(left) + "; trap >>" + shellQuote(left) + "\nexit 7\n")
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		out, _ := cmd.CombinedOutput()
@@ -839,7 +883,7 @@ func TestAPlacedShellEndsAsItself(t *testing.T) {
 		}
 		data, err := os.ReadFile(left) //nolint:gosec // test file
 		must(t, err)
-		if text := string(data); strings.Contains(text, startVar) || strings.Contains(text, levelVar) || !strings.Contains(text, guardVar+"=1") || strings.Contains(text, "begun") {
+		if text := string(data); strings.Contains(text, startVar) || strings.Contains(text, levelVar) || !strings.Contains(text, guardVar+"=1") || strings.Contains(text, "begun") || (s.argv0 == "-bash" && strings.Contains(text, "_wskit_old")) {
 			t.Errorf("%s left this behind:\n%s", s.argv0, text)
 		}
 
