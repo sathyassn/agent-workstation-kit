@@ -81,9 +81,11 @@ jobs:
     name: Go (${{ matrix.os }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
-    # The longest measured run took 9 minutes, on macOS. The release check inside
-    # has its own limit of 15 minutes.
-    timeout-minutes: 30
+    # GitHub ended this job after 30 minutes on 31 December 2026, while the
+    # tests of internal/cli still ran on macOS. On a Mac of ours that package
+    # alone took 40 minutes, without the race detector. The release check
+    # inside keeps its own limit of 15 minutes.
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:

@@ -51,9 +51,9 @@ go-check: go-vet
 # every other package, taken as the set difference of the two lists, so a
 # new package always lands in one part.
 GO_UNITS_PACKAGES := ./internal/units/...
-# Ends a hang only. Go's own limit of 10 minutes per package is too short for
-# the crash sweeps on a busy Mac.
-GO_RACE_TIMEOUT := 45m
+# Caps each package's test run. internal/cli took 40 minutes on a Mac without
+# the race detector, and Go's own limit of 10 minutes is too short for it.
+GO_RACE_TIMEOUT := 120m
 go-test-core:
 	@all="$$(go list ./...)" || exit 1; \
 	units="$$(go list $(GO_UNITS_PACKAGES))" || exit 1; \
