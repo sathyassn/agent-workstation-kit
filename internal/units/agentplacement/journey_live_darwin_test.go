@@ -83,8 +83,9 @@ func TestLiveHostJourneyMacOS(t *testing.T) {
 		run(t, h, u, plan(t, h, u, contract.TopologySeparate))
 
 		// The block leaves bash 3, the bash of macOS, alone on purpose (hook.go,
-		// blockPlainOnly). A shell left alone keeps the state it inherited from
-		// the runner, so only WSKIT_AGENT_PLACED shows that the block did not act.
+		// blockPlainOnly and blockAccountShell). A shell left alone keeps the state
+		// it inherited from the runner, so only WSKIT_AGENT_PLACED shows that the
+		// block did not act.
 		out, err := exec.CommandContext(t.Context(), bash, "-c", "echo ${BASH_VERSINFO[0]}").Output() // #nosec G204 -- real shell binary
 		must(t, err)
 		bash3 := strings.TrimSpace(string(out)) == "3"
@@ -117,9 +118,13 @@ func TestLiveHostJourneyMacOS(t *testing.T) {
 				version, err := exec.CommandContext(t.Context(), modern, "-c", "echo $BASH_VERSION").Output() // #nosec G204 -- real shell binary
 				must(t, err)
 				want := strings.TrimSpace(string(version))
-				// The hook restarts the shell by the name in argv[0], looked up on
-				// PATH, so the folder of the later bash comes first there.
 				env := append([]string{"PATH=" + filepath.Dir(modern) + ":/usr/bin:/bin"}, tc.env...)
+				if tc.argv0 == "-bash" {
+					// sshd sets SHELL to the account's login shell from the system password
+					// database before starting it with a leading dash (sshd(8) LOGIN PROCESS,
+					// OpenSSH session.c do_setup_env; login(1)).
+					env = append(env, "SHELL="+modern)
+				}
 				nice, pri, placed, insideOK, got := probe(t, home, u.WrapperPath(), tc.argv0, modern, tc.args, env...)
 				if nice < darwin.AgentNice || pri > darwin.AgentMaxPriority || placed != "1" || !insideOK {
 					t.Fatalf("%s (%s) not placed on live macOS: nice=%d pri=%d WSKIT_AGENT_PLACED=%q inside=%v",
@@ -127,6 +132,36 @@ func TestLiveHostJourneyMacOS(t *testing.T) {
 				}
 				if got != want {
 					t.Fatalf("%s: the placed shell runs bash %q, want %q of %s", tc.name, got, want, modern)
+				}
+				// When the test runner itself is already placed (nice >= 5, pri <= 20),
+				// an unprivileged child cannot lift placement on macOS, so the real
+				// wrapper's --inside check sees it already inside (exit 71) and skips
+				// the re-exec path. For the bash SSH login case (which catches the
+				// macOS path_helper downgrade), force an unplaced start (real
+				// taskpolicy and nice, with a ps shim reporting unplaced only before
+				// WSKIT_AGENT_PLACED is set) so this live case gives the same answer
+				// from a placed runner as from an unplaced one.
+				if tc.argv0 == "-bash" {
+					runnerNice, runnerPri := livePlacement(t, os.Getpid())
+					if darwin.Placed(runnerNice, runnerPri) {
+						reexecHome, reexecH := setupEngine(t)
+						psShim := filepath.Join(t.TempDir(), "ps-unplaced-first")
+						writeExec(t, psShim, "#!/bin/sh\nif [ -z \"${WSKIT_AGENT_PLACED:-}\" ]; then printf '  0  31\\n'; exit 0; fi\nexec /bin/ps \"$@\"\n")
+						wp := darwin.DefaultWrapperPaths()
+						wp.PS = psShim
+						reexecU, err := New(Options{Home: reexecHome, OS: darwinOS, Topology: contract.TopologySeparate, DarwinWrapper: &wp})
+						must(t, err)
+						run(t, reexecH, reexecU, plan(t, reexecH, reexecU, contract.TopologySeparate))
+						rNice, rPri, rPlaced, rInside, rGot := probe(t, reexecHome, reexecU.WrapperPath(), tc.argv0, modern, tc.args, env...)
+						if rNice < darwin.AgentNice || rPri > darwin.AgentMaxPriority || rPlaced != "1" || !rInside {
+							t.Fatalf("%s (%s) re-exec probe not placed on live macOS: nice=%d pri=%d WSKIT_AGENT_PLACED=%q inside=%v",
+								tc.name, modern, rNice, rPri, rPlaced, rInside)
+						}
+						if rGot != want {
+							t.Fatalf("%s (forced unplaced start from placed runner): the placed shell runs bash %q, want %q of %s",
+								tc.name, rGot, want, modern)
+						}
+					}
 				}
 			})
 		}
@@ -138,7 +173,10 @@ func TestLiveHostJourneyMacOS(t *testing.T) {
 			args  []string
 			env   []string
 		}{
-			{"zsh login", "-zsh", zsh, []string{"-i"}, nil},
+			// sshd and login set SHELL to the account's login shell before starting -zsh
+			// (sshd(8), login(1)); this live case uses system /bin/zsh and already passes
+			// on b0876e8a5965, while hook_test.go covers the zsh PATH-reordering fault.
+			{"zsh login", "-zsh", zsh, []string{"-i"}, []string{"SHELL=" + zsh}},
 			{"zsh interactive non-login", "zsh", zsh, []string{"-i"}, nil},
 			{"agent-manager wrapper", u.WrapperPath(), u.WrapperPath(), []string{zsh, "-i"}, nil},
 		} {

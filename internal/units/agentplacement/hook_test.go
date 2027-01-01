@@ -130,6 +130,33 @@ func (j *journey) wantPlaced(name, log, shell, args string) {
 	}
 }
 
+func (j *journey) wantPlacedSameFile(name, log, shell, args string) {
+	j.t.Helper()
+	lines := strings.Split(strings.TrimSpace(log), "\n")
+	lines = slices.DeleteFunc(lines, func(l string) bool { return strings.Contains(l, triedWord) })
+	if len(lines) != 1 || lines[0] == "" {
+		j.t.Fatalf("%s: placed %d times, want once: %q", name, len(lines), log)
+	}
+	suffix := " " + args
+	if !strings.HasSuffix(lines[0], suffix) {
+		j.t.Fatalf("%s: placement %q, want args %s", name, lines[0], args)
+	}
+	before := strings.TrimSuffix(lines[0], suffix)
+	idx := strings.LastIndex(before, " ")
+	if idx < 0 {
+		j.t.Fatalf("%s: placement %q has no shell field", name, lines[0])
+	}
+	gotShell := before[idx+1:]
+	if gotShell == shell {
+		return
+	}
+	fiGot, errGot := os.Stat(gotShell) // #nosec G703 -- shell path from test placement log
+	fiWant, errWant := os.Stat(shell)  // #nosec G703 -- test shell path
+	if errGot != nil || errWant != nil || !os.SameFile(fiGot, fiWant) {
+		j.t.Fatalf("%s: placement %q ran %q, want same binary as %q with %s", name, lines[0], gotShell, shell, args)
+	}
+}
+
 func (j *journey) wantOutside(name, log string) {
 	j.t.Helper()
 	if log != "" {
@@ -164,12 +191,12 @@ func testDedicatedAccountJourney(t *testing.T, osName string) {
 	j := newJourney(t, osName, contract.TopologySeparate)
 	j.needsPlacement()
 
-	// The block leaves bash 3 alone, so the shells start as a later bash; the one
-	// that the block starts may be any bash, because it has the guard.
+	// The block leaves bash 3 alone, so the shells start as a later bash.
+	// An SSH login sets SHELL to the account's shell (sshd(8), LOGIN PROCESS)
+	// and invokes it with a leading dash.
 	bash := modernBash(t)
-	// An SSH login or a terminal app that starts login shells.
-	log, _ := j.shell("-bash", bash, []string{"-i"}, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22")
-	j.wantPlaced("bash login over SSH", log, bashPath(t), "-il")
+	log, _ := j.shell("-bash", bash, []string{"-i"}, "SHELL="+bash, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22")
+	j.wantPlacedSameFile("bash login over SSH", log, bash, "-il")
 	// A terminal app that starts interactive non-login shells.
 	log, _ = j.shell("bash", bash, []string{"-i"})
 	j.wantPlaced("bash interactive non-login", log, bashPath(t), "-i")
@@ -208,7 +235,7 @@ func testDedicatedAccountJourney(t *testing.T, osName string) {
 	j.wantOutside("bash --posix", log)
 
 	zsh := zshPath(t)
-	log, _ = j.shell("-zsh", zsh, []string{"-i"})
+	log, _ = j.shell("-zsh", zsh, []string{"-i"}, "SHELL="+zsh)
 	j.wantPlaced("zsh login", log, zsh, "-il")
 	log, _ = j.shell("zsh", zsh, []string{"-i"})
 	j.wantPlaced("zsh interactive non-login", log, zsh, "-i")
@@ -229,6 +256,223 @@ func testDedicatedAccountJourney(t *testing.T, osName string) {
 
 func TestJourneyDedicatedAccountMac(t *testing.T)   { testDedicatedAccountJourney(t, darwinOS) }
 func TestJourneyDedicatedAccountLinux(t *testing.T) { testDedicatedAccountJourney(t, linuxOS) }
+
+// prependFile puts prefix in front of path's existing contents.
+func prependFile(t *testing.T, path, prefix string) {
+	t.Helper()
+	cur, err := os.ReadFile(path) //nolint:gosec // test file
+	must(t, err)
+	must(t, os.WriteFile(path, append([]byte(prefix), cur...), 0o600)) // #nosec G703 -- test file in TempDir
+}
+
+// A startup file changes PATH after the shell starts so another shell of the same
+// name comes first on the new PATH (placed in the user's own startup file after any
+// global /etc/profile or /etc/zprofile so no global file on the host can hide the
+// decoy). The hook must restart the right shell, and the restarted shell itself
+// must run stdin to completion inside the ceiling. Red on b0876e8a5965, green with
+// the repair, regardless of whether the test runner itself is placed.
+func testLoginPathOrder(t *testing.T, osName string) {
+	bash := modernBash(t)
+	bashVerRaw, err := exec.CommandContext(t.Context(), bash, "-c", "echo $BASH_VERSION").Output() // #nosec G204 -- real shell binary
+	must(t, err)
+	wantBashVer := strings.TrimSpace(string(bashVerRaw))
+
+	zsh := zshPath(t)
+	zshVerRaw, err := exec.CommandContext(t.Context(), zsh, "-c", "echo $ZSH_VERSION").Output() // #nosec G204 -- real shell binary
+	must(t, err)
+	wantZshVer := strings.TrimSpace(string(zshVerRaw))
+
+	for _, tc := range []struct {
+		name        string
+		startupFile string
+		argv0       string
+		bin         string
+		args        []string
+		prefix      string
+		extraEnv    []string
+		verExpr     string
+		wantVer     string
+	}{
+		{
+			// Explicit BASH= prefix isolates each -bash subcase from the test
+			// runner account's own passwd shell on both macOS and Linux.
+			name:        "bash_both",
+			startupFile: ".profile",
+			argv0:       "-bash",
+			bin:         bash,
+			args:        []string{"-i"},
+			prefix:      "BASH=" + shellQuote(bash) + "\n",
+			extraEnv:    []string{"SHELL=" + bash, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22"},
+			verExpr:     "${BASH_VERSION:-}",
+			wantVer:     wantBashVer,
+		},
+		{
+			name:        "bash_only_BASH",
+			startupFile: ".profile",
+			argv0:       "-bash",
+			bin:         bash,
+			args:        []string{"-i"},
+			prefix:      "BASH=" + shellQuote(bash) + "\n",
+			extraEnv:    []string{"SHELL=" + zsh, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22"},
+			verExpr:     "${BASH_VERSION:-}",
+			wantVer:     wantBashVer,
+		},
+		{
+			name:        "bash_only_SHELL",
+			startupFile: ".profile",
+			argv0:       "-bash",
+			bin:         bash,
+			args:        []string{"-i"},
+			prefix:      "BASH=" + shellQuote(zsh) + "\n",
+			extraEnv:    []string{"SHELL=" + bash, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22"},
+			verExpr:     "${BASH_VERSION:-}",
+			wantVer:     wantBashVer,
+		},
+		{
+			name:        "bash_nodash",
+			startupFile: ".profile",
+			argv0:       "bash",
+			bin:         bash,
+			args:        []string{"-il"},
+			extraEnv:    []string{"PATH=" + filepath.Dir(bash) + ":/usr/bin:/bin", "SHELL=/bin/false"},
+			verExpr:     "${BASH_VERSION:-}",
+			wantVer:     wantBashVer,
+		},
+		{
+			name:        "zsh_dash",
+			startupFile: ".zprofile",
+			argv0:       "-zsh",
+			bin:         zsh,
+			args:        []string{"-i"},
+			extraEnv:    []string{"SHELL=" + zsh, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22"},
+			verExpr:     "${ZSH_VERSION:-}",
+			wantVer:     wantZshVer,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := newJourney(t, osName, contract.TopologySeparate)
+			j.needsPlacement()
+
+			decoyDir := t.TempDir()
+			decoyHit := filepath.Join(t.TempDir(), "decoy-hit")
+			for _, name := range []string{"bash", "zsh"} {
+				writeExec(t, filepath.Join(decoyDir, name), "#!/bin/sh\necho decoy >"+shellQuote(decoyHit)+"\nexit 99\n")
+			}
+			newPath := decoyDir + ":/usr/bin:/bin"
+			if osName == linuxOS {
+				if toolsDir, ok := strings.CutPrefix(j.env[1], "PATH="); ok {
+					newPath = decoyDir + ":" + toolsDir
+				}
+			}
+			// Putting the PATH change directly above the hook block in the user's
+			// startup file runs after /etc/profile and /etc/zprofile, so no global
+			// startup file on the machine can reorder decoyDir out of first place.
+			prependFile(t, filepath.Join(j.home, tc.startupFile), tc.prefix+"PATH="+shellQuote(newPath)+"; export PATH\n")
+
+			ranOut := filepath.Join(t.TempDir(), "ran.out")
+			own := *j
+			own.t = t
+			own.stdin = "printf 'ran|%s|%s|%s\\n' \"${FAKE_CEILING:-0}\" \"${" + guardVar + ":-0}\" \"" + tc.verExpr + "\" >" + shellQuote(ranOut) + "\nexit 0\n"
+			extra := append([]string{}, tc.extraEnv...)
+			if osName == linuxOS && tc.argv0 == "bash" {
+				// Keep the fake getent directory on initial PATH behind bash's own folder.
+				if toolsDir, ok := strings.CutPrefix(j.env[1], "PATH="); ok {
+					extra[0] = "PATH=" + filepath.Dir(bash) + ":" + toolsDir
+				}
+			}
+			log, stderr := own.shell(tc.argv0, tc.bin, tc.args, extra...)
+			assertMissing(t, decoyHit)
+			own.wantPlacedSameFile(tc.name, log, tc.bin, "-il")
+			got, err := os.ReadFile(ranOut) //nolint:gosec // test file
+			if err != nil {
+				t.Fatalf("%s: restarted shell did not run stdin (%v; stderr=%q; log=%q)", tc.name, err, stderr, log)
+			}
+			want := "ran|1|1|" + tc.wantVer + "\n"
+			if string(got) != want {
+				t.Fatalf("%s: restarted shell wrote %q, want %q (stderr=%q)", tc.name, got, want, stderr)
+			}
+		})
+	}
+}
+
+func TestLoginPathOrderMac(t *testing.T)   { testLoginPathOrder(t, darwinOS) }
+func TestLoginPathOrderLinux(t *testing.T) { testLoginPathOrder(t, linuxOS) }
+
+// When $BASH or $SHELL has another base name (such as a zsh account starting -bash
+// by hand), is not absolute, is not executable, is a directory, or is missing, the
+// hook must fall back to the b0876e8a5965 PATH lookup.
+func TestInvalidBashOrShellVarsFallBackToPathLookup(t *testing.T) {
+	bash := modernBash(t)
+	zsh := zshPath(t)
+
+	nonExecDir := t.TempDir()
+	nonExecBash := filepath.Join(nonExecDir, "bash")
+	nonExecZsh := filepath.Join(nonExecDir, "zsh")
+	write(t, nonExecBash, "#!/bin/sh\n")
+	write(t, nonExecZsh, "#!/bin/sh\n")
+
+	dirNamedDir := t.TempDir()
+	dirBash := filepath.Join(dirNamedDir, "bash")
+	dirZsh := filepath.Join(dirNamedDir, "zsh")
+	must(t, os.Mkdir(dirBash, 0o700))
+	must(t, os.Mkdir(dirZsh, 0o700))
+
+	missingBash := filepath.Join(t.TempDir(), "missing", "bash")
+	missingZsh := filepath.Join(t.TempDir(), "missing", "zsh")
+
+	fallbackDir := t.TempDir()
+	fallbackBash := filepath.Join(fallbackDir, "bash")
+	fallbackZsh := filepath.Join(fallbackDir, "zsh")
+	must(t, os.Symlink(bash, fallbackBash))
+	must(t, os.Symlink(zsh, fallbackZsh))
+
+	otherBashDir := t.TempDir()
+	otherBash := filepath.Join(otherBashDir, "bash")
+	must(t, os.Symlink(bash, otherBash))
+
+	for _, tc := range []struct {
+		name        string
+		startupFile string
+		argv0       string
+		bin         string
+		args        []string
+		prefix      string
+		extraEnv    []string
+		wantPath    string
+		wantFlags   string
+	}{
+		// -bash when both BASH and SHELL hold under all three checks but differ: old PATH lookup.
+		{"-bash when BASH and SHELL both hold and differ", ".profile", "-bash", bash, []string{"-i"}, "BASH=" + shellQuote(bash) + "\n", []string{"SHELL=" + otherBash}, fallbackBash, "-il"},
+		// -bash started by hand while account has zsh (BASH=/bin/zsh, SHELL=/bin/zsh) and other bad $SHELL values.
+		{"-bash with SHELL naming zsh (account has zsh)", ".profile", "-bash", bash, []string{"-i"}, "BASH=" + shellQuote(zsh) + "\n", []string{"SHELL=" + zsh}, fallbackBash, "-il"},
+		{"-bash with relative SHELL", ".profile", "-bash", bash, []string{"-i"}, "BASH=" + shellQuote(zsh) + "\n", []string{"SHELL=bash"}, fallbackBash, "-il"},
+		{"-bash with non-executable SHELL", ".profile", "-bash", bash, []string{"-i"}, "BASH=" + shellQuote(zsh) + "\n", []string{"SHELL=" + nonExecBash}, fallbackBash, "-il"},
+		{"-bash with directory SHELL", ".profile", "-bash", bash, []string{"-i"}, "BASH=" + shellQuote(zsh) + "\n", []string{"SHELL=" + dirBash}, fallbackBash, "-il"},
+		{"-bash with missing SHELL", ".profile", "-bash", bash, []string{"-i"}, "BASH=" + shellQuote(zsh) + "\n", []string{"SHELL=" + missingBash}, fallbackBash, "-il"},
+		// bash without leading dash: only $BASH is checked (bad $BASH falls back; $SHELL is ignored).
+		{"bash without dash with BASH naming zsh", ".profile", "bash", bash, []string{"-il"}, "BASH=" + shellQuote(zsh) + "\n", []string{"SHELL=" + bash}, fallbackBash, "-il"},
+		{"bash without dash with relative BASH", ".profile", "bash", bash, []string{"-il"}, "BASH=bash\n", []string{"SHELL=" + bash}, fallbackBash, "-il"},
+		{"bash without dash with non-executable BASH", ".profile", "bash", bash, []string{"-il"}, "BASH=" + shellQuote(nonExecBash) + "\n", []string{"SHELL=" + bash}, fallbackBash, "-il"},
+		{"bash without dash with directory BASH", ".profile", "bash", bash, []string{"-il"}, "BASH=" + shellQuote(dirBash) + "\n", []string{"SHELL=" + bash}, fallbackBash, "-il"},
+		{"bash without dash with missing BASH", ".profile", "bash", bash, []string{"-il"}, "BASH=" + shellQuote(missingBash) + "\n", []string{"SHELL=" + bash}, fallbackBash, "-il"},
+		// -zsh with bad $SHELL values.
+		{"-zsh with SHELL naming bash", ".zprofile", "-zsh", zsh, []string{"-i"}, "", []string{"SHELL=" + bash}, fallbackZsh, "-il"},
+		{"-zsh with relative SHELL", ".zprofile", "-zsh", zsh, []string{"-i"}, "", []string{"SHELL=zsh"}, fallbackZsh, "-il"},
+		{"-zsh with non-executable SHELL", ".zprofile", "-zsh", zsh, []string{"-i"}, "", []string{"SHELL=" + nonExecZsh}, fallbackZsh, "-il"},
+		{"-zsh with directory SHELL", ".zprofile", "-zsh", zsh, []string{"-i"}, "", []string{"SHELL=" + dirZsh}, fallbackZsh, "-il"},
+		{"-zsh with missing SHELL", ".zprofile", "-zsh", zsh, []string{"-i"}, "", []string{"SHELL=" + missingZsh}, fallbackZsh, "-il"},
+		// zsh without leading dash: $SHELL is not used even when valid.
+		{"zsh without dash ignores SHELL", ".zprofile", "zsh", zsh, []string{"-il"}, "", []string{"SHELL=" + zsh}, fallbackZsh, "-il"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := newJourney(t, darwinOS, contract.TopologySeparate)
+			j.needsPlacement()
+			prependFile(t, filepath.Join(j.home, tc.startupFile), tc.prefix+"PATH="+shellQuote(fallbackDir+":/usr/bin:/bin")+"; export PATH\n")
+			log, _ := j.shell(tc.argv0, tc.bin, tc.args, tc.extraEnv...)
+			j.wantPlaced(tc.name, log, tc.wantPath, tc.wantFlags)
+		})
+	}
+}
 
 func testSingleAccountJourney(t *testing.T, osName string) {
 	j := newJourney(t, osName, contract.TopologySingle)

@@ -104,8 +104,13 @@ const (
 	// blockKeepingCommands left a shell with a command alone, but started zsh -ie again
 	// without -e, and bash -i script.sh again without the script.
 	blockKeepingCommands
-	// blockPlainOnly is the present one.
+	// blockPlainOnly was the fourth block after 1.0.0-alpha.1. It left non-plain
+	// shells alone, but looked up -bash and -zsh on PATH after /etc/profile or
+	// /etc/zprofile could reorder PATH.
 	blockPlainOnly
+	// blockAccountShell is the present one. It prefers $BASH (and $SHELL for a
+	// login shell started with -) before falling back to PATH.
+	blockAccountShell
 )
 
 // Plain shells: the option letters in $- of an interactive shell, also a login shell,
@@ -127,11 +132,11 @@ const (
 // once, with all its options, outside the ceiling unless it was started inside. The
 // bash body stays POSIX so .profile still parses under sh, which skips it.
 func hookBody(kind shellKind, wrapper string) string {
-	return placingBody(kind, wrapper, blockPlainOnly)
+	return placingBody(kind, wrapper, blockAccountShell)
 }
 
-// secondHookBody, thirdHookBody and fourthHookBody are what earlier versions of the
-// kit wrote. They never change.
+// secondHookBody, thirdHookBody, fourthHookBody and fifthHookBody are what earlier
+// versions of the kit wrote. They never change.
 func secondHookBody(kind shellKind, wrapper string) string {
 	return placingBody(kind, wrapper, blockLosingCommands)
 }
@@ -142,6 +147,10 @@ func thirdHookBody(kind shellKind, wrapper string) string {
 
 func fourthHookBody(kind shellKind, wrapper string) string {
 	return placingBody(kind, wrapper, blockKeepingCommands)
+}
+
+func fifthHookBody(kind shellKind, wrapper string) string {
+	return placingBody(kind, wrapper, blockPlainOnly)
 }
 
 func placingBody(kind shellKind, wrapper string, version blockVersion) string {
@@ -160,7 +169,7 @@ func placingBody(kind shellKind, wrapper string, version blockVersion) string {
 		bashKeeps = bashLeavesCommands
 	case blockKeepingCommands:
 		zshKeeps, bashKeeps = " && -z ${ZSH_EXECUTION_STRING+x}", bashLeavesCommands
-	case blockPlainOnly:
+	case blockPlainOnly, blockAccountShell:
 		// zsh names a command in ZSH_EXECUTION_STRING and a script in ZSH_SCRIPT. Its
 		// shinstdin option is off in every startup file, so it says nothing here.
 		zshKeeps = " && -z ${ZSH_EXECUTION_STRING+x} && -z ${ZSH_SCRIPT+x} && $# -eq 0 && $- != *[^" + zshPlainLetters + "]*" +
@@ -209,19 +218,92 @@ func placingBody(kind shellKind, wrapper string, version blockVersion) string {
 	head := "# Starts interactive shells inside the agent-work ceiling.\n" +
 		"# Revert the agent-placement unit to remove this block.\n"
 	if kind == shellZsh {
+		findZsh := "  _wskit_shell=${ZSH_ARGZERO#-}\n" +
+			zshOwnShell +
+			"  [[ $_wskit_shell == /* ]] || _wskit_shell=${commands[$_wskit_shell]:-zsh}\n"
+		if version == blockAccountShell {
+			// sshd and login set SHELL to the account's shell and start it with a
+			// leading dash before /etc/zprofile can reorder PATH. For a login shell
+			// started with the dash, use SHELL when it is absolute, has the same
+			// base name and is an executable regular file; otherwise keep the PATH
+			// lookup.
+			// Who sets SHELL in an own start file to another shell of the same name
+			// gets that shell after a login.
+			// Known limit: who starts another bash or zsh by hand as a login shell
+			// (exec -l) than the account's own can get the account's shell.
+			findZsh = "  _wskit_shell=${ZSH_ARGZERO#-}\n" +
+				"  if [[ $_wskit_shell != /* ]]; then\n" +
+				"    if [[ $ZSH_ARGZERO == -* && ${SHELL:-} == /* && ${SHELL##*/} == \"$_wskit_shell\" && -f $SHELL && -x $SHELL ]]; then\n" +
+				"      _wskit_shell=$SHELL\n" +
+				"    else\n" +
+				"      _wskit_shell=${commands[$_wskit_shell]:-zsh}\n" +
+				"    fi\n" +
+				"  fi\n"
+		}
 		return head +
 			"if [[ -o interactive && -n ${" + startVar + ":-} ]]; then\n" +
 			indent("  ", begin) +
 			"elif [[ -o interactive && -z ${" + guardVar + ":-}" + zshKeeps + " && -x " + w + " ]]; then\n" +
-			"  _wskit_shell=${ZSH_ARGZERO#-}\n" +
-			zshOwnShell +
-			"  [[ $_wskit_shell == /* ]] || _wskit_shell=${commands[$_wskit_shell]:-zsh}\n" +
+			findZsh +
 			indent("  ", place("[[ -o login ]]", true)) +
 			"fi\n"
 	}
 	// GNU bash invoked as sh (such as macOS /bin/sh) sets BASH_VERSION and
 	// does not enter POSIX mode until after reading .profile, so skip when
 	// invoked as sh or already in POSIX mode.
+	findBash := "            _wskit_shell=${0#-}\n" +
+		"            case $_wskit_shell in\n" +
+		"              /*) ;;\n" +
+		"              *) _wskit_shell=$(command -v -- \"$_wskit_shell\" 2>/dev/null) ;;\n" +
+		"            esac\n" +
+		"            case $_wskit_shell in /*) ;; *) _wskit_shell=$BASH ;; esac\n"
+	if version == blockAccountShell {
+		// sshd and login start the account's shell with a leading dash and set
+		// SHELL to it; bash sets BASH before /etc/profile can reorder PATH (from
+		// the account's passwd shell for -bash, or from the initial PATH without
+		// the dash). For -bash, check both BASH and SHELL under the three rules
+		// (absolute, same base name, executable regular file): take the path when
+		// both agree or only one holds, and fall back to the PATH lookup when both
+		// hold and differ so a contradiction never leaves anybody worse off. For
+		// bash without the dash, check BASH only.
+		// Who sets SHELL in an own start file to another shell of the same name
+		// gets that shell after a login.
+		// Known limit: who starts another bash or zsh by hand as a login shell
+		// (exec -l) than the account's own can get the account's shell.
+		findBash = "            _wskit_shell=${0#-}\n" +
+			"            case $_wskit_shell in\n" +
+			"              /*) ;;\n" +
+			"              *)\n" +
+			"                _wskit_bash=\n" +
+			"                case ${BASH:-} in\n" +
+			"                  /*) [ \"${BASH##*/}\" = \"$_wskit_shell\" ] && [ -f \"$BASH\" ] && [ -x \"$BASH\" ] && _wskit_bash=$BASH ;;\n" +
+			"                esac\n" +
+			"                _wskit_env=\n" +
+			"                case $0 in\n" +
+			"                  -*)\n" +
+			"                    case ${SHELL:-} in\n" +
+			"                      /*) [ \"${SHELL##*/}\" = \"$_wskit_shell\" ] && [ -f \"$SHELL\" ] && [ -x \"$SHELL\" ] && _wskit_env=$SHELL ;;\n" +
+			"                    esac\n" +
+			"                    ;;\n" +
+			"                esac\n" +
+			"                if [ -n \"$_wskit_bash\" ] && [ -n \"$_wskit_env\" ]; then\n" +
+			"                  if [ \"$_wskit_bash\" = \"$_wskit_env\" ]; then\n" +
+			"                    _wskit_shell=$_wskit_bash\n" +
+			"                  else\n" +
+			"                    _wskit_shell=$(command -v -- \"$_wskit_shell\" 2>/dev/null)\n" +
+			"                  fi\n" +
+			"                elif [ -n \"$_wskit_bash\" ]; then\n" +
+			"                  _wskit_shell=$_wskit_bash\n" +
+			"                elif [ -n \"$_wskit_env\" ]; then\n" +
+			"                  _wskit_shell=$_wskit_env\n" +
+			"                else\n" +
+			"                  _wskit_shell=$(command -v -- \"$_wskit_shell\" 2>/dev/null)\n" +
+			"                fi\n" +
+			"                unset _wskit_bash _wskit_env\n" +
+			"                ;;\n" +
+			"            esac\n" +
+			"            case $_wskit_shell in /*) ;; *) _wskit_shell=$BASH ;; esac\n"
+	}
 	return head +
 		"if [ -n \"${BASH_VERSION:-}\" ] && [ -z \"${POSIXLY_CORRECT+x}\" ]; then\n" +
 		"  case ${0#-} in\n" +
@@ -234,14 +316,7 @@ func placingBody(kind shellKind, wrapper string, version blockVersion) string {
 		"          elif [ -n \"${" + startVar + ":-}\" ]; then\n" +
 		indent("            ", begin) +
 		"          elif [ -z \"${" + guardVar + ":-}\" ]" + bashKeeps + " && [ -x " + w + " ]; then\n" +
-		// $BASH names the passwd shell for a login shell started as -bash,
-		// so the running shell is found from $0.
-		"            _wskit_shell=${0#-}\n" +
-		"            case $_wskit_shell in\n" +
-		"              /*) ;;\n" +
-		"              *) _wskit_shell=$(command -v -- \"$_wskit_shell\" 2>/dev/null) ;;\n" +
-		"            esac\n" +
-		"            case $_wskit_shell in /*) ;; *) _wskit_shell=$BASH ;; esac\n" +
+		findBash +
 		indent("            ", place("shopt -q login_shell", false)) +
 		"          fi\n" +
 		"          ;;\n" +

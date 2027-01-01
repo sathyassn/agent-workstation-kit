@@ -33,7 +33,7 @@ const (
 // first. An undo and an update take back or replace each of them.
 func hookBodies(kind shellKind, wrapper string) []string {
 	return []string{hookBody(kind, wrapper), firstHookBody(kind, wrapper), secondHookBody(kind, wrapper), thirdHookBody(kind, wrapper),
-		fourthHookBody(kind, wrapper)}
+		fourthHookBody(kind, wrapper), fifthHookBody(kind, wrapper)}
 }
 
 // wroteBlock reports whether a version of the kit wrote block. The line break at
