@@ -6,6 +6,7 @@ set -Eeuo pipefail
 
 repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 work=$(mktemp -d)
+work=$(cd -- "$work" && pwd -P)
 trap 'rm -rf "$work"' EXIT
 
 fail() {
