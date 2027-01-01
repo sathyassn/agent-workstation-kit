@@ -72,17 +72,23 @@ func TestStatusNamesWhatNoJournalKnows(t *testing.T) {
 
 // The block of 1.0.0-alpha.1 did not try the wrapper, the two blocks after it lost or
 // passed on the command of a shell, the next one started zsh -ie again without -e, and
-// the one of b0876e8a5965 looked up -bash and -zsh on PATH after /etc/profile or
-// /etc/zprofile could reorder PATH. This version still knows each of them as a block
-// of the kit: with the journal of the earlier apply, and lines of the person beside
-// the block, an update replaces it and an undo takes it out.
+// for bash the one of b0876e8a5965 looked up -bash on PATH after /etc/profile could
+// reorder PATH (the zsh block did not change). This version still knows each of them
+// as a block of the kit: with the journal of the earlier apply, and lines of the person
+// beside the block, an update replaces it and an undo takes it out.
 func TestTheEarlierBlockIsStillOurs(t *testing.T) {
 	const later = "alias later=true\n"
-	for name, path := range map[string]string{"zsh": ".zshrc", "bash": ".bashrc"} {
-		kind := map[string]shellKind{"zsh": shellZsh, "bash": shellBash}[name]
-		for version := 1; version <= 5; version++ {
-			t.Run(name+strconv.Itoa(version), func(t *testing.T) {
-				earlierBlockIsOurs(t, kind, path, version, later)
+	for _, tc := range []struct {
+		name, path string
+		kind       shellKind
+		versions   int
+	}{
+		{"zsh", ".zshrc", shellZsh, 4},
+		{"bash", ".bashrc", shellBash, 5},
+	} {
+		for version := 1; version <= tc.versions; version++ {
+			t.Run(tc.name+strconv.Itoa(version), func(t *testing.T) {
+				earlierBlockIsOurs(t, tc.kind, tc.path, version, later)
 			})
 		}
 	}
@@ -237,26 +243,34 @@ fi
 `
 
 // TestFixedBlockOfB0876E8AIsReplacedAndReverted proves against the verbatim fixed text
-// written by b0876e8a5965 that an update replaces it and an undo finds and removes it.
+// written by b0876e8a5965 that:
+//   - for bash, the block changed: an update replaces it and an undo finds and removes it;
+//   - for zsh, the block is unchanged word for word: an update leaves .zshrc alone and an
+//     undo still finds and removes it.
 func TestFixedBlockOfB0876E8AIsReplacedAndReverted(t *testing.T) {
 	const later = "alias later=true\n"
 	for _, tc := range []struct {
-		name  string
-		file  string
-		kind  shellKind
-		fixed string
-		user  string
+		name      string
+		file      string
+		kind      shellKind
+		fixed     string
+		user      string
+		unchanged bool
 	}{
-		{"zsh", ".zshrc", shellZsh, b0876e8aZshBlock, userZshrc},
-		{"bash", ".bashrc", shellBash, b0876e8aBashBlock, userBashrc},
+		{"zsh", ".zshrc", shellZsh, b0876e8aZshBlock, userZshrc, true},
+		{"bash", ".bashrc", shellBash, b0876e8aBashBlock, userBashrc, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home, e := setupEngine(t)
 			u := newUnit(t, Options{Home: home, OS: linuxOS, Topology: contract.TopologySeparate})
 			file := filepath.Join(home, tc.file)
 			earlier := strings.ReplaceAll(tc.fixed, "__WRAPPER__", u.wrapper())
-			if earlier == string(render(hookBody(tc.kind, u.wrapper()), false)) {
-				t.Fatal("fixed b0876e8a5965 block matches the new hookBody")
+			present := string(render(hookBody(tc.kind, u.wrapper()), false))
+			if tc.unchanged && earlier != present {
+				t.Fatal("zsh hookBody changed against b0876e8a5965, want identical")
+			}
+			if !tc.unchanged && earlier == present {
+				t.Fatal("fixed b0876e8a5965 bash block matches the new hookBody")
 			}
 			applied := earlier + tc.user
 			write(t, file, applied+later)
@@ -284,14 +298,26 @@ func TestFixedBlockOfB0876E8AIsReplacedAndReverted(t *testing.T) {
 			if string(got) != tc.user+later {
 				t.Fatalf("revertBlock left %q, want %q", got, tc.user+later)
 			}
-			// Update recognises the fixed b0876e8a5965 block with zero drift and replaces it.
+			// Update recognises the fixed b0876e8a5965 block with zero drift.
 			status, err := u.StatusWithJournal(t.Context(), &receipt, nil)
 			must(t, err)
 			if len(status.Drift) != 0 {
 				t.Fatalf("StatusWithJournal drift on fixed b0876e8a5965 block = %q, want none", status.Drift)
 			}
-			run(t, e, u, plan(t, e, u, contract.TopologySeparate))
-			assertFile(t, file, string(render(hookBody(tc.kind, u.wrapper()), false))+tc.user+later)
+			p := plan(t, e, u, contract.TopologySeparate)
+			for _, ch := range p.Changes {
+				if ch.Target != file {
+					continue
+				}
+				if tc.unchanged && ch.Action != contract.ActionNone {
+					t.Fatalf("plan changes unchanged %s: %+v, want ActionNone", file, ch)
+				}
+				if !tc.unchanged && ch.Action != contract.ActionReplace {
+					t.Fatalf("plan for %s: %+v, want ActionReplace", file, ch)
+				}
+			}
+			run(t, e, u, p)
+			assertFile(t, file, present+tc.user+later)
 		})
 	}
 }

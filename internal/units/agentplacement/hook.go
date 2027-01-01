@@ -105,11 +105,12 @@ const (
 	// without -e, and bash -i script.sh again without the script.
 	blockKeepingCommands
 	// blockPlainOnly was the fourth block after 1.0.0-alpha.1. It left non-plain
-	// shells alone, but looked up -bash and -zsh on PATH after /etc/profile or
-	// /etc/zprofile could reorder PATH.
+	// shells alone, but looked up -bash on PATH after /etc/profile could reorder
+	// PATH.
 	blockPlainOnly
-	// blockAccountShell is the present one. It prefers $BASH (and $SHELL for a
-	// login shell started with -) before falling back to PATH.
+	// blockAccountShell is the present one. For bash started with a leading dash
+	// (-bash) only, it checks $BASH and $SHELL before falling back to PATH; zsh
+	// and bash without the dash stay unchanged from blockPlainOnly.
 	blockAccountShell
 )
 
@@ -218,33 +219,13 @@ func placingBody(kind shellKind, wrapper string, version blockVersion) string {
 	head := "# Starts interactive shells inside the agent-work ceiling.\n" +
 		"# Revert the agent-placement unit to remove this block.\n"
 	if kind == shellZsh {
-		findZsh := "  _wskit_shell=${ZSH_ARGZERO#-}\n" +
-			zshOwnShell +
-			"  [[ $_wskit_shell == /* ]] || _wskit_shell=${commands[$_wskit_shell]:-zsh}\n"
-		if version == blockAccountShell {
-			// sshd and login set SHELL to the account's shell and start it with a
-			// leading dash before /etc/zprofile can reorder PATH. For a login shell
-			// started with the dash, use SHELL when it is absolute, has the same
-			// base name and is an executable regular file; otherwise keep the PATH
-			// lookup.
-			// Who sets SHELL in an own start file to another shell of the same name
-			// gets that shell after a login.
-			// Known limit: who starts another bash or zsh by hand as a login shell
-			// (exec -l) than the account's own can get the account's shell.
-			findZsh = "  _wskit_shell=${ZSH_ARGZERO#-}\n" +
-				"  if [[ $_wskit_shell != /* ]]; then\n" +
-				"    if [[ $ZSH_ARGZERO == -* && ${SHELL:-} == /* && ${SHELL##*/} == \"$_wskit_shell\" && -f $SHELL && -x $SHELL ]]; then\n" +
-				"      _wskit_shell=$SHELL\n" +
-				"    else\n" +
-				"      _wskit_shell=${commands[$_wskit_shell]:-zsh}\n" +
-				"    fi\n" +
-				"  fi\n"
-		}
 		return head +
 			"if [[ -o interactive && -n ${" + startVar + ":-} ]]; then\n" +
 			indent("  ", begin) +
 			"elif [[ -o interactive && -z ${" + guardVar + ":-}" + zshKeeps + " && -x " + w + " ]]; then\n" +
-			findZsh +
+			"  _wskit_shell=${ZSH_ARGZERO#-}\n" +
+			zshOwnShell +
+			"  [[ $_wskit_shell == /* ]] || _wskit_shell=${commands[$_wskit_shell]:-zsh}\n" +
 			indent("  ", place("[[ -o login ]]", true)) +
 			"fi\n"
 	}
@@ -259,32 +240,26 @@ func placingBody(kind shellKind, wrapper string, version blockVersion) string {
 		"            case $_wskit_shell in /*) ;; *) _wskit_shell=$BASH ;; esac\n"
 	if version == blockAccountShell {
 		// sshd and login start the account's shell with a leading dash and set
-		// SHELL to it; bash sets BASH before /etc/profile can reorder PATH (from
-		// the account's passwd shell for -bash, or from the initial PATH without
-		// the dash). For -bash, check both BASH and SHELL under the three rules
-		// (absolute, same base name, executable regular file): take the path when
-		// both agree or only one holds, and fall back to the PATH lookup when both
-		// hold and differ so a contradiction never leaves anybody worse off. For
-		// bash without the dash, check BASH only.
-		// Who sets SHELL in an own start file to another shell of the same name
-		// gets that shell after a login.
-		// Known limit: who starts another bash or zsh by hand as a login shell
+		// SHELL to it; bash sets BASH from the account's passwd shell before
+		// /etc/profile can reorder PATH. For -bash only, check both BASH and
+		// SHELL under three rules (absolute, same base name, executable regular
+		// file): take the path when both agree or only one holds; when both hold
+		// and differ, the PATH decides. Who sets SHELL to another bash gets it
+		// only when BASH does not name a valid bash. Bash without the dash and
+		// zsh stay unchanged from b0876e8a5965.
+		// Known limit: who starts another bash by hand as a login shell
 		// (exec -l) than the account's own can get the account's shell.
 		findBash = "            _wskit_shell=${0#-}\n" +
-			"            case $_wskit_shell in\n" +
-			"              /*) ;;\n" +
-			"              *)\n" +
+			"            case $0 in\n" +
+			"              -/*) ;;\n" +
+			"              -*)\n" +
 			"                _wskit_bash=\n" +
 			"                case ${BASH:-} in\n" +
 			"                  /*) [ \"${BASH##*/}\" = \"$_wskit_shell\" ] && [ -f \"$BASH\" ] && [ -x \"$BASH\" ] && _wskit_bash=$BASH ;;\n" +
 			"                esac\n" +
 			"                _wskit_env=\n" +
-			"                case $0 in\n" +
-			"                  -*)\n" +
-			"                    case ${SHELL:-} in\n" +
-			"                      /*) [ \"${SHELL##*/}\" = \"$_wskit_shell\" ] && [ -f \"$SHELL\" ] && [ -x \"$SHELL\" ] && _wskit_env=$SHELL ;;\n" +
-			"                    esac\n" +
-			"                    ;;\n" +
+			"                case ${SHELL:-} in\n" +
+			"                  /*) [ \"${SHELL##*/}\" = \"$_wskit_shell\" ] && [ -f \"$SHELL\" ] && [ -x \"$SHELL\" ] && _wskit_env=$SHELL ;;\n" +
 			"                esac\n" +
 			"                if [ -n \"$_wskit_bash\" ] && [ -n \"$_wskit_env\" ]; then\n" +
 			"                  if [ \"$_wskit_bash\" = \"$_wskit_env\" ]; then\n" +
@@ -301,6 +276,8 @@ func placingBody(kind shellKind, wrapper string, version blockVersion) string {
 			"                fi\n" +
 			"                unset _wskit_bash _wskit_env\n" +
 			"                ;;\n" +
+			"              /*) ;;\n" +
+			"              *) _wskit_shell=$(command -v -- \"$_wskit_shell\" 2>/dev/null) ;;\n" +
 			"            esac\n" +
 			"            case $_wskit_shell in /*) ;; *) _wskit_shell=$BASH ;; esac\n"
 	}

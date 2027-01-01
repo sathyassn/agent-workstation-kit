@@ -32,8 +32,12 @@ const (
 // hookBodies are all bodies that a version of the kit wrote, the present one
 // first. An undo and an update take back or replace each of them.
 func hookBodies(kind shellKind, wrapper string) []string {
-	return []string{hookBody(kind, wrapper), firstHookBody(kind, wrapper), secondHookBody(kind, wrapper), thirdHookBody(kind, wrapper),
-		fourthHookBody(kind, wrapper), fifthHookBody(kind, wrapper)}
+	bodies := []string{hookBody(kind, wrapper), firstHookBody(kind, wrapper), secondHookBody(kind, wrapper), thirdHookBody(kind, wrapper),
+		fourthHookBody(kind, wrapper)}
+	if kind == shellBash {
+		bodies = append(bodies, fifthHookBody(kind, wrapper))
+	}
+	return bodies
 }
 
 // wroteBlock reports whether a version of the kit wrote block. The line break at

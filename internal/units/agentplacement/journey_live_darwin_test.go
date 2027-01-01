@@ -173,10 +173,7 @@ func TestLiveHostJourneyMacOS(t *testing.T) {
 			args  []string
 			env   []string
 		}{
-			// sshd and login set SHELL to the account's login shell before starting -zsh
-			// (sshd(8), login(1)); this live case uses system /bin/zsh and already passes
-			// on b0876e8a5965, while hook_test.go covers the zsh PATH-reordering fault.
-			{"zsh login", "-zsh", zsh, []string{"-i"}, []string{"SHELL=" + zsh}},
+			{"zsh login", "-zsh", zsh, []string{"-i"}, nil},
 			{"zsh interactive non-login", "zsh", zsh, []string{"-i"}, nil},
 			{"agent-manager wrapper", u.WrapperPath(), u.WrapperPath(), []string{zsh, "-i"}, nil},
 		} {

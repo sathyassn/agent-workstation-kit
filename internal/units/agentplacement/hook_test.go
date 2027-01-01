@@ -235,7 +235,7 @@ func testDedicatedAccountJourney(t *testing.T, osName string) {
 	j.wantOutside("bash --posix", log)
 
 	zsh := zshPath(t)
-	log, _ = j.shell("-zsh", zsh, []string{"-i"}, "SHELL="+zsh)
+	log, _ = j.shell("-zsh", zsh, []string{"-i"})
 	j.wantPlaced("zsh login", log, zsh, "-il")
 	log, _ = j.shell("zsh", zsh, []string{"-i"})
 	j.wantPlaced("zsh interactive non-login", log, zsh, "-i")
@@ -265,12 +265,12 @@ func prependFile(t *testing.T, path, prefix string) {
 	must(t, os.WriteFile(path, append([]byte(prefix), cur...), 0o600)) // #nosec G703 -- test file in TempDir
 }
 
-// A startup file changes PATH after the shell starts so another shell of the same
-// name comes first on the new PATH (placed in the user's own startup file after any
-// global /etc/profile or /etc/zprofile so no global file on the host can hide the
-// decoy). The hook must restart the right shell, and the restarted shell itself
-// must run stdin to completion inside the ceiling. Red on b0876e8a5965, green with
-// the repair, regardless of whether the test runner itself is placed.
+// A startup file changes PATH after -bash starts so another bash comes first on
+// the new PATH (placed directly above the hook block in $HOME/.profile, after any
+// global /etc/profile so no global file on the host can hide the decoy). The hook
+// must restart the right bash, and the restarted bash itself must run stdin to
+// completion inside the ceiling. Red on b0876e8a5965, green with the repair,
+// regardless of whether the test runner itself is placed.
 func testLoginPathOrder(t *testing.T, osName string) {
 	bash := modernBash(t)
 	bashVerRaw, err := exec.CommandContext(t.Context(), bash, "-c", "echo $BASH_VERSION").Output() // #nosec G204 -- real shell binary
@@ -278,75 +278,28 @@ func testLoginPathOrder(t *testing.T, osName string) {
 	wantBashVer := strings.TrimSpace(string(bashVerRaw))
 
 	zsh := zshPath(t)
-	zshVerRaw, err := exec.CommandContext(t.Context(), zsh, "-c", "echo $ZSH_VERSION").Output() // #nosec G204 -- real shell binary
-	must(t, err)
-	wantZshVer := strings.TrimSpace(string(zshVerRaw))
 
 	for _, tc := range []struct {
-		name        string
-		startupFile string
-		argv0       string
-		bin         string
-		args        []string
-		prefix      string
-		extraEnv    []string
-		verExpr     string
-		wantVer     string
+		name     string
+		prefix   string
+		extraEnv []string
 	}{
 		{
 			// Explicit BASH= prefix isolates each -bash subcase from the test
 			// runner account's own passwd shell on both macOS and Linux.
-			name:        "bash_both",
-			startupFile: ".profile",
-			argv0:       "-bash",
-			bin:         bash,
-			args:        []string{"-i"},
-			prefix:      "BASH=" + shellQuote(bash) + "\n",
-			extraEnv:    []string{"SHELL=" + bash, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22"},
-			verExpr:     "${BASH_VERSION:-}",
-			wantVer:     wantBashVer,
+			name:     "bash_both",
+			prefix:   "BASH=" + shellQuote(bash) + "\n",
+			extraEnv: []string{"SHELL=" + bash, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22"},
 		},
 		{
-			name:        "bash_only_BASH",
-			startupFile: ".profile",
-			argv0:       "-bash",
-			bin:         bash,
-			args:        []string{"-i"},
-			prefix:      "BASH=" + shellQuote(bash) + "\n",
-			extraEnv:    []string{"SHELL=" + zsh, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22"},
-			verExpr:     "${BASH_VERSION:-}",
-			wantVer:     wantBashVer,
+			name:     "bash_only_BASH",
+			prefix:   "BASH=" + shellQuote(bash) + "\n",
+			extraEnv: []string{"SHELL=" + zsh, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22"},
 		},
 		{
-			name:        "bash_only_SHELL",
-			startupFile: ".profile",
-			argv0:       "-bash",
-			bin:         bash,
-			args:        []string{"-i"},
-			prefix:      "BASH=" + shellQuote(zsh) + "\n",
-			extraEnv:    []string{"SHELL=" + bash, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22"},
-			verExpr:     "${BASH_VERSION:-}",
-			wantVer:     wantBashVer,
-		},
-		{
-			name:        "bash_nodash",
-			startupFile: ".profile",
-			argv0:       "bash",
-			bin:         bash,
-			args:        []string{"-il"},
-			extraEnv:    []string{"PATH=" + filepath.Dir(bash) + ":/usr/bin:/bin", "SHELL=/bin/false"},
-			verExpr:     "${BASH_VERSION:-}",
-			wantVer:     wantBashVer,
-		},
-		{
-			name:        "zsh_dash",
-			startupFile: ".zprofile",
-			argv0:       "-zsh",
-			bin:         zsh,
-			args:        []string{"-i"},
-			extraEnv:    []string{"SHELL=" + zsh, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22"},
-			verExpr:     "${ZSH_VERSION:-}",
-			wantVer:     wantZshVer,
+			name:     "bash_only_SHELL",
+			prefix:   "BASH=" + shellQuote(zsh) + "\n",
+			extraEnv: []string{"SHELL=" + bash, "SSH_CONNECTION=192.0.2.1 50000 192.0.2.2 22"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -355,39 +308,30 @@ func testLoginPathOrder(t *testing.T, osName string) {
 
 			decoyDir := t.TempDir()
 			decoyHit := filepath.Join(t.TempDir(), "decoy-hit")
-			for _, name := range []string{"bash", "zsh"} {
-				writeExec(t, filepath.Join(decoyDir, name), "#!/bin/sh\necho decoy >"+shellQuote(decoyHit)+"\nexit 99\n")
-			}
+			writeExec(t, filepath.Join(decoyDir, "bash"), "#!/bin/sh\necho decoy >"+shellQuote(decoyHit)+"\nexit 99\n")
 			newPath := decoyDir + ":/usr/bin:/bin"
 			if osName == linuxOS {
 				if toolsDir, ok := strings.CutPrefix(j.env[1], "PATH="); ok {
 					newPath = decoyDir + ":" + toolsDir
 				}
 			}
-			// Putting the PATH change directly above the hook block in the user's
-			// startup file runs after /etc/profile and /etc/zprofile, so no global
-			// startup file on the machine can reorder decoyDir out of first place.
-			prependFile(t, filepath.Join(j.home, tc.startupFile), tc.prefix+"PATH="+shellQuote(newPath)+"; export PATH\n")
+			// Putting the PATH change directly above the hook block in $HOME/.profile
+			// runs after /etc/profile, so no global startup file on the machine can
+			// reorder decoyDir out of first place.
+			prependFile(t, filepath.Join(j.home, ".profile"), tc.prefix+"PATH="+shellQuote(newPath)+"; export PATH\n")
 
 			ranOut := filepath.Join(t.TempDir(), "ran.out")
 			own := *j
 			own.t = t
-			own.stdin = "printf 'ran|%s|%s|%s\\n' \"${FAKE_CEILING:-0}\" \"${" + guardVar + ":-0}\" \"" + tc.verExpr + "\" >" + shellQuote(ranOut) + "\nexit 0\n"
-			extra := append([]string{}, tc.extraEnv...)
-			if osName == linuxOS && tc.argv0 == "bash" {
-				// Keep the fake getent directory on initial PATH behind bash's own folder.
-				if toolsDir, ok := strings.CutPrefix(j.env[1], "PATH="); ok {
-					extra[0] = "PATH=" + filepath.Dir(bash) + ":" + toolsDir
-				}
-			}
-			log, stderr := own.shell(tc.argv0, tc.bin, tc.args, extra...)
+			own.stdin = "printf 'ran|%s|%s|%s\\n' \"${FAKE_CEILING:-0}\" \"${" + guardVar + ":-0}\" \"${BASH_VERSION:-}\" >" + shellQuote(ranOut) + "\nexit 0\n"
+			log, stderr := own.shell("-bash", bash, []string{"-i"}, tc.extraEnv...)
 			assertMissing(t, decoyHit)
-			own.wantPlacedSameFile(tc.name, log, tc.bin, "-il")
+			own.wantPlacedSameFile(tc.name, log, bash, "-il")
 			got, err := os.ReadFile(ranOut) //nolint:gosec // test file
 			if err != nil {
 				t.Fatalf("%s: restarted shell did not run stdin (%v; stderr=%q; log=%q)", tc.name, err, stderr, log)
 			}
-			want := "ran|1|1|" + tc.wantVer + "\n"
+			want := "ran|1|1|" + wantBashVer + "\n"
 			if string(got) != want {
 				t.Fatalf("%s: restarted shell wrote %q, want %q (stderr=%q)", tc.name, got, want, stderr)
 			}
@@ -407,18 +351,13 @@ func TestInvalidBashOrShellVarsFallBackToPathLookup(t *testing.T) {
 
 	nonExecDir := t.TempDir()
 	nonExecBash := filepath.Join(nonExecDir, "bash")
-	nonExecZsh := filepath.Join(nonExecDir, "zsh")
 	write(t, nonExecBash, "#!/bin/sh\n")
-	write(t, nonExecZsh, "#!/bin/sh\n")
 
 	dirNamedDir := t.TempDir()
 	dirBash := filepath.Join(dirNamedDir, "bash")
-	dirZsh := filepath.Join(dirNamedDir, "zsh")
 	must(t, os.Mkdir(dirBash, 0o700))
-	must(t, os.Mkdir(dirZsh, 0o700))
 
 	missingBash := filepath.Join(t.TempDir(), "missing", "bash")
-	missingZsh := filepath.Join(t.TempDir(), "missing", "zsh")
 
 	fallbackDir := t.TempDir()
 	fallbackBash := filepath.Join(fallbackDir, "bash")
@@ -449,20 +388,15 @@ func TestInvalidBashOrShellVarsFallBackToPathLookup(t *testing.T) {
 		{"-bash with non-executable SHELL", ".profile", "-bash", bash, []string{"-i"}, "BASH=" + shellQuote(zsh) + "\n", []string{"SHELL=" + nonExecBash}, fallbackBash, "-il"},
 		{"-bash with directory SHELL", ".profile", "-bash", bash, []string{"-i"}, "BASH=" + shellQuote(zsh) + "\n", []string{"SHELL=" + dirBash}, fallbackBash, "-il"},
 		{"-bash with missing SHELL", ".profile", "-bash", bash, []string{"-i"}, "BASH=" + shellQuote(zsh) + "\n", []string{"SHELL=" + missingBash}, fallbackBash, "-il"},
-		// bash without leading dash: only $BASH is checked (bad $BASH falls back; $SHELL is ignored).
-		{"bash without dash with BASH naming zsh", ".profile", "bash", bash, []string{"-il"}, "BASH=" + shellQuote(zsh) + "\n", []string{"SHELL=" + bash}, fallbackBash, "-il"},
-		{"bash without dash with relative BASH", ".profile", "bash", bash, []string{"-il"}, "BASH=bash\n", []string{"SHELL=" + bash}, fallbackBash, "-il"},
-		{"bash without dash with non-executable BASH", ".profile", "bash", bash, []string{"-il"}, "BASH=" + shellQuote(nonExecBash) + "\n", []string{"SHELL=" + bash}, fallbackBash, "-il"},
-		{"bash without dash with directory BASH", ".profile", "bash", bash, []string{"-il"}, "BASH=" + shellQuote(dirBash) + "\n", []string{"SHELL=" + bash}, fallbackBash, "-il"},
-		{"bash without dash with missing BASH", ".profile", "bash", bash, []string{"-il"}, "BASH=" + shellQuote(missingBash) + "\n", []string{"SHELL=" + bash}, fallbackBash, "-il"},
-		// -zsh with bad $SHELL values.
-		{"-zsh with SHELL naming bash", ".zprofile", "-zsh", zsh, []string{"-i"}, "", []string{"SHELL=" + bash}, fallbackZsh, "-il"},
-		{"-zsh with relative SHELL", ".zprofile", "-zsh", zsh, []string{"-i"}, "", []string{"SHELL=zsh"}, fallbackZsh, "-il"},
-		{"-zsh with non-executable SHELL", ".zprofile", "-zsh", zsh, []string{"-i"}, "", []string{"SHELL=" + nonExecZsh}, fallbackZsh, "-il"},
-		{"-zsh with directory SHELL", ".zprofile", "-zsh", zsh, []string{"-i"}, "", []string{"SHELL=" + dirZsh}, fallbackZsh, "-il"},
-		{"-zsh with missing SHELL", ".zprofile", "-zsh", zsh, []string{"-i"}, "", []string{"SHELL=" + missingZsh}, fallbackZsh, "-il"},
-		// zsh without leading dash: $SHELL is not used even when valid.
-		{"zsh without dash ignores SHELL", ".zprofile", "zsh", zsh, []string{"-il"}, "", []string{"SHELL=" + zsh}, fallbackZsh, "-il"},
+		// -bash with bad $BASH values (and SHELL naming zsh): old PATH lookup.
+		{"-bash with relative BASH", ".profile", "-bash", bash, []string{"-i"}, "BASH=bash\n", []string{"SHELL=" + zsh}, fallbackBash, "-il"},
+		{"-bash with non-executable BASH", ".profile", "-bash", bash, []string{"-i"}, "BASH=" + shellQuote(nonExecBash) + "\n", []string{"SHELL=" + zsh}, fallbackBash, "-il"},
+		{"-bash with directory BASH", ".profile", "-bash", bash, []string{"-i"}, "BASH=" + shellQuote(dirBash) + "\n", []string{"SHELL=" + zsh}, fallbackBash, "-il"},
+		{"-bash with missing BASH", ".profile", "-bash", bash, []string{"-i"}, "BASH=" + shellQuote(missingBash) + "\n", []string{"SHELL=" + zsh}, fallbackBash, "-il"},
+		// Unchanged against b0876e8a5965: bash without dash and zsh still use PATH lookup.
+		{"bash without dash unchanged against b0876e8a5965", ".profile", "bash", bash, []string{"-il"}, "BASH=" + shellQuote(bash) + "\n", []string{"SHELL=" + bash}, fallbackBash, "-il"},
+		{"-zsh unchanged against b0876e8a5965", ".zprofile", "-zsh", zsh, []string{"-i"}, "", []string{"SHELL=" + zsh}, fallbackZsh, "-il"},
+		{"zsh without dash unchanged against b0876e8a5965", ".zprofile", "zsh", zsh, []string{"-il"}, "", []string{"SHELL=" + zsh}, fallbackZsh, "-il"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			j := newJourney(t, darwinOS, contract.TopologySeparate)
