@@ -423,7 +423,11 @@ func TestTheRealProbeFindsAPort(t *testing.T) { //nolint:paralleltest // see abo
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if err != nil || !slices.Equal(found, []browsertunnel.Connection{{Peer: peer}}) {
+	// Closing both ends of a loopback TCP pair can leave one or two ended entries
+	// (TIME_WAIT/CLOSED) for the same peer.
+	ended := browsertunnel.Connection{Peer: peer}
+	allEnded := len(found) > 0 && !slices.ContainsFunc(found, func(c browsertunnel.Connection) bool { return c != ended })
+	if err != nil || !allEnded {
 		t.Errorf("the connection of %s that is over: %+v, %v", peer, found, err)
 	}
 }

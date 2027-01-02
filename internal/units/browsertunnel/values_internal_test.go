@@ -71,6 +71,7 @@ func TestCallersAreOver(t *testing.T) {
 	}{
 		"nobody":                          {steps: [][]Connection{{}, {}, {}, {}, {}}, at: -1},
 		"seen only when it was over":      {steps: [][]Connection{{}, {over("a")}, {over("a")}, {over("a")}, {over("a")}}, at: 4},
+		"both ends are over":              {steps: [][]Connection{{}, {over("a"), over("a")}, {over("a"), over("a")}, {over("a"), over("a")}, {over("a"), over("a")}}, at: 4},
 		"seen only while it was open":     {steps: [][]Connection{{live("a")}, {}, {}, {}, {}}, at: 4},
 		"open all the time":               {steps: [][]Connection{{live("a")}, {live("a")}, {live("a")}, {live("a")}, {live("a")}}, at: -1},
 		"a second one starts the quiet":   {steps: [][]Connection{{over("a")}, {over("a")}, {over("a"), over("b")}, {}, {}, {}}, at: 5},
